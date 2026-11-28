@@ -2,11 +2,15 @@
 // tile) sit on a row above its bubble; a tap on a photo opens the viewer on
 // the message's whole set, a file's name loses its stored date prefix.
 import { afterEach, expect, it } from 'vitest'
+import { clearKeptChats } from '~/utils/chatKeep'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import ChatView from '~/components/ChatView.vue'
 import { lightboxSet, lightboxSrc } from '~/composables/useUi'
 import { herdrState } from '~/composables/useHerdr'
 import type { ChatItem, Pane } from '#shared/types'
+
+// Each test opens as a fresh page: nothing kept from a previous mount (utils/chatKeep.ts).
+afterEach(() => clearKeptChats())
 
 const pane: Pane = { id: 'w1:p1', workspace: 'w1', tab: 'w1:t1', tabLabel: null, agent: 'claude', name: null, label: null, status: 'idle', title: null, cwd: '/tmp/demo', agentSession: null }
 const path = '/home/user/.local/state/herdr-core/default/files/t1/2026-01-01T09-00-00-000Z-a1b2c3-report.pdf'

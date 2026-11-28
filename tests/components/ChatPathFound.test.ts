@@ -1,11 +1,15 @@
 // WHR-455: a path found in none of the agent's folders is drawn muted, with
 // why; the paths of a reply are asked in one request.
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
+import { clearKeptChats } from '~/utils/chatKeep'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import ChatView from '~/components/ChatView.vue'
 import { herdrState } from '~/composables/useHerdr'
 import { resolveWritten, writtenFound } from '~/composables/useWrittenPaths'
 import type { ChatItem, Pane } from '#shared/types'
+
+// Each test opens as a fresh page: nothing kept from a previous mount (utils/chatKeep.ts).
+afterEach(() => clearKeptChats())
 
 const pane: Pane = { id: 'w1:p7', workspace: 'w1', tab: 'w1:t1', tabLabel: null, agent: 'claude', name: null, label: null, status: 'idle', title: null, cwd: '/home/demo/coord', agentSession: null }
 const reply: ChatItem = { role: 'assistant', text: 'See `app/x.vue` and `plans/gone.md`.', ts: '2026-01-01T00:00:00Z' }

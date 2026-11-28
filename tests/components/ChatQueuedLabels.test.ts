@@ -3,10 +3,14 @@
 // transcript has them (WHR-471). The rules are decided lower, in
 // tests/pendingLabel.test.ts.
 import { afterEach, describe, expect, it } from 'vitest'
+import { clearKeptChats } from '~/utils/chatKeep'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import ChatView from '~/components/ChatView.vue'
 import { herdrState } from '~/composables/useHerdr'
 import type { ChatItem, ClaudeQueueEntry, Pane } from '#shared/types'
+
+// Each test opens as a fresh page: nothing kept from a previous mount (utils/chatKeep.ts).
+afterEach(() => clearKeptChats())
 
 const ONE = 'Add a test for the parser too'
 const TWO = 'And update the changelog'

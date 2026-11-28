@@ -1,10 +1,14 @@
 // A Devin command card in the conversation: it comes with the reads of /api/chat,
 // after the messages it follows, as a card and not as a message of the user.
 import { afterEach, describe, expect, it } from 'vitest'
+import { clearKeptChats } from '~/utils/chatKeep'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import ChatView from '~/components/ChatView.vue'
 import { herdrState } from '~/composables/useHerdr'
 import type { ChatItem, Pane } from '#shared/types'
+
+// Each test opens as a fresh page: nothing kept from a previous mount (utils/chatKeep.ts).
+afterEach(() => clearKeptChats())
 
 const pane: Pane = { id: 'w1:devin', workspace: 'w1', tab: 'w1:t1', tabLabel: null, agent: 'devin', name: null, label: null, status: 'idle', title: null, cwd: '/home/user/acme-shop', agentSession: null }
 const at = (s: number) => `2026-11-17T03:19:${String(s).padStart(2, '0')}Z`

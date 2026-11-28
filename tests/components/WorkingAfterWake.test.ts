@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { clearKeptChats } from '~/utils/chatKeep'
 import { flushPromises } from '@vue/test-utils'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import { computed, defineComponent, h } from 'vue'
@@ -7,6 +8,9 @@ import ChatView from '~/components/ChatView.vue'
 import Composer from '~/components/Composer.vue'
 import { connectEvents, herdrState, recoverEvents, reconnectEvents } from '~/composables/useHerdr'
 import type { HerdrState, Pane } from '#shared/types'
+
+// Each test opens as a fresh page: nothing kept from a previous mount (utils/chatKeep.ts).
+afterEach(() => clearKeptChats())
 
 // A tab asleep (computer locked, phone in a pocket) misses the push where the
 // agent went idle. On waking, the working row and Stop must come from the

@@ -1,6 +1,7 @@
 // Back to a conversation: what was sent or received before leaving shows at
 // once from this device, before the server answers.
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { clearKeptChats } from '~/utils/chatKeep'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import ChatView from '~/components/ChatView.vue'
 import { eventsOpen, herdrState, locked, netDown } from '~/composables/useHerdr'
@@ -8,6 +9,9 @@ import { setOfflineAccess } from '~/utils/offlineAccess'
 import { clearOffline, readChat } from '~/utils/offlineCache'
 import type { OutboxItem } from '~/utils/outbox'
 import type { ChatItem, Pane } from '#shared/types'
+
+// Each test opens as a fresh page: nothing kept from a previous mount (utils/chatKeep.ts).
+afterEach(() => clearKeptChats())
 
 const pane = { id: 'w1:p9', workspace: 'w1', tab: 'w1:t1', agent: 'claude', status: 'working', cwd: '/tmp/demo' } as Pane
 const first: ChatItem = { role: 'user', text: 'Rename the helper.', ts: '2026-01-05T09:00:00.000Z' }

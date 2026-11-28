@@ -3,12 +3,16 @@
 // mid-conversation keeps its place, its search and the replies it knows — the
 // "New" divider is not raised for a reply already on screen.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { clearKeptChats } from '~/utils/chatKeep'
 import { nextTick, defineComponent, h, shallowRef } from 'vue'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import { UApp } from '#components'
 import ChatView from '~/components/ChatView.vue'
 import { herdrState } from '~/composables/useHerdr'
 import type { ChatItem, ChatResponse, Pane } from '#shared/types'
+
+// Each test opens as a fresh page: nothing kept from a previous mount (utils/chatKeep.ts).
+afterEach(() => clearKeptChats())
 
 vi.mock('~/utils/readingPosition', () => ({
   saveReadingPosition: vi.fn(),

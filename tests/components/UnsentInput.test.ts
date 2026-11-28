@@ -1,11 +1,15 @@
 // herdr-core, Claude: text left unsent in Claude's input box shows in the
 // conversation as "Not sent" with Send now / Clear; Claude's queue gets Send now.
 import { afterEach, describe, expect, it } from 'vitest'
+import { clearKeptChats } from '~/utils/chatKeep'
 import { readBody, setResponseStatus } from 'h3'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import ChatView from '~/components/ChatView.vue'
 import { herdrState } from '~/composables/useHerdr'
 import type { Pane } from '#shared/types'
+
+// Each test opens as a fresh page: nothing kept from a previous mount (utils/chatKeep.ts).
+afterEach(() => clearKeptChats())
 
 // Claude's own queue, set by a test.
 let queue: { text: string, ts: string }[] = []

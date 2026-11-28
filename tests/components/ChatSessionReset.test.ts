@@ -3,6 +3,7 @@
 // the view resets and reloads it. A `cd` in the pane (cwd), a new title,
 // status or preview is not a new conversation: nothing is reset or reloaded.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { clearKeptChats } from '~/utils/chatKeep'
 import { flushPromises } from '@vue/test-utils'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import { defineComponent, h, nextTick, shallowRef } from 'vue'
@@ -12,6 +13,9 @@ import { herdrState } from '~/composables/useHerdr'
 import { saveReadingPosition } from '~/utils/readingPosition'
 import { saveChat } from '~/utils/offlineCache'
 import type { ChatItem, ChatResponse, Pane } from '#shared/types'
+
+// Each test opens as a fresh page: nothing kept from a previous mount (utils/chatKeep.ts).
+afterEach(() => clearKeptChats())
 
 vi.mock('~/utils/readingPosition', () => ({
   saveReadingPosition: vi.fn(),
