@@ -1416,6 +1416,15 @@ button.omp-tool-head:hover .omp-tool-chev { color: var(--text-strong); }
 }
 .omp-tool-out .add { color: var(--green); }
 .omp-tool-out .del { color: var(--rose); }
+/* "Show all (N kB)" / "Copy" under an output a list reply cut (chatTrim.ts). */
+.omp-tool-out-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px 10px 6px; }
+.omp-tool-all {
+  min-height: 28px; padding: 0 10px; border: 1px solid var(--line); border-radius: 0; background: none;
+  font: 600 10.5px/1 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); cursor: pointer;
+}
+.omp-tool-all:hover:not(:disabled), .omp-tool-all:focus-visible:not(:disabled) { color: var(--text); border-color: var(--text-2); }
+.omp-tool-all:disabled { opacity: .55; cursor: default; }
+@media (pointer: coarse) { button.omp-tool-all { min-height: 40px; } }
 .omp-tool.err .omp-tool-out pre { color: var(--danger); }
 @media (pointer: coarse) { button.omp-tool-head { min-height: 32px; } }
 

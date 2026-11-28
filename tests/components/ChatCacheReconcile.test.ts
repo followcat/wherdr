@@ -2,6 +2,7 @@
 // server's answer is reconciled with it: the blocks already shown keep their
 // elements, and a reply this device never showed comes in at once, under "New".
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { clearKeptChats } from '~/utils/chatKeep'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import { flushPromises } from '@vue/test-utils'
 import ChatView from '~/components/ChatView.vue'
@@ -9,6 +10,9 @@ import { cachedAt, eventsOpen, herdrState, locked, netDown } from '~/composables
 import { setOfflineAccess } from '~/utils/offlineAccess'
 import { saveChat } from '~/utils/offlineCache'
 import type { ChatItem, Pane } from '#shared/types'
+
+// Each test opens as a fresh page: nothing kept from a previous mount (utils/chatKeep.ts).
+afterEach(() => clearKeptChats())
 
 const at = (m: number) => `2026-01-05T09:0${m}:00.000Z`
 const kept: ChatItem[] = [

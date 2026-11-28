@@ -375,6 +375,9 @@ export class DemoServer {
           return text === undefined ? fail(404, DEMO_REFUSAL) : ok({ ok: true, file: parsed.file, text, truncated: false })
         }
         case '/api/chat': return this.chatReply(paneId, q.get('since'), q.get('before'))
+        // The demo's outputs are short: no list reply is trimmed, so "Show all"
+        // never asks. Answered anyway, for a stored list from another build.
+        case '/api/chat/out': return fail(404, DEMO_REFUSAL)
         case '/api/files': return ok(q.get('path') === 'src'
           ? { root: `${S.HOME}/code/acme-web`, path: 'src', truncated: false, entries: [
               { name: 'main.ts', kind: 'file', size: 236, link: false },

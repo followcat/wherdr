@@ -34,6 +34,7 @@ import { coreInputDeps, coreSend } from './coreInput'
 import { devinCards } from './devinCards'
 import { createModelCtl, createModelRefresh, type ModelRefreshOpts } from './modelctl'
 import { createCoreModelCtl } from './coreModelctl'
+import { chatOut } from './chatOut'
 import { coreFilesMachine } from './coreFilesMachine'
 import { createShellFs } from './fsx'
 import { onSubmittingChange } from './submitting'
@@ -362,6 +363,8 @@ function publishMergedState() {
   for (const id of modelRefresh().ids()) if (!alive.has(id)) { modelRefresh().forget(id); modelCtl().forgetModel(id) }
   for (const ctl of coreModelCtlMap.values()) ctl.prunePanes(alive)
   devinCards.prune(alive)
+  // A closed pane's cut outputs leave with it (server/utils/chatOut.ts).
+  for (const pane of chatOut.panes()) if (!alive.has(pane)) chatOut.forget(pane)
   state = next
   const json = JSON.stringify(state)
   if (json !== stateJson) { stateJson = json; broadcastState() }

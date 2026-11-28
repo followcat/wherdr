@@ -1,10 +1,14 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { clearKeptChats } from '~/utils/chatKeep'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import { flushPromises } from '@vue/test-utils'
 import ChatView from '~/components/ChatView.vue'
 import { useChatIntent } from '~/composables/useChatIntent'
 import { cachedAt, eventsOpen, herdrState, locked, netDown } from '~/composables/useHerdr'
 import type { Pane } from '#shared/types'
+
+// Each test opens as a fresh page: nothing kept from a previous mount (utils/chatKeep.ts).
+afterEach(() => clearKeptChats())
 
 vi.mock('~/utils/offlineCache', () => ({ readChat: async () => null, saveChat: vi.fn(), touchChat: vi.fn() }))
 const pane = { id: 'w1:p1', workspace: 'w1', tab: 'w1:t1', agent: 'claude', status: 'idle', cwd: '/tmp/demo' } as Pane

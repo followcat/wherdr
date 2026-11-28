@@ -74,6 +74,9 @@ export function applyToolUpdates(items: ChatItem[], updates: ToolUpdate[] | unde
     if (ri !== null && (ru === null || ru < ri)) return it
     const toolAt = ru ?? it.toolAt
     const out = u.out || undefined
+    // The outcome was cut for the list (server/utils/chatTrim.ts): its whole
+    // size rides with it, so the item shows the "Show all" control.
+    const outFull = u.outFull || undefined
     const error = u.error ? true : undefined
     const images = u.images || undefined
     const ref = images && u.ref ? u.ref : undefined
@@ -81,12 +84,13 @@ export function applyToolUpdates(items: ChatItem[], updates: ToolUpdate[] | unde
     // The normalized outcome is already what the item shows (a repeated
     // reply, the same byte re-sent): nothing to redo — same item, and the
     // same array if every item says so. Present hashes still must clear.
-    if (it.toolAt === toolAt && it.out === out && it.error === error && it.images === images
+    if (it.toolAt === toolAt && it.out === out && it.outFull === outFull && it.error === error && it.images === images
       && it.ref === ref && it.imageAt === imageAt && it.hashes === undefined) return it
     changed = true
     const n: ChatItem = { ...it, toolAt }
-    delete n.out; delete n.error; delete n.images; delete n.ref; delete n.imageAt; delete n.hashes
+    delete n.out; delete n.outFull; delete n.error; delete n.images; delete n.ref; delete n.imageAt; delete n.hashes
     if (out) n.out = out
+    if (outFull) n.outFull = outFull
     if (error) n.error = true
     if (images) {
       n.images = images

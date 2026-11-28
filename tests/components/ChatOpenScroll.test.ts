@@ -6,6 +6,7 @@
 // another pane saves its reading position, and the new one opens at its own
 // place or at the bottom — never held mid-scroll by the previous one.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { clearKeptChats } from '~/utils/chatKeep'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import type { VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
@@ -15,6 +16,9 @@ import { setOfflineAccess } from '~/utils/offlineAccess'
 import { restoredScrollTop, saveReadingPosition } from '~/utils/readingPosition'
 import type { SavedChat } from '~/utils/offlineCache'
 import type { ChatItem, Pane } from '#shared/types'
+
+// Each test opens as a fresh page: nothing kept from a previous mount (utils/chatKeep.ts).
+afterEach(() => clearKeptChats())
 
 // The copy kept on this device answers when the test lets it go (`hold`), to
 // keep it pending past the moment the skeleton appears.

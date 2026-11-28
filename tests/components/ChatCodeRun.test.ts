@@ -6,6 +6,7 @@ import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import ChatView from '~/components/ChatView.vue'
 import { herdrState } from '~/composables/useHerdr'
 import { codeRuns } from '~/composables/useCodeRun'
+import { clearKeptChats } from '~/utils/chatKeep'
 import type { ChatItem, Pane } from '#shared/types'
 
 const CMD = 'CARGO_BUILD_JOBS=1 cargo build --release && systemctl --user restart demo'
@@ -22,7 +23,7 @@ async function mount() {
 }
 
 describe('Run from a reply', () => {
-  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] } })
+  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] }; clearKeptChats() })
 
   it('shows the run at once, then only the transcript entry', async () => {
     codeRuns.value = { [pane.id]: [{ cmd: CMD, at: Date.now() }] }
@@ -32,6 +33,8 @@ describe('Run from a reply', () => {
       expect(w.find('.code-run').text()).toBe('Running…')
     } finally { w.unmount() }
 
+    // A second, independent open (not a tab switch back): nothing kept from the first.
+    clearKeptChats()
     items = [reply, { role: 'bash', text: CMD, ts: new Date(Date.now() + 1000).toISOString(), out: 'Finished release', ms: 900 }]
     const v = await mount()
     try {

@@ -20,6 +20,10 @@ import { applyToolUpdates, chatReadTimeoutMs, createFlipGuard, createTailLoader,
 import { missedReply, replyId, sortNewReplies } from '~/utils/typewriter'
 import { newestThought } from '~/utils/reasoningReveal'
 import { restoredScrollTop, saveReadingPosition } from '~/utils/readingPosition'
+import { chatIdentityKey, forgetGonePanes, keepChat, takeKeptChat } from '~/utils/chatKeep'
+import { fetchFullOut, fullOut, outLoading, outRefused, copyOut, fetchByRef, hasFullOut, registerOutReload, unregisterOutReload, clearRefused, forgetGoneOuts } from '~/composables/useChatOut'
+import { outBlockOf, outAttrs, outRefOf } from '~/utils/chatOut'
+import { TRIM_CUT } from '#shared/chatTrim'
 import { isStale, noMisses, onError, onUnavailable, type ChatMisses } from '~/utils/chatMiss'
 import { findReplyOrigin, parseReply, type ReplyTarget } from '#shared/replyQuote'
 import { messageId, messageOf, messageRef, pointRef, refLine, refsIn, sameRef, type Reference } from '#shared/reference'
@@ -65,7 +69,22 @@ interface ChatData {
   held?: boolean
 }
 const fresh = (): ChatData => ({ file: null, token: '', tailStart: null, older: [], olderCursor: 0, tail: [], queue: [] })
-const chat = shallowRef<ChatData>(fresh())
+// This pane's identity for the state kept across tab switches (utils/chatKeep.ts):
+// the same value identityOf compares, so a reused pane id showing another agent
+// or process never gets the old conversation's list.
+const keepKeyOf = (p: Pane) => chatIdentityKey({
+  pane: p.id, session: herdrState.value.session, agent: p.agent, coreAddress: p.coreAddress,
+  agentSession: p.agentSession, machine: p.machine, bornAt: p.bornAt,
+})
+// Back in this pane after a tab switch: take the state kept for its identity
+// (utils/chatKeep.ts), so the first read polls with its token and count (a
+// delta or "unchanged") instead of asking for the whole list again. A kept
+// list is a bottom read from its `tailStart`; its token is the one the server
+// signed it with.
+const restoredKeep = takeKeptChat(keepKeyOf(props.pane))
+const chat = shallowRef<ChatData>(restoredKeep
+  ? { file: restoredKeep.file, token: restoredKeep.token, tailStart: restoredKeep.tailStart, older: restoredKeep.older, olderCursor: restoredKeep.olderCursor, tail: restoredKeep.tail, queue: restoredKeep.queue }
+  : fresh())
 const items = computed(() => chat.value.older.concat(chat.value.tail))
 const unavailable = ref<ChatResponse['reason'] | null>(null)
 // With 'no_integration': what to install, and where (see shared/integrations.ts).
@@ -339,8 +358,19 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   if (box.value && rendered.value) saveReadingPosition(props.pane.id, chat.value.file, box.value)
+  // A tab switch unmounts the view: its chat state (token, count, items) is
+  // kept for the pane's identity, so mounting again polls with it instead of
+  // asking for the whole list (utils/chatKeep.ts).
+  if (chat.value.tailStart !== null) {
+    const c = chat.value
+    keepChat(keepKeyOf(props.pane), {
+      file: c.file, token: c.token, tailStart: c.tailStart, older: c.older,
+      olderCursor: c.olderCursor, tail: c.tail, queue: c.queue,
+    })
+  }
   // Leaving the pane stops the reply it was reading aloud.
   stopSpeaking(`${props.pane.id}:`)
+  unregisterOutReload(props.pane.id, reloadListForOuts)
 })
 onUnmounted(() => {
   ro?.disconnect()
@@ -629,6 +659,9 @@ async function loadStep(current: () => boolean): Promise<boolean> {
     if (stale()) return false
     retainToolUpdates(pendingUpdates, [chat.value.tail, chat.value.older], updates)
     saveChat(pane, items.value, chat.value.file, chat.value.queue)
+    // A full list (no `keep`) re-sends every trimmed text, so the server keeps
+    // them again: a past refusal is over. A delta only touches its suffix.
+    if (r.keep === undefined) clearRefused(pane)
     // Paint the prepared tail first, then revalidate using its token and cursor.
     if (ready) return true
   } catch (err) {
@@ -641,6 +674,20 @@ async function loadStep(current: () => boolean): Promise<boolean> {
 }
 const tailLoader = createTailLoader(loadStep)
 const loadChat = tailLoader.load
+// A full text the server no longer keeps (a restart, a deploy, 30 idle
+// minutes): read the whole list once with an empty token, so the reply carries
+// the trimmed texts again and the server stores them (server/utils/chatTrim.ts).
+// The recovery in composables/useChatOut.ts then retries the fetch once.
+async function reloadListForOuts(): Promise<void> {
+  const pane = props.pane.id
+  const gen = resetGen
+  chat.value = { ...chat.value, token: '' }
+  tailLoader.invalidate()
+  await loadChat()
+  if (staleGen(gen) || pane !== props.pane.id) return
+  // The list reloaded: whatever was refused for it is over.
+  clearRefused(pane)
+}
 // ChatView stays mounted across pane changes (AgentView has no key): the
 // conversation belongs to the identity, compared by value — a new pane
 // object, title, status or preview alone resets nothing. On a real change:
@@ -648,10 +695,32 @@ const loadChat = tailLoader.load
 // view does (onBeforeUnmount), then the new conversation drops the old one's
 // state and loads at once, not waiting for an unrelated poll.
 let openPaneId = props.pane.id
+let openKeepKey = keepKeyOf(props.pane)
 watch(() => identityOf(props.pane), () => {
   if (box.value && rendered.value) saveReadingPosition(openPaneId, chat.value.file, box.value)
+  // The conversation that just left keeps its state for a return (a tab switch
+  // within the same view: the phone shows one pane at a time). The new one
+  // takes its own, or starts fresh.
+  if (chat.value.tailStart !== null) {
+    const c = chat.value
+    keepChat(openKeepKey, {
+      file: c.file, token: c.token, tailStart: c.tailStart, older: c.older,
+      olderCursor: c.olderCursor, tail: c.tail, queue: c.queue,
+    })
+  }
   openPaneId = props.pane.id
+  openKeepKey = keepKeyOf(props.pane)
+  // Another pane or conversation: its outputs' refusals are its own, and a
+  // missing text reloads this one now.
+  registerOutReload(props.pane.id, reloadListForOuts)
+  clearRefused(props.pane.id)
+  const kept = takeKeptChat(openKeepKey)
   resetChat()
+  if (kept) {
+    chat.value = { file: kept.file, token: kept.token, tailStart: kept.tailStart, older: kept.older, olderCursor: kept.olderCursor, tail: kept.tail, queue: kept.queue }
+    // Painted at once (no skeleton): the poll that follows only revalidates it.
+    nextTick(() => { if (openKeepKey === keepKeyOf(props.pane)) void apply(() => {}) })
+  }
   tailLoader.invalidate()
   if (!offlineView.value) loadChat()
 })
@@ -742,10 +811,34 @@ async function loadOlder() {
 }
 
 onMounted(() => {
+  // A missing full text reloads this conversation's list once (see reloadListForOuts).
+  registerOutReload(props.pane.id, reloadListForOuts)
+  // A kept list (a tab switch back to this pane) is painted at once, before
+  // any request: the first poll then only revalidates it with its token.
+  if (restoredKeep) {
+    // Its replies are known: one that arrives after the return is new, and
+    // shows under the "New" divider (no typewriter: not read live since opening).
+    for (const it of items.value) {
+      if (it.role === 'assistant') knownReplies.add(replyId(it))
+      else if (it.role === 'thinking') knownThoughts.add(replyId(it))
+    }
+    // A kept end on this device is older than what we already hold: the offline
+    // read only marks what it missed in it, never replaces it.
+    synced = true
+    void apply(() => {})
+    touchChat(props.pane.id)
+  }
   // The network at once, the kept end alongside (shown only if it comes first).
   Promise.all([loadChat(), restoreChat()]).then(jumpToResult)
 })
 watch(pageVisible, (v) => { if (v) loadChat() })
+// A kept state whose pane closed leaves the cache (utils/chatKeep.ts), and so
+// do its fetched/refused outputs (composables/useChatOut.ts).
+watch(() => herdrState.value.panes.map(p => p.id).join('\n'), () => {
+  const alive = new Set(herdrState.value.panes.map(p => p.id))
+  forgetGonePanes(alive)
+  forgetGoneOuts(alive)
+})
 
 // ------------------------------------------------------------ rendu
 // Short tool nouns: written as pairs because "Read" or "Search" mean something else elsewhere.
@@ -796,6 +889,17 @@ const toolIcon = (tool: ChatItem) => (tool.error ? 'i-lucide-circle-x' : isOther
 const groupSuffix = (tool: ChatItem) => `${toolLabel(tool)} · ${tool.text}`
 // omp's calls: a console of the last ones, the earlier ones unfolded on demand.
 const ompRows = (b: { key: string, list: ChatItem[] }) => ompConsoleRows(b.list, isOpen(b.key))
+// A background job's output: the whole text once fetched, else what the item holds.
+const jobOut = (b: Block & { k: 'job' }) => fullOut(paneId.value, b.item) ?? b.out
+function showJobOut(b: Block & { k: 'job' }) { return fetchFullOut(paneId.value, chat.value.file, b.item) }
+// A local "/" command's output: its whole text once fetched, else what it holds.
+const cmdFull = (b: Block & { k: 'system' }) => (b.item ? fullOut(paneId.value, b.item) : null) ?? b.full ?? ''
+function showCmdOut(b: Block & { k: 'system' }) { return b.item ? fetchFullOut(paneId.value, chat.value.file, b.item) : null }
+// Copy of an output: the whole text first when it was cut (composables/useChatOut.ts).
+const copyItemOut = (it: ChatItem, held: string) => copyOut(paneId.value, chat.value.file, it, held)
+// Attributes telling a copied selection where to fetch a cut output's whole text
+// (only while it still shows its trimmed form).
+const cutAttrs = (it: ChatItem) => (it.outFull && !fullOut(paneId.value, it) ? outAttrs(paneId.value, chat.value.file, outRefOf(it)) : {})
 // omp notes (custom_message shown): [label, icon] per kind.
 const NOTICE: Record<string, [string, string]> = {
   'advisor': ['Advisor', 'i-lucide-lightbulb'],
@@ -817,9 +921,9 @@ type Block = ({ k: 'day', key: string, label: string }
   // `rid`: its code in the references to it (shared/reference.ts messageId).
   | { k: 'assistant', key: string, id: string, rid: string, text: string, html: string, time: string | null, ts: string | null, endsTurn: boolean, ms?: number }
   | { k: 'thinking', key: string, id: string, text: string, html: string, ms: number | undefined }
-  | { k: 'job', key: string, id: string, tool: string, out: string, ms: number | undefined, error: boolean }
+  | { k: 'job', key: string, id: string, tool: string, out: string, ms: number | undefined, error: boolean, item: ChatItem }
   // `cmd`: a local '/' command the user ran.
-  | { k: 'system', key: string, text: string, full?: string, cmd?: boolean, ms?: number }
+  | { k: 'system', key: string, text: string, full?: string, cmd?: boolean, item?: ChatItem, ms?: number }
   | { k: 'notice', key: string, label: string, icon: string, html: string, long: boolean, scheduled?: boolean, ms?: number }
   // Devin's /usage, /context or /session-stats, kept by wherdr (see devinCards.ts): not the agent's turn.
   | { k: 'devinCard', key: string, card: DevinCommandCard, time: string | null, ts: string | null }
@@ -1056,7 +1160,7 @@ const blocks = computed<Block[]>(() => {
     } else if (it.role === 'thinking') {
       out.push(lazyHtml({ k: 'thinking' as const, key, id: replyId(it), text: it.text, ms: it.ms }, () => md(it.text)))
     } else if (it.role === 'job' && it.job) {
-      out.push({ k: 'job', key, id: it.job.id, tool: it.job.tool, out: it.job.out, ms: it.ms, error: Boolean(it.error) })
+      out.push({ k: 'job', key, id: it.job.id, tool: it.job.tool, out: it.job.out, ms: it.ms, error: Boolean(it.error), item: it })
     } else if (it.role === 'bash') {
       out.push({ k: 'ompRun', key: `s:${it.ts}:${it.text.slice(0, 40)}`, tool: { ...it, omp: it.omp || shellView(it) }, ...msOf(it) })
     } else if (it.role === 'notice' && it.name === 'error' && it.error) {
@@ -1075,7 +1179,7 @@ const blocks = computed<Block[]>(() => {
       const full = it.role === 'cmd' ? [it.err, it.out].filter(Boolean).join('\n') : ''
       out.push({ k: 'system', key, text: effort
         ? tl(`Effort: ${effort[1]} (this session)`, `Effort : ${effort[1]} (cette session)`)
-        : it.role === 'system' ? t(it.text) : it.text, ...(full ? { full } : {}), ...(it.role === 'cmd' ? { cmd: true, ...msOf(it) } : {}) })
+        : it.role === 'system' ? t(it.text) : it.text, ...(full ? { full } : {}), ...(it.role === 'cmd' ? { cmd: true, item: it, ...msOf(it) } : {}) })
     }
   })
   flush()
@@ -1380,6 +1484,7 @@ onMounted(() => {
   document.addEventListener('selectionchange', onSelChange)
   window.addEventListener('scroll', onSelScroll, true)
   window.addEventListener('resize', onSelScroll)
+  document.addEventListener('copy', onCopyCapture, true)
 })
 onUnmounted(() => {
   settler.dispose()
@@ -1389,7 +1494,45 @@ onUnmounted(() => {
   document.removeEventListener('selectionchange', onSelChange)
   window.removeEventListener('scroll', onSelScroll, true)
   window.removeEventListener('resize', onSelScroll)
+  document.removeEventListener('copy', onCopyCapture, true)
 })
+// A selection inside a trimmed output (its "Show all" not pressed): the copy
+// gets the whole text, fetched first, not just the head and tail (see
+// composables/useChatOut.ts). A short output, an output already shown in full,
+// or a narrower selection (the reader's own) copies as the browser would.
+async function onCopyCapture(e: ClipboardEvent) {
+  if (e.defaultPrevented) return
+  const sel = window.getSelection()
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return
+  const range = sel.getRangeAt(0)
+  const a = outBlockOf(range.startContainer)
+  const b = outBlockOf(range.endContainer)
+  // Only a selection kept inside one cut output: anywhere else copies as usual.
+  if (!a || !b || a.ref.key !== b.ref.key) return
+  if (hasFullOut(a.pane, a.ref)) return // its whole text is already shown
+  const text = sel.toString()
+  // A whole-block selection carries the cut marker; a narrower one is the
+  // reader's own, left to the browser.
+  if (text && !text.includes(TRIM_CUT.trim())) return
+  // The whole text must be fetched: the copy is written once it is in, so the
+  // browser's own (trimmed) copy never lands first. fetchByRef reloads the list
+  // once if the server forgot the text (composables/useChatOut.ts).
+  e.preventDefault()
+  const whole = await fetchByRef(a.pane, a.file, a.ref)
+  if (whole !== null) {
+    try { await navigator.clipboard.writeText(whole); toast(t('Copied')) }
+    catch { toast(t('Copy failed'), true) }
+  } else if (text) {
+    // The server still cannot give it: hand over what is on screen, and say so —
+    // never silently, the trimmed form carries the cut marker.
+    try {
+      await navigator.clipboard.writeText(text)
+      toast(tl('Copied the trimmed output', 'Sortie tronquée copiée'), true)
+    } catch { toast(t('Copy failed'), true) }
+  } else {
+    toast(t('Copy failed'), true)
+  }
+}
 // A reference of a sent message tapped (components/QuotedText.vue): the agent
 // message it names, among those before the message it sits in.
 provide('gotoRef', (ref: Reference, el: HTMLElement) => {
@@ -2140,7 +2283,7 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
                 <ChatMarkdown class="md" :html="b.html" :typing="thoughtTyping(b.id)" :speed="reducedMotion ? 'off' : 'fast'" :cipher="false" @done="thoughtDone(b.id)" />
               </UChatReasoning>
 
-              <div v-else-if="b.k === 'job'" class="omp-job" :class="{ err: b.error, open: isOpen(b.key) }">
+              <div v-else-if="b.k === 'job'" class="omp-job" :class="{ err: b.error, open: isOpen(b.key) }" v-bind="cutAttrs(b.item)">
                 <button type="button" class="omp-job-head" :disabled="!b.out" :aria-expanded="b.out ? isOpen(b.key) : undefined" @click="setOpen(b.key, !isOpen(b.key))">
                   <span class="omp-job-glyph">{{ b.error ? '✗' : '✓' }}</span>
                   <span class="omp-job-label">{{ tl('Background job completed', 'Tâche de fond terminée') }}</span>
@@ -2150,16 +2293,28 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
                 </button>
                 <div v-if="b.out && isOpen(b.key)" class="omp-tool-out">
                   <div class="omp-tool-out-head"><span class="omp-tool-out-label">{{ b.error ? tl('Error', 'Erreur') : tl('Output', 'Sortie') }}</span><span v-if="b.ms !== undefined" class="omp-tool-out-right">wall {{ ompWall(b.ms) }}</span></div>
-                  <pre>{{ b.out }}</pre>
+                  <pre>{{ jobOut(b) }}</pre>
+                  <div class="omp-tool-out-actions">
+                    <button v-if="b.item.outFull && !fullOut(paneId, b.item)" type="button" class="omp-tool-all" :disabled="outLoading(paneId, b.item) || outRefused(paneId, b.item)" data-testid="out-show-all" @click="showJobOut(b)">
+                      {{ outLoading(paneId, b.item) ? t('Loading…') : outRefused(paneId, b.item) ? t('Output unavailable — reload to retry') : tl(`Show all (${fmtBytes(b.item.outFull)})`, `Tout afficher (${fmtBytes(b.item.outFull)})`) }}
+                    </button>
+                    <button type="button" class="omp-tool-all" data-testid="out-copy" @click="copyItemOut(b.item, jobOut(b))">{{ t('Copy') }}</button>
+                  </div>
                 </div>
               </div>
 
-              <ChatShellRun v-else-if="b.k === 'ompRun'" :tool="b.tool" :agent="agent" />
-              <div v-else-if="b.k === 'system' && b.full" class="msg-cmd" :class="{ open: isOpen(b.key) }">
+              <ChatShellRun v-else-if="b.k === 'ompRun'" :tool="b.tool" :agent="agent" :pane="paneId" :file="chat.file" />
+              <div v-else-if="b.k === 'system' && b.full" class="msg-cmd" :class="{ open: isOpen(b.key) }" v-bind="b.item ? cutAttrs(b.item) : {}">
                 <button type="button" class="msg-system" :aria-expanded="isOpen(b.key)" :title="isOpen(b.key) ? t('Collapse') : t('Show all')" @click="setOpen(b.key, !isOpen(b.key))">
                   <span>{{ b.text }}</span><UIcon :name="isOpen(b.key) ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" class="msg-cmd-chev" />
                 </button>
-                <pre v-if="isOpen(b.key)" class="msg-shell-out">{{ b.full }}</pre>
+                <pre v-if="isOpen(b.key)" class="msg-shell-out">{{ cmdFull(b) }}</pre>
+                <div v-if="isOpen(b.key) && b.item" class="omp-tool-out-actions">
+                  <button v-if="b.item.outFull && !fullOut(paneId, b.item)" type="button" class="omp-tool-all" :disabled="outLoading(paneId, b.item) || outRefused(paneId, b.item)" data-testid="out-show-all" @click="showCmdOut(b)">
+                    {{ outLoading(paneId, b.item) ? t('Loading…') : outRefused(paneId, b.item) ? t('Output unavailable — reload to retry') : tl(`Show all (${fmtBytes(b.item.outFull)})`, `Tout afficher (${fmtBytes(b.item.outFull)})`) }}
+                  </button>
+                  <button type="button" class="omp-tool-all" data-testid="out-copy" @click="copyItemOut(b.item!, cmdFull(b))">{{ t('Copy') }}</button>
+                </div>
               </div>
               <div v-else-if="b.k === 'system'" class="msg-system"><span>{{ b.text }}</span></div>
               <div v-else-if="b.k === 'error'" class="msg-notice msg-error" :class="{ long: b.long, open: isOpen(b.key) }">
@@ -2208,7 +2363,7 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
                 </button>
                 <MsgThumbs v-for="(srcs, j) in hiddenToolImages(b)" :key="`h${j}`" class="tool-thumbs" :srcs="srcs" :max="TOOL_THUMB_MAX" :offline="readOnly" :dupes="dupeSrcs" />
                 <template v-for="(tool, j) in ompRows(b).rows" :key="`${b.key}:${b.list.length - ompRows(b).rows.length + j}`">
-                  <OmpTool :tool="tool as OmpToolItem" :live="b.live && tool === b.list[b.list.length - 1]" />
+                  <OmpTool :tool="tool as OmpToolItem" :live="b.live && tool === b.list[b.list.length - 1]" :pane="paneId" :file="chat.file" />
                   <MsgThumbs v-if="tool.images" class="tool-thumbs" :srcs="itemImageSrcs(tool)" :max="TOOL_THUMB_MAX" :offline="readOnly" :dupes="dupeSrcs" />
                 </template>
               </div>

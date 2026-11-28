@@ -1,4 +1,5 @@
 import { chatDelta } from '../utils/chatDelta'
+import { trimChatItems, trimToolUpdates } from '../utils/chatTrim'
 import { chatPolled } from '../utils/pmTalk'
 import { coreForPane } from '../utils/state'
 
@@ -40,6 +41,11 @@ export default defineApi(async (event) => {
       // The bottom only: an older page never holds a card, so none is shown twice.
       if (!r.older) r.items = devinCards.place(p.id, r.items, r.start === 0)
       await addUploadHashes(r.items)
+      // Large tool outputs: a short head and tail, the whole text from
+      // /api/chat/out (chatTrim.ts). Before the delta registration, so the
+      // signatures are of the trimmed form the client actually holds.
+      r.items = trimChatItems(p.id, r.items)
+      if (r.toolUpdates) r.toolUpdates = trimToolUpdates(p.id, r.toolUpdates)
     }
     // Current model ("Opus 5.5", "GPT-6-Sol"): cached by transcript state. Not read
     // for an unchanged reply (most polls): the client keeps what it has.
