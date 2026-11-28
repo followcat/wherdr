@@ -25,7 +25,7 @@ beforeEach(() => {
     if (!url.startsWith('/api/chat/out?')) return Response.json({})
     const q = new URL(url, 'http://x').searchParams
     // Only the identity the trimmed item advertises is served.
-    if (q.get('id') !== 'k:0123456789abcdef') return Response.json({ error: 'Output not kept', code: 'not_found' }, { status: 404 })
+    if (q.get('id') !== 'k:00000000000000aa') return Response.json({ error: 'Output not kept', code: 'not_found' }, { status: 404 })
     return Response.json({ text: FULL })
   }))
 })
@@ -34,7 +34,7 @@ afterEach(() => { vi.unstubAllGlobals(); clearOuts() })
 describe('a cut omp output', () => {
   it('shows "Show all" and swaps in the whole text when asked', async () => {
     const it = cut()
-    it.outKey = '0123456789abcdef'
+    it.outKey = '00000000000000aa'
     const w = await mountSuspended(OmpTool, { props: { tool: it, pane: 'w1:p1', file: 'demo.jsonl' } })
     await w.find('button.omp-tool-head').trigger('click')
     // Only the head and tail are shown, with the cut marker.
@@ -50,13 +50,13 @@ describe('a cut omp output', () => {
     expect(w.find('[data-testid="out-show-all"]').exists()).toBe(false)
     // The fetch named the item the way the view holds it.
     const call = vi.mocked(fetch).mock.calls.find(c => String(c[0]).startsWith('/api/chat/out'))!
-    expect(String(call[0])).toContain('id=k%3A0123456789abcdef')
+    expect(String(call[0])).toContain('id=k%3A00000000000000aa')
     expect(String(call[0])).toContain('file=demo.jsonl')
   })
 
   it('Copy fetches the whole text first', async () => {
     const it = cut()
-    it.outKey = '0123456789abcdef'
+    it.outKey = '00000000000000aa'
     const w = await mountSuspended(OmpTool, { props: { tool: it, pane: 'w1:p1', file: 'demo.jsonl' } })
     await w.find('button.omp-tool-head').trigger('click')
     await w.find('[data-testid="out-copy"]').trigger('click')

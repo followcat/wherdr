@@ -18,7 +18,7 @@ import type { ChatItem, Pane } from '#shared/types'
 const FULL = `head of the output\n${'middle line of output\n'.repeat(300)}tail of the output`
 const TRIMMED = `head of the output\n${TRIM_CUT}tail of the output`
 // A bash command whose output was cut: the "Show all" control its OmpTool shows.
-const OUT_KEY = '0123456789abcdef'
+const OUT_KEY = '00000000000000aa'
 const item = (out = TRIMMED, outFull: number | undefined = 12_400): ChatItem => ({
   role: 'bash', text: 'pnpm build', ts: '2026-01-01T00:00:00.000Z', out, outKey: OUT_KEY, ...(outFull ? { outFull } : {}),
 })
@@ -175,5 +175,5 @@ describe('a full text the server forgot', () => {
 
 // The request the view names an item by (a guard against a path drift).
 it('names the item at /api/chat/out with its outKey', () => {
-  expect(chatOutPath('w1:p1', 'demo.jsonl', { key: `k:${OUT_KEY}`, rev: '' })).toContain('id=k%3A0123456789abcdef')
+  expect(chatOutPath('w1:p1', 'demo.jsonl', { key: `k:${OUT_KEY}`, rev: '' })).toContain('id=k%3A00000000000000aa')
 })
