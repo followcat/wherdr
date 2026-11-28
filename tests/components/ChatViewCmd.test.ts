@@ -10,6 +10,7 @@ import { defineComponent, getCurrentInstance, h, nextTick, shallowRef } from 'vu
 import { getQuery } from 'h3'
 import { UApp } from '#components'
 import ChatView from '~/components/ChatView.vue'
+import { clearKeptChats } from '~/utils/chatKeep'
 import { cachedAt, eventsOpen, herdrState, locked, netDown } from '~/composables/useHerdr'
 import { saveChat, touchChat } from '~/utils/offlineCache'
 import type { ChatItem, Pane } from '#shared/types'
@@ -109,6 +110,7 @@ describe('Command Code conversation identity', () => {
     cache.kept.clear()
     cache.reads.length = 0
     cache.gate = Promise.resolve()
+    clearKeptChats()
     vi.mocked(saveChat).mockClear()
     vi.mocked(touchChat).mockClear()
     localStorage.setItem('wherdr-offline-access', JSON.stringify({ enabled: true, expiresAt: Date.now() + 3_600_000 }))

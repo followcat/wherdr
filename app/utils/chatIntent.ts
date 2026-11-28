@@ -2,13 +2,17 @@ import type { ChatResponse, Pane } from '#shared/types'
 
 // Pane ids include remote session prefixes; also distinguish agent restarts and
 // the local Herdr session. Never share a response across these boundaries.
+// The same fields as the state kept across tab switches (utils/chatKeep.ts):
+// a preload and the view that takes it agree on which conversation it is.
 export function chatIntentKey(pane: Pane, session?: string) {
-  return JSON.stringify([session, pane.machine, pane.id, pane.agent, pane.agentSession, pane.bornAt])
+  return JSON.stringify([session, pane.id, pane.agent, pane.coreAddress, pane.agentSession, pane.machine, pane.bornAt])
 }
 
 // Short-lived, one-use handoff to ChatView. Bound both speculative requests and
 // retained response characters. It uses the ordinary tail endpoint, never history.
-export function createChatIntentCache(read: (pane: string, signal: AbortSignal) => Promise<ChatResponse>) {
+// `read` gets the query to ask (a plain tail, or the token and count of a kept
+// conversation, see preloadQuery in useChatIntent).
+export function createChatIntentCache(read: (pane: string, query: string, signal: AbortSignal) => Promise<ChatResponse>) {
   type Entry = { at: number, controller: AbortController, result: Promise<ChatResponse | undefined> }
   const entries = new Map<string, Entry>()
   function drop(key: string) {
@@ -18,7 +22,7 @@ export function createChatIntentCache(read: (pane: string, signal: AbortSignal) 
   function prune() {
     for (const [key, e] of entries) if (Date.now() - e.at > 5000) drop(key)
   }
-  function preload(key: string, pane: string) {
+  function preload(key: string, pane: string, query: string) {
     prune()
     if (entries.has(key)) return
     while (entries.size >= 4) drop(entries.keys().next().value!)
@@ -28,7 +32,7 @@ export function createChatIntentCache(read: (pane: string, signal: AbortSignal) 
     // A card's pointerdown calls this before its long press starts: a reader
     // that throws at once fails like a rejected read, never into the card.
     let started: Promise<ChatResponse>
-    try { started = read(pane, controller.signal) }
+    try { started = read(pane, query, controller.signal) }
     catch (e) { started = Promise.reject(e) }
     entry.result = started.then(r => {
       if (entries.get(key) !== entry || !r.available || r.unchanged || JSON.stringify(r).length > 500_000) {

@@ -30,8 +30,8 @@ it('deduplicates intent and hands an in-flight tail to opening once', async () =
   let resolve!: (r: ChatResponse) => void
   const read = vi.fn(() => new Promise<ChatResponse>(r => { resolve = r }))
   const cache = createChatIntentCache(read)
-  cache.preload('a', 'pane')
-  cache.preload('a', 'pane')
+  cache.preload('a', 'pane', 'pane=p')
+  cache.preload('a', 'pane', 'pane=p')
   const opening = cache.take('a')
   resolve(response)
   expect(await opening).toBe(response)
@@ -50,26 +50,26 @@ it('expires, caps entries and bytes, and rejects failures', async () => {
   vi.useFakeTimers()
   const read = vi.fn(async () => response)
   const cache = createChatIntentCache(read)
-  for (let i = 0; i < 5; i++) cache.preload(String(i), 'pane')
+  for (let i = 0; i < 5; i++) cache.preload(String(i), 'pane', 'pane=p')
   expect(await cache.take('0')).toBeUndefined()
   expect(await cache.take('4')).toBe(response)
   vi.advanceTimersByTime(5001)
   expect(await cache.take('3')).toBeUndefined()
   const large = createChatIntentCache(async () => ({ ...response, token: 'x'.repeat(500_001) }))
-  large.preload('large', 'pane')
+  large.preload('large', 'pane', 'pane=p')
   expect(await large.take('large')).toBeUndefined()
   const failed = createChatIntentCache(async () => { throw new Error('offline') })
-  failed.preload('failed', 'pane')
+  failed.preload('failed', 'pane', 'pane=p')
   expect(await failed.take('failed')).toBeUndefined()
 })
 it('invalidates in-flight reads on lock, disconnect or session change', async () => {
   let resolve!: (r: ChatResponse) => void
   let signal!: AbortSignal
-  const cache = createChatIntentCache(async (_, s) => {
+  const cache = createChatIntentCache(async (_, _q, s) => {
     signal = s
     return new Promise<ChatResponse>(r => { resolve = r })
   })
-  cache.preload('a', 'pane')
+  cache.preload('a', 'pane', 'pane=p')
   const opening = cache.take('a')
   cache.clear()
   expect(signal.aborted).toBe(true)
@@ -82,9 +82,9 @@ it('a reader that throws at once drops its entry instead of throwing to the card
   const read = vi.fn<() => Promise<ChatResponse>>().mockImplementationOnce(() => { throw new TypeError('AbortSignal.any is not a function') })
     .mockResolvedValue(response)
   const cache = createChatIntentCache(read)
-  expect(() => cache.preload('a', 'pane')).not.toThrow()
+  expect(() => cache.preload('a', 'pane', 'pane=p')).not.toThrow()
   expect(await cache.take('a')).toBeUndefined()
-  cache.preload('a', 'pane')
+  cache.preload('a', 'pane', 'pane=p')
   expect(await cache.take('a')).toBe(response)
 })
 it('builds the read deadline without AbortSignal.any (Safari before 17.4, iOS 16.4 is supported)', () => {
@@ -126,12 +126,12 @@ it('releases a settled speculative read\'s fallback deadline while keeping its c
   AbortSignal.any = undefined
   let caller!: AbortSignal
   try {
-    const cache = createChatIntentCache(async (_pane, signal) => {
+    const cache = createChatIntentCache(async (_pane, _q, signal) => {
       caller = signal
       withDeadline(signal, 8000)
       return response
     })
-    cache.preload('a', 'pane')
+    cache.preload('a', 'pane', 'pane=p')
     expect(vi.getTimerCount()).toBe(1)
     expect(getEventListeners(caller, 'abort')).toHaveLength(1)
     expect(await cache.take('a')).toBe(response)

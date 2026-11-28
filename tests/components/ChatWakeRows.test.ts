@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import ChatView from '~/components/ChatView.vue'
 import { herdrState } from '~/composables/useHerdr'
+import { clearKeptChats } from '~/utils/chatKeep'
 import type { ChatItem, Pane } from '#shared/types'
 
 const pane: Pane = { id: 'w1:p1', workspace: 'w1', tab: 'w1:t1', tabLabel: null, agent: 'claude', name: null, label: null, status: 'idle', title: null, cwd: '/home/user/demo', agentSession: null }
@@ -20,7 +21,7 @@ const wake = (head: string, reason: string, answer: string, h: number): ChatItem
 ]
 
 describe('wakes in a conversation', () => {
-  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] } })
+  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] }; clearKeptChats() })
 
   it('shows wakes as compact rows, folds routine runs, keeps an incident and the user apart', async () => {
     herdrState.value = { ok: true, workspaces: [], panes: [pane] }
@@ -108,7 +109,7 @@ describe('wakes in a conversation', () => {
 })
 
 describe('a message Claude took in the same turn as a wake', () => {
-  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] } })
+  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] }; clearKeptChats() })
 
   it('shows the user\'s photo as its own bubble, the wake folded beside it, and the answer in full', async () => {
     herdrState.value = { ok: true, workspaces: [], panes: [pane] }
@@ -144,7 +145,7 @@ describe('a message Claude took in the same turn as a wake', () => {
 })
 
 describe('a turn the coordinator takes by itself after routine wakes', () => {
-  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] } })
+  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] }; clearKeptChats() })
 
   it('stays outside the fold, and the fold shows its last answer', async () => {
     herdrState.value = { ok: true, workspaces: [], panes: [pane] }
@@ -172,7 +173,7 @@ describe('a turn the coordinator takes by itself after routine wakes', () => {
 })
 
 describe('a run of routine wakes, opened', () => {
-  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] } })
+  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] }; clearKeptChats() })
 
   it('shows one line per wake with its task chip, and folds quiet ones in a row', async () => {
     herdrState.value = { ok: true, workspaces: [], panes: [pane] }
@@ -197,7 +198,7 @@ describe('a run of routine wakes, opened', () => {
 })
 
 describe('a run with many tasks on a phone', () => {
-  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] } })
+  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] }; clearKeptChats() })
 
   it('wraps its task badges inside the row, and no chat row can widen the conversation', async () => {
     herdrState.value = { ok: true, workspaces: [], panes: [pane] }
@@ -229,7 +230,7 @@ describe('a run with many tasks on a phone', () => {
 })
 
 describe('a wake row while the user sends', () => {
-  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] } })
+  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] }; clearKeptChats() })
 
   it('keeps its row, key and folded turn when the agent starts working and a message lands after it', async () => {
     herdrState.value = { ok: true, workspaces: [], panes: [pane] }

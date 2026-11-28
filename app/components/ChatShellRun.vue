@@ -8,7 +8,7 @@
 // conversation's agent colors, as the message field's halo does.
 import type { ChatItem, OmpToolView } from '#shared/types'
 
-const props = defineProps<{ tool: ChatItem & { omp: OmpToolView }, live?: boolean, agent?: string | null }>()
+const props = defineProps<{ tool: ChatItem & { omp: OmpToolView }, live?: boolean, agent?: string | null, pane?: string, file?: string | null }>()
 </script>
 
 <template>
@@ -18,6 +18,6 @@ const props = defineProps<{ tool: ChatItem & { omp: OmpToolView }, live?: boolea
       <span class="omp-console-title">{{ props.tool.omp.title === 'Python' ? '$' : '!' }}</span>
       <span>{{ tl('You ran', 'Lancé par toi') }}</span>
     </div>
-    <OmpTool :tool="props.tool" :live="live" run />
+    <OmpTool :tool="props.tool" :live="live" run :pane="pane" :file="file" />
   </div>
 </template>

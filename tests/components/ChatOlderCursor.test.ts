@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import ChatView from '~/components/ChatView.vue'
 import { cachedAt, herdrState, locked, netDown } from '~/composables/useHerdr'
+import { clearKeptChats } from '~/utils/chatKeep'
 import type { ChatResponse, Pane } from '#shared/types'
 
 // Scroll-back with Codex daemon cursors (server/utils/codexDaemon.ts) and JSONL byte offsets.
@@ -13,6 +14,7 @@ let asks: Record<string, string>[] = []
 
 afterEach(() => {
   herdrState.value = { ok: false, panes: [], workspaces: [] }
+  clearKeptChats()
   vi.restoreAllMocks(); vi.unstubAllGlobals()
 })
 
@@ -65,6 +67,8 @@ it('keeps paging when opaque daemon cursors increase, and stops a JSONL page at 
     await daemon.older()!.trigger('click')
     await expect.poll(() => daemon.w.find('.chat').text()).toContain('The first question.')
   } finally { daemon.w.unmount() }
+  // A second, independent open of the same pane id: nothing kept from the first.
+  clearKeptChats()
   const jsonl = await mount(q => q.before ? page(20, 'A rewritten slice.', false) : tail('jsonl-tail', 10, false))
   try {
     await jsonl.older()!.trigger('click')

@@ -3,6 +3,7 @@ import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import { nextTick } from 'vue'
 import ChatView from '~/components/ChatView.vue'
 import { herdrState } from '~/composables/useHerdr'
+import { clearKeptChats } from '~/utils/chatKeep'
 import type { ChatItem, Pane } from '#shared/types'
 
 const pane: Pane = { id: 'w1:p9', workspace: 'w1', tab: 'w1:t1', tabLabel: null, agent: 'omp', name: null, label: null, status: 'working', title: null, cwd: '/tmp/demo', agentSession: null }
@@ -36,7 +37,7 @@ const bottom = (g: { height: number, client: number }) => g.height - g.client
 
 describe('conversation follows the end only from the bottom', () => {
   beforeEach(() => { observers = []; vi.stubGlobal('ResizeObserver', FakeResizeObserver) })
-  afterEach(() => { vi.unstubAllGlobals(); herdrState.value = { ok: false, workspaces: [], panes: [] } })
+  afterEach(() => { vi.unstubAllGlobals(); herdrState.value = { ok: false, workspaces: [], panes: [] }; clearKeptChats() })
 
   async function mount() {
     herdrState.value = { ok: true, workspaces: [], panes: [pane] }

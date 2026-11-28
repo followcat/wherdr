@@ -312,6 +312,12 @@ export interface ChatItem {
   toolAt?: number
   // Output of a 'bash' or 'cmd' command (stdout / stderr).
   out?: string
+  // The output above was cut for the list (server/utils/chatTrim.ts): its whole
+  // size in bytes, the full text from GET /api/chat/out.
+  outFull?: number
+  // Identity of a cut output whose item has no toolId, ref or job id: echoed
+  // back to GET /api/chat/out (server/utils/chatTrim.ts outKeyOf).
+  outKey?: string
   err?: string
   images?: number
   ref?: string
@@ -383,6 +389,9 @@ export interface ToolUpdate {
   // revision — an older offset arriving later must not replace a newer one.
   at?: number
   out?: string
+  // The outcome was cut for the list (server/utils/chatTrim.ts): its whole
+  // size in bytes, the full text from GET /api/chat/out.
+  outFull?: number
   error?: boolean
   images?: number
   ref?: string
