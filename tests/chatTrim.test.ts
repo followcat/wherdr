@@ -134,6 +134,24 @@ describe('the chatOut store', () => {
     expect(store.get('p', 'k:b', '')).toBeNull()
     expect(store.stats()).toEqual({ panes: 0, bytes: 0, entries: 0 })
   })
+  // Per-pane eviction is LRU, not FIFO: a hit (get) or a repeated put moves the
+  // entry to the end, so the oldest *used* entry leaves first.
+  it('keeps a recently read output when the pane overflows', () => {
+    const store = createChatOut({ maxPaneBytes: 3000, maxBytes: 1_000_000 })
+    store.put('p', 'k:a', '', 'a'.repeat(2000))
+    store.put('p', 'k:b', '', 'b'.repeat(2000)) // over budget: k:a (oldest) leaves
+    expect(store.get('p', 'k:a', '')).toBeNull()
+
+    // a, b, then read a again: b is now the oldest, then c overflows the pane.
+    const s2 = createChatOut({ maxPaneBytes: 5000, maxBytes: 1_000_000 })
+    s2.put('p', 'k:a', '', 'a'.repeat(2000))
+    s2.put('p', 'k:b', '', 'b'.repeat(2000))
+    expect(s2.get('p', 'k:a', '')).not.toBeNull() // a hit moves a to the end
+    s2.put('p', 'k:c', '', 'c'.repeat(2000)) // 6000 > 5000: the LRU (b) leaves
+    expect(s2.get('p', 'k:b', '')).toBeNull()
+    expect(s2.get('p', 'k:a', '')).toEqual({ text: 'a'.repeat(2000) })
+    expect(s2.get('p', 'k:c', '')).toEqual({ text: 'c'.repeat(2000) })
+  })
   it('expires an entry not served for a while', () => {
     let t = 0
     const store = createChatOut({ now: () => t, ttl: 1000 })

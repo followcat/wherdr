@@ -85,8 +85,8 @@ async function copyAll() {
       <pre><span v-for="(l, i) in outLines" :key="i" :class="l.cls">{{ l.text }}
 </span></pre>
       <div class="omp-tool-out-actions">
-        <button v-if="tool.outFull && !full && pane" type="button" class="omp-tool-all" :disabled="loading" data-testid="out-show-all" @click="showAll">
-          {{ loading ? t('Loading…') : refused ? t('Reload to see it') : tl(`Show all (${fmtBytes(tool.outFull)})`, `Tout afficher (${fmtBytes(tool.outFull)})`) }}
+        <button v-if="tool.outFull && !full && pane" type="button" class="omp-tool-all" :disabled="loading || refused" data-testid="out-show-all" @click="showAll">
+          {{ loading ? t('Loading…') : refused ? t('Output unavailable — reload to retry') : tl(`Show all (${fmtBytes(tool.outFull)})`, `Tout afficher (${fmtBytes(tool.outFull)})`) }}
         </button>
         <button type="button" class="omp-tool-all" data-testid="out-copy" @click="copyAll">{{ t('Copy') }}</button>
       </div>

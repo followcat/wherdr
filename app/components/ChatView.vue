@@ -21,7 +21,7 @@ import { missedReply, replyId, sortNewReplies } from '~/utils/typewriter'
 import { newestThought } from '~/utils/reasoningReveal'
 import { restoredScrollTop, saveReadingPosition } from '~/utils/readingPosition'
 import { chatIdentityKey, forgetGonePanes, keepChat, takeKeptChat } from '~/utils/chatKeep'
-import { fetchFullOut, fullOut, outLoading, outRefused, copyOut, fetchByRef, hasFullOut } from '~/composables/useChatOut'
+import { fetchFullOut, fullOut, outLoading, outRefused, copyOut, fetchByRef, hasFullOut, registerOutReload, unregisterOutReload, clearRefused, forgetGoneOuts } from '~/composables/useChatOut'
 import { outBlockOf, outAttrs, outRefOf } from '~/utils/chatOut'
 import { TRIM_CUT } from '#shared/chatTrim'
 import { isStale, noMisses, onError, onUnavailable, type ChatMisses } from '~/utils/chatMiss'
@@ -370,6 +370,7 @@ onBeforeUnmount(() => {
   }
   // Leaving the pane stops the reply it was reading aloud.
   stopSpeaking(`${props.pane.id}:`)
+  unregisterOutReload(props.pane.id, reloadListForOuts)
 })
 onUnmounted(() => {
   ro?.disconnect()
@@ -658,6 +659,9 @@ async function loadStep(current: () => boolean): Promise<boolean> {
     if (stale()) return false
     retainToolUpdates(pendingUpdates, [chat.value.tail, chat.value.older], updates)
     saveChat(pane, items.value, chat.value.file, chat.value.queue)
+    // A full list (no `keep`) re-sends every trimmed text, so the server keeps
+    // them again: a past refusal is over. A delta only touches its suffix.
+    if (r.keep === undefined) clearRefused(pane)
     // Paint the prepared tail first, then revalidate using its token and cursor.
     if (ready) return true
   } catch (err) {
@@ -670,6 +674,20 @@ async function loadStep(current: () => boolean): Promise<boolean> {
 }
 const tailLoader = createTailLoader(loadStep)
 const loadChat = tailLoader.load
+// A full text the server no longer keeps (a restart, a deploy, 30 idle
+// minutes): read the whole list once with an empty token, so the reply carries
+// the trimmed texts again and the server stores them (server/utils/chatTrim.ts).
+// The recovery in composables/useChatOut.ts then retries the fetch once.
+async function reloadListForOuts(): Promise<void> {
+  const pane = props.pane.id
+  const gen = resetGen
+  chat.value = { ...chat.value, token: '' }
+  tailLoader.invalidate()
+  await loadChat()
+  if (staleGen(gen) || pane !== props.pane.id) return
+  // The list reloaded: whatever was refused for it is over.
+  clearRefused(pane)
+}
 // ChatView stays mounted across pane changes (AgentView has no key): the
 // conversation belongs to the identity, compared by value — a new pane
 // object, title, status or preview alone resets nothing. On a real change:
@@ -692,6 +710,10 @@ watch(() => identityOf(props.pane), () => {
   }
   openPaneId = props.pane.id
   openKeepKey = keepKeyOf(props.pane)
+  // Another pane or conversation: its outputs' refusals are its own, and a
+  // missing text reloads this one now.
+  registerOutReload(props.pane.id, reloadListForOuts)
+  clearRefused(props.pane.id)
   const kept = takeKeptChat(openKeepKey)
   resetChat()
   if (kept) {
@@ -789,6 +811,8 @@ async function loadOlder() {
 }
 
 onMounted(() => {
+  // A missing full text reloads this conversation's list once (see reloadListForOuts).
+  registerOutReload(props.pane.id, reloadListForOuts)
   // A kept list (a tab switch back to this pane) is painted at once, before
   // any request: the first poll then only revalidates it with its token.
   if (restoredKeep) {
@@ -808,9 +832,12 @@ onMounted(() => {
   Promise.all([loadChat(), restoreChat()]).then(jumpToResult)
 })
 watch(pageVisible, (v) => { if (v) loadChat() })
-// A kept state whose pane closed leaves the cache (utils/chatKeep.ts).
+// A kept state whose pane closed leaves the cache (utils/chatKeep.ts), and so
+// do its fetched/refused outputs (composables/useChatOut.ts).
 watch(() => herdrState.value.panes.map(p => p.id).join('\n'), () => {
-  forgetGonePanes(new Set(herdrState.value.panes.map(p => p.id)))
+  const alive = new Set(herdrState.value.panes.map(p => p.id))
+  forgetGonePanes(alive)
+  forgetGoneOuts(alive)
 })
 
 // ------------------------------------------------------------ rendu
@@ -1488,15 +1515,20 @@ async function onCopyCapture(e: ClipboardEvent) {
   // reader's own, left to the browser.
   if (text && !text.includes(TRIM_CUT.trim())) return
   // The whole text must be fetched: the copy is written once it is in, so the
-  // browser's own (trimmed) copy never lands first.
+  // browser's own (trimmed) copy never lands first. fetchByRef reloads the list
+  // once if the server forgot the text (composables/useChatOut.ts).
   e.preventDefault()
-  const full = await fetchByRef(a.pane, a.file, a.ref)
-  if (full !== null) {
-    try { await navigator.clipboard.writeText(full); toast(t('Copied')) }
+  const whole = await fetchByRef(a.pane, a.file, a.ref)
+  if (whole !== null) {
+    try { await navigator.clipboard.writeText(whole); toast(t('Copied')) }
     catch { toast(t('Copy failed'), true) }
   } else if (text) {
-    // The server forgot it (a reload is due): the selection itself, as it was.
-    try { await navigator.clipboard.writeText(text) } catch { toast(t('Copy failed'), true) }
+    // The server still cannot give it: hand over what is on screen, and say so —
+    // never silently, the trimmed form carries the cut marker.
+    try {
+      await navigator.clipboard.writeText(text)
+      toast(tl('Copied the trimmed output', 'Sortie tronquée copiée'), true)
+    } catch { toast(t('Copy failed'), true) }
   } else {
     toast(t('Copy failed'), true)
   }
@@ -2263,8 +2295,8 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
                   <div class="omp-tool-out-head"><span class="omp-tool-out-label">{{ b.error ? tl('Error', 'Erreur') : tl('Output', 'Sortie') }}</span><span v-if="b.ms !== undefined" class="omp-tool-out-right">wall {{ ompWall(b.ms) }}</span></div>
                   <pre>{{ jobOut(b) }}</pre>
                   <div class="omp-tool-out-actions">
-                    <button v-if="b.item.outFull && !fullOut(paneId, b.item) && !outRefused(paneId, b.item)" type="button" class="omp-tool-all" :disabled="outLoading(paneId, b.item)" data-testid="out-show-all" @click="showJobOut(b)">
-                      {{ outLoading(paneId, b.item) ? t('Loading…') : tl(`Show all (${fmtBytes(b.item.outFull)})`, `Tout afficher (${fmtBytes(b.item.outFull)})`) }}
+                    <button v-if="b.item.outFull && !fullOut(paneId, b.item)" type="button" class="omp-tool-all" :disabled="outLoading(paneId, b.item) || outRefused(paneId, b.item)" data-testid="out-show-all" @click="showJobOut(b)">
+                      {{ outLoading(paneId, b.item) ? t('Loading…') : outRefused(paneId, b.item) ? t('Output unavailable — reload to retry') : tl(`Show all (${fmtBytes(b.item.outFull)})`, `Tout afficher (${fmtBytes(b.item.outFull)})`) }}
                     </button>
                     <button type="button" class="omp-tool-all" data-testid="out-copy" @click="copyItemOut(b.item, jobOut(b))">{{ t('Copy') }}</button>
                   </div>
@@ -2278,8 +2310,8 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
                 </button>
                 <pre v-if="isOpen(b.key)" class="msg-shell-out">{{ cmdFull(b) }}</pre>
                 <div v-if="isOpen(b.key) && b.item" class="omp-tool-out-actions">
-                  <button v-if="b.item.outFull && !fullOut(paneId, b.item) && !outRefused(paneId, b.item)" type="button" class="omp-tool-all" :disabled="outLoading(paneId, b.item)" data-testid="out-show-all" @click="showCmdOut(b)">
-                    {{ outLoading(paneId, b.item) ? t('Loading…') : tl(`Show all (${fmtBytes(b.item.outFull)})`, `Tout afficher (${fmtBytes(b.item.outFull)})`) }}
+                  <button v-if="b.item.outFull && !fullOut(paneId, b.item)" type="button" class="omp-tool-all" :disabled="outLoading(paneId, b.item) || outRefused(paneId, b.item)" data-testid="out-show-all" @click="showCmdOut(b)">
+                    {{ outLoading(paneId, b.item) ? t('Loading…') : outRefused(paneId, b.item) ? t('Output unavailable — reload to retry') : tl(`Show all (${fmtBytes(b.item.outFull)})`, `Tout afficher (${fmtBytes(b.item.outFull)})`) }}
                   </button>
                   <button type="button" class="omp-tool-all" data-testid="out-copy" @click="copyItemOut(b.item!, cmdFull(b))">{{ t('Copy') }}</button>
                 </div>

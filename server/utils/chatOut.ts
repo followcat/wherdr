@@ -62,13 +62,21 @@ export function createChatOut({ now = Date.now, maxBytes = MAX_BYTES, maxPaneByt
     while (m.size && (paneBytes.get(pane) || 0) > maxPaneBytes) drop(pane, m.keys().next().value!)
   }
 
+  // Move an entry to the end of its pane's Map: a Map keeps insertion order, so
+  // the first key is the least recently used. A `get` or a repeated `put`
+  // touches the entry, so eviction drops the genuinely oldest (see evictPane).
+  const touch = (m: Map<string, Entry>, k: string, e: Entry) => {
+    m.delete(k)
+    m.set(k, e)
+  }
+
   return {
     put(pane, key, rev, text) {
       const k = `${rev}\0${key}`
       let m = panes.get(pane)
       if (!m) panes.set(pane, m = new Map())
       const was = m.get(k)
-      if (was) { was.at = now(); return }
+      if (was) { was.at = now(); touch(m, k, was); return }
       const bytes = Buffer.byteLength(text, 'utf8')
       // A text bigger than the whole per-pane budget: keeping it would empty
       // the pane's other outputs for one. Never kept (the route refuses it).
@@ -88,6 +96,7 @@ export function createChatOut({ now = Date.now, maxBytes = MAX_BYTES, maxPaneByt
       if (e) {
         if (now() - e.at > ttl) { drop(pane, k); return null }
         e.at = now()
+        touch(m, k, e)
         return { text: e.text }
       }
       // Another revision of this identity: its outcome changed since the list
