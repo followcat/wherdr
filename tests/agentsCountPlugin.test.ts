@@ -3,11 +3,12 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { pathToFileURL } from 'node:url'
 import { resolve } from 'node:path'
 import { createPluginHost, type HostDeps, type PublicAgent } from '../app/utils/pluginHost'
-import { createHeaderActionsMount } from '../app/utils/headerActions'
+import { createHeaderActionsMount, registerHeaderActionsSlot } from '../app/utils/headerActions'
 
 const dir = resolve(__dirname, '../docs/examples/plugins/agents-count')
 
 const hosts: ReturnType<typeof createPluginHost>[] = []
+const cleanupSlots: (() => void)[] = []
 
 function setup(load: HostDeps['load'], initial: PublicAgent[]) {
   let current = initial
@@ -44,6 +45,7 @@ function setup(load: HostDeps['load'], initial: PublicAgent[]) {
 
 afterEach(async () => {
   for (const h of hosts.splice(0)) await h.setEnabled('agents-count', false)
+  for (const off of cleanupSlots.splice(0)) off()
   document.body.innerHTML = ''
   document.head.innerHTML = ''
 })
@@ -51,6 +53,8 @@ afterEach(async () => {
 describe('agents-count example plugin', () => {
   it('mounts the live agent count and one label in header-actions and updates reactively', async () => {
     document.body.innerHTML = '<div class="home-actions"><span data-wherdr="header-actions" class="header-actions"></span></div>'
+    const unreg = registerHeaderActionsSlot(document.querySelector('[data-wherdr="header-actions"]')!)
+    cleanupSlots.push(unreg)
     const s = setup(
       () => import(/* @vite-ignore */ pathToFileURL(resolve(dir, 'index.js')).href),
       [{ id: 'w1:p1', machine: null, name: 'a', title: null, agent: 'claude', status: 'idle', labels: { role: 'worker', 'wherdr.task': 'WHR-1' } }],

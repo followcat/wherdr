@@ -1,7 +1,6 @@
 import { notificationPresence } from '../../utils/notificationRules'
 import { eventSendOptions } from '../../utils/wsCompression'
 import { usedAt } from '../../../shared/uiOpen'
-import { isShown } from '../../utils/state'
 // WS /ws/events: the agents' state, pushed on every change. The app says
 // which agent is on screen: no notification for that one.
 export default defineWebSocketHandler({

@@ -100,6 +100,8 @@ describe('PANE_RE and /ws/events viewing for space panes', () => {
     vi.stubGlobal('eventClients', clients)
     vi.stubGlobal('getStateJson', () => '{"ok":true,"workspaces":[],"panes":[]}')
     vi.stubGlobal('PANE_RE', PANE_RE)
+    vi.stubGlobal('isShown', () => false)
+    vi.stubGlobal('wakeCorePoll', () => {})
     vi.doMock('../server/utils/notificationRules', () => ({
       notificationPresence: { heartbeat: (id: string, pane: string | null, visible: boolean) => heartbeats.push({ id, pane, visible }) },
     }))
