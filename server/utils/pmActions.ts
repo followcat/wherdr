@@ -11,7 +11,7 @@ import { mayMerge } from '../../shared/pm/guards'
 import { BB_STRATEGY, CODE, RETRY_MS, SCRIPT, SLOW, SLOW_SECS, allText, bbReady, errorText, keepsBranch, commandState, guardAction, isTransient, leaks, outputTail, prReady, readPrInfo, receiptId, runsState, type ActionResult, type GhRun, type PrInfo, type ShellResult } from '../../shared/pm/actions'
 import type { ResolvedGuards } from '../../shared/pm/guards'
 import type { BbStatus } from '../../shared/pm/actions'
-import { isPrMerge, type MergeBy, type StepAction } from '../../shared/pm/workflow'
+import { actionField, isPrMerge, type MergeBy, type StepAction } from '../../shared/pm/workflow'
 
 type Shell = (script: string, args: string[], input?: string) => Promise<ShellResult>
 export interface ActionDeps {
@@ -125,6 +125,13 @@ export async function runAction(deps: ActionDeps, job: ActionJob): Promise<Actio
     const why = merge && resumes > MERGE_RESUMES ? `interrupted ${MERGE_RESUMES + 1} times` : 'interrupted before its result was known'
     return { ok: false, error: `${job.action.kind} was ${why}: check by hand, then try again` }
   }
+  // No branch from the step or the project's working branch: the repository's default one.
+  const field = actionField(job.action.kind)
+  if (field && !job.action[field]) {
+    const d = await run(deps, SCRIPT.defaultBranch, [job.worktree])
+    const name = d.code === 0 ? lastLine(d.out) : ''
+    if (name) job = { ...job, action: { ...job.action, [field]: name } }
+  }
   // Resumed, it keeps who started it (above): your gesture still counts for the guards.
   const refused = guardAction(job.guards, job.action, { branch: job.branch, by: job.by, project: job.task.project })
   if (refused) return finish({ ok: false, error: refused })
@@ -145,12 +152,16 @@ export async function runAction(deps: ActionDeps, job: ActionJob): Promise<Actio
 }
 
 // Runs a script in the worktree; a transient error is tried again, a timeout
-// too unless `once` (a merge cut off may have gone through).
-async function run(deps: ActionDeps, script: string, args: string[], input?: string, once = false) {
+// too unless `once` (a merge cut off may have gone through). halted: the task
+// stopped during a wait, no new try (null).
+async function run(deps: ActionDeps, script: string, args: string[], input?: string, once?: boolean): Promise<ShellResult>
+async function run(deps: ActionDeps, script: string, args: string[], input: string | undefined, once: boolean, halted: ActionJob['halted']): Promise<ShellResult | null>
+async function run(deps: ActionDeps, script: string, args: string[], input?: string, once = false, halted?: ActionJob['halted']) {
   for (let i = 0; ; i++) {
     const r = await deps.sh(script, args, input)
     if (r.code === 0 || (once && r.code === null) || !isTransient(r.code, allText(r)) || i >= RETRY_MS.length) return r
     await (deps.sleep ?? pause)(RETRY_MS[i]!)
+    if (await halted?.()) return null
   }
 }
 
@@ -168,7 +179,13 @@ async function perform(deps: ActionDeps, job: ActionJob, resumed = false): Promi
     return r.code === 0 ? { ok: true, commit: lastLine(r.out) } : fail(r)
   }
   switch (a.kind) {
-    case 'git.land': return commit(SCRIPT.land, [a.target!, job.message ?? ''])
+    case 'git.land': {
+      // Stopped before it runs or while it waits to try again: never landed, like a PR merge.
+      const stopped = { ok: false, error: 'land: the task was stopped' }
+      if (await job.halted?.()) return stopped
+      const r = await run(deps, SCRIPT.land, [wt, a.target!, job.message ?? ''], undefined, false, job.halted)
+      return !r ? stopped : r.code === 0 ? { ok: true, commit: lastLine(r.out) } : fail(r)
+    }
     case 'git.push': return commit(SCRIPT.push, [branch])
     case 'git.verify-merged': {
       const r = await run(deps, SCRIPT.verify, [wt, a.target!, branch])

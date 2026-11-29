@@ -21,7 +21,7 @@ for pid; do
   printf '%s %s %s %s %s %s %s\\n' "$pid" "$ticks" "$hz" "$boot" "$up" "$wall" "$args"
 done`
 
-// Conservative birth upper bound in ms epoch (shared with agentProcesses.ts):
+// Conservative birth upper bound in ms epoch (shared with agentCensus.ts):
 // uptime sampled before wall time, one tick upward for quantization, btime as
 // sanity (reject when the precise bound is absurdly far from the coarse one).
 export function birthUpperBound(ticks: number, hz: number, boot: number, uptime: number, wall: number): number | undefined {

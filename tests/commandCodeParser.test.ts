@@ -652,6 +652,59 @@ describe('Command Code images', () => {
     expect(genB[0]!.hashes).toEqual([sha(b)])
     expect(genB[0]!.hashes).not.toEqual([sha(a)])
   })
+
+  it('resolves null on malformed image records, through image() too', async () => {
+    expect(extractImage(null, 0, 'cmd')).toBeNull()
+    expect(extractImage(JSON.parse('42'), 0, 'cmd')).toBeNull()
+    expect(extractImage(JSON.parse('[1]'), 0, 'cmd')).toBeNull()
+    const file = '/home/alice/.commandcode/projects/x/s1.jsonl'
+    const raw = 'null'
+    const reads: [string, number, number][] = []
+    const ENOENT = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    const fs: MachineFs = {
+      // The selected file stats; anything else is absent (the guarded path
+      // needs the observation's stat before it reads).
+      stat: async p => {
+        if (p !== file) throw ENOENT()
+        return { size: raw.length, mtimeMs: 1, isFile: true, isDir: false }
+      },
+      statMany: async () => [],
+      readdir: async () => { throw ENOENT() },
+      readFile: async () => { throw ENOENT() },
+      read: async (p, s, l) => { reads.push([p, s, l]); return Buffer.from(raw).subarray(s, s + l) },
+    }
+    const t = createTranscripts({ home: '/h', herdr: (async () => { throw new Error('x') }) as never, fs, locateCommandCode: async () => ({ file, session: 's1' }) })
+    expect(await t.image({ id: 'p1', agent: 'cmd', cwd: '/w' }, 's1.jsonl', `0:${raw.length}`, 0)).toBeNull()
+    expect(reads).toEqual([[file, 0, raw.length]])
+  })
+
+  it('image() reads only the selected file — never a referenced path or blob store', async () => {
+    const file = '/home/alice/.commandcode/projects/x/s1.jsonl'
+    const rec = user('u1', [
+      { type: 'image', data: 'blob:sha256:' + 'b'.repeat(64) },
+      { type: 'image', data: 'file:///home/alice/.ssh/id_rsa' },
+      img(PNG),
+    ], 10)
+    const raw = JSON.stringify(rec)
+    const reads: [string, number, number][] = []
+    const ENOENT = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    const fs: MachineFs = {
+      // The selected file stats; anything else is absent.
+      stat: async p => {
+        if (p !== file) throw ENOENT()
+        return { size: Buffer.byteLength(raw), mtimeMs: 1, isFile: true, isDir: false }
+      },
+      statMany: async () => [],
+      readdir: async () => { throw ENOENT() },
+      readFile: async () => { throw ENOENT() },
+      read: async (p, s, l) => { reads.push([p, s, l]); return Buffer.from(raw).subarray(s, s + l) },
+    }
+    const t = createTranscripts({ home: '/h', herdr: (async () => { throw new Error('x') }) as never, fs, locateCommandCode: async () => ({ file, session: 's1' }) })
+    const got = await t.image({ id: 'p1', agent: 'cmd', cwd: '/w' }, 's1.jsonl', `0:${Buffer.byteLength(raw)}`, 0)
+    expect(got).toEqual({ type: 'image/png', body: Buffer.from(PNG, 'base64') })
+    // Exactly one read: the transcript line itself, nothing referenced by it.
+    expect(reads).toEqual([[file, 0, Buffer.byteLength(raw)]])
+  })
 })
 
 describe('Command Code model', () => {

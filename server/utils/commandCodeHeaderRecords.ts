@@ -1,5 +1,5 @@
 // Pure wire contract for bounded Command Code session-header reads, for the
-// A5 display-only session fallback. The orchestration (cache, chunking,
+// display-only Command Code session locator. The orchestration (cache, chunking,
 // pending coalescing) lives in commandCodeHeaders.ts; this module owns the
 // producer script and the strict response parser. Every record corresponds
 // positionally to an input path; framing, counts, footer flags, stat fields

@@ -22,8 +22,10 @@
   conversation header. omp's own status line, gauge and welcome screen never stand as the card's
   preview.
 - **Quick answers**: a waiting agent's card shows its question and options; **answer in one tap**
-  without opening it. The question is read again before the answer is sent; if it changed, the
-  answer is refused.
+  without opening it. The question is read again before the answer is sent; if the agent now
+  asks something else, the answer is refused. The same request still takes it, whatever the
+  terminal's size or a live line such as Claude's auto-block countdown: a permission is known by
+  its tool call in the transcript (Claude, Codex, omp), whose full command the card shows.
 - **Rows**: one line per card; an agent outside a task adds its current activity on a second
   line, and terminal spaces are filed under Ready. Every agent terminal is its own row, with its
   pane or tab label.
@@ -174,7 +176,7 @@ Right under Alfred, above the coordinators, while something waits for you on the
 review** card with its count: tasks to approve, an agent's question, a failure to try again, a
 decision. Under its title, the ids of the first ones as their project's key badge, in its color, on
 one line (… when they do not all fit). A tap opens them one at a time (a sheet on the phone), with Approve, Reject and each
-item's own answers
+item's own answers, and Snooze or Dismiss to hide an item for a while or until something new happens
 ([Tasks to review](project-management.md#tasks-to-review)).
 
 ### Offered agents

@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto'
+import { createHash, type Hash } from 'node:crypto'
 import { imageTagCount, uploadNames, withoutUploads } from '../../shared/queuedMatch'
-import type { ChatItem, ChatResponse, ClaudeQueueEntry, ModelInfo, PromptDetail, ToolUpdate } from '../../shared/types'
+import type { ChatItem, ChatResponse, ClaudeQueueEntry, ModelInfo, ToolUpdate } from '../../shared/types'
 import { ompToolCall, ompToolResult, ompUserRun } from './ompTools'
-import { pendingClaudeTool, pendingCodexTool, pendingOmpTool } from './promptDetail'
+import { pendingClaudeCalls, pendingCodexCalls, pendingOmpCalls, type PendingCall } from './promptDetail'
 import { type ClaudeAsked, type OmpAsked, pendingClaudeAsk, pendingOmpAsk } from './choices'
 import { cleanModelName, lastModel, mergeOmpModel, ompLastModel, ompModelComplete, ompModelLabel, ompModelResult } from './models'
 import { type FsStat, type MachineFs, type ShellExec, localFs } from './fsx'
@@ -17,14 +17,14 @@ import { pastedBlocks } from '../../shared/pastedText'
 import { createActivity } from '../../shared/integrations'
 import { createDevinTranscripts } from './devinTranscripts'
 import { devinSession } from './devinSessions'
+import { codexDaemonReplyKey, type CodexHistory } from './codexDaemon'
+import { clip, isNoise } from './transcriptText'
+import { ANCHOR_BYTES, anchorHash, createBoundedReads, MAX_READ_BYTES, PAGE_ITEMS, WINDOW_BYTES, type BottomRead } from './boundedRead'
 import { createOpencodeTranscripts } from './opencodeTranscripts'
-import { createBoundedReads, type BottomRead, type ReadGuard, type WindowReader } from './boundedRead'
 import { createAgyTranscripts } from './agyTranscripts'
 import { agySession } from './agySessions'
 import { createClineTranscripts } from './clineTranscripts'
 import { clineSession } from './clineSessions'
-import { codexDaemonReplyKey, type CodexHistory } from './codexDaemon'
-import { clip, isNoise } from './transcriptText'
 import { type HermesLoc, createHermesTranscripts, locateHermes } from './hermesTranscripts'
 
 const PREVIEW_BYTES = 256 * 1024 // card previews read this much first (latestReply)
@@ -45,6 +45,16 @@ interface CodexRollout { file: string, id: string, ts: number, mtimeMs: number }
 // Window in which a Codex's conversation is created around its appearance.
 const CODEX_BIRTH_BEFORE = 5000
 const CODEX_BIRTH_AFTER = 120000
+// omp writes its conversation file with its first assistant message, not when it
+// starts: a "no file" for an omp pane is kept OMP_MISS_MS only (locate).
+const OMP_MISS_MS = 1000
+// A terminal-sessions file is the previous omp's of that tty until the new omp
+// rewrites it, a moment after it started: one older than the terminal (less this
+// margin) is not this omp's (locateOmpPane).
+const OMP_STALE_SLACK = 2000
+// Launch arguments with which omp keeps the terminal-sessions file it finds: it
+// continues the tty's previous session, so the file may be older than the terminal.
+const OMP_CONTINUES = /^(?:-c|-r|--continue|--resume|--restore|--session)(?:=|$)/
 export type Lines = string[] & { refs?: string[] }
 type Parsed = ChatItem[] & { queue?: ClaudeQueueEntry[], popped?: ClaudeQueueEntry[], updates?: ToolUpdate[], resultRefs?: CommandCodeResultRef[] }
 // `anchor`: fingerprint of the bytes just above `start` (see anchorAt).
@@ -155,8 +165,7 @@ export function sameMsg(queued: string, said: string): boolean {
 // Base64 images (Claude: source.data, Codex: data:image/…): we
 // empty them before JSON.parse, only their count matters to us.
 // One parameter only: `.map(stripBlobs)` must never pass the array index as a
-// second argument. Command Code uses stripCmdBlobs, whose narrower replacement
-// never turns a rejected payload into an accepted empty image.
+// second argument.
 export const stripBlobs = (line: string) => (line.length > 50000
   ? line.replace(/"data":"[A-Za-z0-9+/=]{500,}"/g, '"data":""').replace(/"data:image\/[^"]{500,}"/g, '""')
   : line)
@@ -1480,7 +1489,19 @@ export function isMissing(e: unknown): boolean {
   return err.code === 'remote' && /no such file|not a directory|introuvable/i.test(err.message || '')
 }
 
-export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, locateCommandCode, locateOpencode, ocExec, codexHistory }: { home: string, herdr: HerdrCall, fs?: MachineFs, now?: () => number, locateCommandCode?: (pane: TranscriptPane) => Promise<Loc | null>, locateOpencode?: (pane: TranscriptPane) => Promise<Loc | null>, ocExec?: ShellExec, codexHistory?: CodexHistory }) {
+// omp's name for a terminal in ~/.omp/agent/terminal-sessions: the tty without
+// `/dev/`, `/` -> `-` (`pts/3` -> `pts-3`, `ttys003` stays). `ps` may print
+// the macOS tty as `s003` and a process without terminal as `?`/`??`/`-`.
+export function ompTerminalName(tty: string | null | undefined): string | null {
+  let t = String(tty || '').trim().replace(/^\/dev\//, '')
+  if (/^s\d+$/.test(t)) t = `tty${t}`
+  t = t.replace(/\//g, '-')
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(t) && !t.includes('..') ? t : null
+}
+
+export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, locateCommandCode, locateOpencode, ocExec, codexHistory, ttyOf }: { home: string, herdr: HerdrCall, fs?: MachineFs, now?: () => number, locateCommandCode?: (pane: TranscriptPane) => Promise<Loc | null>, locateOpencode?: (pane: TranscriptPane) => Promise<Loc | null>, ocExec?: ShellExec, codexHistory?: CodexHistory
+  // Controlling terminal of a process of this machine (`pts/3`), null if none or unknown.
+  ttyOf?: (pid: number) => Promise<string | null> }) {
   // The machine's paths (POSIX for a remote Linux machine, even from a Windows host).
   const path = machinePath(home)
   // Devin's store reader runs its python3 query on the machine owning the
@@ -1508,7 +1529,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
   const sumKey = (file: string, size: number, gen: string) => `${file}|${size}|${gen}`
   // Command Code transcripts grow without bound: their continuity evidence
   // is the head and tail 64 KiB windows of the claimed prefix — one read
-  // of the whole claim when they touch (≤ 128 KiB), two disjoint reads
+  // of the whole claim when they touch (<= 128 KiB), two disjoint reads
   // otherwise — hashed with its size, inode and generation, whatever
   // st.size says, instead of a whole-file digest a multi-GiB transcript
   // could not afford. A rewrite strictly between the windows can evade
@@ -1597,6 +1618,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
       || (kind === 'hermes' && names.includes(path.basename((p.argv && p.argv[1]) || ''))))
     return match || (kind === 'devin' || kind === 'agy' || kind === 'hermes' ? null : procs[0]) || null
   }
+
   // Cline's pane runs `node …/bin/cline -i …` (its argv[1] names the program)
   // with the engine `.cline` under it: the pane's whole family counts, from
   // core's foreground list and the process tree under the terminal.
@@ -1607,7 +1629,6 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     return procs.filter(p => CLINE_NAMES.has(String(p.name || ''))
       || [p.argv && p.argv[0], p.argv && p.argv[1]].some(a => CLINE_NAMES.has(path.basename(String(a || '')))))
   }
-
 
   const encodeCwd = (cwd: string) => cwd.replace(/[^A-Za-z0-9]/g, '-')
 
@@ -1771,6 +1792,42 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     return best && { file: best.file, session: path.basename(best.file, '.jsonl'), guessed: true }
   }
 
+  // omp writes `cwd`, the session file and a `cwdstat` line to
+  // ~/.omp/agent/terminal-sessions/<tty> (updated by /new, /resume): the file
+  // of the omp that owns the terminal, without any help from the terminal.
+  // A tty is reused by the next terminal and its file stays the previous omp's
+  // until the new omp rewrites it, so a file older than this terminal is
+  // ignored (it names another conversation) unless omp was asked to continue:
+  // no conversation yet, not the folder's guess, which may be that one too.
+  // Where the tty cannot be read or has no such file, that guess (locateOmp)
+  // is all there is.
+  async function locateOmpPane(pane: TranscriptPane): Promise<Loc | null> {
+    if (!ttyOf) return locateOmp(pane)
+    const proc = await paneProcess(pane.id, 'omp')
+    if (!proc || !Number.isSafeInteger(proc.pid) || proc.pid <= 0) return locateOmp(pane)
+    const name = ompTerminalName(await ttyOf(proc.pid))
+    if (!name) return locateOmp(pane)
+    const crumbFile = path.join(home, '.omp/agent/terminal-sessions', name)
+    let crumb: string
+    try {
+      // Dated before it is read: a file rewritten in between reads as too old
+      // (the next look finds it), never as the previous omp's.
+      const written = (await fs.stat(crumbFile)).mtimeMs
+      const continues = Array.isArray(proc.argv) && proc.argv.some((a: unknown) => OMP_CONTINUES.test(String(a)))
+      if (pane.bornAt && written < pane.bornAt - OMP_STALE_SLACK && !continues) return null
+      crumb = await fs.readFile(crumbFile)
+    } catch (e) {
+      if (isMissing(e)) return locateOmp(pane)
+      throw e
+    }
+    const line = crumb.split('\n')[1]?.trim()
+    if (!line || !path.isAbsolute(line)) return null
+    const f = path.normalize(line)
+    const root = path.join(home, '.omp/agent/sessions') + path.sep
+    if (!f.startsWith(root) || !f.endsWith('.jsonl') || transcriptKind(f) !== 'omp' || !await exists(f)) return null
+    return { file: f, session: f }
+  }
+
   // Codex panes of the machine (kept up to date by the state): for the claims.
   const codexPeers = new Map<string, TranscriptPane>()
   // Agents seen at work: they have a conversation (see shared/integrations.ts).
@@ -1826,7 +1883,8 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
   }
 
   // `fresh`: a cached "no file" is not trusted (a brand new Claude writes its
-  // transcript with its first message, within those 8 s).
+  // transcript with its first message, within those 8 s). An omp pane's "no file"
+  // is kept OMP_MISS_MS only, `fresh` or not: omp's file comes with its first reply.
   async function locate(pane: TranscriptPane, fresh = false): Promise<Loc | null> {
     // Command Code resolves through the machine's census-backed helper —
     // never the pane-id/session caches, and never agentSession. Any earlier
@@ -1857,7 +1915,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
       return l
     }
     const hit = locCache.get(pane.id)
-    if (hit && (hit.loc || !fresh) && Date.now() - hit.at < 8000 && hit.session === pane.agentSession) return hit.loc
+    if (hit && (hit.loc || !fresh) && Date.now() - hit.at < (hit.loc || pane.agent !== 'omp' ? 8000 : OMP_MISS_MS) && hit.session === pane.agentSession) return hit.loc
     let loc: Loc | null = null
     let failed = false
     try {
@@ -1893,7 +1951,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
         const proc = await paneProcess(pane.id, 'claude')
         if (proc) loc = await locateClaude(proc)
       }
-      if (!loc && pane.agent === 'omp') loc = await locateOmp(pane)
+      if (!loc && pane.agent === 'omp') loc = await locateOmpPane(pane)
     } catch { failed = true }
     // Failed read (SSH, timeout): we keep the last known file rather
     // than conclude "no conversation" (the view would empty for a second).
@@ -1909,66 +1967,33 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
   // ------------------------------------------------------------ reading
   // The bounded reads every transcript reader here shares (see
   // boundedRead.ts): the windows, anchors and incremental bottoms, with the
-  // parsers of each kind (including Command Code's generation-bound IO)
-  // plugged in.
+  // parsers of each kind plugged in.
   const reads = createBoundedReads<Parsed>(fs)
-  type CmdCtx = { h: CommandCodeFileHandle, stamp: number }
-  const guardOf = (ctx?: CmdCtx): ReadGuard | undefined => ctx && {
-    stamp: ctx.stamp,
-    staleMessage: 'command code transcript generation changed',
-    read: async (file, start, len) => {
-      const buf = await cmd.io.readExact(file, start, len, ctx.stamp)
-      if (!buf) throw new Error('command code transcript read unknown')
-      return buf
-    },
-    live: file => cmd.io.live(file, ctx.stamp),
-    onRewrite: (file, evict) => {
-      if (cmd.invalidate(file, ctx.stamp)) evict()
-      throw new Error('command code transcript rewritten')
-    },
-  }
 
   // How a kind's lines parse, for the windows and slices of one file: omp's
   // session folder (its paths shown relative to it) is read once per file,
   // its file commands re-read every 5 min (see refreshOmpTemplates).
-  async function windowReader(file: string, kind: string | null, h?: CommandCodeFileHandle, gen?: string): Promise<WindowReader<Parsed>> {
+  async function windowReader(file: string, kind: string | null, gen?: string) {
     const cwd = kind === 'omp' ? await ompCwd(file) : ''
     return {
       label: String(kind),
-      parse: (text: string, base: number) => parseLines(text, kind, base, home, ompTemplates.list, cwd, h?.results, gen),
+      parse: (text: string, base: number) => parseLines(text, kind, base, home, ompTemplates.list, cwd, undefined, gen),
       join: (windows: Parsed[]) => {
         const last = windows.at(-1)
-        const updates = new Map<string, ToolUpdate>()
-        for (const win of windows) {
-          for (const u of win.updates || []) {
-            const was = updates.get(u.id)
-            if (!was || cmdNewer(u.at, was.at)) { updates.delete(u.id); updates.set(u.id, u) }
-          }
-        }
-        return Object.assign(windows.flat(), {
-          queue: last?.queue || [],
-          popped: last?.popped || [],
-          ...(updates.size ? { updates: [...updates.values()] } : {}),
-        }) as Parsed
+        return Object.assign(windows.flat(), { queue: last?.queue || [], popped: last?.popped || [] }) as Parsed
       },
       whole: kind === 'omp',
       reduce: kind === 'cmd' ? stripCmdBlobs : stripBlobs,
-      bottom: () => bottomOf(kind, cwd, h, gen),
-      ...(h ? {
-        onBytes: (parsed: Parsed, buf: Buffer, bufStart: number) => {
-          if (parsed.resultRefs) for (const x of fingerprintRefs(buf, bufStart, parsed.resultRefs)) h.watch(x.id, x)
-        },
-      } : {}),
+      bottom: () => bottomOf(kind, cwd, gen),
     }
   }
 
   // The state kept between polls for one bottom (see reads.readBelow): an
-  // incremental parser for Claude's or Command Code's appended lines; Codex's
-  // and omp's lines are kept and their last turn parsed again (see lastTurn).
-  function bottomOf(kind: string | null, cwd: string, h?: CommandCodeFileHandle, gen?: string) {
-    const cmdP = kind === 'cmd' && h ? commandCodeParser(h.results) : undefined
-    const claude = kind === 'codex' || kind === 'omp' || kind === 'cmd' ? null : claudeParser(home)
-    const store: LineStore = { lines: Object.assign([] as string[], { refs: [] as string[] }), hashes: new Map(), keep: !claude && !cmdP }
+  // incremental parser for Claude's appended lines; Codex's and omp's lines
+  // are kept and their last turn parsed again (see lastTurn).
+  function bottomOf(kind: string | null, cwd: string, gen?: string) {
+    const store: LineStore = { lines: Object.assign([] as string[], { refs: [] as string[] }), hashes: new Map(), keep: kind === 'codex' || kind === 'omp' }
+    const claude = store.keep ? null : claudeParser(home)
     const turns = { lines: 0, items: [] as ChatItem[], templates: ompTemplates.list }
     let first: number | null = null
     let end = 0
@@ -1978,20 +2003,19 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
         end = base + Buffer.byteLength(text) + 1
         const added = storeLines(store, text, base, kind, gen)
         claude?.feed(added)
-        cmdP?.feed(added)
       },
       result: () => {
-        const items = claude ? claude.result() : cmdP ? cmdP.result() : lastTurn(store, turns, kind, cwd)
+        const items = claude ? claude.result() : lastTurn(store, turns, kind, cwd)
         withHashes(items, store.hashes)
         return items
       },
-      kept: () => (store.keep && first !== null ? end - first : 0),
+      kept: () => (claude || first === null ? 0 : end - first),
     }
   }
 
   // One poll's read, as the conversation API hands it out. `parsed` is a
-  // Parsed: its queue, popped and updates ride on the array and must not go out
-  // on items (a reply's items is a plain list — extra keys would join the
+  // Parsed: its queue and popped ride on the array and must not go out on
+  // items (a reply's items is a plain list — extra keys would join the
   // conversation and reach the client).
   const toTail = (r: BottomRead<Parsed>): TailResult => ({
     start: r.start,
@@ -1999,13 +2023,12 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     queue: r.parsed.queue || [],
     ...(r.parsed.popped?.length ? { popped: r.parsed.popped } : {}),
     ...(r.anchor ? { anchor: r.anchor } : {}),
-    ...(r.parsed.updates?.length ? { updates: r.parsed.updates } : {}),
   })
 
   // Goes back from `end` by windows up to PAGE_ITEMS messages (or the start).
   // `gen`: the file generation, so image digests memoise per (generation, line).
-  async function readBackwards(file: string, end: number, kind: string | null, gen: string | undefined, ctx?: CmdCtx): Promise<TailResult> {
-    return toTail(await reads.readBackwards(file, end, await windowReader(file, kind, ctx?.h, gen), guardOf(ctx)))
+  async function readBackwards(file: string, end: number, kind: string | null, gen?: string): Promise<TailResult> {
+    return toTail(await reads.readBackwards(file, end, await windowReader(file, kind, gen)))
   }
 
   // Bottom of the conversation: from `from` (already shown on the phone) or,
@@ -2013,8 +2036,191 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
   // (file, kind, size, generation, from), when read once the state settled.
   // Reads in progress are shared: several devices on one pane cost one read
   // and one parse per change.
-  async function tail(file: string, kind: string | null, size: number, gen: string, from: number | null, settled = true, ino?: number, ctx?: CmdCtx): Promise<TailResult> {
-    return toTail(await reads.tail(file, await windowReader(file, kind, ctx?.h, gen), size, gen, from, settled, ino, guardOf(ctx)))
+  async function tail(file: string, kind: string | null, size: number, gen: string, from: number | null, settled = true, ino?: number): Promise<TailResult> {
+    return toTail(await reads.tail(file, await windowReader(file, kind, gen), size, gen, from, settled, ino))
+  }
+
+  // Command Code generation-bound reading (raw exact-coverage reads, result
+  // record watch fingerprinting on raw bytes, and generation-scoped caches
+  // and retained bottoms so a replaced transcript never mixes bytes or drops
+  // in-flight errors into a newer generation).
+  type CmdCtx = { h: CommandCodeFileHandle, stamp: number, memo: string }
+  const CMD_CHECK_BYTES = 4096
+  const CMD_MAX_BELOW = 8
+  const CMD_MAX_KEPT_BYTES = 48 * 1024 * 1024
+  const cmdParseCache = new Map<string, { size: number, gen: string, settled: boolean, r: TailResult, stamp: number }>()
+  const cmdTailReads = new Map<string, Promise<TailResult>>()
+  const cmdBelow = new Map<string, { ino?: number, start: number, end: number, above: string, aligned: boolean, check: string, cmd: CommandCodeParser, cmdStamp: number }>()
+  const cmdQueues = new Map<string, Promise<unknown>>()
+  function cmdLocked<T>(key: string, run: () => Promise<T>): Promise<T> {
+    const r = (cmdQueues.get(key) || Promise.resolve()).then(run)
+    const done = r.catch(() => {})
+    cmdQueues.set(key, done)
+    void done.then(() => { if (cmdQueues.get(key) === done) cmdQueues.delete(key) })
+    return r
+  }
+  async function cmdRead(file: string, start: number, len: number, stamp: number): Promise<Buffer> {
+    const buf = await cmd.io.readExact(file, start, len, stamp)
+    if (!buf) throw new Error('command code transcript read unknown')
+    return buf
+  }
+  async function cmdReadRange(file: string, start: number, end: number, stamp: number) {
+    if (start <= 0) {
+      const buf = await cmdRead(file, 0, end, stamp)
+      return { start: 0, bufStart: 0, buf, text: buf.toString('utf8') }
+    }
+    const buf = await cmdRead(file, start - 1, end - start + 1, stamp)
+    const nl = buf.indexOf(0x0a)
+    const off = nl < 0 ? buf.length : nl + 1
+    return { start: start - 1 + off, bufStart: start - 1, buf, text: buf.subarray(off).toString('utf8') }
+  }
+  async function cmdAnchorAt(file: string, start: number, stamp: number) {
+    const s0 = Math.max(0, start - ANCHOR_BYTES)
+    const buf = start > 0 ? await cmdRead(file, s0, start - s0, stamp) : new Uint8Array()
+    return anchorHash(buf)
+  }
+  async function cmdReadBackwards(file: string, end: number, ctx: CmdCtx): Promise<TailResult> {
+    let start = end
+    let items: ChatItem[] = []
+    let queue: ClaudeQueueEntry[] | null = null
+    let popped: ClaudeQueueEntry[] | null = null
+    const updates = new Map<string, ToolUpdate>()
+    while (start > 0 && end - start < MAX_READ_BYTES) {
+      let w = WINDOW_BYTES
+      let r: Awaited<ReturnType<typeof cmdReadRange>>
+      for (;;) {
+        const s0 = Math.max(0, start - Math.min(w, MAX_READ_BYTES - (end - start)))
+        r = await cmdReadRange(file, s0, start, ctx.stamp)
+        if (r.start < start || s0 === 0 || start - s0 >= MAX_READ_BYTES - (end - start)) break
+        w *= 2
+      }
+      if (r.start === start) break
+      const parsed = parseLines(r.text, 'cmd', r.start, home, ompTemplates.list, '', ctx.h.results, ctx.memo)
+      for (const u of parsed.updates || []) {
+        const was = updates.get(u.id)
+        if (!was || cmdNewer(u.at, was.at)) { updates.delete(u.id); updates.set(u.id, u) }
+      }
+      if (parsed.resultRefs) for (const x of fingerprintRefs(r.buf, r.bufStart, parsed.resultRefs)) ctx.h.watch(x.id, x)
+      if (!queue) queue = parsed.queue || []
+      if (!popped) popped = parsed.popped || []
+      items = parsed.concat(items)
+      start = r.start
+      if (items.length >= PAGE_ITEMS) break
+    }
+    return { start, items, queue: queue || [], popped: popped || [], ...(updates.size ? { updates: [...updates.values()] } : {}) }
+  }
+  async function cmdReadSlice(file: string, size: number, from: number, ctx: CmdCtx): Promise<TailResult> {
+    const s0 = Math.max(0, from - ANCHOR_BYTES)
+    const buf = await cmdRead(file, s0, size - s0, ctx.stamp)
+    const above = buf.subarray(0, from - s0)
+    let off = from - s0
+    if (from > 0 && above[above.length - 1] !== 0x0a) {
+      const nl = buf.indexOf(0x0a, off)
+      off = nl < 0 ? buf.length : nl + 1
+    }
+    const items = parseLines(buf.subarray(off).toString('utf8'), 'cmd', s0 + off, home, ompTemplates.list, '', ctx.h.results, ctx.memo)
+    if (items.resultRefs) for (const x of fingerprintRefs(buf, s0, items.resultRefs)) ctx.h.watch(x.id, x)
+    if (!cmd.io.live(file, ctx.stamp)) throw new Error('command code transcript generation changed')
+    return { start: from, items, queue: items.queue || [], popped: items.popped || [], anchor: off === from - s0 ? anchorHash(above) : '', ...(items.updates?.length ? { updates: items.updates } : {}) }
+  }
+  async function cmdReadBelow(file: string, size: number, from: number, ino: number | undefined, ctx: CmdCtx): Promise<TailResult> {
+    const key = `${file}|cmd|${from}`
+    const s0 = Math.max(0, from - ANCHOR_BYTES)
+    const live = () => cmd.io.live(file, ctx.stamp)
+    const stale = (): never => { throw new Error('command code transcript generation changed') }
+    if (!live()) stale()
+    let b = cmdBelow.get(key)
+    if (b && b.cmdStamp !== ctx.stamp) b = undefined
+    let above: Buffer = Buffer.alloc(0)
+    let known: Buffer = Buffer.alloc(0)
+    let fresh: Buffer = Buffer.alloc(0)
+    const c0 = b ? Math.max(b.start, b.end - CMD_CHECK_BYTES) : 0
+    if (b && b.ino === ino && size >= b.end) {
+      if (c0 - from <= CMD_CHECK_BYTES) {
+        const buf = await cmdRead(file, s0, size - s0, ctx.stamp)
+        above = buf.subarray(0, from - s0)
+        known = buf.subarray(c0 - s0, b.end - s0)
+        fresh = buf.subarray(b.end - s0)
+      } else {
+        above = await cmdRead(file, s0, from - s0, ctx.stamp)
+        const buf = await cmdRead(file, c0, size - c0, ctx.stamp)
+        known = buf.subarray(0, b.end - c0)
+        fresh = buf.subarray(b.end - c0)
+      }
+      if (above.length !== from - s0 || known.length !== b.end - c0 || anchorHash(above) !== b.above || anchorHash(known) !== b.check) {
+        if (cmd.invalidate(file, b.cmdStamp)) cmdBelow.delete(key)
+        throw new Error('command code transcript rewritten')
+      }
+    }
+    if (!b || b.ino !== ino || size < b.end) {
+      const buf = await cmdRead(file, s0, size - s0, ctx.stamp)
+      above = buf.subarray(0, from - s0)
+      let off = from - s0
+      if (from > 0 && above[above.length - 1] !== 0x0a) {
+        const nl = buf.indexOf(0x0a, off)
+        off = nl < 0 ? buf.length : nl + 1
+      }
+      known = Buffer.alloc(0)
+      b = { ino, start: s0 + off, end: s0 + off, above: anchorHash(above), aligned: off === from - s0, check: anchorHash(known), cmd: commandCodeParser(ctx.h.results), cmdStamp: ctx.stamp }
+      fresh = buf.subarray(off)
+    }
+    const nl = fresh.lastIndexOf(0x0a)
+    let feedBase = b.end
+    if (nl >= 0) {
+      if (!live()) stale()
+      feedBase = b.end
+      const store: LineStore = { lines: Object.assign([] as string[], { refs: [] as string[] }), hashes: new Map(), keep: false }
+      const added = storeLines(store, fresh.subarray(0, nl).toString('utf8'), b.end, 'cmd', ctx.memo)
+      b.cmd.feed(added)
+      b.end += nl + 1
+      const tailBuf = Buffer.concat([known, fresh.subarray(0, nl + 1)])
+      b.check = anchorHash(tailBuf.subarray(Math.max(0, tailBuf.length - CMD_CHECK_BYTES)))
+    }
+    if (!live()) stale()
+    cmdBelow.delete(key)
+    cmdBelow.set(key, b)
+    while (cmdBelow.size > CMD_MAX_BELOW) {
+      const oldest = cmdBelow.keys().next().value!
+      if (oldest === key) break
+      cmdBelow.delete(oldest)
+    }
+    const partial = fresh.subarray(nl + 1)
+    if (partial.length) {
+      let whole2 = false
+      try { JSON.parse(stripCmdBlobs(partial.toString('utf8'))); whole2 = true }
+      catch { /* incomplete: ignored as the parsers would */ }
+      if (whole2) return await cmdReadSlice(file, size, from, ctx)
+    }
+    const items = b.cmd.result()
+    if (nl >= 0 && items.resultRefs) {
+      for (const x of fingerprintRefs(fresh.subarray(0, nl), feedBase, items.resultRefs)) ctx.h.watch(x.id, x)
+    }
+    if (!live()) stale()
+    return { start: from, items, queue: items.queue || [], popped: items.popped || [], anchor: b.aligned ? b.above : '', ...(items.updates?.length ? { updates: items.updates } : {}) }
+  }
+  async function cmdReadTail(file: string, size: number, from: number | null, ino: number | undefined, ctx: CmdCtx): Promise<TailResult> {
+    if (from !== null && from <= size && size - from <= MAX_READ_BYTES) {
+      return await cmdLocked(`${file}|cmd|${from}|${ctx.stamp}`, () => cmdReadBelow(file, size, from, ino, ctx))
+    }
+    const r = await cmdReadBackwards(file, size, ctx)
+    r.anchor = await cmdAnchorAt(file, r.start, ctx.stamp)
+    return r
+  }
+  async function cmdTail(file: string, size: number, gen: string, from: number | null, settled: boolean, ino: number | undefined, ctx: CmdCtx): Promise<TailResult> {
+    const key = `${file}|cmd|${from}`
+    const c = cmdParseCache.get(key)
+    if (c && c.settled && c.size === size && c.gen === gen && c.stamp === ctx.stamp && cmd.io.live(file, ctx.stamp)) return c.r
+    const flight = `${key}|${size}|${gen}|${ctx.stamp}`
+    let read = cmdTailReads.get(flight)
+    if (!read) {
+      read = cmdReadTail(file, size, from, ino, ctx).finally(() => { cmdTailReads.delete(flight) })
+      cmdTailReads.set(flight, read)
+    }
+    const r = await read
+    if (!cmd.io.live(file, ctx.stamp)) throw new Error('command code transcript generation changed')
+    cmdParseCache.set(key, { size, gen, settled, r, stamp: ctx.stamp })
+    if (cmdParseCache.size > 16) cmdParseCache.delete(cmdParseCache.keys().next().value!)
+    return r
   }
 
   // omp session folder, from the file's first line ("session" entry): the
@@ -2064,14 +2270,15 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
   }
 
   // ------------------------------------------------------------ API
-
   // Everything the reader keeps per file — caches keyed `file|…`, retained
   // bottoms, and pane-keyed caches whose entry is about this file. A Command
   // Code generation replaced or evicted purges all of it at once: old
   // awaited work must not refill them afterwards.
   function purgeFile(file: string) {
     const p = `${file}|`
-    reads.purge(file)
+    for (const k of cmdParseCache.keys()) if (k.startsWith(p)) cmdParseCache.delete(k)
+    for (const k of cmdTailReads.keys()) if (k.startsWith(p)) cmdTailReads.delete(k)
+    for (const k of cmdBelow.keys()) if (k.startsWith(p)) cmdBelow.delete(k)
     for (const k of previewCache.keys()) if (k.startsWith(p)) previewCache.delete(k)
     for (const k of firstSums.keys()) if (k.startsWith(p)) firstSums.delete(k)
     metaCache.delete(file)
@@ -2100,23 +2307,15 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     // The transcript path tells the real kind (closed agent mislabeled).
     const kind = transcriptKind(loc.file) || pane.agent
     if (kind === 'cmd') {
-      // The same generation guard as chat: the selected file's state must
-      // be trusted before its awaited reads run — unknown is a read error.
       const o = await cmd.observe(loc.file)
       if (!o.st) throw new Error('command code transcript state unknown')
-      // The captured handle is bound and proven current before any purge:
-      // a stale resolved observation must not clear a newer generation's
-      // caches and then fail this check anyway.
       const h = cmd.handle(loc.file)
       if (h.stamp !== o.stamp) throw new Error('command code transcript generation changed')
       if (o.invalidated) purgeFile(loc.file)
-      // A generation-bound view of the disk: every awaited stat/read of
-      // the search is enclosed by the liveness check — no raw fs.read
-      // bypass — and the client deadline reaches physical reads.
       const stamp = h.stamp
       const bound: MachineFs = {
         ...fs,
-        stat: async p => {
+        stat: async (p) => {
           if (!cmd.io.live(p, stamp)) throw new Error('command code transcript generation changed')
           const st = await fs.stat(p)
           if (!cmd.io.live(p, stamp)) throw new Error('command code transcript generation changed')
@@ -2129,12 +2328,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
         },
       }
       const r = await searchFile(bound, loc.file, kind, home, query, deadline)
-      // Hits of a moved generation are another transcript's: never served.
       if (!cmd.io.live(loc.file, stamp)) throw new Error('command code transcript generation changed')
-      // The file's stamp stays live when the pane's SELECTION moved or was
-      // lost while its reads awaited — the known-selection veto, the same
-      // one `live` applies to replies, decides here too: another selected
-      // session's hits are never served.
       if (selections.get(pane.id)?.file !== loc.file) return { hits: [], limited: false, kind: null }
       return { ...r, kind }
     }
@@ -2147,7 +2341,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
   // opts.fresh : look for the file again if none was found lately (see locate)
   // opts.anchor: token as the client sent it, for the join check (anchorOf),
   //              when `since` was dropped (list the server no longer knows)
-  async function chat(pane: TranscriptPane, opts: { since?: string, from?: number | null, before?: number | null, fresh?: boolean, anchor?: string } = {}): Promise<ChatResponse> {
+  async function chatOnce(pane: TranscriptPane, opts: { since?: string, from?: number | null, before?: number | null, fresh?: boolean, anchor?: string } = {}): Promise<ChatResponse> {
     if (!hasTranscript(pane.agent)) return { available: false, reason: 'unsupported' }
     if (pane.agent === 'codex' && codexHistory) {
       const history = await codexHistory.chat(pane, opts)
@@ -2196,22 +2390,13 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     let st: FsStat | null = null
     let h: CommandCodeFileHandle | null = null
     if (kind === 'cmd') {
-      // The observation is the one stat acquisition: it also proves the
-      // file's generation (result watches) or invalidates it.
       let o: CommandCodeObservation | null = null
       try { o = await cmd.observe(loc.file) }
       catch (e) { if (!isMissing(e)) throw e; o = null }
-      // Unknown — failed or short validation, the pending cap, a record
-      // replaced mid-IO: a read error, never a trusted advance. The client
-      // keeps what it shows and the next poll retries.
       if (o && !o.st) throw new Error('command code transcript state unknown')
       st = o ? o.st : null
       if (st && st.isFile) {
         h = cmd.handle(loc.file)
-        // The bound handle must prove the observation current before any
-        // cache mutation — synchronous, nothing awaits between them: a
-        // stale resolved observation must not clear a newer generation's
-        // caches and then fail this check anyway.
         if (o && h.stamp !== o.stamp) throw new Error('command code transcript generation changed')
         if (o && o.invalidated) purgeFile(loc.file)
       }
@@ -2231,13 +2416,8 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     }
     const fileId = path.basename(loc.file)
     const base = { available: true, file: fileId, session: loc.session, guessed: Boolean(loc.guessed) }
-    // The generation every read and cache write is bound to — every
-    // awaited step must still find it live before its result is used.
-    const ctx = h ? { h, stamp: h.stamp } : undefined
-    // The reply's bound context for the route's post-await re-check
-    // (current/live below): held in a per-reader WeakMap, never on the
-    // reply — no callback or path can reach the wire, and a foreign
-    // reader can never claim this context (its stamps are its own).
+    const gen = genOf(st)
+    const ctx: CmdCtx | undefined = h ? { h, stamp: h.stamp, memo: `${gen}:s${h.stamp}` } : undefined
     const withGen = <T extends ChatResponse>(r: T): T => {
       if (h) {
         const file = loc.file
@@ -2246,35 +2426,27 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
       }
       return r
     }
-    const gen = genOf(st)
-    // The token the client claims to have read from (its anchor doubles as
-    // the join check when `since` was forgotten). For Command Code it must
-    // name this exact generation and reader: a missing or stale stamp can
-    // never serve its pages or its outcomes — fresh bottom, not older.
     const sent = opts.anchor ?? opts.since
     const tok = kind === 'cmd' ? tokenStamp(sent) : null
     const noProof = kind === 'cmd' && (tok === null || tok.stamp !== h!.stamp || tok.reader !== cmd.reader)
     const stale = noProof && (sent != null || opts.before != null)
     if (opts.before !== null && opts.before !== undefined && !noProof) {
-      const r = await readBackwards(loc.file, Math.min(opts.before, st.size), kind, gen, ctx)
-      // An older page exists only in its generation: a rewrite observed
-      // while its windows were awaited makes this page another
-      // transcript's — reject, never return it.
+      const r = ctx
+        ? await cmdReadBackwards(loc.file, Math.min(opts.before, st.size), ctx)
+        : await readBackwards(loc.file, Math.min(opts.before, st.size), kind, gen)
       if (h && !cmd.io.live(loc.file, h.stamp)) throw new Error('command code transcript generation changed')
       return withGen({ ...base, older: true, items: r.items, start: r.start, ...(r.updates?.length ? { toolUpdates: r.updates } : {}) })
     }
     const from = opts.from === undefined ? null : opts.from
     const settled = await settledGen(loc.file, st, gen, h?.stamp)
-    // digests may have awaited: an "unchanged" answer must still be of this
-    // generation — a replacement mid-await means the client must reset.
     if (h && !cmd.io.live(loc.file, h.stamp)) throw new Error('command code transcript generation changed')
     // Token: file, size, cursor, generation (unchanged as long as these are,
-    // once settled), then the anchor of the reply's start. For Command Code
-    // the head also carries the generation stamp and the reader nonce — the
-    // unchanged comparison then includes both, exactly.
+    // once settled), then the anchor of the reply's start.
     const head = `${fileId}:${st.size}:${from}:${gen}${h ? `~s${h.stamp}~r${cmd.reader}` : ''}`
     if (settled && opts.since && opts.since.split('/')[0] === head) return withGen({ ...base, unchanged: true, token: opts.since })
-    let r = await tail(loc.file, kind, st.size, gen, from, settled, st.ino, ctx)
+    let r = ctx
+      ? await cmdTail(loc.file, st.size, gen, from, settled, st.ino, ctx)
+      : await tail(loc.file, kind, st.size, gen, from, settled, st.ino)
     // The client's list starts at the cursor, and the file was rewritten
     // above it: replaced by another file (inode), shorter, rewritten at the
     // same size (appends always grow it), or other bytes just above the cursor
@@ -2290,21 +2462,34 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
       || (same && st.size < prev.size)
       || (same && st.size === prev.size && prev.gen !== gen)
       || (same && prev.unsettled && !await stillThere(loc.file, prev, h?.stamp))))
-    if (rewritten) r = await tail(loc.file, kind, st.size, gen, null, settled, st.ino, ctx)
-    // `!` (unsettled) rides right after the generation where headOf finds it.
+    if (rewritten) {
+      r = ctx
+        ? await cmdTail(loc.file, st.size, gen, null, settled, st.ino, ctx)
+        : await tail(loc.file, kind, st.size, gen, null, settled, st.ino)
+    }
     const mark = `${fileId}:${st.size}:${from}:${gen}${settled ? '' : '!'}${h ? `~s${h.stamp}~r${cmd.reader}` : ''}`
     const token = r.anchor ? `${mark}/${r.start}.${r.anchor}` : mark
     if (h && !cmd.io.live(loc.file, h.stamp)) throw new Error('command code transcript generation changed')
     return withGen({ ...base, token, items: r.items, start: r.start, queue: r.queue || [], ...(r.popped?.length ? { popped: r.popped } : {}), ...(rewritten ? { rewritten: true } : {}), ...(r.updates?.length ? { toolUpdates: r.updates } : {}) })
   }
 
-  // The context a Command Code reply was bound under still authorizes it
-  // while the selection names the same file and that generation is live:
-  // 'gone' — no or another selected file, or a reply this reader never
-  // bound (a Command Code available reply must have been bound by some
-  // reader — a miss is foreign, never "nothing to check"); 'stale' — it
-  // detached; null — an unbound reply (other agents, unavailable),
-  // nothing to check. One awaited locate, nothing else.
+  // Command Code post-read currency & generation check: at most one internal
+  // re-attempt if the generation detached mid-read, or not_found when gone.
+  async function chat(pane: TranscriptPane, opts: { since?: string, from?: number | null, before?: number | null, fresh?: boolean, anchor?: string } = {}): Promise<ChatResponse> {
+    if (pane.agent !== 'cmd') return await chatOnce(pane, opts)
+    for (let attempt = 0; ; attempt++) {
+      const r = await chatOnce(pane, opts)
+      if (!r.available) return r
+      const cur = await current(pane, r)
+      if (cur === 'gone') return { available: false, reason: 'not_found' }
+      if (cur === 'stale' || live(pane, r) === false) {
+        if (attempt === 0) continue
+        throw new Error('command code transcript generation changed')
+      }
+      return r
+    }
+  }
+
   async function current(pane: TranscriptPane, r: ChatResponse): Promise<'ok' | 'stale' | 'gone' | null> {
     const ctx = contexts.get(r)
     if (!ctx) return (pane.agent === 'cmd' || pane.agent === 'opencode') && r.available ? 'gone' : null
@@ -2313,13 +2498,6 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     return ctx.live() ? 'ok' : 'stale'
   }
 
-  // The synchronous final predicate for the same bound context — the
-  // route's last word after all its awaits; never awaits itself. The
-  // generation predicate is joined by the latest observed selection
-  // evidence (never a fallback, only a guard): a bound Command Code reply
-  // needs a known selection still on its file — moved, lost or forgotten
-  // evidence fails closed even while the stamp stays live. Same
-  // fail-closed miss rule as current().
   function live(pane: TranscriptPane, r: ChatResponse): boolean | null {
     const ctx = contexts.get(r)
     if (!ctx) return (pane.agent === 'cmd' || pane.agent === 'opencode') && r.available ? false : null
@@ -2340,9 +2518,6 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
       if (short) return short
       const r = await chat(pane, {})
       if (!r.available || !r.items) return null
-      // The reply carries its origin-bound context: `live` is the same
-      // publication guard the route applies — a selection observed moving
-      // or lost while the guarded read awaited vetoes it here too.
       if ((pane.agent === 'cmd' || pane.agent === 'opencode') && live(pane, r) !== true) return null
       return lastReplyOf(r.items)
     } catch { /* no preview */ }
@@ -2351,8 +2526,8 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
   async function tailReply(pane: TranscriptPane): Promise<{ key: string, text: string } | null> {
     if (pane.agent === 'devin') return null // ATIF is a single JSON document, not JSONL.
     // Command Code previews come from the guarded chat itself until the
-    // short-preview path carries generation evidence (4d-3). OpenCode has
-    // no file tail: previews come from the same verified chat.
+    // short-preview path carries generation evidence. OpenCode has no file
+    // tail either: previews come from the same verified chat.
     if (pane.agent === 'cmd' || pane.agent === 'opencode') return null
     if (pane.agent === 'agy' || pane.agent === 'hermes') return null // A SQLite database, not JSONL.
     if (pane.agent === 'cline') return null // Cline rewrites one JSON document on every update.
@@ -2419,38 +2594,20 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     if (len > 60 * 1024 * 1024) return null
     const kind = transcriptKind(loc.file) || pane.agent
     if (kind === 'cmd') {
-      // The extent is rejected before even the observation: a warm file
-      // reads its result watches inside observe — an unsafe range must
-      // start no IO at all.
       if (!Number.isSafeInteger(off) || off < 0 || !Number.isSafeInteger(len)
         || len < 0 || len > 60 * 1024 * 1024 || !Number.isSafeInteger(off + len)) return null
-      // The ref is `offset:length` — it carries no stamp. What bounds the
-      // request is the selected file's basename (above) and the current
-      // observation's generation; a captured read detached in flight
-      // serves nothing.
       const o = await cmd.observe(loc.file).catch(() => null)
       if (!o || !o.st || !o.st.isFile) return null
       const h = cmd.handle(loc.file)
       if (h.stamp !== o.stamp) return null
       if (o.invalidated) purgeFile(loc.file)
-      // readExact rejects unsafe/negative/noninteger/sum/over-limit ranges
-      // before any allocation and answers only with exact coverage under
-      // a live generation — a failed or detached read is no image. Its own
-      // check runs before its promise resolves; this caller resumes in a
-      // later continuation, so an invalidation queued in between must be
-      // caught here too before the bytes are parsed.
       const buf = await cmd.io.readExact(loc.file, off, len, h.stamp)
       if (!buf || !cmd.io.live(loc.file, h.stamp)) return null
-      // A moved/lost selection keeps the old file's stamp live: the known
-      // selection is what decides — another selected session's image is
-      // never served.
       if (selections.get(pane.id)?.file !== loc.file) return null
       let d: Json
       try { d = JSON.parse(buf.toString('utf8')) }
       catch { return null }
       const img = extractImage(d, index, kind)
-      // Command Code images are inline data only — never a blob/file/URL
-      // fetch (cmdLineImage never yields one, keep it unreachable anyway).
       return img && !('blob' in img) ? img : null
     }
     let d: Json
@@ -2508,7 +2665,6 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     if (!pane.agent || !['claude', 'codex', 'omp', 'cmd'].includes(pane.agent)) return null
     const loc = await locate(pane)
     if (!loc) return null
-    // The transcript path tells the real kind (closed agent mislabeled).
     const kind = transcriptKind(loc.file) || pane.agent
     const c = modelCache.get(pane.id)
     let h: CommandCodeFileHandle | null = null
@@ -2520,9 +2676,6 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     // file's or a detached generation's metadata.
     const stale = (e: unknown) => {
       if (kind === 'cmd') {
-        // Missing file means "no model", warm cache or not — only a
-        // transport unknown may retain current same-generation metadata,
-        // and only while this file is still the pane's known selection.
         if (isMissing(e)) return null
         if (c && c.file === loc.file && c.stamp !== undefined && c.stamp === cmd.stampOf(loc.file)
           && selections.get(pane.id)?.file === loc.file) return c.info
@@ -2533,26 +2686,16 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
       throw e
     }
     if (kind === 'cmd') {
-      // The observation is the one stat acquisition: it also proves the
-      // file's generation (result watches) or invalidates it.
       let o: CommandCodeObservation | null = null
       try { o = await cmd.observe(loc.file) }
       catch (e) { return stale(e) }
-      // Unknown — failed or short validation, the pending cap, a record
-      // replaced mid-IO: the entry stamped by the very record this
-      // observation resolved under AND still current now is proven
-      // same-generation; anything else is a read error, never another
-      // generation's model.
       if (!o.st) {
         if (c && c.file === loc.file && c.stamp !== undefined && c.stamp === o.stamp && cmd.io.live(loc.file, o.stamp)
           && selections.get(pane.id)?.file === loc.file) return c.info
         throw new Error('command code transcript state unknown')
       }
-      // A folder where the transcript was expected has no model.
       if (!o.st.isFile) return null
       h = cmd.handle(loc.file)
-      // Bound handle proven current before any cache mutation — same
-      // ordering as chat.
       if (h.stamp !== o.stamp) throw new Error('command code transcript generation changed')
       if (o.invalidated) purgeFile(loc.file)
       size = o.st.size
@@ -2569,20 +2712,16 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     try {
       // Already read up to c.size: only what follows can bring something new. We
       // start from the byte before (the newline): readRange skips the line
-      // started at the beginning of the window. For Command Code that floor is
-      // usable only within its generation — another generation's remembered
-      // size says nothing of these bytes.
+      // started at the beginning of the window.
       const floor = c && c.file === loc.file && c.size < size && (kind !== 'cmd' || c.stamp === h!.stamp) ? c.size : 0
       let end = size
       let w = MODEL_WINDOW
       while (end > floor && size - end < MODEL_MAX_BYTES) {
-        // Window widened as long as it holds no line start — but never
-        // issued past this request's remaining logical span (a giant
-        // line must not be read by overshooting the cap), and `w` can't
-        // widen forever: a window already covering the span ends it.
         const room = MODEL_MAX_BYTES - (size - end)
         const s0 = Math.max(floor ? floor - 1 : 0, end - Math.min(w, room))
-        const r = await reads.readRange(loc.file, s0, end, guardOf(h ? { h, stamp: h.stamp } : undefined))
+        const r = h
+          ? await cmdReadRange(loc.file, s0, end, h.stamp)
+          : await reads.readRange(loc.file, s0, end)
         if (r.start >= end) {
           // No whole line in the window (message with images): we widen it.
           if (s0 <= Math.max(0, floor - 1) || end - s0 >= room) break
@@ -2597,41 +2736,36 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
       }
       if (floor && c) raw = omp ? mergeOmpModel(raw, c.raw) : raw || c.raw
     } catch (e) { return stale(e) }
-    // The generation must still be live before its metadata is cached or
-    // returned — a detached answer is never published.
     if (h && !cmd.io.live(loc.file, h.stamp)) throw new Error('command code transcript generation changed')
-    // A moved/lost selection observed while the windows awaited keeps this
-    // file's stamp live — the known selection veto decides: nothing is
-    // cached over the newer selection's entry and nothing is returned.
     if (h && selections.get(pane.id)?.file !== loc.file) return null
     const info = omp ? ompModelResult(raw) : raw
     modelCache.set(pane.id, { file: loc.file, size: done, raw, info, stamp: h?.stamp })
     return info
   }
 
-  // Tool call waiting for a permission: the last one without a result, read
-  // from the end of the transcript (re-read only if the file has grown).
-  // `tool`: name shown on screen (omp's dialog title), to pick among parallel calls.
+  // Tool calls waiting for a permission: those without a result, read from the
+  // end of the transcript (re-read only if the file has grown). The screen
+  // says which one is asked (pickCall).
   const PENDING_WINDOW = 1024 * 1024
-  const pendingCache = new Map<string, { file: string, size: number, tool: string | null, detail: PromptDetail | null }>()
-  async function pendingTool(pane: TranscriptPane, tool: string | null = null): Promise<PromptDetail | null> {
-    if (pane.agent !== 'claude' && pane.agent !== 'codex' && pane.agent !== 'omp') return null
+  const pendingCache = new Map<string, { file: string, size: number, calls: PendingCall[] }>()
+  async function pendingTool(pane: TranscriptPane): Promise<PendingCall[]> {
+    if (pane.agent !== 'claude' && pane.agent !== 'codex' && pane.agent !== 'omp') return []
     const loc = await locate(pane)
-    if (!loc) return null
+    if (!loc) return []
     let size: number
     try { size = (await fs.stat(loc.file)).size }
-    catch { return null }
+    catch { return [] }
     const c = pendingCache.get(pane.id)
-    if (c && c.file === loc.file && c.size === size && c.tool === tool) return c.detail
-    let detail: PromptDetail | null = null
+    if (c && c.file === loc.file && c.size === size) return c.calls
+    let calls: PendingCall[] = []
     try {
       const r = await reads.readRange(loc.file, Math.max(0, size - PENDING_WINDOW), size)
-      const lines = r.text.split('\n').map(l => stripBlobs(l))
+      const lines = r.text.split('\n').map(stripBlobs)
       const kind = transcriptKind(loc.file) || pane.agent
-      detail = kind === 'codex' ? pendingCodexTool(lines) : kind === 'omp' ? pendingOmpTool(lines, tool) : pendingClaudeTool(lines, home)
-    } catch { detail = null }
-    pendingCache.set(pane.id, { file: loc.file, size, tool, detail })
-    return detail
+      calls = kind === 'codex' ? pendingCodexCalls(lines) : kind === 'omp' ? pendingOmpCalls(lines) : pendingClaudeCalls(lines, home)
+    } catch { calls = [] }
+    pendingCache.set(pane.id, { file: loc.file, size, calls })
+    return calls
   }
 
   // omp: the "ask" call still unanswered (see pendingOmpAsk).
@@ -2646,7 +2780,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     const c = askCache.get(pane.id)
     if (c && c.file === loc.file && c.size === size) return c.asked
     let asked: OmpAsked[] = []
-    try { asked = pendingOmpAsk((await reads.readRange(loc.file, Math.max(0, size - PENDING_WINDOW), size)).text.split('\n').map(l => stripBlobs(l))) }
+    try { asked = pendingOmpAsk((await reads.readRange(loc.file, Math.max(0, size - PENDING_WINDOW), size)).text.split('\n').map(stripBlobs)) }
     catch { asked = [] }
     askCache.set(pane.id, { file: loc.file, size, asked })
     return asked
@@ -2664,7 +2798,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     const c = claudeAskCache.get(pane.id)
     if (c && c.file === loc.file && c.size === size) return c.asked
     let asked: ClaudeAsked[] = []
-    try { asked = pendingClaudeAsk((await reads.readRange(loc.file, Math.max(0, size - PENDING_WINDOW), size)).text.split('\n').map(l => stripBlobs(l))) }
+    try { asked = pendingClaudeAsk((await reads.readRange(loc.file, Math.max(0, size - PENDING_WINDOW), size)).text.split('\n').map(stripBlobs)) }
     catch { asked = [] }
     claudeAskCache.set(pane.id, { file: loc.file, size, asked })
     return asked

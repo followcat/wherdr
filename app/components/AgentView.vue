@@ -168,6 +168,7 @@ const terminalOpts = {
   input: inputAllowed,
   // Claude Code accelerates wheel reports: see createWheelPacer.
   wheelAccel: () => pane.value?.agent === 'claude',
+  keepSavedLines: () => pane.value?.agent === 'agy',
 }
 // A recently viewed pane may still hold a parked terminal (utils/terminalPark.ts):
 // adopt it instead of opening a cold one, and bind it to this view's closures.
@@ -189,6 +190,7 @@ const chatRef = ref<{ scrollToEnd: (force: boolean) => void, reload: () => void,
 // Questions of the agent's last message the draft does not answer yet (ChatView): the composer's reminder.
 const unanswered = ref(0)
 const composer = ref<{ focus: () => void, focusEnd: () => void, focusAnswer: (at: number) => void, blur: () => void, addImages: (files: File[]) => Promise<void>, addFiles: (files: File[]) => Promise<number>, stop: () => boolean, sendText: (text: string) => Promise<void> } | null>(null)
+// A plugin's draft.focus() focuses this composer while this view is the live one of the open pane.
 useDraftFocus(() => props.paneId, () => live.value, () => composer.value?.focus())
 const searchOpen = ref(typeof route.query.q === 'string' && typeof route.query.hit === 'string')
 
@@ -330,11 +332,11 @@ function syncInteraction() {
   clearTimeout(interactionTimer)
   interactionTimer = undefined
   const now = Date.now()
-  interactionOpen.value = interactionWindow.update(pane.value?.interaction || 'unknown', now)
+  interactionOpen.value = interactionWindow.update(pane.value?.interaction || 'unknown', now, mode.value === 'term')
   const due = interactionWindow.deadline()
   if (due !== null && pageVisible.value) interactionTimer = setTimeout(syncInteraction, Math.max(0, due - now))
 }
-watch([() => pane.value?.interaction, pageVisible], syncInteraction, { immediate: true })
+watch([() => pane.value?.interaction, pageVisible, mode], syncInteraction, { immediate: true })
 const unsubscribeInteraction = interactionWindow.subscribe(syncInteraction)
 onUnmounted(() => {
   clearTimeout(interactionTimer)
@@ -499,6 +501,7 @@ function coreMenuItems(p: Pane | undefined): MenuItem[] {
 const NOTES_HEADER_MIN = 560
 const headerEl = ref<HTMLElement | null>(null)
 const headerWidth = ref(0)
+// The plugin slot of the header: its populated width counts against Notes in the header.
 const headerActionsEl = ref<HTMLElement | null>(null)
 const headerActionsWidth = ref(0)
 let headerObserver: ResizeObserver | null = null
@@ -531,7 +534,11 @@ onBeforeUnmount(() => {
 const notesInHeader = computed(() => !compactPhone.value && (!headerWidth.value || headerWidth.value - (headerActionsWidth.value > 0 ? headerActionsWidth.value + 6 : 0) >= NOTES_HEADER_MIN))
 const notesItem = computed<MenuItem>(() => ({ label: t('Notes'), icon: 'i-lucide-sticky-note', kbds: desk.value ? shortcutKbds('notes') : undefined, run: toggleNotes }))
 // A project's or workspace's coordinator: its board, settings and autopilot first, as on its sidebar row.
-const agentMenu = computed<MenuItem[]>(() => [...paneCoordinatorItems(pane.value), ...(notesInHeader.value ? [] : [notesItem.value]), ...coreMenuItems(pane.value)])
+// Phone conversation: the terminal keys also open from here (besides the floating toggle).
+const keysItem = computed<MenuItem[]>(() => (keybarToggleShown.value && mode.value === 'chat'
+  ? [{ label: t(phoneKeysOpen.value ? 'Hide terminal keys' : 'Terminal keys'), icon: 'i-lucide-keyboard', run: togglePhoneKeys }]
+  : []))
+const agentMenu = computed<MenuItem[]>(() => [...paneCoordinatorItems(pane.value), ...(notesInHeader.value ? [] : [notesItem.value]), ...keysItem.value, ...coreMenuItems(pane.value)])
 const dropdownItems = computed(() => toDropdown(agentMenu.value))
 function openAgentMenu() { openMenu(agentMenu.value) }
 
@@ -696,7 +703,7 @@ const viewStyle = computed(() => (kbOpen.value ? { height: `${vvHeight.value}px`
         />
         <PhoneIdentity v-if="compactPhone && pane" :pane="pane" :workspace="workspace" @overview="openPlan" />
         <div v-else class="agent-head">
-          <div class="agent-title"><AlfredEmblem v-if="isAlfredPane(pane)" class="head-emblem" /><ProjectBadge v-if="badge" class="head-badge" :text="badge.text" :color="badge.color" />{{ headTitle }} <UIcon v-if="pane && paneNotificationsMuted(pane)" name="i-lucide-bell-off" class="notification-muted" :title="t('Muted')" /></div>
+          <div class="agent-title"><AlfredEmblem v-if="isAlfredPane(pane)" class="head-emblem" /><TaskPill v-if="badge && !badge.coordinator && pane?.task" :task="pane.task" :text="badge.text" :color="badge.color" /><ProjectBadge v-else-if="badge" class="head-badge" :text="badge.text" :color="badge.color" />{{ headTitle }} <UIcon v-if="pane && paneNotificationsMuted(pane)" name="i-lucide-bell-off" class="notification-muted" :title="t('Muted')" /></div>
           <div class="agent-meta">
             <!-- No state known yet (startup): nothing rather than "closed". -->
             <StatusPill v-if="pane || herdrState.ok" :pane="pane" kind model />

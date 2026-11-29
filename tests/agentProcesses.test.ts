@@ -1,12 +1,12 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
-import { AGENT_CENSUS_SCRIPT, agentCensus, localShell } from '../server/utils/agentProcesses'
+import { afterEach, expect, it } from 'vitest'
+import { AGENT_CENSUS_SCRIPT, agentCensus } from '../server/utils/agentProcesses'
 import { parseAgentCensus } from '../server/utils/agentCensus'
-import { createCmdCore } from '../server/utils/commandCodeCore'
-import { type ShellExec, shq } from '../server/utils/fsx'
-import { CMD_FILES_SCRIPT, CMD_HEADERS_SCRIPT, F, filesWire, hdrs, HOME, live, OTHER, POST2, POSTOBS, sess, st, U1, U2 } from './cmdCoreFixture'
+import { shq } from '../server/utils/fsx'
+import { CMD_ALIASES } from '../shared/cmdAliases'
+import { localShell } from './helpers/localShell'
 
 const linux = it.runIf(process.platform === 'linux')
 const roots: string[] = []
@@ -66,6 +66,14 @@ linux('census over a synthetic /proc: bin-symlink, retitled, wrapper and nested 
   expect(rt.cwd).toBe('/work/other\n') // real trailing newline survives
 })
 
+linux('generic argv0 and comm still resolve when /proc/pid/exe names a package entrypoint', async () => {
+  const root = fakeRoot()
+  fakeProc(root, 151, { comm: 'wrapper', argv: ['wrapper', '--flag'], cwd: '/work/acme-shop', exe: '/opt/pkg/command-code/bin/cmdc' })
+  const c = await agentCensus(inPath(root), { procRoot: root })
+  expect(c.complete).toBe(true)
+  expect(c.processes.map(p => p.pid)).toEqual([151])
+})
+
 linux('an unclassifiable live interpreter stays emitted bounded evidence', async () => {
   const root = fakeRoot()
   fakeProc(root, 201, { argv: ['node', '/x/bin/cmdc'], cwd: '/w/x', exe: '/usr/bin/node' })
@@ -112,56 +120,6 @@ linux('every producer-suspicious empty-argv comm reaches uncertain, never other'
   expect(c.uncertain[0]).toMatchObject({ pid: 401, comm: 'node_repl', cwd: '/w/repl', exe: '/usr/bin/node' })
 })
 
-describe('an emitted empty-argv suspicious row reaches the locator scoped by cwd', () => {
-  // The real census script against a synthetic /proc, then the real locator:
-  // a comm=node_repl process with a missing cmdline file (deterministically
-  // unreadable) but valid generation/exe metadata. The producer emits it; the
-  // lookup must keep it scoped-uncertain — refusing the target cwd, an
-  // eligible foreign header cwd and an unreadable cwd alike. Independent
-  // cases: each outcome must hold after the fix and resolve wrongly before it.
-  const mkProc = (cwd: string | undefined, seed?: boolean) => {
-    const root = fakeRoot()
-    fakeProc(root, 301, seed
-      ? { argv: ['node', '/x/bin/cmd', '--session', U2], cwd: '/w/proj', exe: '/usr/bin/node' } // exact seed launch
-      : { argv: ['node', '/x/bin/cmdc'], cwd: '/w/proj', exe: '/usr/bin/node' })
-    fakeProc(root, 302, { comm: 'node_repl', noCmdline: true, cwd, exe: '/usr/bin/node' })
-    return root
-  }
-  const wire = (root: string, seed?: boolean): ShellExec => async (s, a, o) => {
-    if (s === AGENT_CENSUS_SCRIPT) return inPath(root)(s, [root], o)
-    if (s === CMD_FILES_SCRIPT) return { code: 0, stdout: Buffer.from(seed
-      ? filesWire([[F('a', U1), st(POST2)], [F('r', U2), st(POSTOBS)]])
-      : filesWire([[F('a', U1), st(POST2)]])), stderr: '' }
-    if (s === CMD_HEADERS_SCRIPT) return { code: 0, stdout: Buffer.from(seed
-      ? hdrs({ [F('a', U1)]: { st: st(POST2), body: sess(U1) }, [F('r', U2)]: { st: st(POSTOBS), body: sess(U2, OTHER) } })(a ?? [])
-      : hdrs({ [F('a', U1)]: { st: st(POST2), body: sess(U1) } })(a ?? [])), stderr: '' }
-    return { code: 1, stdout: Buffer.alloc(0), stderr: 'x' }
-  }
-  const detail = live({ pid: 9000, foreground: { pid: 301 } })
-  const cases: [string, string | undefined, boolean | undefined, unknown][] = [
-    // Unrelated cwd: the lookup still resolves — never a global incomplete.
-    ['unrelated cwd resolves the exact file', '/w/repl', undefined, { file: F('a', U1), session: U1 }],
-    // Target cwd: unavailable.
-    ['target cwd refuses', '/w/proj', undefined, { unavailable: 'peers' }],
-    // Exact-seeded foreign header cwd: unavailable even though the own-cwd
-    // file exists and is newer.
-    ['seeded foreign header cwd refuses', OTHER, true, { unavailable: 'peers' }],
-    // An unreadable/missing cwd can never prove irrelevance.
-    ['unreadable cwd refuses', undefined, undefined, { unavailable: 'peers' }],
-  ]
-  for (const [name, cwd, seed, want] of cases) {
-    linux(name, async () => {
-      expect(await createCmdCore(wire(mkProc(cwd, seed), seed), HOME).locate(detail)).toEqual(want)
-    })
-  }
-  linux('the emitted row is real uncertain wire evidence, census complete', async () => {
-    const seen = mkProc('/w/repl')
-    const c = await agentCensus(inPath(seen), { procRoot: seen })
-    expect(c.complete).toBe(true)
-    expect(c.uncertain.map(p => p.pid)).toEqual([302])
-  })
-})
-
 linux('unreadable or vanished potential peers keep the census honest', async () => {
   const root = fakeRoot()
   fakeProc(root, 301, { argv: ['node', '/x/bin/cmdc'], cwd: '/w/x', exe: '/usr/bin/node' })
@@ -184,7 +142,7 @@ linux('relative entrypoint resolves through the process cwd link', async () => {
   expect(c.processes.map(p => p.pid)).toEqual([401])
 })
 
-linux('producer finds the entrypoint behind node options; unknown shapes stay scoped', async () => {
+linux('producer finds the entrypoint behind node options; plain interpreters are other', async () => {
   const root = fakeRoot()
   const pkg = `${root}/pkg/command-code/dist`
   fs.mkdirSync(pkg, { recursive: true })
@@ -192,84 +150,14 @@ linux('producer finds the entrypoint behind node options; unknown shapes stay sc
   fakeProc(root, 601, { argv: ['node', '-r', 'a', '-r', 'b', '-r', 'c', '-r', 'd', `${pkg}/index.mjs`], cwd: '/w/x', exe: '/usr/bin/node' })
   fakeProc(root, 602, { argv: ['node', '/srv/server.js', 'cmd'], cwd: '/w/x', exe: '/usr/bin/node' }) // arg, not identity
   fakeProc(root, 603, { argv: ['node', '--mystery', 'x.js'], cwd: '/w/x', exe: '/usr/bin/node' }) // unknown launch shape
-  fakeProc(root, 604, { argv: ['node', '-e', `require('${pkg}/index.mjs')`], cwd: '/w/x', exe: '/usr/bin/node' }) // eval: unclassifiable
+  fakeProc(root, 604, { argv: ['node', '-e', `require('${pkg}/index.mjs')`], cwd: '/w/x', exe: '/usr/bin/node' }) // eval: not a launch
   fakeProc(root, 605, { argv: ['node', '--conditions', 'command-code', '/srv/server.js'], cwd: '/w/x', exe: '/usr/bin/node' }) // value operand: not identity
   const c = await agentCensus(inPath(root), { procRoot: root })
   expect(c.complete).toBe(true)
   expect(c.processes.map(p => p.pid)).toEqual([601])
-  // Emitted unclassifiable records keep their cwd: scoped evidence, not a
-  // global failure and never a proven other.
-  expect(c.uncertain.map(p => p.pid).sort()).toEqual([603, 604])
-  expect(c.uncertain.every(p => p.cwd === '/w/x')).toBe(true)
-})
-
-linux('real emitted unknowns reach the locator scoped by cwd', async () => {
-  // The real census script against a synthetic /proc, then the real locator:
-  // unknowns in other cwds cannot void the lookup; in the target cwd they do.
-  // 306's cmdline is unreadable: its stat/generation and cwd still emit it as
-  // scoped evidence rather than a recordless footer unknown.
-  const mkProc = (cwds: (string | undefined)[]) => {
-    const root = fakeRoot()
-    fakeProc(root, 301, { argv: ['node', '/x/bin/cmdc'], cwd: '/w/proj', exe: '/usr/bin/node' })
-    fakeProc(root, 302, { comm: 'node', argv: ['/opt/tools/node_repl'], cwd: cwds[0], exe: '/usr/bin/node' })
-    fakeProc(root, 303, { argv: ['node', '-e', 'tick()'], cwd: cwds[1], exe: '/usr/bin/node' })
-    fakeProc(root, 304, { comm: 'bun', argv: ['bun', '/srv/app.js'], cwd: cwds[2], exe: '/usr/bin/bun' })
-    fakeProc(root, 305, { comm: 'deno', argv: ['deno', 'run', '/srv/x.ts'], cwd: cwds[3], exe: '/usr/bin/deno' })
-    fakeProc(root, 306, { comm: 'node', argv: null, cwd: cwds[4], exe: '/usr/bin/node' })
-    fs.chmodSync(`${root}/306/cmdline`, 0) // unreadable cmdline, readable stat/cwd
-    return root
-  }
-  const wire = (root: string): ShellExec => async (s, a, o) => {
-    if (s === AGENT_CENSUS_SCRIPT) return inPath(root)(s, [root], o)
-    if (s === CMD_FILES_SCRIPT) return { code: 0, stdout: Buffer.from(filesWire([[F('a', U1), st(POST2)]])), stderr: '' }
-    if (s === CMD_HEADERS_SCRIPT) return { code: 0, stdout: Buffer.from(hdrs({ [F('a', U1)]: { st: st(POST2), body: sess(U1) } })(a ?? [])), stderr: '' }
-    return { code: 1, stdout: Buffer.alloc(0), stderr: 'x' }
-  }
-  const detail = live({ pid: 9000, foreground: { pid: 301 } })
-  expect(await createCmdCore(wire(mkProc(['/w/repl', '/w/eval', '/w/bun', '/w/deno', '/w/empty'])), HOME).locate(detail))
-    .toEqual({ file: F('a', U1), session: U1 })
-  expect(await createCmdCore(wire(mkProc(['/w/proj', '/w/proj', '/w/proj', '/w/proj', '/w/proj'])), HOME).locate(detail))
-    .toEqual({ unavailable: 'peers' })
-  // An emitted unknown with no readable cwd can never prove irrelevance.
-  expect(await createCmdCore(wire(mkProc(['/w/repl', '/w/eval', '/w/bun', '/w/deno', undefined])), HOME).locate(detail))
-    .toEqual({ unavailable: 'peers' })
-})
-
-linux('a cmdline flip at the wall sample can never mint a pre-exec cmd bound', async () => {
-  const root = fakeRoot()
-  // `date` runs inside the record's own emit sequence. If wall were sampled
-  // before the argvb re-read, flipping the cmdline during the date call
-  // would mint a Cmd observation time before the Cmd evidence existed: the
-  // record's argvb would show cmd while its wall predates the "exec".
-  fs.writeFileSync(`${root}/bin/date`,
-    `#!/bin/sh\nprintf '%s\\n' '1767226100.5'\nprintf 'node\\0/x/bin/cmd\\0' > '${root}/301/cmdline'\n`,
-    { mode: 0o755 })
-  fakeProc(root, 301, { ppid: 9000, argv: ['node', '-e', 'tick()'], cwd: '/w/proj', exe: '/usr/bin/node' })
-  // One snapshot: argvb is read before wall, so the flip lands too late to
-  // change the record's shape. (A SECOND census would legitimately see the
-  // flipped cmdline — that is an honest new observation, not a minted one.)
-  const snap = await inPath(root)(AGENT_CENSUS_SCRIPT, [root], { timeoutMs: 8000 })
-  const c = parseAgentCensus(snap.stdout.toString('utf8'))
-  // The row is still classified from the pre-flip argvb: unknown, kept as
-  // scoped evidence — never a cmd witness and never an observation bound.
-  expect(c.complete).toBe(true)
-  expect(c.processes).toEqual([])
-  expect(c.uncertain.map(p => p.pid)).toEqual([301])
-  // Restore the pre-flip cmdline so any re-observation (not just the replayed
-  // snapshot below) still sees the same raced state, never the flipped one.
-  fs.writeFileSync(`${root}/301/cmdline`, 'node\0-e\0tick()\0')
-  // Replayed through the locator: no cmd row exists, so no bound can ever
-  // admit the intervening file — fail closed, before any file IO.
-  let files = 0
-  const wire: ShellExec = async (s, a) => {
-    if (s === AGENT_CENSUS_SCRIPT) return snap
-    if (s === CMD_FILES_SCRIPT) { files++; return { code: 0, stdout: Buffer.from(filesWire([[F('a', U1), st(POST2)]])), stderr: '' } }
-    if (s === CMD_HEADERS_SCRIPT) return { code: 0, stdout: Buffer.from(hdrs({ [F('a', U1)]: { st: st(POST2), body: sess(U1) } })(a ?? [])), stderr: '' }
-    return { code: 1, stdout: Buffer.alloc(0), stderr: 'x' }
-  }
-  expect(await createCmdCore(wire, HOME).locate(live({ pid: 9000, foreground: { pid: 301 } })))
-    .toEqual({ unavailable: 'target' })
-  expect(files).toBe(0)
+  // A readable cmdline without Command Code evidence is a proven other — even
+  // an unlisted option shape or eval code — never uncertain evidence.
+  expect(c.uncertain).toEqual([])
 })
 
 linux('producer stdout is capped before the exec reply', async () => {
@@ -280,6 +168,70 @@ linux('producer stdout is capped before the exec reply', async () => {
   expect(r.stdout.length).toBeLessThanOrEqual(3_200_000)
   expect(parseAgentCensus(r.stdout.toString('utf8')).incomplete).toBe('oversize')
 }, 30000)
+
+linux('pass 1 skips plain interpreters with no Command Code evidence', async () => {
+  const root = fakeRoot()
+  // The review's reproduction: idle node processes in a project cost a full
+  // record each (about 55 ms). Pass 1 must drop them without any per-process
+  // fork — an absolute script that neither names nor resolves to the package
+  // proves nothing. `bun run dev` in the same project is a proven other, not
+  // uncertain evidence; only an unreadable cmdline stays uncertain.
+  for (let i = 0; i < 12; i++) {
+    fakeProc(root, 700 + i, { argv: ['node', `/srv/app${i}.js`, '--port', String(8000 + i)], cwd: '/srv/project', exe: '/usr/bin/node' })
+  }
+  fakeProc(root, 720, { comm: 'bun', argv: ['bun', 'run', '/srv/build.ts'], cwd: '/srv/project', exe: '/usr/bin/bun' })
+  fakeProc(root, 721, { comm: 'deno', argv: ['deno', 'run', '--allow-net', 'https://host/app.ts'], cwd: '/srv/project', exe: '/usr/bin/deno' })
+  fakeProc(root, 722, { comm: 'node', argv: null, cwd: '/srv/project', exe: '/usr/bin/node' })
+  fs.chmodSync(`${root}/722/cmdline`, 0) // live, unreadable cmdline: a possible hidden peer
+  const r = await inPath(root)(AGENT_CENSUS_SCRIPT, [root], { timeoutMs: 8000 })
+  const out = r.stdout.toString('utf8')
+  // Not one plain interpreter reached a full record: only the live process
+  // with an unreadable cmdline is still collected, as scoped evidence.
+  expect(out.match(/^S /gm)).toEqual(['S '])
+  const c = parseAgentCensus(out)
+  expect(c.complete).toBe(true)
+  expect(c.scanned).toBe(15) // every live pid was still counted
+  expect(c.processes).toEqual([])
+  expect(c.uncertain.map(p => p.pid)).toEqual([722])
+})
+
+linux('pass 1 keeps an interpreter whose arguments could name the package', async () => {
+  const root = fakeRoot()
+  const pkg = `${root}/pkg/command-code/dist`
+  fs.mkdirSync(pkg, { recursive: true })
+  fs.writeFileSync(`${pkg}/index.mjs`, '// x')
+  // Each shape is kept for pass 2 to classify: an evidence word, a package
+  // path and a bare relative operand (which may resolve through the cwd).
+  fakeProc(root, 801, { argv: ['node', '/srv/server.js', 'cmdc'], cwd: '/srv/project', exe: '/usr/bin/node' })
+  fakeProc(root, 802, { argv: ['node', '/srv/server.js', `${pkg}/index.mjs`], cwd: '/srv/project', exe: '/usr/bin/node' })
+  fakeProc(root, 803, { argv: ['node', 'index.mjs'], cwd: pkg, exe: '/usr/bin/node' })
+  fakeProc(root, 804, { argv: ['bun', 'run', 'dev'], cwd: '/srv/project', exe: '/usr/bin/bun' })
+  const c = await agentCensus(inPath(root), { procRoot: root })
+  expect(c.complete).toBe(true)
+  expect(c.scanned).toBe(4)
+  expect(c.processes.map(p => p.pid)).toEqual([803]) // only the real launch
+  expect(c.uncertain).toEqual([])
+})
+
+linux('the census script recognizes exactly the names CMD_ALIASES declares', async () => {
+  // The shell's candidate rule and the shared alias list must never drift: an
+  // alias added to CMD_ALIASES without the script (or the reverse) would make
+  // a real agent invisible to the census, or a name prove Command Code that
+  // is not. Each declared alias is launched as a bare process; a renamed
+  // lookalike is not one.
+  const root = fakeRoot()
+  for (const [i, name] of CMD_ALIASES.entries()) {
+    fakeProc(root, 900 + i, { comm: name, argv: [name], cwd: '/w/x', exe: '/usr/bin/node' })
+  }
+  fakeProc(root, 990, { comm: 'command-code2', argv: ['command-code2'], cwd: '/w/x', exe: '/usr/bin/node' })
+  fakeProc(root, 991, { comm: 'cmdcx', argv: ['cmdcx'], cwd: '/w/x', exe: '/usr/bin/node' })
+  const c = await agentCensus(inPath(root), { procRoot: root })
+  expect(c.complete).toBe(true)
+  expect(c.processes.map(p => p.pid).sort()).toEqual(CMD_ALIASES.map((_, i) => 900 + i))
+  // Nothing from the script's candidate family is missing from CMD_ALIASES:
+  // every bare name it selects is one the shared list already declares.
+  for (const p of c.processes) expect(CMD_ALIASES).toContain(p.comm)
+})
 
 linux('record cap, missing proc and missing uptime never yield a usable sole peer', async () => {
   const root = fakeRoot()

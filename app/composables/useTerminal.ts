@@ -17,6 +17,7 @@ import { createSyncOutput } from '~/utils/terminalSyncOutput'
 import { kbOpen } from './useViewport'
 import { guardWebglCanvasSize, MAX_WEBGL_PIXELS, webglBufferOf, webglBufferUnusable } from '~/utils/terminalRenderer'
 import { bindTerminalSelection } from '~/utils/terminalSelection'
+import { copyOnSelect } from './useCopyOnSelect'
 import { bindTerminalLinks, type TerminalLinks } from '~/utils/terminalLinks'
 import { bindTerminalKeys } from '~/utils/terminalKeys'
 import { bindTerminalImagePaste } from '~/utils/terminalPaste'
@@ -34,6 +35,7 @@ import { createRevealGate } from '~/utils/terminalReveal'
 import { PARK_IDLE_MS, terminalPark } from '~/utils/terminalPark'
 import { COLD_HISTORY, MAX_HISTORY } from '#shared/terminalHistory'
 import { restoreFromBottom, shouldFetchDeep, viewForRestore } from '~/utils/terminalDeepHistory'
+import { registerEraseInDisplay } from '~/utils/terminalScrollback'
 
 const CORE_SCROLLBACK = 5000
 // Coalesce resize bursts into one WebGL atlas + viewport rebuild after they settle.
@@ -49,6 +51,10 @@ export interface TerminalOptions {
   fill?: () => boolean
   input?: () => boolean
   wheelAccel?: () => boolean
+  keepSavedLines?: () => boolean
+  // herdr-core attaches keep the terminal's current size (takeover=0) until
+  // the first key, text or takeControl().
+  watchOnly?: boolean
 }
 
 // `fill`: side-by-side cell, the terminal takes the whole cell instead of the
@@ -116,10 +122,18 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
   let coreStream = false
   // herdr-core: whether this viewer's size is the terminal's (see coreTerm.ts).
   let coreControl = true
+  // A core program cleared its screen (ED 2) while watching. The rows the
+  // screen held are gone (and, with ED 3 swallowed, so is any trace of where
+  // the screen started): the next followCursor() scrolls back to the bottom
+  // before placing the cursor row.
+  let screenErased = false
   let sizeBanner: Banner | null = null
   // Asked before the stream was attached (composer focused on arrival): sent once it is.
   let controlPending = false
+  // Watch-only until this viewer first types or takes control: no fit banner meanwhile.
+  let watching = Boolean(opts.watchOnly)
   function takeControl() {
+    watching = false
     if (coreStream && sendTerm({ type: 'take.control' })) controlPending = false
     else controlPending = true
   }
@@ -136,6 +150,7 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
     gateHeld = 0
     coreStream = false
     coreControl = true
+    screenErased = false
     revealGate.cancel()
     covering.value = false
     // A cold re-open asks for the cold amount again and may fetch the deep
@@ -222,6 +237,12 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
       atTail = true
       lastY = -1
       lastBaseY = -1
+    }
+    if (coreStream && !coreControl && screenErased) {
+      screenErased = false
+      term.scrollToBottom()
+    } else {
+      screenErased = false
     }
     const watching = isWatching()
     const screen = term.element?.querySelector('.xterm-screen') as HTMLElement | null
@@ -506,7 +527,7 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
       const p = proposeTerminalSize(term!)
       return !p || (p.cols === term!.cols && p.rows === term!.rows)
     })()
-    if (!coreStream || coreControl || fits) {
+    if (!coreStream || coreControl || fits || watching) {
       if (sizeBanner) { sizeBanner = null; opts.setBanner(null) }
       return
     }
@@ -642,7 +663,7 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
     term.open(host)
     mouse = bindTerminalMouse(term, () => mouseSupported && opts.input?.() !== false, event => sendTerm(event))
     // Selection of the visible text, copied on release or with ⌘C.
-    unbindSelection = bindTerminalSelection(term, () => toast(t('Copied')))
+    unbindSelection = bindTerminalSelection(term, () => toast(t('Copied')), () => copyOnSelect.value)
     // OSC 8 hyperlinks and http(s) URLs, opened in a new tab.
     links = bindTerminalLinks(term, t)
     // Pasted image: its path on the agent's machine, pasted through Herdr,
@@ -735,6 +756,16 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
     // utils/terminalWheel.ts); TerminalView scrolls the local viewport instead.
     term.attachCustomWheelEventHandler(() => false)
     mouseSgr = trackSgrMouse(term)
+    // Antigravity (agy) answers SIGWINCH with `ESC[2J ESC[3J ESC[H`: it
+    // clears the screen and the saved lines, then redraws only its footer. On
+    // an agy pane the saved lines are this xterm's history: ED 3 is swallowed,
+    // and ED 2 first scrolls the screen into the scrollback. Every other
+    // program keeps xterm's stock erase behavior. A cleared screen blanks every
+    // row a watching viewer could have scrolled onto, so followCursor()
+    // returns xterm's viewport to the bottom before placing the cursor row.
+    registerEraseInDisplay(term, () => coreStream && opts.keepSavedLines?.() === true, () => {
+      if (!coreControl) screenErased = true
+    })
     // Shift+Enter as a named key; Ctrl+V (outside Apple) and F12 left to the browser.
     bindTerminalKeys(term, key => sendVirtualKey(key))
     term.onData(d => {
@@ -1062,6 +1093,7 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
     const asked = { cols: term.cols, rows: term.rows }
     const q = new URLSearchParams({ pane: paneId, cols: String(asked.cols), rows: String(asked.rows) })
     if (takeover) q.set('takeover', '1')
+    else if (watching) q.set('takeover', '0')
     loading.value = true
     twsIntent = true
     let closedReason: string | null = null
@@ -1215,6 +1247,7 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
   const isConnected = () => Boolean(tws && tws.readyState <= 1)
 
   function reset() {
+    screenErased = false
     view = 0
     atTail = true
     anchor?.dispose()

@@ -505,7 +505,15 @@ the Workflow tab, one changed task type at a time, with the steps added (green),
 removed (red, dashed, back where they stood) and changed (cyan: each changed
 field before → after, such as holder, agent or model, how it ends, action, rounds
 or timeout) framed and named, a legend, and one line on what changes for that
-type's tasks (*For feature tasks: review changes its model; a new step shots*).
+type's tasks (*For feature tasks: review changes its model; a new step shots*),
+left out when it would only repeat the one-line change above. A per-program
+model (`prefs.models`) reads in plain words (*If the task runs Codex: gpt-6.1-sol
+(was: the workflow's model)*), marks the worker's step, which shows it under its
+default agent and model (*Claude · opus (default)*, then *If the task runs Codex:
+gpt-6.1-sol*, one line per program). A removed task type's steps show the
+agents it had (its own prefs, then the workflow's as they were), and a proposal
+that removes or adds types and changes a workflow-wide setting names each in its
+one-line change (*Type study-codex removed · If the task runs Codex: gpt-6.1-sol*).
 *List* shows the same change as a list (merge rule, guards; instructions as a
 text diff), *JSON* the raw diff. A proposal made before the workflow changed again is refused, and the
 review says so: ask the coordinator to propose again. The proposal's card in the coordinator's chat links to this review. [Alfred](alfred.md) can propose
@@ -549,13 +557,36 @@ whose worker or reviewer uses one starts only on a machine that has it; on the
 others it waits (*no named agent omp-sub (Settings › Agents)*). A name that is
 neither a program nor a named agent is refused when the workflow is saved.
 
+A model belongs to its program: `prefs.models` (template or task type) gives
+the worker's model per program, taken when the task's agent is another program
+than the one `model` was set for. With the workflow below, a task whose agent
+is `codex` runs `gpt-5`, the others `sonnet`:
+
+```json
+{ "agent": "claude", "model": "sonnet", "models": { "codex": "gpt-5" } }
+```
+
+A model of another program's family is refused, at `task add`, at `task edit`
+and at the start (*model sonnet is a Claude model; codex needs a Codex model:
+set --model or prefs.models.codex*): Claude's are `claude-*`, `sonnet`, `opus`,
+`haiku`, Codex's `gpt-*` and `o3`-style names. omp takes any provider's model,
+and a name of no known family is allowed. The reviewer follows the same rule:
+a Codex reviewer needs a Codex `reviewModel`.
+
 One task may use another agent than its workflow says: its coordinator adds it
 with `wherdr pm task add "<title>" --type <type> --agent omp-api
-[--review-agent codex]`, or changes it with `wherdr pm task edit <task>
---agent omp-api --reason "<why>"` before its first start (`--agent ""` puts
-back the workflow's). The task's own agent wins over its task type's and the
-project's; its model stays the workflow's. A name that is neither a program nor
-a named agent is refused. The sheet's History names the agent of each run on
+[--model <model>] [--review-agent codex] [--review-model <model>]`, or changes
+it with `wherdr pm task edit <task> --agent codex --model gpt-5 --reason
+"<why>"` (`--agent ""` puts back the workflow's). The task's own agent and
+model win over its task type's and the project's. A name that is neither a
+program nor a named agent is refused.
+
+`task edit --agent`/`--model` works before the task's first start, and on a
+task stopped at its worker's step (out of quota, the wrong model); it is
+refused while the task works. Its next start (Continue, or `task start`) runs
+the new agent in the same worktree, in a new conversation (a Claude session
+cannot be taken up by Codex), with a handover note naming the earlier agent and
+saying that its work is in the worktree. The sheet's History names the agent of each run on
 the line where it starts (*started the task · Worker omp-api*, *review: started
 the reviewer · Reviewer codex*). `autopilot show` gives each machine's agents at
 work by name (*agents omp-api, 2 claude*).
@@ -1233,7 +1264,23 @@ Under them, *Full question*, folded: the agent's whole last message, drawn as in
 its conversation (Markdown, its `wherdr` blocks), scrolling inside the window
 when it is long (open when there is no summary). *Open the task* stays. A question answered anywhere (here, in the agent's conversation, a
 coordinator's `tell`) leaves *Tasks to review* and *Tasks to handle* at once,
-without waiting for the engine's next pass.
+without waiting for the engine's next pass; so does a question or permission
+prompt that goes from the agent's terminal by itself, within seconds.
+
+An agent's wait shows here (and in its notification) only once it needs you. A
+permission prompt shows after about 20 seconds, so one that goes by itself never
+alerts. A question its coordinator is woken for (its autopilot on) shows only if
+the coordinator has not answered it after about 3 minutes; with no coordinator,
+or its autopilot off, it shows at once. The coordinator sees every wait at once.
+
+Each item has a clock (**Snooze**: 1 hour, 4 hours, until tomorrow at 8:00) and an eye
+(**Dismiss**). Both act on the entry only, never on the task, its step or its agent. A
+snoozed item comes back when its time ends, if it still waits for you, or sooner when
+something new happens on the task. A dismissed one stays away until something new
+happens on the task: a new step, a new block or question, a new timeout. A pause that
+only moves the step's deadline is nothing new. They are kept on the server, so every device and every count
+(Home's card, the board's *To review*) follows. *N hidden* under the filter
+has **Show**, which brings them all back.
 
 While the window is open, its list keeps its order and the task on screen never
 changes by itself: a task that becomes ready goes at the end (*2 of 6*), one
@@ -1590,6 +1637,21 @@ its clock stops: such a task never shows *over 3h*, it shows what it waits
 for, and the limit goes on from where it stopped once the agent can work
 again. The time in step shown on the card stays the real time.
 
+### A task that needs a person
+
+A worker that cannot go on without you (a login, a passkey, 2FA, a payment, an
+admin's approval) says so: `hc label "$HC_TERMINAL_ID" "wherdr.report=needs-human: login https://example.com/sign-in"`
+(`needs-human: <kind> <url>`; its instructions say how). Unlike `blocked:on`,
+the task is not parked: its worker stays where it is.
+
+- You get a push straight away, whatever conversation is on screen, with a link
+  to the task (subject to the *Needs you* notification rule), and again 5 and 15
+  minutes later if it is still open;
+- the task shows in **Needs you now**, its own card on Home above *Tasks to
+  review*, and first in Tasks to review, with the kind and the link;
+- the worker ends it with `wherdr.report=needs-human: clear` once you are through
+  and it works again; the task being done or stopped ends it too.
+
 ### A task waiting for another task
 
 A worker that finds halfway that it needs something from another task or
@@ -1612,6 +1674,13 @@ worker is told, and the coordinator gets one wake with a decision: pull the
 shared contract (proto, API, schema) into its own task both wait for, or merge
 the two tasks into one. If it cannot decide, it tells you both options and leaves the wake unanswered:
 you also get the *coordinator is not answering* notification.
+
+A coordinator can park a started task **stopped at its worker's step** the same
+way: `wherdr pm task edit <task> --after <task> --reason "…"`. Use it to defer
+work ("do X after Y") instead of `task stop`, which lands the task in your Tasks
+to review. Refused for a working task, one waiting on an agent's question or a
+permission (that stays yours), one stopped at another step (the review), and,
+in a wake, one you stopped yourself.
 
 ### A task paused for room
 
@@ -1848,6 +1917,12 @@ A start wherdr refuses (the agent's program missing, say) puts the task in
 *Your turn* with the reason. An agent stopped on its login prompt is not
 waiting for you: it waits for the login, as an
 [incident](#why-agents-are-gone), and wherdr starts it again once the login is renewed.
+An agent that refuses its model in its first minutes and stays at its prompt
+(Codex's *The 'sonnet' model is not supported*, Claude's *There's an issue
+with the selected model*, omp's *Model "…" not found*) puts the task in *Your
+turn* with *The agent refused model sonnet (codex)*, and its coordinator is
+woken once with that reason (its autopilot on). wherdr does not start it again
+with the same model: give the task another one.
 
 When wherdr hands the worker work of its own (a catch-up with the base branch,
 a CI fix), the task leaves *Your turn* and its card says *the agent is

@@ -9,7 +9,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { projectPlace } from '../../shared/pm/places'
 import { notesStore, runNotes, type NotesStore } from './notesStore'
-import { FIRST_REPLY, MAIN, canResume, canRunCoordinator, coordinatorBy, commandList, coordinatorArgs, updateNotice, isCoordinatorProgram, promptAsArg, promptArgOnResume, PROMPT_ARG_FLAG, PROMPT_LEAD, mainRoleFiles, OWN_ROLE_FILES, parseCommand, roleFiles, ROOT_RULE_FILES, isPlainFolder, citedSpecChange, specChangeRefusal, specChangedText, specDiff, tellTarget, stepBackRefusal, stepDoneEvent, templateDiff, templateEditRefusal, type CoordinatorAgent, type CoordinatorProgram, type CoordinatorView, type Proposal, type ProposalAnswer, type ProposalOutcome, type Turn, type NotedTurn, PROPOSAL_ANSWERS, workspaceView } from '../../shared/pm/coordinator'
+import { FIRST_REPLY, MAIN, PREF_WORDS, canResume, canRunCoordinator, coordinatorBy, commandList, coordinatorArgs, updateNotice, isCoordinatorProgram, promptAsArg, promptArgOnResume, PROMPT_ARG_FLAG, PROMPT_LEAD, mainRoleFiles, OWN_ROLE_FILES, parseCommand, roleFiles, ROOT_RULE_FILES, isPlainFolder, citedSpecChange, specChangeRefusal, specChangedText, specDiff, tellTarget, stepBackRefusal, stepDoneEvent, templateDiff, templateEditRefusal, type CoordinatorAgent, type CoordinatorProgram, type CoordinatorView, type Proposal, type ProposalAnswer, type ProposalOutcome, type Turn, type NotedTurn, PROPOSAL_ANSWERS, workspaceView } from '../../shared/pm/coordinator'
 import { FEATURE, WORKSPACE_FIRST, coordinatorKey, handledBy, isWorkspace, membersOf, ownWorkflow } from '../../shared/pm/workspace'
 import { initialState, onEvent, planSteps, currentStep, durationMs, waitStep } from '../../shared/pm/steps'
 import { templateChanges } from '../../shared/pm/templateText'
@@ -25,7 +25,7 @@ import { automationLine, proposalLine, proposeAutomation } from '../../shared/pm
 import type { Template } from '../../shared/pm/workflow'
 import { allowedMachines, machineNamed, taskMachine, type Project } from '../../shared/pm/project'
 import { projectOf, showIds, shownKey, shownTaskId, storedTaskId } from '../../shared/pm/projectKey'
-import { taskPlan, trustKeys, waitOf, type Task } from '../../shared/pm/run'
+import { modelRefusal, taskPlan, trustKeys, waitOf, type Task } from '../../shared/pm/run'
 import { HerdrError } from './herdr'
 import { cardNotesMessage, tellCardOutcome } from './cardOutcome'
 import { cardNoteOf } from '../../shared/uiActions'
@@ -41,7 +41,7 @@ import { userEvent, userStep } from './pmBoard'
 import { ensureVisibility } from './pmVisibility'
 import { refreshGit } from './pmFolder'
 import { boardOrder, orderTasks } from '../../shared/pm/boardOrder'
-import { pauseForRoom, removeTask, resumeTask, stopTask } from './pmStop'
+import { endAgents, pauseForRoom, removeTask, resumeTask, stopTask } from './pmStop'
 import { checkOnGithub } from './pmGhCheck'
 import { noteBack } from './pmStall'
 import { reviveWorker } from './pmRelease'
@@ -51,7 +51,8 @@ import { CHAIN_WAIT, DONE_CMD, afterIds, mergeAfterIds } from '../../shared/pm/a
 import { checkTaskContext } from '../../shared/pm/context'
 import { READ_LINES, lastWords } from './pmRead'
 import { READ_COMMANDS, reachRefusal } from '../../shared/pm/reach'
-import { resumeRefusal } from '../../shared/pm/stop'
+import { agentChangeRefusal, resumeRefusal } from '../../shared/pm/stop'
+import { deferRefusal } from '../../shared/pm/park'
 import { pacedStart, paceGauge, paceLine } from '../../shared/pm/pace'
 import { readQuotas } from './quotas'
 import { quotaByKey, reviewAccount, reviewQueueLines, runningReviews } from '../../shared/pm/reviewQueue'
@@ -543,11 +544,20 @@ async function command(deps: Deps, token: unknown, body: CliBody, visit: { on?: 
       if (cmd.name === 'task edit' && cmd.after !== undefined) {
         const task = await taskOf(cmd.task), ids = afterIds({ after: cmd.after }).map(a => storedTaskId(projects, a) ?? a)
         if (turn !== 'user' && !pilot?.on) throw new HerdrError('refused', 'In a wake, after is changed only with the autopilot on')
-        const why = (task.step?.started || task.state === 'working') && !task.parked ? `${task.id} has started: after orders only tasks not started yet (or a parked one)` : afterRefusal(task.project, ids, await store.tasks(), projects, task.id)
+        // A started task parks behind those tasks, as a worker's blocked:on does: it goes on in its
+        // conversation once they are done. Only a stopped one at its worker's step (deferRefusal).
+        const park = (task.step?.started || task.state === 'working') && !task.parked
+        const holder = park && t && task.step ? currentStep(planOf(t, task, p), task.step)?.holder : undefined
+        const why = (park ? deferRefusal(task, holder, turn !== 'user') ?? (ids.length ? undefined : 'Name the tasks it waits for') : undefined) ?? afterRefusal(task.project, ids, await store.tasks(), projects, task.id)
         if (why) throw new HerdrError('refused', why)
         // No longer held by its chain: to do again, where the engine looks at it.
         // Checked again at the write: another edit may have closed a cycle meanwhile.
-        const saved = await store.updateTask(task.id, async (x, all) => ({ ...noCycle(afterRefusal(x.project, ids, await all(), projects, x.id), x), after: ids.join(',') || undefined, ...(x.state === 'waiting' && x.waiting?.includes(CHAIN_WAIT) ? { state: 'todo' as const, waiting: undefined } : {}) }), { by, text: `starts after ${ids.join(', ') || 'no task'} (${cmd.reason})` })
+        const saved = await store.updateTask(task.id, async (x, all) => ({ ...noCycle(afterRefusal(x.project, ids, await all(), projects, x.id), x), after: ids.join(',') || undefined, ...(x.state === 'waiting' && x.waiting?.includes(CHAIN_WAIT) ? { state: 'todo' as const, waiting: undefined } : {}), ...(park ? { state: 'working' as const, waiting: undefined, waitKind: undefined, stopped: undefined, parked: { on: ids[0]!, need: cmd.reason, at: Date.now(), before: afterIds(x).filter(a => !ids.includes(a)) } } : {}) }), { by, text: `${park ? 'parked: ' : ''}starts after ${ids.join(', ') || 'no task'} (${cmd.reason})` })
+        // A conversation that cannot be taken up again stays; the others end, to free their machine.
+        if (park && saved) {
+          const live = (await store.runs()).filter(r => r.task === saved.id && r.state !== 'ended')
+          if (live.length && live.every(r => r.role !== 'worker' || (r.program === 'claude' && !!r.session))) await endAgents(deps, saved, 'released', ' while the task is parked')
+        }
         if (cmd.title === undefined && cmd.description === undefined && cmd.mergeAfter === undefined && cmd.context === undefined && !cmd.prefs) return { task: saved }
       }
       if (cmd.name === 'task edit' && cmd.mergeAfter !== undefined) {
@@ -571,11 +581,17 @@ async function command(deps: Deps, token: unknown, body: CliBody, visit: { on?: 
       if (cmd.name === 'task edit' && cmd.prefs) {
         const task = await taskOf(cmd.task), asked = cmd.prefs
         if (turn !== 'user' && !pilot?.on) throw new HerdrError('refused', 'In a wake, the agents are changed only with the autopilot on')
-        if (task.step?.started || task.state === 'working' || task.run) throw new HerdrError('refused', `${task.id} has started: its agents change only before its first start`)
+        // A started one, only stopped at its worker's step: its next start runs the new agent in a new conversation.
+        const started = !!(task.step?.started || task.state === 'working' || task.run)
+        const holder = started && t && task.step ? currentStep(planOf(t, task, p), task.step)?.holder : undefined
+        const why = started ? agentChangeRefusal(task, holder) : undefined
+        if (why) throw new HerdrError('refused', why)
         // Checked as task add's; "" puts back the workflow's.
         const prefs = await store.taskPrefs({ ...task.prefs, ...asked })
-        const said = Object.entries(asked).map(([k, v]) => `${k === 'agent' ? 'worker' : 'reviewer'}: ${v || 'the workflow\'s'}`).join(', ')
-        const saved = await store.updateTask(task.id, x => ({ ...x, prefs }), { by, text: `agents: ${said} (${cmd.reason})` })
+        const misfit = t ? modelRefusal(t, { type: task.type, prefs }, await namedAgents()) : undefined
+        if (misfit) throw new HerdrError('refused', misfit)
+        const said = Object.entries(asked).map(([k, v]) => `${PREF_WORDS[k as keyof typeof asked]}: ${v || 'the workflow\'s'}`).join(', ')
+        const saved = await store.updateTask(task.id, x => ({ ...x, prefs }), { by, text: `agents: ${said}${started ? ', from its next start, in a new conversation' : ''} (${cmd.reason})` })
         if (cmd.title === undefined && cmd.description === undefined) return { task: saved }
       }
       const why = specChangeRefusal(turn)
@@ -625,6 +641,9 @@ async function command(deps: Deps, token: unknown, body: CliBody, visit: { on?: 
       if (why) throw new HerdrError('refused', why)
       if (!Object.hasOwn(needPlan().taskTypes, cmd.type)) throw new HerdrError('bad_input', `No task type "${cmd.type}": ${Object.keys(t!.taskTypes).join(', ')}`)
       // Added in the user's turn (or relayed by Alfred): their request, never held by the pace.
+      // The task's own prefs, else its type's and the workflow's: a misfit there is refused here too, not only at its start.
+      const misfit = modelRefusal(needPlan(), { type: cmd.type, ...(cmd.prefs ? { prefs: cmd.prefs } : {}) }, await namedAgents())
+      if (misfit) throw new HerdrError('refused', misfit)
       if (cmd.refs?.length && !(await store.task(storedTaskId(projects, cmd.feature!) ?? cmd.feature!))?.plan?.file) throw new HerdrError('bad_input', `--refs: ${cmd.feature} has no plan file: name it when the feature is split ("plan": "<the path of its tasks.md>")`)
       const added = await store.addTask({ project: key, title: cmd.title, type: cmd.type, description: cmd.description ?? '', after: cmd.after ?? '', ...(cmd.mergeAfter ? { mergeAfter: cmd.mergeAfter } : {}), files: cmd.files ?? [], ...(cmd.feature ? { feature: cmd.feature } : {}), ...(cmd.refs?.length ? { refs: cmd.refs } : {}), ...(cmd.weight ? { weight: cmd.weight } : {}), ...(cmd.fromBranch ? { fromBranch: cmd.fromBranch } : {}), ...(cmd.context ? { context: cmd.context } : {}), ...(cmd.prefs ? { prefs: cmd.prefs } : {}), origin: asked ? 'user' : 'coordinator', addedBy: scope })
       const task = !asked ? { ...added, autopilot: true as const } : added

@@ -341,6 +341,7 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', onQuietVi
 // move into a "…" menu; Settings always stays a button.
 const titleRow = ref<HTMLElement | null>(null)
 const titleRowWidth = ref(0)
+// The plugin slot of the header: its populated width counts in the fold.
 const headerActionsEl = ref<HTMLElement | null>(null)
 const headerActionsWidth = ref(0)
 let titleRowObserver: ResizeObserver | null = null
@@ -584,6 +585,7 @@ function resetListWidth() {
       <div v-show="listShown && !homeSkeleton" data-testid="home-sections">
       <!-- Reviews first: right under Alfred, above a long Coordinators section. -->
       <AlfredRow v-if="st.ok" />
+      <NeedsYouCard v-if="st.ok" />
       <ReviewCard v-if="st.ok" />
       <CoordinatorsSection v-if="st.ok" />
 

@@ -40,11 +40,11 @@ export function itemKeys(list: readonly Pick<ChatItem, 'role' | 'ts'>[]): string
   })
 }
 
-// Command Code late outcomes (ChatResponse.toolUpdates): a tool result
-// appended after its call was shown arrives as an update matched by toolId.
-// `at` is the absolute byte offset of the result it comes from — its
-// revision: an older or an unknown revision never downgrades a newer known
-// one. Anything else counts as no revision at all.
+// Late tool outcomes (ChatResponse.toolUpdates): a tool result appended after
+// its call was shown arrives as an update matched by toolId. `at` is the
+// absolute byte offset of the result it comes from — its revision: an older
+// or unknown revision never downgrades a newer known one. Anything else counts
+// as no revision at all.
 const toolRev = (x: number | undefined): number | null =>
   typeof x === 'number' && Number.isSafeInteger(x) && x >= 0 ? x : null
 
@@ -81,9 +81,9 @@ export function applyToolUpdates(items: ChatItem[], updates: ToolUpdate[] | unde
     const images = u.images || undefined
     const ref = images && u.ref ? u.ref : undefined
     const imageAt = images && u.imageAt ? u.imageAt : undefined
-    // The normalized outcome is already what the item shows (a repeated
-    // reply, the same byte re-sent): nothing to redo — same item, and the
-    // same array if every item says so. Present hashes still must clear.
+    // Normalized outcome already matches what the item shows: keep identity
+    // unless `hashes` still needs clearing. `outFull` rides with a trimmed
+    // outcome (fork's chatTrim).
     if (it.toolAt === toolAt && it.out === out && it.outFull === outFull && it.error === error && it.images === images
       && it.ref === ref && it.imageAt === imageAt && it.hashes === undefined) return it
     changed = true
@@ -102,10 +102,9 @@ export function applyToolUpdates(items: ChatItem[], updates: ToolUpdate[] | unde
   return changed ? next : items
 }
 
-// The effective outcome set of a reply: its updates merged with the outcomes
-// still pending, once, the newest revision per id — so a call only now
-// becoming visible (an older page arriving after the result) receives the
-// remembered outcome, not just what this one response carried.
+// Effective outcome set of a reply: its updates merged with the outcomes still
+// pending, once, newest revision per id — so a call becoming visible on an
+// older page receives the remembered outcome too.
 export function mergeToolUpdates(pending: ReadonlyMap<string, ToolUpdate>, updates: ToolUpdate[] | undefined): ToolUpdate[] {
   const byId = new Map<string, ToolUpdate>()
   for (const u of pending.values()) byId.set(u.id, u)
@@ -113,12 +112,8 @@ export function mergeToolUpdates(pending: ReadonlyMap<string, ToolUpdate>, updat
   return [...byId.values()]
 }
 
-// After the merged set was applied to every item list shown (the tail and
-// the retained older pages — one list alone must never satisfy a result):
-// an update whose call is visible at an equal or newer toolAt is done and
-// removed; the rest stay pending for the page still in flight — an older
-// response cannot delete a newer pending result just because its call has
-// appeared. Bounded at 256 ids, oldest insertion first, like the server's.
+// Retain pending updates whose call is not yet visible at an equal or newer
+// toolAt across the rendered item lists, capped at 256 ids (oldest first).
 export function retainToolUpdates(pending: Map<string, ToolUpdate>, itemLists: readonly ChatItem[][], updates: ToolUpdate[] | undefined): void {
   if (!updates?.length) return
   for (const u of updates) {
@@ -168,16 +163,17 @@ export function tailQuery(pane: string, c: { token: string, tailStart: number | 
 // so the next poll can ask again, instead of every refresh waiting forever
 // behind a read that will never settle.
 export const CHAT_READ_MS = 8000
-// A cold read of a SQLite/snapshot-backed conversation can be a copy of a
-// 40–110 MB database (agy embeds tool outputs in its steps): a remote server
-// copies it in 4 MB chunks, so the first tail or an older page needs longer
-// than a poll of an already-open file.
+
+// A cold read of a SQLite/snapshot-backed conversation can be a copy of tens of
+// megabytes (agy embeds tool outputs in its steps): a remote server copies it in
+// 4 MB chunks, so the first tail or an older page needs longer than a poll of an
+// already-open file.
 export const CHAT_COLD_READ_MS = 30_000
 const SNAPSHOT_AGENTS = new Set(['agy', 'hermes', 'opencode'])
 
-// Deadline of one /api/chat read: the cold initial tail (or an older page)
-// of a snapshot-backed agent gets CHAT_COLD_READ_MS; incremental polls and
-// JSONL agents keep CHAT_READ_MS.
+// Deadline of one /api/chat read: the cold initial tail (or an older page) of a
+// snapshot-backed agent gets CHAT_COLD_READ_MS; incremental polls and JSONL
+// agents keep CHAT_READ_MS.
 export function chatReadTimeoutMs(agent: string | null | undefined, cold: boolean): number {
   return cold && agent !== null && agent !== undefined && SNAPSHOT_AGENTS.has(agent)
     ? CHAT_COLD_READ_MS

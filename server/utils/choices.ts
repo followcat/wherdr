@@ -39,7 +39,7 @@
 // from the transcript (pendingClaudeAsk, completeClaudeAsk).
 import { createHash } from 'node:crypto'
 import type { ChoiceOption, Choices, PromptDetail } from '../../shared/types'
-import { isPermissionQuestion, screenDetail } from './promptDetail'
+import { isPermissionQuestion, screenDetail, type PendingCall } from './promptDetail'
 import { OMP_CURSOR, OMP_UP_DOWN, ompAlt } from '../../shared/ompSymbols'
 import { parseClineApproval } from '../../shared/clineScreen'
 
@@ -50,8 +50,8 @@ type Json = any
 // before a numbered option (otherwise a "> …" quote would count).
 const CURSOR = /^(\s*)(?:[❯›]|>(?=\s+\d{1,2}\.\s))\s+(\S.*?)\s*$/
 // Antigravity 1.5.14's unnumbered picker: an ASCII `>` before the option. Only
-// accepted when the screen announces its keyboard navigation (see agyNav) and
-// it is not the `>` input field framed by rules; a `>` markdown blockquote
+// accepted when the screen announces its keyboard navigation (see agyCursorOk)
+// and it is not the `>` input field framed by rules; a `>` markdown blockquote
 // never has that legend.
 const GT_CURSOR = /^(\s*)>\s+(\S.*?)\s*$/
 const AGY_NAV = /(?:↑\/↓\s*Navigate\s*·\s*enter\s*(?:Confirm|Select)|\benter\s+to\s+(?:confirm|select)\b.*\besc)/i
@@ -334,6 +334,8 @@ export function keysFor(choices: Choices, index: number): string[] {
   const d = from && to ? to - from : index - choices.cursor
   const keys: string[] = []
   for (let i = 0; i < Math.abs(d); i++) keys.push(d > 0 ? 'down' : 'up')
+  // A form's free row (Other, a text field) takes its text where the cursor stands: no Enter before it.
+  if (choices.form && choices.options[index]?.free) return keys
   keys.push(choices.multi && choices.options[index]?.checked !== undefined ? 'space' : 'enter')
   return keys
 }
@@ -435,7 +437,7 @@ export function parseOmpAsk(text: string | null | undefined, full = false): Choi
     if (s === null) break
     sections[sections.length - 1]!.push(s)
   }
-  if (sections.length < 3) return null
+  if (sections.length < 3) return readOmpForm(lines, top, full)
   const header = sections[0]!.filter(l => l.trim())
   // Tabs (several questions, or checkboxes): "color    size    Submit", on
   // several rows in a narrow pane, always ending with Submit.
@@ -466,6 +468,115 @@ export function parseOmpAsk(text: string | null | undefined, full = false): Choi
   const shown = multi ? options.map(o => ({ ...o, checked: Boolean(o.checked) })) : options
   // Tab shown: only the ANSI screen tells (see ompActiveTab).
   return { question, cursor, options: shown, ...(multi ? { multi: true } : {}), ...(tabs ? { tabs } : {}) }
+}
+
+// omp 19.1+ asks with one HTML <form> (its `html` argument), drawn in a box with no rules and no key
+// legend: the question (intro paragraph, blank row, legend), then the options of the field the
+// cursor is in, then "Submit". The other fields are folded to a title with their answers:
+//
+//   ╭─ Ask · 1 of 3 answered ──────────╮
+//   │ Intro paragraph of the form      │   <p> before the first fieldset
+//   │                                  │
+//   │ ✓ Which database?                │   a field already answered, folded
+//   │    ✓ Postgres   SQLite           │
+//   │                                  │
+//   │ Which auth flows?                │   the field the cursor is in: <legend>
+//   │   ☑ Email + password             │   ○ ◉ radios, ☐ ☑ checkboxes
+//   │ ❯ ☐ Other:  type your own        │   free answer, typed where the cursor is
+//   │                                  │
+//   │ ○ Name                           │   a field not answered yet
+//   │   your name                      │
+//   │                                  │
+//   │   Submit                         │   ❯ Submit once every field has been through
+//   ╰──────────────────────────────────╯
+//
+// Enter on a radio chooses it and goes to the next field (or submits a form of one field); Space
+// checks a box; Enter with a box checked goes on. A text field has the cursor on its title.
+const OMP_FORM_CURSOR = new RegExp(`^${ompAlt(OMP_CURSOR)} (\\S.*)$`)
+const OMP_FORM_DONE = /^[✓✔] (\S.*)$/
+const OMP_FORM_OTHER = /^Other:\s+(.*)$/
+const OMP_FORM_PLACEHOLDER = 'type your own'
+const OMP_FORM_TEXT = 'Your answer'
+function readOmpForm(lines: string[], top: number, full: boolean): Choices | null {
+  const body: string[] = []
+  for (const line of lines.slice(top + 1)) {
+    const s = ompBoxText(line)
+    if (s === null) break
+    body.push(s)
+  }
+  while (body.length && !body[body.length - 1]!.trim()) body.pop()
+  const rows = body.map(l => OMP_OPTION.exec(l))
+  const cut = (s: string, n: number) => full ? s : s.slice(0, n)
+  // The question: the form's intro (its first paragraph, unless that is a folded field) and the
+  // legend lines [from, to].
+  const questionOf = (from: number, to: number) => {
+    const parts: string[] = []
+    let end = 0
+    while (end < body.length && body[end]!.trim()) end++
+    if (end > 0 && from > 0 && !/^[✓✔○] /.test(body[0]!)) parts.push(...body.slice(0, end))
+    if (to >= from) parts.push(...body.slice(from, to + 1))
+    return cut(parts.map(l => l.trim()).join(' '), 300) || null
+  }
+  const at = rows.findIndex(m => m && m[1])
+  if (at < 0) {
+    const h = body.findIndex(l => OMP_FORM_CURSOR.test(l))
+    if (h < 0) return null
+    const title = OMP_FORM_CURSOR.exec(body[h]!)![1]!
+    if (title === 'Submit') {
+      // Every field went through: their answers as Submit's description.
+      const answers: string[] = []
+      body.forEach((l, i) => {
+        const done = OMP_FORM_DONE.exec(l)
+        if (!done) return
+        const chips = (body[i + 1] ?? '').trim().split(/ {3,}/)
+        const chosen = chips.filter(c => /^[✓✔] /.test(c)).map(c => c.slice(2))
+        answers.push(`${done[1]}: ${chosen.length ? chosen.join(', ') : chips.join(' ')}`)
+      })
+      return { question: null, cursor: 0, options: [{ label: 'Submit', hint: answers.join(' · ').slice(0, full ? undefined : 200) || null }], form: true }
+    }
+    // A text field: its title has the cursor, its box (│) is under it.
+    if (!/^ {2}[│|]/.test(body[h + 1] ?? '')) return null
+    body[h] = title
+    return { question: questionOf(h, h), cursor: 0, options: [{ label: OMP_FORM_TEXT, hint: null, free: true }], form: true }
+  }
+  const cont = (i: number) => i < body.length && !rows[i] && /^ {4,}\S/.test(body[i]!)
+  let start = at
+  while (start > 0 && (rows[start - 1] || cont(start - 1))) start--
+  let end = at
+  while (end + 1 < body.length && (rows[end + 1] || cont(end + 1))) end++
+  const options: ChoiceOption[] = []
+  let cursor = -1
+  let multi = false
+  for (let i = start; i <= end; i++) {
+    const m = rows[i]
+    if (!m) {
+      const o = options[options.length - 1]!
+      o.label = cut(`${o.label} ${body[i]!.trim()}`, 200)
+      continue
+    }
+    if (m[1]) cursor = options.length
+    multi ||= OMP_CHECK.includes(m[2]!)
+    const checked = OMP_CHECKED.has(m[2]!) ? { checked: true } : {}
+    const other = OMP_FORM_OTHER.exec(m[3]!)
+    if (other) {
+      const typed = other[1]!.trim()
+      options.push({ label: OMP_OTHER, hint: typed && typed !== OMP_FORM_PLACEHOLDER ? cut(typed, 200) : null, free: true, ...checked })
+    } else options.push({ label: cut(m[3]!, 200), hint: null, ...checked })
+  }
+  // The legend: the paragraph just above the options.
+  const legendEnd = start - 1
+  let legendStart = start
+  if (legendEnd >= 0 && body[legendEnd]!.trim()) {
+    legendStart = legendEnd
+    while (legendStart > 0 && body[legendStart - 1]!.trim()) legendStart--
+  }
+  return {
+    question: questionOf(legendStart, legendEnd),
+    cursor,
+    options: multi ? options.map(o => ({ ...o, checked: Boolean(o.checked) })) : options,
+    form: true,
+    ...(multi ? { multi: true } : {}),
+  }
 }
 
 // omp's select dialog (tool approval, "Always for this session"…), a box
@@ -709,8 +820,9 @@ export function pendingOmpAsk(lines: string[]): OmpAsked[] {
     else if (m.role === 'assistant' && Array.isArray(m.content)) {
       for (const part of m.content) {
         if (!part || part.type !== 'toolCall' || part.name !== 'ask' || !part.id) continue
-        const qs: Json[] = part.arguments && Array.isArray(part.arguments.questions) ? part.arguments.questions : []
-        pending.set(part.id, qs.filter(q => q && typeof q.question === 'string').map(q => ({
+        const args = part.arguments
+        const qs: Json[] = args && Array.isArray(args.questions) ? args.questions : []
+        pending.set(part.id, args && typeof args.html === 'string' ? askedFromHtml(args.html) : qs.filter(q => q && typeof q.question === 'string').map(q => ({
           question: q.question.trim(),
           options: (Array.isArray(q.options) ? q.options : []).filter((o: Json) => o && typeof o.label === 'string')
             .map((o: Json) => ({ label: o.label, description: typeof o.description === 'string' && o.description.trim() ? o.description.trim() : null })),
@@ -719,6 +831,33 @@ export function pendingOmpAsk(lines: string[]): OmpAsked[] {
     }
   }
   return [...pending.values()].pop() || []
+}
+
+// omp 19.1+ passes one HTML <form> (`html`) instead of `questions`: a question per fieldset
+// (the <legend> after the form's first <p>, as the box shows them, options are the <label>s of
+// its radios and checkboxes) and per text field outside a fieldset (its label, no options).
+const HTML_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: '\'', nbsp: ' ' }
+function htmlText(html: string): string {
+  return html.replace(/<[^>]*>/g, ' ').replace(/&(?:#(\d+)|#x([0-9a-f]+)|(\w+));/gi, (m, dec, hex, name) =>
+    dec ? String.fromCodePoint(Number(dec)) : hex ? String.fromCodePoint(parseInt(hex, 16)) : HTML_ENTITIES[String(name).toLowerCase()] ?? m).replace(/\s+/g, ' ').trim()
+}
+export function askedFromHtml(html: string): OmpAsked[] {
+  const form = html.replace(/<!--[\s\S]*?-->/g, '')
+  const intro = /<p\b[^>]*>([\s\S]*?)<\/p>/i.exec(form.split(/<fieldset\b/i)[0]!)
+  const lead = intro ? htmlText(intro[1]!) : ''
+  const asked = (title: string, options: OmpAsked['options']) => ({ question: [lead, title].filter(Boolean).join(' '), options })
+  const out: OmpAsked[] = []
+  for (const f of form.matchAll(/<fieldset\b[^>]*>([\s\S]*?)<\/fieldset>/gi)) {
+    const legend = /<legend\b[^>]*>([\s\S]*?)<\/legend>/i.exec(f[1]!)
+    const options = [...f[1]!.matchAll(/<label\b[^>]*>([\s\S]*?)<\/label>/gi)]
+      .filter(l => /<input\b[^>]*\btype\s*=\s*["']?(?:radio|checkbox)\b/i.test(l[1]!))
+      .map(l => ({ label: htmlText(l[1]!), description: null }))
+    out.push(asked(legend ? htmlText(legend[1]!) : '', options))
+  }
+  for (const l of form.replace(/<fieldset\b[\s\S]*?<\/fieldset>/gi, '').matchAll(/<label\b[^>]*>([\s\S]*?)<\/label>/gi)) {
+    if (/<(?:input\b(?![^>]*\btype\s*=\s*["']?(?:radio|checkbox|hidden|submit|button)\b)|textarea\b|select\b)/i.test(l[1]!)) out.push(asked(htmlText(l[1]!.replace(/<(textarea|select)\b[\s\S]*?<\/\1>/gi, '')), []))
+  }
+  return out
 }
 
 // Question recognized by its start, ignoring whitespace: omp joins the
@@ -744,7 +883,7 @@ export function completeOmpAsk(choices: Choices, asked: OmpAsked[]): Choices {
 // Claude's AskUserQuestion call still unanswered (JSON lines of its
 // transcript): its questions, in full, with every option. The box may show
 // only a window of the options (short pane) and wraps the question.
-export interface ClaudeAsked extends OmpAsked { multi: boolean }
+export interface ClaudeAsked extends OmpAsked { multi: boolean, call?: string }
 export function pendingClaudeAsk(lines: string[]): ClaudeAsked[] {
   const pending = new Map<string, ClaudeAsked[]>()
   for (const line of lines) {
@@ -762,6 +901,7 @@ export function pendingClaudeAsk(lines: string[]): ClaudeAsked[] {
         if (!part || part.type !== 'tool_use' || part.name !== 'AskUserQuestion' || !part.id) continue
         const qs: Json[] = part.input && Array.isArray(part.input.questions) ? part.input.questions : []
         pending.set(part.id, qs.filter(q => q && typeof q.question === 'string').map(q => ({
+          call: part.id,
           question: q.question.trim(),
           multi: Boolean(q.multiSelect),
           options: (Array.isArray(q.options) ? q.options : []).filter((o: Json) => o && typeof o.label === 'string')
@@ -800,6 +940,8 @@ export function completeClaudeAsk(choices: Choices, asked: ClaudeAsked[], checks
   }
   const q = asked.find(a => sameQuestion(choices.question, a.question) && fits(a)) || asked.find(fits)
   if (!q) return choices
+  // The pending call names the request; each of its questions is its own card.
+  if (q.call) choices = { ...choices, identity: callIdentity(q.call, q.question) }
   const k = q.options.length
   const free = choices.options.find(o => o.free)
   if (!multi) {
@@ -832,20 +974,71 @@ export function sameQuestion(a: string | null | undefined, b: string | null | un
   return x && y ? x.startsWith(y) || y.startsWith(x) : x === y
 }
 
-// Identity describes the native question, not surrounding output or selection.
-// Permission details are part of the question; checkbox/cursor state is not.
+// Claude's auto-block countdown, a windowed body's "↑ 3 more lines".
+const VOLATILE = /will automatically block this request in|^\s*[↑↓]\s*\d+\s+more\b/i
+// Exact screen identity: any byte of the question, options or detail, but for
+// lines that change on their own (VOLATILE). Only used to see that an answer
+// field opened (coreChoose).
 const identity = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-export function promptIdentity(text: string | null | undefined, agent?: string | null): string {
+export function promptIdentity(screen: string | null | undefined, agent?: string | null): string {
+  const text = screen?.split('\n').filter(l => !VOLATILE.test(l)).join('\n')
   const c = agent === 'omp' ? parseOmpPrompt(text, true)
     : agent === 'cline' ? parseClineApproval(text)
       : agent ? parseChoices(text, { full: true, agent }) : parseChoices(text, { full: true }) || parseOmpPrompt(text, true)
   return identity(c ? { question: c.question, options: c.options.map(({ label, hint, n, free, key }) => ({ label, hint, n, free, key })), detail: c.detail, multi: c.multi, tabs: c.tabs } : null)
 }
 
+// Card identity (WHR-607): what the answer is about, not how the screen draws it.
+// The pending tool call's id when the transcript names it (callIdentity), else a
+// loose key of the screen: question, option numbers and the start of each
+// option's text, the detail without whitespace (wrapping and terminal size move
+// none of them), VOLATILE lines left out. Cursor and checkboxes never count.
+const squash = (s: string | null | undefined) => (s || '').replace(/\s+/g, '').replace(/…/g, '')
+const LABEL_KEY = 24
+export function looseIdentity(c: Choices): string {
+  const d = c.detail
+  const body = d && [d.file, d.command].filter(Boolean).join('\n').split('\n').filter(l => !VOLATILE.test(l)).join('')
+  return 'screen:' + identity({
+    q: squash(c.question).slice(0, 200),
+    o: c.options.map((o, i) => [o.n ?? i, Boolean(o.free), squash(o.label + (o.hint || '')).slice(0, LABEL_KEY)]),
+    d: d ? squash(d.tool) + squash(body) : null,
+    multi: Boolean(c.multi),
+    tabs: c.tabs?.map(squash),
+  })
+}
+export const callIdentity = (call: string, question?: string | null) => 'call:' + identity({ call, q: squash(question) })
+
+// The option tapped and the one on screen now: one label starts the other
+// (the screen may wrap it, or the card hold its full text).
+export function sameOptionLabel(a: string | null | undefined, b: unknown): boolean {
+  const x = squash(a)
+  const y = typeof b === 'string' ? squash(b) : ''
+  return Boolean(x && y) && (x.startsWith(y) || y.startsWith(x))
+}
+
+// Among the pending tool calls, the one this permission prompt asks for. Only
+// the dialog counts, not the output above it: its detail as read from the
+// screen, else (a short pane scrolled it away) what follows the last rule. A
+// call is named by its file, its whole command, or failing that the start of
+// its command; it is taken only when it alone is named (parallel calls, a
+// lagging transcript): otherwise the screen's own key stays the identity.
+export function pickCall(calls: PendingCall[], text: string, c: Choices): PendingCall | null {
+  if (!calls.length || !(c.detail || isPermissionQuestion(c.question))) return null
+  const lines = text.split('\n')
+  const rule = lines.findLastIndex(l => /^\s*[─━═]{8,}\s*$/.test(l))
+  const dialog = squash(c.detail ? [c.detail.file, c.detail.command].join('') : lines.slice(rule + 1).join(''))
+  const only = (key: (d: PromptDetail) => string) => {
+    const named = calls.filter((k) => { const s = key(k.detail); return Boolean(s) && dialog.includes(s) })
+    return named.length === 1 ? named[0]! : named.length ? undefined : null
+  }
+  const whole = only(d => (d.file ? squash(d.file.split('/').pop()) : squash(d.command)))
+  return whole !== null ? whole ?? null : only(d => (d.file ? '' : squash(d.command).slice(0, LABEL_KEY))) ?? null
+}
+
 // On-screen prompt re-read before choose/nav; Claude questions can be
 // completed by the pending transcript call after their screen identity is set.
 export function screenChoices(text: string | null | undefined, agent: string | null | undefined, asked: ClaudeAsked[] = []): Choices | null {
   const c = agent === 'omp' ? parseOmpPrompt(text) : parseChoices(text, { agent }) || parseChoices(text, { strict: true, agent })
-  if (c) c.identity = promptIdentity(text, agent)
+  if (c) c.identity = looseIdentity(c)
   return c && agent === 'claude' ? completeClaudeAsk(c, asked) : c
 }

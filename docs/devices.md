@@ -4,6 +4,10 @@
 
 ### On a computer
 
+- **Copy on select**: selecting text with the mouse, in a conversation (messages, code blocks) or in the
+  terminal, copies it at once and shows *Copied*, like a terminal. Never in the message field or another
+  text field. On by default with a mouse or trackpad, off on a phone; change it in
+  **Settings › Conversation › Display › Copy on select** (it follows you on every device).
 - **Spaces and tabs**: sidebar with every space, tabs at the top, active tab remembered per space.
   With herdr-core each terminal of a space is a tab, unless **Split right** or **Split down** (a
   pane's **…** menu, or Mod+Alt+S and Mod+Alt+Shift+S) put a second shell beside or under it in
@@ -67,7 +71,8 @@
   Options keeps the conversation, the agent and its tools: Terminal/Conversation, search,
   notifications, browse files, keep after restart, take control, reconnect and settings.
 - **Terminal function keys** start closed. The square chevron button above Send shows or hides
-  one horizontally scrolling row in both Conversation and Terminal. It holds Ctrl, Esc, Tab,
+  one horizontally scrolling row in both Conversation and Terminal (in Conversation, Options ›
+  **Terminal keys** does the same). It holds Ctrl, Esc, Tab,
   arrows, Enter, Ctrl+C, Backspace and the remaining modifiers and function keys. The phone-keyboard
   toggle comes first, and Home, End, PgUp, PgDn, Insert and Delete are available in both modes.
   In Conversation the keyboard toggle focuses the message field, and navigation uses the
@@ -90,6 +95,8 @@
   last column can be padding a wide glyph wrapped early, but is copied as a
   space — erased cells look identical in the buffer and real blanks must not
   be lost.
+  The square ^ button at the bottom right shows or hides it, in the terminal and the
+  conversation; in the conversation the **⋯** menu's **Terminal keys** does it too.
   On iPhone and iPad a tap on the terminal does not open the on-screen keyboard: type in the
   message field, or tap the key bar's keyboard button to type in the terminal.
   In **Settings › Terminal › Phone key bar**, reorder the keys and uncheck the ones you never

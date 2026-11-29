@@ -2,7 +2,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { decisionsOf, decisionsPush, type DecisionsInput } from '../shared/pm/decisions'
+import { HOLD, decisionsOf, decisionsPush, type DecisionsInput } from '../shared/pm/decisions'
 import { initialState, onEvent, planSteps, type StepEvent, type StepState } from '../shared/pm/steps'
 import { github } from '../shared/pm/examples'
 import type { Card } from '../shared/pm/board'
@@ -50,6 +50,22 @@ it('groups what waits for the user, the recommended answer first', () => {
   expect(ds.find(d => d.group === 'proposal')!.text).toBe('After your message: “add a deploy step”')
 })
 
+it('holds back an agent\'s wait until it needs the user', () => {
+  const agent = (tasks: DecisionsInput['tasks'], now: number, asks: string[] = []) =>
+    decisionsOf(input({ cards: [card('CO-5', {})], tasks, wakes: [], coordinators: [], asks, now })).map(d => d.kind)
+  const permission = [{ id: 'CO-5', state: 'waiting' as const, waitKind: 'permission' as const, waitAt: 1000 }]
+  // A permission gone within 20 s never shows; one still there after it does.
+  expect(agent(permission, 1000 + HOLD.permission - 1)).toEqual([])
+  expect(agent(permission, 1000 + HOLD.permission)).toEqual(['permission'])
+  // A question its coordinator is woken for shows only once it went unanswered (an answer clears the wait).
+  const question = [{ id: 'CO-5', state: 'waiting' as const, waitKind: 'question' as const, waitAt: 1000 }]
+  expect(agent(question, 1001, ['CO'])).toEqual([])
+  expect(agent(question, 1000 + HOLD.question, ['CO'])).toEqual(['question'])
+  expect(agent([{ id: 'CO-5', state: 'working' }], 1000 + HOLD.question, ['CO'])).toEqual([])
+  // No coordinator woken for it: at once.
+  expect(agent(question, 1001)).toEqual(['question'])
+})
+
 it('drops an unanswered wake once the coordinator acked a later one', () => {
   const wakes = [wake('aaaaaaa1', 1, { ended: 'unanswered' }), wake('aaaaaaa2', 2, { ackedAt: 3, ended: 'ack' })]
   expect(decisionsOf(input({ wakes })).some(d => d.group === 'coordinator')).toBe(false)
@@ -93,11 +109,21 @@ it('the user settles a review in one tap, and the grouped push tells only what i
 
   resetDecisionsTold()
   const notify = vi.fn(async () => {})
-  expect(await decisionsTick(store, notify)).toBeNull() // the first look only notes
+  let muted = false
+  const allow = async () => !muted
+  expect(await decisionsTick(store, notify, allow)).toBeNull() // the first look only notes
   await store.saveTask({ ...task, state: 'waiting', waitKind: 'question', waiting: 'Which port?' })
-  expect(await decisionsTick(store, notify)).toEqual({ title: '2 decisions wait for you', titleFr: '2 décisions t’attendent', body: 'GH-1: Which port?' })
+  expect(await decisionsTick(store, notify, allow)).toEqual({ title: '2 decisions wait for you', titleFr: '2 décisions t’attendent', body: 'GH-1: Which port?' })
   expect(notify).toHaveBeenCalledTimes(1)
-  expect(await decisionsTick(store, notify)).toBeNull()
+  expect(await decisionsTick(store, notify, allow)).toBeNull()
+  // A muted project's new decision is not pushed, nor told once unmuted.
+  muted = true
+  await store.saveTask({ ...task, state: 'waiting', waitKind: 'permission', waiting: 'Run npm test?' })
+  expect(await decisionsTick(store, notify, allow)).toBeNull()
+  muted = false
+  expect(await decisionsTick(store, notify, allow)).toBeNull()
+  expect(notify).toHaveBeenCalledTimes(1)
+  await store.saveTask({ ...task, state: 'waiting', waitKind: 'question', waiting: 'Which port?' })
 
   await expect(userDecide(store, task.id, 'nope')).rejects.toThrow(/choice: one of/)
   const after = await userDecide(store, task.id, 'pass')

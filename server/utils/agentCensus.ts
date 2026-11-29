@@ -1,14 +1,15 @@
 // Command Code census record contract: line-format parsing and process
-// classification for the A5 display-only session fallback. Pure functions
-// over the bounded records emitted by AGENT_CENSUS_SCRIPT (agentProcesses.ts);
-// no IO here. Selection fails closed: anything that makes the peer set
-// unreliable (overflow, truncated output or records, a raced or recordless
-// unreadable potential peer) marks the census incomplete instead of leaving
-// a misleading sole-peer count. An EMITTED record no supported shape can
-// classify is kept in `uncertain` — bounded evidence the lookup scopes by
+// classification for the display-only Command Code session locator. Pure
+// functions over the bounded records emitted by AGENT_CENSUS_SCRIPT
+// (agentProcesses.ts); no IO here. Selection fails closed: anything that makes
+// the peer set unreliable (overflow, truncated output or records, a raced or
+// recordless unreadable potential peer) marks the census incomplete instead of
+// leaving a misleading sole-peer count. An EMITTED record no supported shape
+// can classify is kept in `uncertain` — bounded evidence the lookup scopes by
 // cwd, never a proven other and never a global failure. Only producer-side
 // unknowns (the footer count: no usable record at all) still fail closed —
 // without a cwd they can never be proven irrelevant.
+import { CMD_ALIASES, CMD_ENTRYPOINT_RE } from '../../shared/cmdAliases'
 import { birthUpperBound } from './devinProcesses'
 
 export interface AgentProcess {
@@ -42,27 +43,22 @@ export interface AgentCensus {
 // cli.mjs in-process: an interpreter plus that script is ONE agent PID.
 // process.title = "command-code" then erases launch argv on Linux. Aliases are
 // self-evident names; interpreter-launched entrypoints need the package shape.
-const CMD_NAMES = new Set(['command-code', 'command_code', 'commandcode', 'cmdc'])
-const CMD_BIN = new Set([...CMD_NAMES, 'cmd'])
+const CMD_NAMES = new Set(CMD_ALIASES)
+const CMD_BIN = new Set([...CMD_ALIASES, 'cmd'])
 const INTERPRETER = /^(node|nodejs|bunx?|deno)\d*$/
-// The producer's complete suspicious empty-cmdline comm set — keep in sync
-// with the `-z "$args"` case arm in AGENT_CENSUS_SCRIPT
-// (''|node*|nodejs*|bun*|deno*|cmd|cmd.exe|cmdc|command-code*|command_code*|
-// commandcode*): every emitted shape is bounded uncertain evidence, never a
-// proven other. Affirmative comm/argv0/exe rules still classify it first.
+// Suspicious empty-cmdline comm set emitted by AGENT_CENSUS_SCRIPT: every
+// emitted shape is bounded uncertain evidence, never a proven other.
+// Affirmative comm/argv0/exe rules still classify it first.
 const EMPTY_ARGV_COMM = /^(?:node|nodejs|bun|deno|command-code|command_code|commandcode)/
 const EMPTY_ARGV_COMM_EXACT = new Set(['cmd', 'cmd.exe', 'cmdc'])
-// Proven package entrypoints only: a directory merely NAMED command-code
-// (or any other file inside it) is not evidence. Keep in sync with chk() in
-// AGENT_CENSUS_SCRIPT.
-const ENTRY = /\/command-code\/(?:dist\/(?:index|cli)\.mjs|bin\/(?:cmd|cmdc|command-code|commandcode|command_code))$/
+const ENTRY = CMD_ENTRYPOINT_RE
 
 // Small explicit subset of Node launch shapes we classify: module-load options
 // consume a file operand (a real preload is load evidence), value options
 // consume a non-file operand (never identity), flag options consume nothing,
 // and --x=y is self-contained. Eval/print code, stdin scripts, non-Node
 // interpreters and any unrecognized shape are UNKNOWN, never a silently
-// absent peer. Keep in sync with the case arms in AGENT_CENSUS_SCRIPT.
+// absent peer.
 const LOAD_OPERAND = new Set(['-r', '--require', '--import', '--experimental-loader'])
 const VAL_OPERAND = new Set([
   '--env-file', '-C', '--conditions', '--watch-path', '--config',
@@ -79,14 +75,15 @@ const base = (s: string | undefined) => (s || '').split('/').pop() || ''
 
 type ScriptPos =
   | { kind: 'script', raw: string, index: number, preloads: string[] }
-  | { kind: 'eval' }
-  | { kind: 'unknown' }
-  | { kind: 'none' }
+  | { kind: 'eval', preloads: string[] }
+  | { kind: 'unknown', preloads: string[] }
+  | { kind: 'none', preloads: string[] }
 
 // The actual script position: consume the supported option subset, stop at
 // the first positional (arguments after it never supply identity). `index` is
 // the argv index of the script. An unterminated operand or unrecognized bare
-// option means unknown.
+// option means unknown. Every branch carries the preloads seen so far: a
+// loaded package proves the peer whatever follows.
 function scriptPos(argv: string[], terminated: boolean): ScriptPos {
   const args = argv.slice(1)
   const preloads: string[] = []
@@ -95,23 +92,23 @@ function scriptPos(argv: string[], terminated: boolean): ScriptPos {
     if (!a.startsWith('-')) return { kind: 'script', raw: a, index: i + 1, preloads } // a cut tail is the script's own argument
     if (a === '--') {
       const n = args[i + 1]
-      return n === undefined ? { kind: 'unknown' } : { kind: 'script', raw: n, index: i + 2, preloads }
+      return n === undefined ? { kind: 'unknown', preloads } : { kind: 'script', raw: n, index: i + 2, preloads }
     }
-    if (a === '-' || EVAL_OPTS.has(a) || a.startsWith('--eval=') || a.startsWith('--print=')) return { kind: 'eval' }
+    if (a === '-' || EVAL_OPTS.has(a) || a.startsWith('--eval=') || a.startsWith('--print=')) return { kind: 'eval', preloads }
     const eq = a.indexOf('=')
     const k = eq > 0 ? a.slice(0, eq) : a
     if (LOAD_OPERAND.has(k)) {
       const v = eq > 0 ? a.slice(eq + 1) : args[++i]
-      if (v === undefined || i === args.length - 1 && !terminated && eq < 0) return { kind: 'unknown' }
+      if (v === undefined || i === args.length - 1 && !terminated && eq < 0) return { kind: 'unknown', preloads }
       if (v) preloads.push(v)
       continue
     }
     if (VAL_OPERAND.has(k)) { if (eq < 0) i++; continue }
     if (eq > 0) continue // --x=y self-contained
     if (OPT_FLAG.has(a)) continue
-    return { kind: 'unknown' }
+    return { kind: 'unknown', preloads }
   }
-  return { kind: 'none' }
+  return { kind: 'none', preloads }
 }
 
 function classify(p: { comm?: string, argv?: string[], exe?: string, terminated?: boolean, res?: { raw: string, res: string }[] }): 'peer' | 'other' | 'unknown' {
@@ -120,18 +117,25 @@ function classify(p: { comm?: string, argv?: string[], exe?: string, terminated?
   if (p.comm && CMD_NAMES.has(p.comm)) return 'peer' // retitled agent (affirmative)
   if (a0b && CMD_NAMES.has(a0b)) return 'peer' // bin symlink or argv0 claim; over-count is safe
   if (p.exe && ENTRY.test(p.exe)) return 'peer'
-  // The interpreter name is the real binary (comm) when it is one — argv0 may
-  // be rewritten — otherwise argv0. Only Node's CLI subset is supported;
-  // bun/deno and unclassifiable argv are unknown, not absent peers.
+  // The interpreter is the real binary (comm) when it is one — argv0 may be
+  // rewritten — otherwise argv0. Any interpreter with a READABLE cmdline has
+  // no hidden process behind it: only its own script position, preloads or a
+  // package entrypoint can make it Command Code, and everything else is a
+  // proven other (`bun run dev`, `node server.js`). Without a usable cmdline
+  // nothing proves what it runs, so it stays bounded uncertain evidence.
   const iname = INTERPRETER.test(p.comm ?? '') ? base(p.comm) : a0b
   if (INTERPRETER.test(iname)) {
-    if (!/^node/.test(iname)) return 'unknown'
     if (!p.argv?.length || p.argv.every(a => a === '')) return 'unknown' // nothing to positionally classify
-    const sp = scriptPos(p.argv, p.terminated !== false)
-    if (sp.kind !== 'script') return 'unknown'
     const res = new Map((p.res ?? []).map(c => [c.raw, c.res]))
-    const hit = (c: string) => CMD_BIN.has(base(c)) || ENTRY.test(c) || ENTRY.test(res.get(c) ?? '')
-    return hit(sp.raw) || sp.preloads.some(hit) ? 'peer' : 'other'
+    const entry = (c: string) => ENTRY.test(c) || ENTRY.test(res.get(c) ?? '')
+    const bin = (c: string) => CMD_BIN.has(base(c)) || entry(c)
+    const sp = scriptPos(p.argv, p.terminated !== false)
+    if (sp.preloads.some(bin)) return 'peer' // a preload loads the package in-process
+    if (sp.kind === 'script') return bin(sp.raw) ? 'peer' : 'other'
+    // The script position is unprovable (eval code, stdin, an unknown option
+    // shape) or absent: a bare alias word there could be any argument, so
+    // only a package entrypoint path — raw or resolved — still proves it.
+    return p.argv.slice(1).some(entry) ? 'peer' : 'other'
   }
   // No usable argv: only affirmative comm/exe evidence above could have
   // returned 'peer'. Every comm the producer marks suspicious on an empty
@@ -166,11 +170,42 @@ export function cmdLaunchArgs(argv: string[]): string[] | null {
   if (!argv.length) return null
   const a0b = base(argv[0])
   if (CMD_BIN.has(a0b)) return argv.slice(1)
+  // env [opts] [NAME=VALUE]... COMMAND [ARG]... is a provable wrapper: env
+  // execve()s the operand itself, so the launch boundary is the operand.
+  if (a0b === 'env') {
+    const i = envOperand(argv, 1)
+    return i === null ? null : cmdLaunchArgs(argv.slice(i))
+  }
   if (!INTERPRETER.test(a0b)) return null
   const sp = scriptPos(argv, true)
   if (sp.kind !== 'script') return null
   const hit = (c: string) => CMD_BIN.has(base(c)) || ENTRY.test(c)
   return hit(sp.raw) || sp.preloads.some(hit) ? argv.slice(sp.index + 1) : null
+}
+
+// env option shapes that consume no operand, and ones that consume exactly
+// one (long forms may also carry it as --opt=value). Anything else is an
+// unproven boundary: unknown options may inject or hide arguments.
+const ENV_NOARG = new Set(['-', '-i', '--ignore-environment', '-0', '--null', '-v', '--debug', '--list-signal-handling'])
+const ENV_ARG = new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string', '-P', '--default-sig', '--block-signal', '--ignore-signal'])
+function envOperand(argv: string[], i: number): number | null {
+  for (; i < argv.length; i++) {
+    const a = argv[i]!
+    if (a === '--') return i + 1 < argv.length ? i + 1 : null
+    if (ENV_NOARG.has(a)) continue
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=')
+      const name = eq < 0 ? a : a.slice(0, eq)
+      if (ENV_ARG.has(name) && (eq >= 0 || ++i < argv.length)) continue
+      return null
+    }
+    if (ENV_ARG.has(a)) {
+      if (++i >= argv.length) return null
+      continue
+    }
+    if (a.startsWith('-') || !a.includes('=')) return a.startsWith('-') ? null : i
+  }
+  return null
 }
 
 const MAX_CMDLINE = 16384
@@ -248,7 +283,7 @@ export function parseAgentCensus(stdout: string): AgentCensus {
       ppid: Number.isSafeInteger(ppid) && ppid! >= 0 ? ppid : undefined,
       comm: dec(p[6]).toString('utf8') || undefined,
       argv: parts.length ? parts : undefined,
-      cwd: link(p[8]),
+      cwd: link(p[8])?.replace(/ \(deleted\)$/, ''),
       exe: link(p[9])?.replace(/ \(deleted\)$/, ''),
       startTicks: Number.isSafeInteger(ticks) && ticks! >= 0 ? ticks : undefined,
       startedAt: birthUpperBound(ticks!, hz, boot, up!, wall!),

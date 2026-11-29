@@ -1,5 +1,5 @@
-// Bounded cached Command Code session headers, for the A5 display-only
-// session fallback. Consumes a COMPLETE cmdFiles snapshot and reads only the
+// Bounded cached Command Code session headers, for the display-only Command Code
+// session locator. Consumes a COMPLETE cmdFiles snapshot and reads only the
 // first line of each eligible file — head -c 16385 on the agent machine,
 // never a whole-file read — in chunked batches through one ShellExec round
 // trip per chunk (wire contract in commandCodeHeaderRecords.ts). Header

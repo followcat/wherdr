@@ -5,6 +5,7 @@ import { clonePublicAgents, clonePublicMachines, type ClientPluginInfo, type Plu
 import type { HeaderActionCleanup, HeaderActionRender } from './headerActions'
 
 export type { PublicAgent, PublicMachine }
+
 export interface CurrentAgent { id: string, agent: string | null, name: string | null, machine: string | null }
 export interface WherdrApi {
   apiVersion: 1
@@ -17,11 +18,11 @@ export interface WherdrApi {
   currentAgent: () => CurrentAgent | null
   agents: () => PublicAgent[]
   machines: () => PublicMachine[]
-  // Returns the unsubscribe function.
+  // Returns the disposer.
   onNavigate: (cb: (path: string) => void) => () => void
   // Called when the projected agent list changes; returns the unsubscribe function.
   onAgents: (cb: (agents: PublicAgent[]) => unknown) => () => void
-  // Mounts a plugin widget into every [data-wherdr="header-actions"] slot.
+  // Mounts a widget into every [data-wherdr="header-actions"] slot; returns the disposer.
   mountHeaderAction: (render: HeaderActionRender) => () => void
 }
 type Plugin = ((w: WherdrApi) => unknown) | { activate: (w: WherdrApi) => unknown, deactivate?: () => unknown }
@@ -30,6 +31,7 @@ export interface HostDeps {
   // The installed plugins and the Community plugins switch (off: none loads).
   list: () => Promise<{ plugins: ClientPluginInfo[], enabled: boolean }>
   load: (info: ClientPluginInfo) => Promise<{ default?: unknown }>
+  // The open conversation's draft: null when no conversation is open, writes no-op then.
   getDraft: () => string | null
   setDraft: (text: string) => void
   insertDraft: (text: string) => void
@@ -41,7 +43,7 @@ export interface HostDeps {
   subscribeNavigate: (cb: (path: string) => void) => () => void
   // Subscribes to projected agent list changes; returns the unsubscribe function.
   subscribeAgents: (cb: (agents: PublicAgent[]) => void) => () => void
-  // Mounts a renderer into [data-wherdr="header-actions"] slots; returns the unsubscribe function.
+  // Mounts a renderer into the [data-wherdr="header-actions"] slots; returns the disposer.
   mountHeaderAction: (render: HeaderActionRender) => () => void
   prefs: () => PluginPrefs
   savePrefs: (p: PluginPrefs) => void
@@ -85,13 +87,22 @@ export function createPluginHost(deps: HostDeps) {
     deps.changed()
   }
 
-  // The `wherdr` object of one plugin: registrations are tracked and callbacks
-  // are guarded; a throw or rejected promise disables that plugin only.
+  // The `wherdr` object of one plugin, scoped to one activation run: every
+  // registration is tracked and its callback guarded, so that the host can
+  // undo everything the plugin registered when it stops for any reason,
+  // whether deactivate() exists or not, and a throw or a rejected promise in
+  // a host-invoked callback disables that plugin only.
   function apiFor(id: string, run: number): WherdrApi {
     const own = new Set<() => void>()
     subs.set(id, own)
     const isCurrent = () => subs.get(id) === own && runs.get(id) === run
+    // A registration's disposer: idempotent, and the registration is disposed
+    // at once when the plugin it belongs to is already stopped.
     const track = (dispose: () => void): (() => void) => {
+      if (!isCurrent()) {
+        try { dispose() } catch { /* a failing teardown changes nothing */ }
+        return () => {}
+      }
       let done = false
       const wrap = () => {
         if (done) return
@@ -99,24 +110,23 @@ export function createPluginHost(deps: HostDeps) {
         own.delete(wrap)
         try { dispose() } catch { /* a failing teardown changes nothing */ }
       }
-      if (!isCurrent()) {
-        try { dispose() } catch { /* already stopped */ }
-        return () => { done = true }
-      }
       own.add(wrap)
       return wrap
     }
-    const guard = <T>(fn: () => T, onResult?: (res: T) => unknown) => {
+    // A host-invoked callback: skipped once the run is stale, a throw or a
+    // rejection disables the plugin (which disposes its registrations).
+    // onResult shapes what the callback returned (a render's cleanup).
+    const guard = <T>(fn: () => T, onResult?: (res: T, current: boolean) => unknown): unknown => {
       if (!isCurrent()) return undefined
       try {
         const res = fn()
         if (isThenable(res)) {
           return Promise.resolve(res).then(
-            v => (isCurrent() && onResult ? onResult(v as T) : undefined),
-            (e) => { if (isCurrent()) fail(id, e) },
+            v => (onResult ? onResult(v as T, isCurrent()) : undefined),
+            (e) => { if (isCurrent()) fail(id, e); return undefined },
           )
         }
-        return onResult ? onResult(res) : res
+        return onResult ? onResult(res, isCurrent()) : res
       } catch (e) {
         if (isCurrent()) fail(id, e)
         return undefined
@@ -154,11 +164,12 @@ export function createPluginHost(deps: HostDeps) {
         if (!isCurrent()) return () => {}
         const off = deps.mountHeaderAction((el) => {
           if (!isCurrent()) return
-          return guard(() => render(el), (cleanup) => {
+          // The renderer's own cleanup never breaks the slot's teardown.
+          return guard(() => render(el), (cleanup, current) => {
             if (typeof cleanup !== 'function') return undefined
-            return () => {
-              try { cleanup() } catch { /* a failing teardown changes nothing */ }
-            }
+            const safe = () => { try { cleanup() } catch { /* a failing teardown changes nothing */ } }
+            if (!current) { safe(); return undefined }
+            return safe
           }) as HeaderActionCleanup | Promise<HeaderActionCleanup | void> | void
         })
         return track(off)
@@ -196,11 +207,9 @@ export function createPluginHost(deps: HostDeps) {
       if (!fn) throw new Error('The bundle has no default export (a function or { activate })')
       if (typeof plugin === 'object') instances.set(info.id, plugin)
       await withTimeout(Promise.resolve(fn(apiFor(info.id, run))), deps.timeoutMs ?? 8000, 'Activation timed out')
-      // Turned off or failed while it activated: undo it unless fail() already did.
-      if (!live()) {
-        if (status.get(info.id) !== 'failed' && status.get(info.id) !== 'off') stop(info.id)
-        return
-      }
+      // Stale (turned off, failed or started again while it activated): stop()
+      // already undid its registrations, and any late one disposes itself.
+      if (!live()) return
       status.set(info.id, 'running')
       deps.changed()
     } catch (e) { if (live()) fail(info.id, e) }

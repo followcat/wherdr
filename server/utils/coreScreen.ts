@@ -7,7 +7,8 @@ import { classifyScreen, confirmedInput } from '../../shared/interactiveScreen'
 import { codexError } from '../../shared/codexError'
 import { hasTranscript } from '../../shared/agentKind'
 import { parseOmpStatus } from '../../shared/ompStatus'
-import { parseChoices, parseOmpPrompt, promptIdentity, completeClaudeAsk, type ClaudeAsked } from './choices'
+import { parseChoices, parseOmpPrompt, looseIdentity, callIdentity, pickCall, completeClaudeAsk, type ClaudeAsked } from './choices'
+import type { PendingCall } from './promptDetail'
 import { queueSendNow, readDraft, sameText } from './coreDraft'
 import { lastSentText, sendingTo } from './submitting'
 import { fieldHolds } from '../../shared/queuedMatch'
@@ -57,7 +58,7 @@ export function readCoreScreen(text: string, agent: string | null | undefined, s
             && !(agent === 'claude' && TRUST_FOLDER.test(tail))
             && !(agent === 'agy' && AGY_PICKER.test(tail)),
         })
-    if (choices) choices.identity = promptIdentity(text, agent)
+    if (choices) choices.identity = looseIdentity(choices)
   }
   const known = status && status !== 'unknown' ? status : null
   const derived = known ? null : working ? 'working' : choices ? 'blocked' : confirmedInput(text, agent) ? 'idle' : null
@@ -70,10 +71,26 @@ export function readCoreScreen(text: string, agent: string | null | undefined, s
   return { status: derived, choices, interaction }
 }
 
-export interface CoreScreenDeps {
+export interface TranscriptDeps {
+  asked?: (p: Pane) => Promise<ClaudeAsked[]>
+  pending?: (p: Pane) => Promise<PendingCall[]>
+}
+// The question on screen completed by the transcript (WHR-607): Claude's
+// AskUserQuestion, or the tool call a permission asks for. Its id becomes the
+// card's identity, and its full command the card's detail (never cut by the width).
+export async function withTranscript(deps: TranscriptDeps, p: Pane, choices: Choices, text: string): Promise<Choices> {
+  if (p.agent === 'claude' && deps.asked) {
+    const asked = completeClaudeAsk(choices, await deps.asked(p).catch(() => []))
+    if (asked !== choices) return asked
+  }
+  if (!deps.pending || !['claude', 'codex', 'omp'].includes(p.agent || '')) return choices
+  const call = pickCall(await deps.pending(p).catch(() => []), text, choices)
+  return call ? { ...choices, detail: call.detail, identity: callIdentity(call.call) } : choices
+}
+
+export interface CoreScreenDeps extends TranscriptDeps {
   call: (method: string, params: object, timeout: number) => Promise<{ text?: string }>
   viewed: (id: string) => boolean
-  asked?: (p: Pane) => Promise<ClaudeAsked[]>
   /** Colored screen (see corePaint): without it, no draft is shown. */
   colors?: (p: Pane) => Promise<string>
   /** Every text read (model/effort shown on screen feed their caches). */
@@ -118,13 +135,12 @@ export function createCoreScreens(deps: CoreScreenDeps) {
   // omp's status line and context gauge, kept between reads (an unviewed resting omp
   // is read at the background pace), and its running step while it works.
   const omps = new Map<string, { at: number, status: OmpStatus | null, activity?: OmpActivity | null }>()
-  // Consecutive 'terminal' observations per Devin or Antigravity pane, keyed to
-  // the read that produced them (at): both mid-redraw (footer or rule not yet
-  // painted) classify 'terminal' for one read, and the overlay that opens on it
-  // flaps. Only a reading seen in two consecutive reads is published; while
-  // unconfirmed the pane keeps its last published interaction instead of
-  // dropping to 'unknown'. Re-parsing the same cached text never counts.
-  // Other agents publish every read at once.
+  // Consecutive 'terminal' observations per pane, keyed to the read that
+  // produced them (at): a frame caught mid-redraw (footer or rule not yet
+  // painted, a resize) classifies 'terminal' for one read, and the window that
+  // opens on it flaps. Only a reading seen in two consecutive reads is
+  // published; while unconfirmed the pane keeps its last published interaction
+  // instead of dropping to 'unknown'. Re-parsing the same cached text never counts.
   const terms = new Map<string, { at: number, streak: number, published?: NonNullable<Pane['interaction']> }>()
   const terminalPending = (id: string) => {
     const t = terms.get(id)
@@ -229,29 +245,21 @@ export function createCoreScreens(deps: CoreScreenDeps) {
         if (!born.has(p.id)) born.set(p.id, c.at)
         const status = r.status || p.status
         c.open = status !== 'blocked' && status !== 'working'
-        let choices = r.choices
-        if (choices && p.agent === 'claude' && deps.asked) choices = completeClaudeAsk(choices, await deps.asked(p).catch(() => []))
+        const choices = r.choices && r.interaction === 'native' ? await withTranscript(deps, p, r.choices, c.text) : null
         if (r.status) p.status = r.status
         const error = parsed.error
         if (error) p.error = error
         else delete p.error
         const raw = failed.has(p.id) ? 'unknown' : r.interaction
-        // Devin and Antigravity redraw their whole normal-buffer screen: a
-        // frame caught mid-repaint classifies 'terminal' for one read, and the
-        // overlay that opens on it flaps over the conversation. Only a reading
-        // seen in two consecutive reads is published.
-        if (p.agent !== 'devin' && p.agent !== 'agy') {
-          terms.delete(p.id)
-          p.interaction = raw
-        } else {
-          const prev = terms.get(p.id)
-          // Only a new read (another c.at) advances the streak.
-          const streak = raw !== 'terminal' ? 0 : prev?.at === c.at && prev.streak ? prev.streak : (prev?.streak ?? 0) + 1
-          const published = raw === 'terminal' && streak < 2 ? prev?.published ?? 'unknown' : raw
-          terms.set(p.id, { at: c.at, streak, published })
-          p.interaction = published
-        }
-        if (choices && r.interaction === 'native') p.prompt = choices
+        // Any agent can be caught mid-repaint: only a 'terminal' seen in two
+        // consecutive reads is published (see terms).
+        const prev = terms.get(p.id)
+        // Only a new read (another c.at) advances the streak.
+        const streak = raw !== 'terminal' ? 0 : prev?.at === c.at && prev.streak ? prev.streak : (prev?.streak ?? 0) + 1
+        const published = raw === 'terminal' && streak < 2 ? prev?.published ?? 'unknown' : raw
+        terms.set(p.id, { at: c.at, streak, published })
+        p.interaction = published
+        if (choices) p.prompt = choices
         if (parsed.sendNow) p.queueSendNow = true
         // wherdr is still submitting a message here (a photo becoming an image):
         // what its field holds is that message on its way, not "Not sent".

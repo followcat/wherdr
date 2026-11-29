@@ -207,6 +207,8 @@ const scaleItems = computed(() => [
 ])
 // What an agent pane opens on: the Conversation, or the Terminal.
 const defaultPane = defaultViewMode
+// A local binding: v-model cannot write to an auto-imported ref.
+const copyOnSelectOn = copyOnSelect
 const defaultPaneItems = [
   { label: t('Conversation'), description: t('Read the transcript first.'), value: 'chat', icon: 'i-lucide-message-square' },
   { label: t('Terminal'), description: t('Type straight into the pane.'), value: 'term', icon: 'i-lucide-square-terminal' },
@@ -220,6 +222,8 @@ const quotaItems = computed(() => [
 // ------------------------------------------------------------ notifications
 const subscribed = pushOn
 const refreshPush = refreshPushOn
+// Private notifications: the server sends one generic line instead (server/utils/push.ts).
+const privateNotificationsOn = syncedRef('privateNotifications', flag.read(false), flag.write)
 
 // Quiet mode: scope (this device = its subscription, or all) and duration.
 // The server keeps the setting and filters before sending (shared/quiet.ts).
@@ -529,6 +533,13 @@ onMounted(() => {
               <SettingsChoice v-model="defaultPane" :items="defaultPaneItems" :label="t('Default pane view')" />
               <p class="muted settings-hint">{{ t('What an agent pane opens on. A pane you switched to Terminal stays there. Follows you on every device.') }}</p>
             </div>
+            <div data-ui-target="conversation.copy-on-select" class="settings-group">
+              <h3>{{ t('Copy on select') }}</h3>
+              <label class="settings-toggle">
+                <span><b>{{ t('Copy text as soon as you select it') }}</b><small>{{ t('Selecting text with the mouse, in a conversation or a terminal, copies it at once and shows Copied. Never in a text field. On by default on a computer, off on a phone. Follows you on every device.') }}</small></span>
+                <USwitch v-model="copyOnSelectOn" size="xl" />
+              </label>
+            </div>
             <div data-ui-target="conversation.typewriter" class="settings-group settings-typing">
               <h3>{{ t('Typewriter') }}</h3>
               <SettingsChoice v-model="typewriter" :items="typingItems" :label="t('Typewriter')" :disabled="reducedMotion" />
@@ -608,7 +619,7 @@ onMounted(() => {
           <CoreMachines />
         </div>
 
-        <div v-show="activeSection === 'notifications'" class="settings-section">
+        <div v-show="activeSection === 'notifications'" class="settings-section notify-section">
           <div class="settings-group" data-testid="notification-quiet" data-ui-target="notifications.do-not-disturb">
             <label class="settings-toggle quiet-toggle">
               <span><b><UIcon :name="quietOn ? 'i-lucide-bell-off' : 'i-lucide-bell'" />{{ tl('Do not disturb', 'Silence') }}</b><small>{{ tl('Turns off every notification, no exceptions: the rules below are ignored.', 'Coupe toutes les notifications, sans exception : les réglages ci-dessous sont ignorés.') }}</small></span>
@@ -616,13 +627,19 @@ onMounted(() => {
             </label>
             <p class="notify-caption">{{ tl('Silence on', 'Couper pour') }}</p>
             <SettingsChoice :model-value="quietScope" :items="quietScopeItems" :label="tl('Silence on', 'Couper pour')" @update:model-value="v => v && pickQuietScope(v)" />
-            <p v-if="!subscribed" class="muted notify-hint">{{ tl('“This device” needs notifications turned on below.', '« Cet appareil » demande d’activer les notifications ci-dessous.') }}</p>
+            <p v-if="subscribed === false" class="muted notify-hint">{{ t('“This device” needs notifications turned on above.') }}</p>
             <p class="notify-caption">{{ tl('Duration', 'Durée') }}</p>
             <SettingsChoice :model-value="quietDuration" :items="quietDurationItems" :label="tl('Duration', 'Durée')" @update:model-value="v => v && pickQuietDuration(v)" />
             <p class="muted notify-hint" :class="{ 'quiet-end': quietOn }">{{ quietEnd || tl('Notifications come back on by themselves at the end.', 'Retour automatique à la normale à la fin de la durée choisie.') }}</p>
           </div>
           <NotificationRules />
-          <div data-ui-target="notifications.device" class="settings-group">
+          <div class="settings-group">
+            <label class="settings-toggle">
+              <span><b>{{ t('Private notifications') }}</b><small>{{ t('Every notification only says “An agent needs you”: no message, task or conversation title, link or project name on the lock screen. On all devices.') }}</small></span>
+              <USwitch v-model="privateNotificationsOn" size="xl" />
+            </label>
+          </div>
+          <div data-ui-target="notifications.device" class="settings-group notify-device" :class="{ first: subscribed === false }">
             <h3>{{ tl('This device’s notifications', 'Notifications de cet appareil') }}</h3>
             <PushCard detailed />
             <PushDevices v-if="activeSection === 'notifications'" />

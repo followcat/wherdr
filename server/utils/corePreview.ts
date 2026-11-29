@@ -5,6 +5,9 @@ import type { Pane } from '../../shared/types'
 import { ompPreviewText } from '../../shared/ompStatus'
 import { clinePreviewText } from '../../shared/clineScreen'
 
+// Agents whose reply lives in a conversation database: reading one copies or
+// queries it (Antigravity, Devin, Hermes), so an unviewed pane takes its preview
+// from the screen instead. Claude and Codex conversations are appended files.
 const NO_UNVIEWED_DB_PREVIEW = new Set(['agy', 'devin', 'opencode', 'hermes', 'cline'])
 
 const MAX = 200
@@ -48,6 +51,7 @@ export function lastLine(text: string): string | null {
 export interface CorePreviewDeps {
   reply: (pane: Pane) => Promise<{ text: string } | null>
   read: (address: string) => Promise<string>
+  // Some device is showing this pane: only then is its conversation read.
   viewed?: (id: string) => boolean
   now?: () => number
   // Asks for another apply(): a preview text changed, or a settling re-read is due.
@@ -57,7 +61,7 @@ export interface CorePreviewDeps {
 export function createCorePreviews(deps: CorePreviewDeps) {
   const now = deps.now ?? Date.now
   // `since`: when this key (state) was first read.
-  const cache = new Map<string, { key: string, text: string | null, at: number, since: number }>()
+  const cache = new Map<string, { key: string, text: string | null, at: number, since: number, allowReply: boolean }>()
   const busy = new Set<string>()
   // Panes whose reading was due while another one was in flight: woken when it ends.
   const skipped = new Set<string>()
@@ -70,9 +74,8 @@ export function createCorePreviews(deps: CorePreviewDeps) {
     handle.unref?.()
     timer = { at, handle }
   }
-  async function load(p: Pane): Promise<string | null> {
+  async function load(p: Pane, allowReply: boolean): Promise<string | null> {
     if (p.error) return p.error.length > MAX ? `${p.error.slice(0, MAX - 1)}…` : p.error
-    const allowReply = !p.agent || !NO_UNVIEWED_DB_PREVIEW.has(p.agent) || !deps.viewed || deps.viewed(p.id)
     if (p.agent && allowReply) {
       const reply = await deps.reply(p).catch(() => null)
       if (reply?.text) return reply.text.length > MAX ? `${reply.text.slice(0, MAX - 1)}…` : reply.text
@@ -89,21 +92,25 @@ export function createCorePreviews(deps: CorePreviewDeps) {
       for (const p of panes) {
         if (!p.coreAddress) continue
         const hit = cache.get(p.id)
+        const allowReply = !p.error && (!p.agent || !NO_UNVIEWED_DB_PREVIEW.has(p.agent) || !deps.viewed || deps.viewed(p.id))
         const key = `${p.status}:${p.stateSeq ?? ''}:${p.error ? 'e' : ''}`
-        const fresh = !hit || hit.key !== key
+        // Becoming viewed for an unviewed DB-backed pane starts a reply read without
+        // restarting settling or discarding the reply once the client moves away.
+        const upgrade = Boolean(hit && hit.key === key && allowReply && !hit.allowReply)
+        const fresh = !hit || hit.key !== key || upgrade
         const settling = !fresh && p.status !== 'working' && now() - hit.since < SETTLE_MS
         const due = fresh || (settling && now() - hit.at >= SETTLE_EVERY_MS) || (p.status === 'working' && now() - hit.at > WORKING_MS)
         if (due && (busy.has(p.id) || busy.size >= MAX_BUSY)) skipped.add(p.id)
         else if (due) {
           busy.add(p.id)
-          const since = fresh ? now() : hit.since
-          load(p)
+          const since = upgrade ? hit!.since : fresh ? now() : hit.since
+          load(p, allowReply)
             .then(text => {
-              cache.set(p.id, { key, text, at: now(), since })
+              cache.set(p.id, { key, text, at: now(), since, allowReply })
               if (text && text !== hit?.text) deps.wake?.()
               else if (p.status !== 'working' && now() - since < SETTLE_MS) wakeAt(now() + SETTLE_EVERY_MS)
             })
-            .catch(() => { cache.set(p.id, { key, text: hit?.text ?? null, at: now(), since }) })
+            .catch(() => { cache.set(p.id, { key, text: hit?.text ?? null, at: now(), since, allowReply }) })
             .finally(() => {
               busy.delete(p.id)
               if (skipped.size) { skipped.clear(); deps.wake?.() }

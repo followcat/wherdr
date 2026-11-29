@@ -31,6 +31,7 @@ export function coreScreens(target?: CoreEntry | Pane | string) {
         : Promise.reject(new CoreError('unavailable', 'Missing core endpoint')),
       viewed: id => getPoolRuntime()?.isViewed(id) ?? false,
       asked: p => getPoolRuntime()?.pendingClaudeQuestions(p) ?? Promise.resolve([]),
+      pending: p => getPoolRuntime()?.pendingTool(p) ?? Promise.resolve([]),
       colors: p => corePaint((p.id ? getPoolRuntime()?.forPane(p.id)?.endpoint : undefined) || entry?.endpoint || '', p.coreAddress || ''),
       noted: (p, text) => getPoolRuntime()?.noteModelScreen(p, text),
       wake: (ms) => { wakeTimer ??= setTimeout(() => { wakeTimer = null; getPoolRuntime()?.wakeCorePoll(entry?.localKey || undefined) }, ms) },
@@ -44,7 +45,7 @@ export function coreChooseDeps(paneId?: unknown): CoreChooseDeps {
   const id = typeof paneId === 'string' && paneId ? paneId : undefined
   const s = coreScreens(id)
   const base = coreInputDeps(id)
-  return { ...base, refresh: () => { for (const p of base.panes()) s.forget(p.id); base.refresh() }, read: p => s.fresh(p), asked: p => getPoolRuntime()?.pendingClaudeQuestions(p) ?? Promise.resolve([]) }
+  return { ...base, refresh: () => { for (const p of base.panes()) s.forget(p.id); base.refresh() }, read: p => s.fresh(p), asked: p => getPoolRuntime()?.pendingClaudeQuestions(p) ?? Promise.resolve([]), pending: p => getPoolRuntime()?.pendingTool(p) ?? Promise.resolve([]) }
 }
 
 export function coreDraftDeps(paneId?: unknown): CoreDraftDeps {

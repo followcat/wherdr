@@ -15,6 +15,7 @@ import type { CoreDocs } from '../../shared/coreLayout'
 import { machineOf, sessionScopeOf } from '../../shared/ids'
 import type { ChatItem, HerdrState, MachineInfo, Pane, SessionInfo } from '../../shared/types'
 import type { ClaudeAsked } from './choices'
+import type { PendingCall } from './promptDetail'
 
 const MACHINES_MS = 4000
 const DEFAULT_ALERT_SETTLE_MS = 500
@@ -472,6 +473,7 @@ export interface PoolRuntime {
   isViewed: (paneId: string) => boolean
   noteModelScreen: (p: Pane, text: string) => void
   pendingClaudeQuestions: (p: Pane) => Promise<ClaudeAsked[]>
+  pendingTool: (p: Pane) => Promise<PendingCall[]>
   takeBack: (paneId: string, item: { text: string, ts?: string | null, images?: number }) => { text: string, lost: number }
   takeBackFromClaude: (p: Pane, io: { screen: () => Promise<string>, keys: (keys: string[]) => Promise<void> }) => Promise<ChatItem | null>
 }

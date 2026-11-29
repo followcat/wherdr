@@ -27,10 +27,16 @@ const PAGE_ITEMS = 120
 // than copying hundreds of MB per poll on a small host.
 const MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
 const READ_CHUNK_BYTES = 4 * 1024 * 1024
+// Delta sync works in blocks this size: a checkpoint rewrites pages spread over
+// the file, so only the blocks whose bytes changed are fetched.
 const BLOCK_BYTES = 1024 * 1024
 const FAIL_QUIET_MS = 1500
-// A host may be a Raspberry Pi; retain enough viewed panes without dozens of parsed transcripts.
+// A host may be a Raspberry Pi; retain enough viewed panes (a phone and a
+// computer, a few tabs) without retaining dozens of parsed transcripts.
 const DOCUMENT_CACHE_ENTRIES = 8
+// Shared byte budget across every machine's kept-copy cache in tmpdir (often
+// tmpfs): keeps viewed panes from thrashing while bounding total temp space.
+const MAX_KEPT_BYTES = 512 * 1024 * 1024
 // The 32-byte WAL header: magic, page size, checkpoint sequence and salts —
 // unchanged while a generation only appends, rewritten by every restart.
 const WAL_HEADER_BYTES = 32
@@ -56,20 +62,22 @@ const KEPT_PREFIX = 'wherdr-agy-'
 const KEPT_NAME = /^wherdr-agy-(\d+)-/
 
 // Whether a process with this pid exists: another user's (EPERM) counts as
-// alive; ESRCH or an exited Linux zombie (`Z`) does not.
+// alive; a missing one (ESRCH) or an exited Linux zombie (`Z`) does not.
 function alive(pid: number): boolean {
   try { process.kill(pid, 0) } catch (e) { return (e as { code?: string } | null)?.code !== 'ESRCH' }
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
     const rparen = stat.lastIndexOf(')')
     if (rparen >= 0 && stat.slice(rparen + 1).trimStart().startsWith('Z')) return false
-  } catch { /* non-Linux or exited meanwhile */ }
+  } catch { /* non-Linux, or exited meanwhile */ }
   return true
 }
 
 const agyDisposers = new Set<() => void>()
 
-// Called on server shutdown (`close` hook) to remove kept copies owned by this process.
+// Removes the kept copies of this process on shutdown (see poller.ts): a
+// graceful restart would otherwise leave up to the snapshot limit per pane in
+// the temp dir — often tmpfs — until the next start sweeps them.
 export function disposeAgyCopies(): void {
   for (const fn of agyDisposers) fn()
 }
@@ -92,12 +100,12 @@ export function sweepAgyCopies(dir = tmpdir()): void {
 }
 
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0')
-// One remote exec reporting `<cksum> <len>` per 1 MiB block using POSIX tools only.
+// One remote exec reporting `<cksum> <len>` per 1 MiB block, with POSIX tools only.
 const BLOCK_CHECKSUM_SCRIPT = [
   'set -eu',
   'f=$1',
-  '[ -f "$f" ] && [ -r "$f" ]',
-  'command -v dd >/dev/null 2>&1 && command -v cksum >/dev/null 2>&1',
+  '[ -f "$f" ] && [ -r "$f" ] || exit 1',
+  'command -v dd >/dev/null 2>&1 && command -v cksum >/dev/null 2>&1 || exit 1',
   'i=0',
   'while :; do',
   '  out=$(dd if="$f" bs=1048576 skip="$i" count=1 2>/dev/null | cksum) || exit 1',
@@ -109,6 +117,8 @@ const BLOCK_CHECKSUM_SCRIPT = [
   'done',
 ].join('\n')
 
+// POSIX cksum (CRC-32/CKSUM with the length folded in), computed locally over a
+// kept block so a changed block is detected without shipping the file.
 const CKSUM_TABLE = (() => {
   const t = new Uint32Array(256)
   for (let i = 0; i < 256; i++) {
@@ -147,23 +157,8 @@ function parseBlockChecksums(out: Buffer, expectedSize: number): BlockSum[] | nu
   return total === expectedSize ? blocks : null
 }
 
-function fileBlockChecksums(file: string): BlockSum[] | null {
-  let fd: number
-  try { fd = openSync(file, 'r') } catch { return null }
-  try {
-    const buf = Buffer.allocUnsafe(BLOCK_BYTES)
-    const out: BlockSum[] = []
-    for (let pos = 0; ; pos += BLOCK_BYTES) {
-      const n = readSync(fd, buf, 0, BLOCK_BYTES, pos)
-      if (n <= 0) break
-      out.push({ crc: posixCksum(buf.subarray(0, n)), len: n })
-      if (n < BLOCK_BYTES) break
-    }
-    return out
-  } catch { return null }
-  finally { closeSync(fd) }
-}
-
+// A delta-written database must still be a whole SQLite file of the expected
+// size before node:sqlite opens it.
 function validSqliteDb(file: string, expectedSize: number): boolean {
   try {
     if (statSync(file).size !== expectedSize || expectedSize < 100) return false
@@ -362,24 +357,80 @@ export interface AgyDoc {
   results: Map<string, { out: string, error: boolean }>
 }
 
+interface BudgetEntry {
+  bytes: number
+  refs: number
+  drop: () => void
+}
+
+export interface AgyCacheBudget {
+  readonly maxBytes: number
+  totalBytes: () => number
+  touch: (entry: BudgetEntry) => void
+  update: (entry: BudgetEntry, bytes: number) => void
+  remove: (entry: BudgetEntry) => void
+  trim: (headroom?: number, keep?: BudgetEntry) => void
+}
+
+/** Shared byte budget across `createAgyTranscripts` instances for kept temp copies. */
+export function createAgyCacheBudget(maxBytes = MAX_KEPT_BYTES): AgyCacheBudget {
+  const entries = new Set<BudgetEntry>()
+  let total = 0
+  function touch(e: BudgetEntry) {
+    if (entries.has(e)) {
+      entries.delete(e)
+      entries.add(e)
+    } else {
+      entries.add(e)
+      total += e.bytes
+    }
+  }
+  function update(e: BudgetEntry, bytes: number) {
+    if (!entries.has(e)) {
+      entries.add(e)
+      total += bytes
+    } else {
+      total += bytes - e.bytes
+    }
+    e.bytes = bytes
+  }
+  function remove(e: BudgetEntry) {
+    if (!entries.delete(e)) return
+    total -= e.bytes
+    e.bytes = 0
+  }
+  function trim(headroom = 0, keep?: BudgetEntry) {
+    for (const e of [...entries]) {
+      if (total + headroom <= maxBytes) break
+      if (e.refs || e === keep) continue
+      remove(e)
+      e.drop()
+    }
+  }
+  return { maxBytes, totalBytes: () => total, touch, update, remove, trim }
+}
+
+const sharedCacheBudget = createAgyCacheBudget(MAX_KEPT_BYTES)
+
 // A conversation kept on local disk between reads: conv.db holds the main
-// database (recopied only when its own identity moves) and conv.db-wal the
-// WAL bytes (a matching generation ships only its grown tail, appended to
-// the kept file; a restart rewrites it once). walHead is the kept WAL's
-// 32-byte header for the generation compare — the WAL body stays on disk.
-// refs pins the directory against cache eviction while a read is open; queue
-// serializes reads of the same file — two generations can race the inflight
-// dedup and interleaved copies would tear the pair.
-interface SnapBase {
+// database (recopied or delta-synced when its own identity moves, with its
+// verified 1 MiB block checksums kept in dbBlocks so checkpoints never re-read
+// the kept file synchronously) and conv.db-wal the WAL bytes (a matching
+// generation ships only its grown tail, appended to the kept file; a restart
+// rewrites it once). walHead is the kept WAL's 32-byte header for the
+// generation compare — the WAL body stays on disk. refs pins the directory
+// against cache eviction while a read is open; queue serializes reads of the
+// same file — two generations can race the inflight dedup and interleaved
+// copies would tear the pair.
+interface SnapBase extends BudgetEntry {
   dir: string
   db: string
   wal: string
   shm: string
   dbId: string | null
+  dbBlocks: BlockSum[] | null
   walSize: number
   walHead: Buffer | null
-  refs: number
-  // Its pane is gone: the directory goes as soon as no read holds it.
   gone: boolean
   queue: Promise<void>
 }
@@ -451,13 +502,14 @@ export function hasStep(steps: AgyStep[], idx: number): boolean {
 }
 
 export function createAgyTranscripts({
-  home, fs = localFs, now = Date.now, failQuietMs = FAIL_QUIET_MS, sqlite, cacheEntries = DOCUMENT_CACHE_ENTRIES,
+  home, fs = localFs, now = Date.now, failQuietMs = FAIL_QUIET_MS, sqlite, cacheEntries = DOCUMENT_CACHE_ENTRIES, cacheBudget = sharedCacheBudget,
 }: {
   home: string
   fs?: MachineFs
   now?: () => number
   failQuietMs?: number
   cacheEntries?: number
+  cacheBudget?: AgyCacheBudget
   // `sqlite` injects the DatabaseSync class: `null` simulates a Node built
   // without node:sqlite (every read degrades to `unsupported`); left
   // undefined, the class is imported lazily on the first conversation read.
@@ -495,16 +547,25 @@ export function createAgyTranscripts({
   // arrive, in bounded chunks: a conversation at the snapshot limit never sits
   // in memory. A short read means the file shrank under the copy — a move, to
   // be retried.
-  async function copyInto(src: string, size: number, dest: string, start = 0, append = false): Promise<void> {
+  async function copyInto(src: string, size: number, dest: string, start = 0, append = false, onChunk?: (chunk: Buffer) => void): Promise<void> {
     const fd = openSync(dest, append ? 'a' : 'w')
     try {
       for (let pos = start; pos < size; pos += READ_CHUNK_BYTES) {
         const len = Math.min(READ_CHUNK_BYTES, size - pos)
         const chunk = await fs.read(src, pos, len)
         if (chunk.length !== len) throw moved('Incomplete Antigravity conversation read')
+        onChunk?.(chunk)
         writeSync(fd, chunk)
       }
     } finally { closeSync(fd) }
+  }
+
+  function baseSize(base: SnapBase): number {
+    let total = 0
+    for (const p of [base.db, base.wal]) {
+      try { total += statSync(p).size } catch { /* absent */ }
+    }
+    return total
   }
 
   const bases = new Map<string, SnapBase>()
@@ -516,30 +577,38 @@ export function createAgyTranscripts({
   }
   agyDisposers.add(dispose)
 
+  // Drops the oldest copies down to `cacheEntries` and the shared byte budget,
+  // skipping the ones a read still holds; unlock() trims again once the last
+  // one lets go, so concurrent reads cannot leave extra directories behind.
   function trimBases(keep?: SnapBase): void {
     for (const [key, older] of bases) {
       if (bases.size <= cacheEntries) break
-      // Pinned entries (`refs > 0`) and a base just acquired cannot be evicted yet;
-      // unlock() calls trimBases() again once refs drop to zero so the live
-      // cache returns to <= cacheEntries after concurrent reads finish.
       if (older.refs || older === keep) continue
-      bases.delete(key)
-      rmSync(older.dir, { recursive: true, force: true })
+      dropBase(key, older)
     }
+    cacheBudget.trim(0, keep)
   }
 
   // One base copy per file, evicted with its directory once the cache
-  // overflows (`cacheEntries`, like the parsed documents). The temp dir is
-  // private (mkdtemp mode 0700).
+  // overflows (`cacheEntries`, like the parsed documents, or the shared byte
+  // budget across instances). The temp dir is private (mkdtemp mode 0700).
   function acquireBase(file: string): SnapBase {
     let base = bases.get(file)
     if (!base) {
       const dir = mkdtempSync(path.join(tmpdir(), `${KEPT_PREFIX}${process.pid}-`))
       const db = path.join(dir, 'conv.db')
-      base = { dir, db, wal: `${db}-wal`, shm: `${db}-shm`, dbId: null, walSize: 0, walHead: null, refs: 0, gone: false, queue: Promise.resolve() }
+      const created: SnapBase = {
+        dir, db, wal: `${db}-wal`, shm: `${db}-shm`,
+        dbId: null, dbBlocks: null, walSize: 0, walHead: null,
+        bytes: 0, refs: 0, gone: false, queue: Promise.resolve(),
+        drop: () => dropBase(file, created),
+      }
+      base = created
     }
+    base.gone = false
     bases.delete(file)
     bases.set(file, base)
+    cacheBudget.touch(base)
     trimBases(base)
     return base
   }
@@ -556,6 +625,7 @@ export function createAgyTranscripts({
 
   function dropBase(file: string, base: SnapBase): void {
     if (bases.get(file) === base) bases.delete(file)
+    cacheBudget.remove(base)
     rmSync(base.dir, { recursive: true, force: true })
   }
 
@@ -571,29 +641,28 @@ export function createAgyTranscripts({
       unlock: () => {
         base.refs--
         release()
-        if (!base.refs && (base.gone || !base.dbId)) dropBase(file, base)
+        if (base.gone && !base.refs) dropBase(file, base)
         trimBases()
       },
     }
   }
 
   // On a checkpoint, ask POSIX dd+cksum for 1 MiB block checksums in one exec
-  // and fetch only the changed blocks; return false on missing tools, corrupt
-  // output or verification failure so syncBase falls back to a full copy.
+  // and fetch only the changed blocks; false (full copy) on missing tools,
+  // corrupt output or a failed verification.
   async function deltaSyncDb(base: SnapBase, file: string, dbSt: FsStat): Promise<boolean> {
-    if (!fs.run || !base.dbId || dbSt.size < 100 || !existsSync(base.db)) return false
+    if (!fs.run || !base.dbId || !base.dbBlocks || dbSt.size < 100 || !existsSync(base.db)) return false
     const raw = await fs.run(BLOCK_CHECKSUM_SCRIPT, [file], { timeoutMs: 30_000, maxBytes: 128 * 1024 }).catch(() => null)
     const remote = raw ? parseBlockChecksums(raw, dbSt.size) : null
     if (!remote) return false
-    const local = fileBlockChecksums(base.db)
-    if (!local) return false
+    const local = base.dbBlocks
     const changed: number[] = []
     for (let i = 0; i < remote.length; i++) {
       const l = local[i], r = remote[i]!
       if (!l || l.crc !== r.crc || l.len !== r.len) changed.push(i)
     }
     if (changed.length === remote.length) return false
-    if (changed.length > 0) {
+    if (changed.length > 0 || local.length > remote.length) {
       const spans: { startBlock: number, count: number, offset: number, len: number }[] = []
       const maxSpanBlocks = Math.max(1, Math.floor(READ_CHUNK_BYTES / BLOCK_BYTES))
       for (const b of changed) {
@@ -606,7 +675,10 @@ export function createAgyTranscripts({
           spans.push({ startBlock: b, count: 1, offset: b * BLOCK_BYTES, len: blkLen })
         }
       }
+      // Until every block is written and verified, the kept state must not
+      // claim the new database: a failure leads to a full copy.
       base.dbId = null
+      base.dbBlocks = null
       const fd = openSync(base.db, 'r+')
       try {
         for (const s of spans) {
@@ -622,7 +694,13 @@ export function createAgyTranscripts({
         ftruncateSync(fd, dbSt.size)
       } finally { closeSync(fd) }
     }
-    return validSqliteDb(base.db, dbSt.size)
+    if (!validSqliteDb(base.db, dbSt.size)) {
+      base.dbId = null
+      base.dbBlocks = null
+      return false
+    }
+    base.dbBlocks = remote
+    return true
   }
 
   // Brings the kept copy to the remote state dbSt/walSt describe, then stats
@@ -631,6 +709,7 @@ export function createAgyTranscripts({
   // generations. A WAL that only grew ships and appends just its tail.
   async function syncBase(base: SnapBase, file: string, dbSt: FsStat, walSt: FsStat | null, allowDelta = true): Promise<boolean> {
     if (dbSt.size + (walSt?.size ?? 0) > MAX_SNAPSHOT_BYTES) throw new Error('Antigravity conversation exceeds the supported size limit')
+    cacheBudget.trim(Math.max(0, dbSt.size + (walSt?.size ?? 0) - base.bytes), base)
     const walPath = `${file}-wal`
     let deltaUsed = false
     try {
@@ -641,7 +720,15 @@ export function createAgyTranscripts({
           // completes, the kept state must not claim the old database is there,
           // or a failure would leave the next read appending to a partial copy.
           base.dbId = null
-          await copyInto(file, dbSt.size, base.db)
+          base.dbBlocks = null
+          const blocks: BlockSum[] = []
+          await copyInto(file, dbSt.size, base.db, 0, false, (chunk) => {
+            for (let off = 0; off < chunk.length; off += BLOCK_BYTES) {
+              const blk = chunk.subarray(off, Math.min(off + BLOCK_BYTES, chunk.length))
+              blocks.push({ crc: posixCksum(blk), len: blk.length })
+            }
+          })
+          base.dbBlocks = blocks
         }
         base.dbId = idOf(dbSt)
       }
@@ -692,6 +779,9 @@ export function createAgyTranscripts({
     } catch (e) {
       if (isMissing(e)) throw moved('Antigravity conversation moved during the read')
       throw e
+    } finally {
+      cacheBudget.update(base, baseSize(base))
+      cacheBudget.trim(0, base)
     }
     const dbNow = await fs.stat(file, { fresh: true }).catch(e => { if (isMissing(e)) return null; throw e })
     if (!dbNow?.isFile || idOf(dbNow) !== base.dbId) throw moved('Antigravity conversation changed during the read')
@@ -771,7 +861,6 @@ export function createAgyTranscripts({
           } catch { db.close() }
         } catch { /* WAL/shm not readable in place: copy below */ }
       }
-      if (size > MAX_SNAPSHOT_BYTES) throw new Error('Antigravity conversation exceeds the supported size limit')
       const { base, unlock } = await lockBase(file)
       try {
         let cur = { db: dbSt, wal: walSt, size, gen }
@@ -790,9 +879,10 @@ export function createAgyTranscripts({
             } finally { db.close() }
           } catch (e) {
             if (usedDelta && !isMoved(e) && attempt < 2) {
-              // Delta update failed SQLite verification: discard and fall back to full copy once.
+              // The delta copy did not verify as SQLite: discard it and copy in full once.
               allowDelta = false
               base.dbId = null
+              base.dbBlocks = null
               const next = await statDb(file)
               cur = { db: next.db, wal: next.wal, size: next.size, gen: next.gen }
               continue
@@ -1025,5 +1115,5 @@ export function createAgyTranscripts({
     }
   }
 
-  return { chat, image, search, model, pathOf, forgetFile, hasKept, dispose: () => { dispose(); agyDisposers.delete(dispose) } }
+  return { chat, image, search, model, pathOf, forgetFile, hasKept }
 }

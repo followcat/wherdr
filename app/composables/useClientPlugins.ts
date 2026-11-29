@@ -15,7 +15,9 @@ export const communityPlugins = syncedRef('communityPlugins', raw => raw === '1'
 let host: ReturnType<typeof createPluginHost> | null = null
 const draftFocusers: { pane: () => string, live: () => boolean, focus: () => void }[] = []
 
-/** Register the active conversation's composer focus handler for plugin draft.focus(). */
+// Register the composer of the conversation this view shows, for a plugin's
+// draft.focus(): the live view of the open pane answers, the others (a cell
+// that is not active, a view being left) never steal it.
 export function useDraftFocus(pane: () => string, live: () => boolean, focus: () => void) {
   const entry = { pane, live, focus }
   draftFocusers.push(entry)
@@ -60,7 +62,7 @@ function createHerdrAgentsSubscription() {
   }
 }
 
-/** Build host dependencies wired to the running Nuxt app (exposed for tests). */
+// Host dependencies wired to the running app (exported for the component tests).
 export function createAppPluginDeps(changed: () => void, overrides: Partial<HostDeps> = {}): HostDeps {
   const router = useRouter()
   const mountHeaderAction = createHeaderActionsMount()
@@ -82,6 +84,8 @@ export function createAppPluginDeps(changed: () => void, overrides: Partial<Host
     },
     focusDraft: () => {
       if (!curPane.value) return
+      // Never steal the focus of an open window (a sheet, a dialog, the viewer).
+      if (anySheetOpen.value || document.querySelector('[role="dialog"], [role="alertdialog"]')) return
       for (let i = draftFocusers.length - 1; i >= 0; i--) {
         const entry = draftFocusers[i]!
         if (entry.live() && entry.pane() === curPane.value) { entry.focus(); return }

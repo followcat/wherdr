@@ -1,5 +1,5 @@
-// Machine-scoped Command Code conversation locator, for the A5 display-only
-// session fallback. One helper instance per machine (exec + home): it turns a
+// Machine-scoped Command Code conversation locator, for the display-only Command Code
+// session locator. One helper instance per machine (exec + home): it turns a
 // LIVE core terminal detail (root pid + recorded argv + foreground pid) into
 // the conversation the terminal most probably shows, by composing the bounded
 // machine census (agentCensus), metadata discovery (cmdFiles), the cached

@@ -85,7 +85,11 @@ typing in the terminal (or in the composer from the conversation view, never und
 terminal), a key of the keybar, or "Fit to this screen".
 A watch-only viewer attaches at the terminal's current size.
 The browser returns credit after xterm has written each chunk (core's 256 KiB window
-bounds the relay) and scrolls the history it received locally.
+bounds the relay) and scrolls the history it received locally. In an Antigravity
+(`agy`) pane, a program that erases the saved lines (`ESC[3J`, as agy does on a
+SIGWINCH) does not wipe the scrollback xterm holds: the current screen first moves
+into the scrollback, then clears. A shell's own `clear` keeps its earlier lines only
+in an agy pane; other panes keep xterm's stock behavior (see [Terminal](terminal.md)).
 The composer sends with `terminal.send` (never retried), Stop calls
 `terminal.interrupt` and reports what core observed, keys use `terminal.keys`, and
 closing a pane ends its program with `terminal.kill`. Controls that core does not support
@@ -137,6 +141,21 @@ session or a failed query — the saved ATIF-v1.7 files at
 MiB maximum, transferred in chunks of at most 4 MiB so remote replies stay
 below core's transport limit), and a switch between the two sources resets
 the view once rather than mixing items. The reader
+omp terminals are read too: the process's tty (`ps -o tty=`, on its machine) names omp's
+`~/.omp/agent/terminal-sessions/<tty>` file, whose second line is the current session file.
+omp creates that session file with its first reply, not when it starts, so a new omp's
+Conversation reads "No conversation for this agent yet." until then (a missing file is looked
+for again every second, where other agents' is kept 8 seconds). A tty is reused by the next
+terminal and its file keeps the previous omp's session until the new omp rewrites it, a moment
+after starting: a file older than the terminal is ignored, unless omp was started with
+`-c`/`--continue`, `-r`/`--resume`, `--restore` or `--session`, which keep the file they find.
+Where the tty cannot be read or has no such file, the conversation is the newest file in
+omp's session folder for the terminal's folder, once it is no older than the terminal
+(`--continue` / `--resume` take up an older one).
+
+Devin CLI (tested with 3000.11.234) is read through its saved ATIF-v1.7 files at
+`~/.local/share/devin/cli/transcripts/<session>.json` (24 MiB maximum, transferred
+in chunks of at most 4 MiB so remote replies stay below core's transport limit). The reader
 matches the process PID to `session_locks/<session>.lock` only when the lock is
 strictly newer than a proven upper bound on process birth. Linux process metadata
 provides that bound; if it is unavailable, the reader requires an explicit `-r <session>` / `--resume <session>` launch
@@ -158,6 +177,7 @@ includes its result. Only inline image data is shown; image paths are never
 opened. Model metadata comes from the same source as the page; model
 pickers remain v2 only.
 
+Command Code (`cmd`) conversations are Linux-only for now (machines without `/proc` answer `unavailable`, offering **View terminal**): on Linux, terminals open in the same conversation mode: wherdr reads its
 Command Code (`cmd`) terminals open in the same conversation mode: wherdr reads its
 project transcripts under `~/.commandcode/projects`, matching the header version 3
 format inspected at 1.88.3 and, in one run, 1.88.4 — observed versions, not a live
@@ -180,15 +200,18 @@ even when sampled argv is exact. A session file already saved when that first
 observation happens — or after a reader restart or eviction of the observed evidence —
 waits for the next persisted write, not just the first assistant flush. Linux process
 evidence backs the bound; without it, with a live Cmd peer in the process's own cwd,
-with a live peer or an unknown process at a cross-cwd launch candidate's header cwd,
 or with an ambiguous newest file, the conversation stays unavailable (the pane offers
-**View terminal**) rather than a guess. Unknown processes count only when they share
-the target's cwd or an eligible header cwd — and one whose own cwd cannot be read
-blocks conservatively, since nothing proves it irrelevant — while guessed launch
-arguments are never subtracted. Ownership is re-collected after the file and header
-pass, so a target lost, moved or reused between the two samples — or a failed refresh —
-answers unavailable too; that census judges live peers, not who wrote a disk file: an
-exited peer may still own the newest one.
+**View terminal**) rather than a guess. An interpreter is only a possible peer when
+its command line cannot be read: with a readable one, a plain `node`, `bun` or `deno`
+process is a proven other (`bun run dev`, `node --enable-source-maps server.js`), while
+`command-code`, the package's entrypoint in argv or exe, or a preload of it make it a
+peer. A process with no readable command line counts only when it shares the target's
+cwd or an eligible header cwd — and one whose own cwd cannot be read blocks
+conservatively, since nothing proves it irrelevant — while guessed launch arguments are
+never subtracted. Ownership is re-collected after the file and header pass, so a target
+lost, moved or reused between the two samples — or a failed refresh — answers
+unavailable too; that census judges live peers, not who wrote a disk file: an exited
+peer may still own the newest one.
 
 A new process shows no conversation until its first persisted assistant write lands
 (the project directory itself may exist from startup). An in-process `/clear` fixes
@@ -209,7 +232,10 @@ shortcuts and permission prompts, use the Command Code terminal itself.
 Reads are bounded: a 24 MiB logical window aligned to line starts and anchored on
 what was already read (overlapping reads can transfer more than the window), remote
 chunks of at most 4 MiB, watched-record prefixes of at most 64 KiB, a newest span of
-at most 4 MiB, and caps of 4096 watched records and 64 files.
+at most 4 MiB, and caps of 4096 watched records and 64 files. The listing of the
+project directories forks once per directory, never once per transcript: one `stat`
+over a directory and all of its `*.jsonl` entries, NUL-framed and encoded by a single
+`base64`, cached between windows while it is unchanged.
 
 A whole-second timestamp's continuity is sampled, not proven byte-for-byte: instead
 of a whole-file checksum, Command Code fingerprints the claimed prefix's head and
@@ -270,11 +296,12 @@ A WAL-mode checkpoint rewrites changed database pages: remote machines ask for
 and verify size, SQLite header and block checksums — falling back to a full copy
 when the tools are unavailable or verification fails. Kept
 copies live in the system temp dir under `wherdr-agy-<pid>-*` (often tmpfs, up
-to 256 MiB each), sized so active viewed panes do not thrash while concurrent reads
-trim back to the cache limit on completion: startup, periodic sweeps and server
-shutdown remove directories whose process no longer runs or belongs to the exiting
-server (another live server's copies and pid-less folders stay untouched), and a pane
-that goes takes its copy with it. Step
+to 256 MiB each), and the cache is sized so a few viewed panes do not thrash
+while staying under a shared 512 MiB byte budget across machines and trimming
+concurrent reads back to the limit on completion: startup, periodic
+sweeps and shutdown remove the folders whose process no longer runs or belongs
+to the exiting server (another live server's copies and pid-less folders stay
+untouched), and a pane that goes takes its copy with it. Step
 payloads are protobuf blobs decoded by a small bounds-checked reader
 (`server/utils/agyProtobuf.ts`).
 The session is resolved fail-closed from what the `agy` process holds open —
@@ -383,6 +410,11 @@ or after a reload (the server marks the terminal as sending, with the message), 
 **Send now** / **Clear** are not offered; the box's text shows as the user's own message, never as
 Claude's `[Pasted text #N]` stand-in, also once the send is over and the message is still there. Every change (sending, sent, refused) reaches the open
 conversation at once, without leaving it.
+A message reading **Not sent** survives a page reload, with its Retry; one still reading
+**Sending…** when the page reloaded may have been typed, so it comes back into the message
+field to check, never sent again by itself. A message typed whose Enter then failed (machine
+unreachable) is never **Not sent** with Retry: the text is already in the terminal, a toast
+says to check it.
 A message whose photo still reached Claude as its path is shown as sent, its photo as a
 photo, and leaves one line in the server log (photo count and text size, never the text). This also holds for a
 message sent while Claude works or ends its turn: Enter then puts it in Claude's own queue.

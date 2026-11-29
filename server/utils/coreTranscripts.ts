@@ -76,15 +76,14 @@ export const coreFailure = (e: unknown) => `herdr-core: ${e instanceof CoreError
 // The core's error kind of a failed remote read, from its reason, else null.
 export const coreFailureKind = (e: unknown) => /^herdr-core: ([a-z_]+)$/.exec(String((e as { message?: unknown } | null)?.message ?? ''))?.[1] ?? null
 
-// `local` is only the deliberate machineless local core: its `on` is omitted.
-// Otherwise even an empty name is sent, so a missing remote machine fails there
-// instead of silently running on this core.
-export function coreShell(call: Call, on: string, local = false): ShellExec {
+// `on`: the core machine to run on, always named, so an empty name fails instead of running
+// on this core; null: herdr-core's own machine, on purpose (a local terminal's commands).
+export function coreShell(call: Call, on: string | null): ShellExec {
   return async (script, args = [], opts = {}): Promise<ExecResult> => {
     const seconds = Math.max(1, Math.ceil((opts.timeoutMs ?? 15000) / 1000))
     try {
       const r = await call<{ code: number | null, stdout?: string, stderr?: string, timed_out?: boolean, truncated?: boolean }>('machine.exec', {
-        argv: ['sh', '-c', script, 'sh', ...args], ...(local && !on ? {} : { on }), timeout: seconds,
+        argv: ['sh', '-c', script, 'sh', ...args], ...(on === null ? {} : { on }), timeout: seconds,
         ...(opts.input ? { input: opts.input.toString('base64') } : {}),
       }, seconds * 1000 + 5000)
       // A timed-out reply is a failure: its partial stdout is discarded,
@@ -128,6 +127,8 @@ const PS_TTL_MS = 10_000
 export function createCoreTranscripts(deps: CoreTranscriptDeps) {
   const clock = () => (deps.now ? deps.now() : Date.now())
   const details = new Map<string, { at: number, d: CoreDetail }>()
+  // One process table per machine at a time, reused for 10 s: the panes of a
+  // machine are looked up within the same poll, and an SSH `ps` is not cheap.
   const psCache = new Map<string, { at: number, busy: boolean, p: Promise<string> }>()
   const cachedPs = (machine: string): Promise<string> => {
     const hit = psCache.get(machine)
@@ -191,6 +192,13 @@ export function createCoreTranscripts(deps: CoreTranscriptDeps) {
     return info
   }
 
+  // Controlling terminal of a process on the machine (`ps` prints `pts/3`, `ttys003`).
+  // Through the machine's own shell (coreShell), so the machine is always named.
+  const ttyOf = (shell: ShellExec) => async (pid: number) => {
+    const r = await shell('ps -o tty= -p "$1"', [String(pid)], { timeoutMs: 5000, maxBytes: 256 }).catch(() => null)
+    return (r?.code === 0 && r.stdout.toString('utf8').trim()) || null
+  }
+
   const machines = new Map<string, Promise<Transcripts>>()
   // Warm instances by machine name: the synchronous final predicate
   // (live below) reaches the reader that produced a reply without a new
@@ -201,10 +209,10 @@ export function createCoreTranscripts(deps: CoreTranscriptDeps) {
     let t = machines.get(name)
     if (!t) {
       t = (async () => {
-        // Census/discovery/header work goes through machine.exec on the core
-        // itself — locally too (an omitted `on` runs on this machine); only
-        // transcript file reads use localFs directly.
-        const shell = coreShell(deps.call, name, !name)
+        // Census/discovery/header work goes through machine.exec, on this core
+        // for a local pane (null: no `on` field, by intent, never an empty
+        // name); only transcript file reads use localFs directly.
+        const shell = coreShell(deps.call, name || null)
         const home = name ? await machineHome(shell) : deps.localHome
         if (!home.startsWith('/') || home.includes('\0')) throw new CoreError('unreachable', 'machine home unknown')
         // Transcript reads ride core's reply ceiling in 4 MiB decoded chunks.
@@ -237,7 +245,7 @@ export function createCoreTranscripts(deps: CoreTranscriptDeps) {
           })
           return 'session' in r ? { file: ocFile(r.server, r.session), session: r.session, guessed: true } : null
         }
-        return createTranscripts({ home, herdr, fs, locateCommandCode, locateOpencode, ocExec: shell, ...(deps.now ? { now: deps.now } : {}), codexHistory: name ? undefined : deps.codexHistory })
+        return createTranscripts({ home, herdr, fs, locateCommandCode, locateOpencode, ocExec: shell, ...(deps.now ? { now: deps.now } : {}), codexHistory: name ? undefined : deps.codexHistory, ttyOf: ttyOf(shell) })
       })()
       machines.set(name, t)
       // One derived promise, both branches handled — a failed build is
@@ -269,6 +277,7 @@ export function createCoreTranscripts(deps: CoreTranscriptDeps) {
   const unavailable: Record<string, unknown> = {
     chat: { available: false, reason: 'not_found' },
     search: { hits: [], limited: false, kind: null },
+    pendingTool: [],
     pendingAsk: [],
     pendingClaudeQuestions: []
   }

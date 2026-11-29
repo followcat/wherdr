@@ -103,13 +103,14 @@ A plugin is two files in one folder: `manifest.json` and a prebuilt ES module. T
 To follow the steps without writing code, install either example as is.
 
 1. **Write** `src/index.ts` (or plain `index.js`). Export an object `{ activate(wherdr), deactivate() }`
-   (or a function) as described in [The module](#the-module). Use host helpers such as
-   `wherdr.mountHeaderAction` when available, or look up a `data-wherdr` marker and re-attach on
-   `wherdr.onNavigate`. Undo your own DOM side effects (such as `<style>` elements) in
-   `deactivate()`; host registrations are disposed automatically when the plugin stops. Do nothing
-   at the top level of the module: it runs as soon as the file loads, even when the plugin is turned
-   off before it activates.
-2. **Build** one ES module with no external imports (the examples use esbuild, installed with the repo's
+   (or a function) as described in [The module](#the-module). Find your zone with its
+   `data-wherdr` marker, and attach to it again when it reappears (use a `MutationObserver` and/or
+   `wherdr.onNavigate`), or use a host helper such as `wherdr.mountHeaderAction` where one is
+   offered. Undo your own DOM side effects in `deactivate()`; what you registered
+   through the `wherdr` object is disposed automatically when the plugin stops. Do nothing at the
+   top level of the module: it runs as soon as the file loads, even when the plugin is turned off
+   before it activates.
+2. **Build** one ES module with no external imports (the example uses esbuild, installed with the repo's
    dependencies; any bundler works): `npx esbuild src/index.ts --bundle --format=esm --target=es2020 --outfile=index.js`.
    For the examples: `npm run build:example-plugin` from the repo root.
 3. **Install**: copy `manifest.json` and `index.js` (not the sources) to
@@ -215,15 +216,15 @@ not renamed or removed within a major version; the markup inside a zone is not p
 | `composer` | The whole message box of a conversation. |
 | `composer-field` | The text field. |
 | `composer-actions` | An empty slot in the field's footer, just before Send: append your buttons to it. |
-| `header-actions` | An empty, zero-width slot in the Home header and agent header, before existing buttons (accounted for by header folding when populated). Prefer `wherdr.mountHeaderAction`. |
+| `header-actions` | An empty, zero-width slot in the Home header and in each agent header, before the existing buttons; its populated width is accounted for by header folding. Prefer `wherdr.mountHeaderAction` to filling it yourself. |
 | `conversation` | The conversation view (the messages). |
 | `home-list` | The home screen with the list of agents. |
 | `settings` | The Settings page. |
 | `settings-plugins` | The wherdr plugins block of Settings › Plugins. |
 
-Plugins run before or after a zone is created (zones come and go with navigation): use host
-helpers such as `wherdr.mountHeaderAction` where offered, or look up the marker on each
-`onNavigate` / observe the document rather than querying once at load.
+Plugins run before or after a zone is created (zones come and go with navigation): use the host
+helpers where one is offered (`wherdr.mountHeaderAction`), or look up the
+marker on each `onNavigate`, or observe the document, rather than once at load.
 
 ### Not yet
 
