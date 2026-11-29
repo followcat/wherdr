@@ -57,16 +57,25 @@ const sessionPanes = computed(() => {
   if (!tab) return []
   return allSessionsState.value.panes.filter(p => paneSessionName(p, allSessionsState.value) === tab.name)
 })
+// A studio's document can be published on a machine reached through the selected
+// session while its roles actually run in another hc session (the backlot one):
+// look in the document's session first (a coreAddress may collide elsewhere),
+// then in every session.
+const allPanes = computed(() => (allSessionsState.value.panes?.length ? allSessionsState.value.panes : herdrState.value.panes))
 const paneOf = (role: BacklotRole) => {
   const address = role.terminal
   if (!address) return null
-  return sessionPanes.value.find(p => p.coreAddress === address || p.id === address) ?? null
+  const match = (p: { coreAddress?: string, id: string }) => p.coreAddress === address || p.id === address
+  return sessionPanes.value.find(match) ?? allPanes.value.find(match) ?? null
 }
+// Only a role whose terminal is present opens: a role with no terminal, or a
+// closed one, stays read-only.
+const openable = (role: BacklotRole) => roleVisualState(role) !== 'inactive' && paneOf(role) !== null
 function openRole(role: BacklotRole) {
-  const pane = paneOf(role)
-  if (!pane) return
-  open.value = false
-  void navigateTo(panePath(pane.id))
+  if (!openable(role)) return
+  // Go to the pane: the route change drops the ?studio link and closes the sheet,
+  // so its own closing never undoes this navigation with a history back.
+  void navigateTo(panePath(paneOf(role)!.id))
 }
 
 async function act(key: string, action: BacklotAction) {
@@ -169,7 +178,7 @@ watch(() => [props.machine?.session, props.machine?.machine, props.studio?.id], 
         <h3 class="bls-title">{{ t('Cast') }}</h3>
         <ul class="bls-list">
           <li v-for="role in roles" :key="role.role" class="bls-role" :data-testid="`backlot-role-${role.role}`">
-            <button type="button" class="bls-role-main" :disabled="!paneOf(role)" @click="openRole(role)">
+            <button type="button" class="bls-role-main" :disabled="!openable(role)" @click="openRole(role)">
               <span class="card-state" :class="roleVisualState(role)" aria-hidden="true"><i /></span>
               <span class="bls-role-text">
                 <span class="bls-row-top"><b>{{ role.name }}</b><span class="bl-meta">{{ role.role }}</span></span>
@@ -259,7 +268,7 @@ watch(() => [props.machine?.session, props.machine?.machine, props.studio?.id], 
 .bls-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .bls-role { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 6px 8px 6px 6px; background: var(--surface); }
 .bls-role-main { display: flex; flex: 1 1 12rem; gap: 10px; align-items: flex-start; min-width: 0; min-height: 44px; padding: 6px; border: 0; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
-.bls-role-main:disabled { cursor: default; }
+.bls-role-main:disabled { opacity: .5; cursor: default; }
 .bls-role-main:not(:disabled):hover { background: var(--surface-2); }
 .bls-role-text { display: grid; gap: 3px; min-width: 0; }
 .bls-tell { display: flex; flex-basis: 100%; gap: 6px; }
