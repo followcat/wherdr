@@ -5,7 +5,10 @@ import { LEVEL_EVENTS, NOTIFICATION_EVENTS, NOTIFICATION_LEVELS, levelOf, type N
 const props = defineProps<{ events: NotificationEvent[], label: string, muted?: boolean }>()
 const emit = defineEmits<{ change: [events: NotificationEvent[]] }>()
 const level = computed(() => props.muted ? 'muted' : levelOf(props.events))
-function pick(value: string) { emit('change', [...LEVEL_EVENTS[value as NotificationLevel]]) }
+// Custom (events picked by hand) selects no level: the hint says so.
+const icons: Record<NotificationLevel, string> = { 'muted': 'i-lucide-bell-off', 'needs-you': 'i-lucide-message-circle-question-mark', 'finished': 'i-lucide-bell', 'all': 'i-lucide-bell-ring' }
+const items = computed(() => NOTIFICATION_LEVELS.map(l => ({ label: levelLabel(l), value: l, icon: icons[l] })))
+function pick(value: NotificationLevel | undefined) { if (value) emit('change', [...LEVEL_EVENTS[value]]) }
 function toggle(event: NotificationEvent, on: boolean) {
   emit('change', NOTIFICATION_EVENTS.filter(e => e === event ? on : props.events.includes(e)))
 }
@@ -13,10 +16,7 @@ function toggle(event: NotificationEvent, on: boolean) {
 
 <template>
   <div class="notification-level">
-    <select :value="level" :aria-label="label" @change="pick(($event.target as HTMLSelectElement).value)">
-      <option v-if="level === 'custom'" value="custom" disabled>{{ levelLabel('custom') }}</option>
-      <option v-for="l in NOTIFICATION_LEVELS" :key="l" :value="l">{{ levelLabel(l) }}</option>
-    </select>
+    <SettingsChoice :model-value="level === 'custom' ? undefined : level" :items="items" :label="label" data-testid="notification-level" @update:model-value="pick" />
     <small class="notification-level-hint">{{ level === 'custom' ? t('Only the events checked under Customize.') : levelHint(level) }}</small>
     <details class="notification-customize" :open="level === 'custom' || undefined">
       <summary><UIcon name="i-lucide-chevron-right" class="notification-chev" />{{ t('Customize') }}</summary>
@@ -29,7 +29,6 @@ function toggle(event: NotificationEvent, on: boolean) {
 
 <style scoped>
 .notification-level { display:flex; flex-direction:column; gap:6px; min-width:0; }
-.notification-level select { max-width:100%; min-height:44px; padding:8px; border:1px solid var(--line); border-radius:0; background:var(--bg); color:var(--text); font:inherit; }
 .notification-level-hint { color:var(--muted); font-size:12px; }
 .notification-customize summary { cursor:pointer; min-height:36px; display:flex; align-items:center; gap:4px; color:var(--muted); font-size:13px; list-style:none; }
 .notification-customize summary::-webkit-details-marker { display:none; }

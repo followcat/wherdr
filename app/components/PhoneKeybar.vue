@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { createKeyboardTap } from '~/utils/keyboardTap'
-import { virtualChord } from '~/utils/virtualKeys'
 import type { VirtualModifier } from '~/utils/terminalModifiers'
 import { displayVirtualChord } from '~/utils/keybarKeys'
 import { PHONE_KEYS, type PhoneKey } from '~/utils/phoneKeys'
+import { shownKeys } from '~/utils/keybarOrder'
 
-const props = defineProps<{ ctl: TerminalCtl, allDigits?: boolean, terminal?: boolean, sendWith?: string[] }>()
+const props = defineProps<{ ctl: TerminalCtl, allDigits?: boolean, terminal?: boolean }>()
 const emit = defineEmits<{ keyboard: [] }>()
-// The order chosen in Settings › Terminal (utils/keybarOrder.ts); the digits stay last.
-const keys = computed(() => phoneKeyOrder.value.map(id => PHONE_KEYS[id]))
+// The order and shown keys chosen in Settings › Terminal (utils/keybarOrder.ts); the digits stay last.
+const keys = computed(() => shownKeys(phoneKeyOrder.value, phoneKeyHidden.value).map(id => PHONE_KEYS[id]))
 const digits = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0']
 const active = computed(() => props.ctl.virtualModifiers.value)
 const preview = computed(() => active.value.length
@@ -29,7 +29,6 @@ function activate(k: PhoneKey) {
   else if (k.kind === 'modifier') modifier(k.modifier!)
   else press(k.send!)
 }
-const withKey = (key: PhoneKey) => key.send && props.sendWith?.includes(virtualChord(key.send, active.value))
 const isOn = (k: PhoneKey) => isKbd(k) ? Boolean(props.terminal && props.ctl.kbdOn.value) : k.kind === 'modifier' && active.value.includes(k.modifier!)
 </script>
 
@@ -39,7 +38,7 @@ const isOn = (k: PhoneKey) => isKbd(k) ? Boolean(props.terminal && props.ctl.kbd
     <div class="vk-strip" role="toolbar" :aria-label="t('Common keys and modifiers')">
       <button
         v-for="k in keys" :key="k.id" type="button" :data-key="k.id"
-        :class="{ 'vk-mod': k.kind === 'modifier', danger: k.danger, selected: isOn(k), 'send-with': withKey(k) }"
+        :class="{ 'vk-mod': k.kind === 'modifier', danger: k.danger, selected: isOn(k) }"
         :aria-pressed="k.kind === 'modifier' ? isOn(k) : undefined" :aria-label="k.label()"
         @pointerdown.prevent @click="activate(k)"
         @touchstart.passive="isKbd(k) && keyboardTap.start($event)" @touchmove.passive="isKbd(k) && keyboardTap.move($event)"
@@ -62,9 +61,8 @@ const isOn = (k: PhoneKey) => isKbd(k) ? Boolean(props.terminal && props.ctl.kbd
 .virtual-keyboard button { position: relative; display: grid; place-items: center; flex: none; min-width: 38px; height: 36px; margin: 0; padding: 0 3px; border: 1px solid var(--line-soft); border-radius: 0; background: var(--bg-2); color: var(--text-2); font: 500 12px/1 var(--mono); user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: manipulation; }
 .virtual-keyboard button::after { content: ''; position: absolute; top: -5px; bottom: -5px; left: -4px; right: -4px; }
 .virtual-keyboard button.selected { border-color: var(--accent); color: var(--accent); }
-.virtual-keyboard button.send-with { border-color: var(--accent); color: var(--accent); font-weight: 650; }
 .virtual-keyboard button:active { background: var(--surface-3); }
 .virtual-keyboard button.danger { color: var(--rose); border-color: var(--rose); }
 .virtual-keyboard .vk-key-icon { width: 19px; height: 19px; flex: none; }
-.vk-announcement { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+.vk-announcement { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; } /* overflow-safe: visually hidden: absolute, 1px, clipped */
 </style>

@@ -1,6 +1,8 @@
 <script setup lang="ts">
-// The pane's real terminal in a modal window, fitted with the same size lease as
-// Terminal view. The scrim of the other windows covers the app and keeps the focus
+// The pane's real terminal in a modal window. It opens watch-only, at the pane's
+// current size: resizing would make the agent redraw the very screen the window
+// opened for. The first key, text or tap takes the same size lease as Terminal
+// view. The scrim of the other windows covers the app and keeps the focus
 // here. Escape belongs to the agent: only the Close button or a click on the scrim
 // closes the window, and closing only releases the lease.
 const props = defineProps<{ paneId: string, active: boolean, title?: string }>()
@@ -12,8 +14,12 @@ const ctl = createTerminal(props.paneId, {
   hasBanner: () => Boolean(banner.value),
   fill: () => true,
   input: () => props.active && !copying.value,
+  watchOnly: true,
 })
 watch(pageVisible, v => ctl.setVisible(v))
+// This window owns a viewer of its own (the pane keeps another): it disposes
+// with the window instead of parking (TerminalView park={false}).
+onUnmounted(() => ctl.dispose())
 
 // Computer: the keys go to the terminal as soon as it is ready. Phone: the window
 // itself takes the focus, so the keyboard only opens on a tap in the terminal.
@@ -53,8 +59,8 @@ const ui = { overlay: 'hw-scrim interactive-terminal-scrim', content: 'interacti
         <span>{{ banner.text }}</span>
         <UButton size="xs" color="warning" variant="outline" @click="banner.fn()">{{ banner.btn }}</UButton>
       </div>
-      <TerminalView :ctl="ctl" @copying="copying = $event" @keydown.stop />
-      <Keybar :ctl="ctl" :inert="copying" :compact="!desk && !tablet" terminal all-digits @keydown.stop />
+      <TerminalView :ctl="ctl" :park="false" @copying="copying = $event" @keydown.stop @pointerdown.once="ctl.takeControl()" />
+      <Keybar :ctl="ctl" all-digits :inert="copying" @keydown.stop />
     </template>
   </UModal>
 </template>

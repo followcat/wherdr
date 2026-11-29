@@ -1,4 +1,4 @@
-// Devin's /model selector (v3000.x), captured live:
+// Devin's /model selector and status line (v3000.x), captured live:
 //
 //   ─────────────────────────────────────────────────────────
 //   / SWE-2                                     ← search field
@@ -25,7 +25,7 @@ export interface DevinModelMenu { search: string, options: (ModelOption & { n: n
 
 const LEGEND = /↑↓ select · .*↵ confirm · alt\+↵ this session only · esc cancel/
 const SEARCH = /^\/ ?(.*)$/
-const RULE = /^─{5,}/
+export const RULE = /^─{5,}/
 const SECTION = /^(?:Recently Used|Recommended|More Models|↑ more above|↓ more below)$/
 // Adaptive is a bare selectable row (no quota bar/effort) in the live menu.
 const BARE = /^(?:Adaptive)$/

@@ -38,9 +38,10 @@
 // gaps ("❯ 1." … "5. Chat about this"). The full question and options come
 // from the transcript (pendingClaudeAsk, completeClaudeAsk).
 import { createHash } from 'node:crypto'
-import type { ChoiceOption, Choices, PromptDetail, InteractiveMenu, MenuEntry, WaitScreen } from '../../shared/types'
-import { isPermissionQuestion, screenDetail } from './promptDetail'
+import type { ChoiceOption, Choices, PromptDetail } from '../../shared/types'
+import { isPermissionQuestion, screenDetail, type PendingCall } from './promptDetail'
 import { OMP_CURSOR, OMP_UP_DOWN, ompAlt } from '../../shared/ompSymbols'
+import { parseClineApproval } from '../../shared/clineScreen'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any
@@ -48,6 +49,12 @@ type Json = any
 // ❯ in Claude Code, › in Codex; > on Codex's login screen, only taken
 // before a numbered option (otherwise a "> …" quote would count).
 const CURSOR = /^(\s*)(?:[❯›]|>(?=\s+\d{1,2}\.\s))\s+(\S.*?)\s*$/
+// Antigravity 1.5.14's unnumbered picker: an ASCII `>` before the option. Only
+// accepted when the screen announces its keyboard navigation (see agyCursorOk)
+// and it is not the `>` input field framed by rules; a `>` markdown blockquote
+// never has that legend.
+const GT_CURSOR = /^(\s*)>\s+(\S.*?)\s*$/
+const AGY_NAV = /(?:↑\/↓\s*Navigate\s*·\s*enter\s*(?:Confirm|Select)|\benter\s+to\s+(?:confirm|select)\b.*\besc)/i
 const NUMBERED = /^(\s*)(?:[❯›>↑↓]\s+)?(\d{1,2})\.\s+(\S.*?)\s*$/
 const RULE = /^[\s─━═—-]+$/
 // Start of a neighbouring column: at least 3 spaces or a vertical bar │.
@@ -90,10 +97,21 @@ function dropSidePanel(lines: string[], c: number): string[] {
   })
 }
 
-// Column (in characters) where the text of an option line starts.
-function textColumn(line: string): number {
-  const m = line.match(/^(\s*)(?:(?:[❯›]|[>↑↓](?=\s+\d))\s+)?/)
+// Column (in characters) where the text of an option line starts. `gt` also
+// counts an ASCII `>` cursor (Antigravity's unnumbered picker).
+function textColumn(line: string, gt = false): number {
+  const m = line.match(gt
+    ? /^(\s*)(?:(?:[❯›>]|[↑↓](?=\s+\d))\s+)?/
+    : /^(\s*)(?:(?:[❯›]|[>↑↓](?=\s+\d))\s+)?/)
   return m ? m[0].length : 0
+}
+
+// Antigravity's unnumbered `>` option is only a cursor when the keyboard
+// legend is below, and it is not the `>` input field framed between rules.
+function agyCursorOk(lines: string[], at: number): boolean {
+  if (!AGY_NAV.test(lines.slice(at + 1).join('\n'))) return false
+  return !(at > 0 && at < lines.length - 1
+    && /^\s*─{3,}/.test(lines[at - 1]!) && /^\s*─{3,}/.test(lines[at + 1]!))
 }
 
 interface RawOption { n: number | null, label: string, hint: string | null, line: number, end: number }
@@ -111,26 +129,34 @@ const CLAUDE_FREE_BOX = 'Type something'
 // the agent as blocked (Codex's trust screen passes for "idle"):
 // an unnumbered list could then just be the input field
 // ("› Ask Codex…" followed by the model line, aligned the same way).
-export function parseChoices(text: string | null | undefined, { strict = false, full = false }: { strict?: boolean, full?: boolean } = {}): Choices | null {
+export function parseChoices(text: string | null | undefined, { strict = false, full = false, agent = null }: { strict?: boolean, full?: boolean, agent?: string | null } = {}): Choices | null {
   if (!text) return null
+  const gt = agent === 'agy'
   let lines = text.replace(/\s+$/, '').split('\n').slice(-60)
 
-  // The last ❯ on screen: the previous ones are history (prompts
-  // sent), the active prompt is always at the bottom.
+  // The last cursor on screen: the previous ones are history (prompts
+  // sent), the active prompt is always at the bottom. An ASCII `>` only counts
+  // for Antigravity, with its navigation legend below it and outside the `>`
+  // input field's rules.
   let c = -1
-  for (let i = lines.length - 1; i >= 0; i--) if (CURSOR.test(lines[i]!)) { c = i; break }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!
+    if (CURSOR.test(line)) { c = i; break }
+    if (gt && GT_CURSOR.test(line) && agyCursorOk(lines, i)) { c = i; break }
+  }
   if (c < 0) return null
   lines = dropSidePanel(lines, c)
 
   const cursorLine = lines[c]!
-  const cursorText = cursorLine.match(CURSOR)![2]!
+  const cursorMatch = CURSOR.exec(cursorLine) ?? (gt ? GT_CURSOR.exec(cursorLine) : null)
+  const cursorText = cursorMatch![2]!
   // Cursor on the "Submit" line of Claude's checkboxes: the list is read from
   // the numbered option just above.
   let anchor = c
   if (cursorText === SUBMIT) {
     for (let i = c - 1; i >= Math.max(0, c - 40) && anchor === c; i--) if (NUMBERED.test(lines[i]!)) anchor = i
   }
-  const col = textColumn(lines[anchor]!)
+  const col = textColumn(lines[anchor]!, gt)
   const options: RawOption[] = []
   let submit: RawOption | null = null
 
@@ -143,18 +169,18 @@ export function parseChoices(text: string | null | undefined, { strict = false, 
     let first = anchor
     for (let i = anchor - 1; i >= Math.max(0, anchor - 40); i--) {
       const line = lines[i]!
-      if (NUMBERED.test(line) && textColumn(line) === col) first = i
-      else if (line.trim() && !RULE.test(line) && textColumn(line) <= col) break
+      if (NUMBERED.test(line) && textColumn(line, gt) === col) first = i
+      else if (line.trim() && !RULE.test(line) && textColumn(line, gt) <= col) break
     }
     for (let i = first; i < lines.length; i++) {
       const line = lines[i]!
       const m = line.match(NUMBERED)
-      if (m && textColumn(line) === col) {
+      if (m && textColumn(line, gt) === col) {
         options.push({ n: Number(m[2]), label: m[3]!, hint: null, line: i, end: i })
-      } else if (options.length && !submit && /^\s*(?:❯\s+)?Submit$/.test(line) && textColumn(line) > col) {
+      } else if (options.length && !submit && /^\s*(?:❯\s+)?Submit$/.test(line) && textColumn(line, gt) > col) {
         // Claude's checkboxes: "Submit" below them, unnumbered.
         submit = { n: null, label: SUBMIT, hint: null, line: i, end: i }
-      } else if (options.length && line.trim() && !RULE.test(line) && textColumn(line) > col) {
+      } else if (options.length && line.trim() && !RULE.test(line) && textColumn(line, gt) > col) {
         // More indented lines just below an option: its description.
         const o = options[options.length - 1]!
         if (i === o.end + 1) {
@@ -184,7 +210,8 @@ export function parseChoices(text: string | null | undefined, { strict = false, 
   } else {
     if (strict) return null
     // Unnumbered options: lines adjacent to the cursor, same text column.
-    const sameCol = (l: string) => Boolean(l.trim()) && !RULE.test(l) && !/^\s*[❯›]/.test(l) && textColumn(l) === col
+    const sameCol = (l: string) => Boolean(l.trim()) && !RULE.test(l) && !/^\s*[❯›]/.test(l)
+      && !(gt && /^\s*>/.test(l)) && textColumn(l, gt) === col
     let first = c
     while (first - 1 >= 0 && sameCol(lines[first - 1]!)) first--
     let last = c
@@ -299,12 +326,16 @@ function markClaudeFree(options: ChoiceOption[]) {
 // Checkboxes: Space checks or unchecks, without confirming; among them, an
 // option without a box (Claude's Submit, Chat about this) is confirmed by Enter.
 export function keysFor(choices: Choices, index: number): string[] {
+  // Cline's permission box answers with the letter beside the option (`[y]`).
+  const key = choices.options[index]?.key
+  if (key) return [key]
   const from = choices.options[choices.cursor]?.n
   const to = choices.options[index]?.n
   const d = from && to ? to - from : index - choices.cursor
   const keys: string[] = []
-  const step = choices.horizontal ? (d > 0 ? 'right' : 'left') : (d > 0 ? 'down' : 'up')
-  for (let i = 0; i < Math.abs(d); i++) keys.push(step)
+  for (let i = 0; i < Math.abs(d); i++) keys.push(d > 0 ? 'down' : 'up')
+  // A form's free row (Other, a text field) takes its text where the cursor stands: no Enter before it.
+  if (choices.form && choices.options[index]?.free) return keys
   keys.push(choices.multi && choices.options[index]?.checked !== undefined ? 'space' : 'enter')
   return keys
 }
@@ -387,9 +418,6 @@ function readOmpField(lines: string[]): OmpField | null {
     rows: rows.length,
   }
 }
-export function parseOmpField(text: string | null | undefined): OmpField | null {
-  return text ? readOmpField(text.replace(/\s+$/, '').split('\n')) : null
-}
 
 export function parseOmpAsk(text: string | null | undefined, full = false): Choices | null {
   if (!text) return null
@@ -409,7 +437,7 @@ export function parseOmpAsk(text: string | null | undefined, full = false): Choi
     if (s === null) break
     sections[sections.length - 1]!.push(s)
   }
-  if (sections.length < 3) return null
+  if (sections.length < 3) return readOmpForm(lines, top, full)
   const header = sections[0]!.filter(l => l.trim())
   // Tabs (several questions, or checkboxes): "color    size    Submit", on
   // several rows in a narrow pane, always ending with Submit.
@@ -440,6 +468,115 @@ export function parseOmpAsk(text: string | null | undefined, full = false): Choi
   const shown = multi ? options.map(o => ({ ...o, checked: Boolean(o.checked) })) : options
   // Tab shown: only the ANSI screen tells (see ompActiveTab).
   return { question, cursor, options: shown, ...(multi ? { multi: true } : {}), ...(tabs ? { tabs } : {}) }
+}
+
+// omp 19.1+ asks with one HTML <form> (its `html` argument), drawn in a box with no rules and no key
+// legend: the question (intro paragraph, blank row, legend), then the options of the field the
+// cursor is in, then "Submit". The other fields are folded to a title with their answers:
+//
+//   ╭─ Ask · 1 of 3 answered ──────────╮
+//   │ Intro paragraph of the form      │   <p> before the first fieldset
+//   │                                  │
+//   │ ✓ Which database?                │   a field already answered, folded
+//   │    ✓ Postgres   SQLite           │
+//   │                                  │
+//   │ Which auth flows?                │   the field the cursor is in: <legend>
+//   │   ☑ Email + password             │   ○ ◉ radios, ☐ ☑ checkboxes
+//   │ ❯ ☐ Other:  type your own        │   free answer, typed where the cursor is
+//   │                                  │
+//   │ ○ Name                           │   a field not answered yet
+//   │   your name                      │
+//   │                                  │
+//   │   Submit                         │   ❯ Submit once every field has been through
+//   ╰──────────────────────────────────╯
+//
+// Enter on a radio chooses it and goes to the next field (or submits a form of one field); Space
+// checks a box; Enter with a box checked goes on. A text field has the cursor on its title.
+const OMP_FORM_CURSOR = new RegExp(`^${ompAlt(OMP_CURSOR)} (\\S.*)$`)
+const OMP_FORM_DONE = /^[✓✔] (\S.*)$/
+const OMP_FORM_OTHER = /^Other:\s+(.*)$/
+const OMP_FORM_PLACEHOLDER = 'type your own'
+const OMP_FORM_TEXT = 'Your answer'
+function readOmpForm(lines: string[], top: number, full: boolean): Choices | null {
+  const body: string[] = []
+  for (const line of lines.slice(top + 1)) {
+    const s = ompBoxText(line)
+    if (s === null) break
+    body.push(s)
+  }
+  while (body.length && !body[body.length - 1]!.trim()) body.pop()
+  const rows = body.map(l => OMP_OPTION.exec(l))
+  const cut = (s: string, n: number) => full ? s : s.slice(0, n)
+  // The question: the form's intro (its first paragraph, unless that is a folded field) and the
+  // legend lines [from, to].
+  const questionOf = (from: number, to: number) => {
+    const parts: string[] = []
+    let end = 0
+    while (end < body.length && body[end]!.trim()) end++
+    if (end > 0 && from > 0 && !/^[✓✔○] /.test(body[0]!)) parts.push(...body.slice(0, end))
+    if (to >= from) parts.push(...body.slice(from, to + 1))
+    return cut(parts.map(l => l.trim()).join(' '), 300) || null
+  }
+  const at = rows.findIndex(m => m && m[1])
+  if (at < 0) {
+    const h = body.findIndex(l => OMP_FORM_CURSOR.test(l))
+    if (h < 0) return null
+    const title = OMP_FORM_CURSOR.exec(body[h]!)![1]!
+    if (title === 'Submit') {
+      // Every field went through: their answers as Submit's description.
+      const answers: string[] = []
+      body.forEach((l, i) => {
+        const done = OMP_FORM_DONE.exec(l)
+        if (!done) return
+        const chips = (body[i + 1] ?? '').trim().split(/ {3,}/)
+        const chosen = chips.filter(c => /^[✓✔] /.test(c)).map(c => c.slice(2))
+        answers.push(`${done[1]}: ${chosen.length ? chosen.join(', ') : chips.join(' ')}`)
+      })
+      return { question: null, cursor: 0, options: [{ label: 'Submit', hint: answers.join(' · ').slice(0, full ? undefined : 200) || null }], form: true }
+    }
+    // A text field: its title has the cursor, its box (│) is under it.
+    if (!/^ {2}[│|]/.test(body[h + 1] ?? '')) return null
+    body[h] = title
+    return { question: questionOf(h, h), cursor: 0, options: [{ label: OMP_FORM_TEXT, hint: null, free: true }], form: true }
+  }
+  const cont = (i: number) => i < body.length && !rows[i] && /^ {4,}\S/.test(body[i]!)
+  let start = at
+  while (start > 0 && (rows[start - 1] || cont(start - 1))) start--
+  let end = at
+  while (end + 1 < body.length && (rows[end + 1] || cont(end + 1))) end++
+  const options: ChoiceOption[] = []
+  let cursor = -1
+  let multi = false
+  for (let i = start; i <= end; i++) {
+    const m = rows[i]
+    if (!m) {
+      const o = options[options.length - 1]!
+      o.label = cut(`${o.label} ${body[i]!.trim()}`, 200)
+      continue
+    }
+    if (m[1]) cursor = options.length
+    multi ||= OMP_CHECK.includes(m[2]!)
+    const checked = OMP_CHECKED.has(m[2]!) ? { checked: true } : {}
+    const other = OMP_FORM_OTHER.exec(m[3]!)
+    if (other) {
+      const typed = other[1]!.trim()
+      options.push({ label: OMP_OTHER, hint: typed && typed !== OMP_FORM_PLACEHOLDER ? cut(typed, 200) : null, free: true, ...checked })
+    } else options.push({ label: cut(m[3]!, 200), hint: null, ...checked })
+  }
+  // The legend: the paragraph just above the options.
+  const legendEnd = start - 1
+  let legendStart = start
+  if (legendEnd >= 0 && body[legendEnd]!.trim()) {
+    legendStart = legendEnd
+    while (legendStart > 0 && body[legendStart - 1]!.trim()) legendStart--
+  }
+  return {
+    question: questionOf(legendStart, legendEnd),
+    cursor,
+    options: multi ? options.map(o => ({ ...o, checked: Boolean(o.checked) })) : options,
+    form: true,
+    ...(multi ? { multi: true } : {}),
+  }
 }
 
 // omp's select dialog (tool approval, "Always for this session"…), a box
@@ -599,10 +736,6 @@ function readOmpApproval(lines: string[], full: boolean): Choices | null {
     ? { question: title?.[1] ?? null, cursor: 0, options: [options[cursor]!], detail }
     : { question: title?.[1] ?? null, cursor, options, detail }
 }
-// omp 18.14's approval prompt open at the bottom of the screen, over its composer.
-export function ompApprovalOpen(text: string | null | undefined): boolean {
-  return Boolean(text && readOmpApproval(text.replace(/\s+$/, '').split('\n'), false))
-}
 
 // omp's blocking prompt on screen: an open select dialog (its legend is at the
 // bottom of the screen), otherwise its "Ask" box.
@@ -687,8 +820,9 @@ export function pendingOmpAsk(lines: string[]): OmpAsked[] {
     else if (m.role === 'assistant' && Array.isArray(m.content)) {
       for (const part of m.content) {
         if (!part || part.type !== 'toolCall' || part.name !== 'ask' || !part.id) continue
-        const qs: Json[] = part.arguments && Array.isArray(part.arguments.questions) ? part.arguments.questions : []
-        pending.set(part.id, qs.filter(q => q && typeof q.question === 'string').map(q => ({
+        const args = part.arguments
+        const qs: Json[] = args && Array.isArray(args.questions) ? args.questions : []
+        pending.set(part.id, args && typeof args.html === 'string' ? askedFromHtml(args.html) : qs.filter(q => q && typeof q.question === 'string').map(q => ({
           question: q.question.trim(),
           options: (Array.isArray(q.options) ? q.options : []).filter((o: Json) => o && typeof o.label === 'string')
             .map((o: Json) => ({ label: o.label, description: typeof o.description === 'string' && o.description.trim() ? o.description.trim() : null })),
@@ -697,6 +831,33 @@ export function pendingOmpAsk(lines: string[]): OmpAsked[] {
     }
   }
   return [...pending.values()].pop() || []
+}
+
+// omp 19.1+ passes one HTML <form> (`html`) instead of `questions`: a question per fieldset
+// (the <legend> after the form's first <p>, as the box shows them, options are the <label>s of
+// its radios and checkboxes) and per text field outside a fieldset (its label, no options).
+const HTML_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: '\'', nbsp: ' ' }
+function htmlText(html: string): string {
+  return html.replace(/<[^>]*>/g, ' ').replace(/&(?:#(\d+)|#x([0-9a-f]+)|(\w+));/gi, (m, dec, hex, name) =>
+    dec ? String.fromCodePoint(Number(dec)) : hex ? String.fromCodePoint(parseInt(hex, 16)) : HTML_ENTITIES[String(name).toLowerCase()] ?? m).replace(/\s+/g, ' ').trim()
+}
+export function askedFromHtml(html: string): OmpAsked[] {
+  const form = html.replace(/<!--[\s\S]*?-->/g, '')
+  const intro = /<p\b[^>]*>([\s\S]*?)<\/p>/i.exec(form.split(/<fieldset\b/i)[0]!)
+  const lead = intro ? htmlText(intro[1]!) : ''
+  const asked = (title: string, options: OmpAsked['options']) => ({ question: [lead, title].filter(Boolean).join(' '), options })
+  const out: OmpAsked[] = []
+  for (const f of form.matchAll(/<fieldset\b[^>]*>([\s\S]*?)<\/fieldset>/gi)) {
+    const legend = /<legend\b[^>]*>([\s\S]*?)<\/legend>/i.exec(f[1]!)
+    const options = [...f[1]!.matchAll(/<label\b[^>]*>([\s\S]*?)<\/label>/gi)]
+      .filter(l => /<input\b[^>]*\btype\s*=\s*["']?(?:radio|checkbox)\b/i.test(l[1]!))
+      .map(l => ({ label: htmlText(l[1]!), description: null }))
+    out.push(asked(legend ? htmlText(legend[1]!) : '', options))
+  }
+  for (const l of form.replace(/<fieldset\b[\s\S]*?<\/fieldset>/gi, '').matchAll(/<label\b[^>]*>([\s\S]*?)<\/label>/gi)) {
+    if (/<(?:input\b(?![^>]*\btype\s*=\s*["']?(?:radio|checkbox|hidden|submit|button)\b)|textarea\b|select\b)/i.test(l[1]!)) out.push(asked(htmlText(l[1]!.replace(/<(textarea|select)\b[\s\S]*?<\/\1>/gi, '')), []))
+  }
+  return out
 }
 
 // Question recognized by its start, ignoring whitespace: omp joins the
@@ -722,7 +883,7 @@ export function completeOmpAsk(choices: Choices, asked: OmpAsked[]): Choices {
 // Claude's AskUserQuestion call still unanswered (JSON lines of its
 // transcript): its questions, in full, with every option. The box may show
 // only a window of the options (short pane) and wraps the question.
-export interface ClaudeAsked extends OmpAsked { multi: boolean }
+export interface ClaudeAsked extends OmpAsked { multi: boolean, call?: string }
 export function pendingClaudeAsk(lines: string[]): ClaudeAsked[] {
   const pending = new Map<string, ClaudeAsked[]>()
   for (const line of lines) {
@@ -740,6 +901,7 @@ export function pendingClaudeAsk(lines: string[]): ClaudeAsked[] {
         if (!part || part.type !== 'tool_use' || part.name !== 'AskUserQuestion' || !part.id) continue
         const qs: Json[] = part.input && Array.isArray(part.input.questions) ? part.input.questions : []
         pending.set(part.id, qs.filter(q => q && typeof q.question === 'string').map(q => ({
+          call: part.id,
           question: q.question.trim(),
           multi: Boolean(q.multiSelect),
           options: (Array.isArray(q.options) ? q.options : []).filter((o: Json) => o && typeof o.label === 'string')
@@ -778,6 +940,8 @@ export function completeClaudeAsk(choices: Choices, asked: ClaudeAsked[], checks
   }
   const q = asked.find(a => sameQuestion(choices.question, a.question) && fits(a)) || asked.find(fits)
   if (!q) return choices
+  // The pending call names the request; each of its questions is its own card.
+  if (q.call) choices = { ...choices, identity: callIdentity(q.call, q.question) }
   const k = q.options.length
   const free = choices.options.find(o => o.free)
   if (!multi) {
@@ -810,323 +974,71 @@ export function sameQuestion(a: string | null | undefined, b: string | null | un
   return x && y ? x.startsWith(y) || y.startsWith(x) : x === y
 }
 
-// Identity describes the native question, not surrounding output or selection.
-// Permission details are part of the question; checkbox/cursor state is not.
+// Claude's auto-block countdown, a windowed body's "↑ 3 more lines".
+const VOLATILE = /will automatically block this request in|^\s*[↑↓]\s*\d+\s+more\b/i
+// Exact screen identity: any byte of the question, options or detail, but for
+// lines that change on their own (VOLATILE). Only used to see that an answer
+// field opened (coreChoose).
 const identity = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-export function promptIdentity(text: string | null | undefined, agent?: string | null): string {
-  const c = agent === 'devin' ? parseDevinDialog(text)
-    : agent === 'omp' ? parseOmpPrompt(text, true)
-    : agent === 'opencode' ? parseOpenCodePermission(text)
-    : agent ? parseChoices(text, { full: true }) : parseChoices(text, { full: true }) || parseOmpPrompt(text, true)
-  return identity(c ? { question: c.question, options: c.options.map(({ label, hint, n, free }) => ({ label, hint, n, free })), detail: c.detail, multi: c.multi, tabs: c.tabs } : null)
+export function promptIdentity(screen: string | null | undefined, agent?: string | null): string {
+  const text = screen?.split('\n').filter(l => !VOLATILE.test(l)).join('\n')
+  const c = agent === 'omp' ? parseOmpPrompt(text, true)
+    : agent === 'cline' ? parseClineApproval(text)
+      : agent ? parseChoices(text, { full: true, agent }) : parseChoices(text, { full: true }) || parseOmpPrompt(text, true)
+  return identity(c ? { question: c.question, options: c.options.map(({ label, hint, n, free, key }) => ({ label, hint, n, free, key })), detail: c.detail, multi: c.multi, tabs: c.tabs } : null)
 }
-export function menuIdentity(menu: InteractiveMenu, target: MenuEntry | undefined = menu.cursor === null ? undefined : menu.items[menu.cursor]): string {
-  return identity({ title: menu.title, target: target ? { label: target.label, hint: target.hint, header: target.header } : null, actions: menu.actions })
+
+// Card identity (WHR-607): what the answer is about, not how the screen draws it.
+// The pending tool call's id when the transcript names it (callIdentity), else a
+// loose key of the screen: question, option numbers and the start of each
+// option's text, the detail without whitespace (wrapping and terminal size move
+// none of them), VOLATILE lines left out. Cursor and checkboxes never count.
+const squash = (s: string | null | undefined) => (s || '').replace(/\s+/g, '').replace(/…/g, '')
+const LABEL_KEY = 24
+export function looseIdentity(c: Choices): string {
+  const d = c.detail
+  const body = d && [d.file, d.command].filter(Boolean).join('\n').split('\n').filter(l => !VOLATILE.test(l)).join('')
+  return 'screen:' + identity({
+    q: squash(c.question).slice(0, 200),
+    o: c.options.map((o, i) => [o.n ?? i, Boolean(o.free), squash(o.label + (o.hint || '')).slice(0, LABEL_KEY)]),
+    d: d ? squash(d.tool) + squash(body) : null,
+    multi: Boolean(c.multi),
+    tabs: c.tabs?.map(squash),
+  })
 }
-export function waitIdentity(screen: WaitScreen): string {
-  return identity({ kind: screen.kind, title: screen.title, lines: screen.lines, actions: screen.actions })
+export const callIdentity = (call: string, question?: string | null) => 'call:' + identity({ call, q: squash(question) })
+
+// The option tapped and the one on screen now: one label starts the other
+// (the screen may wrap it, or the card hold its full text).
+export function sameOptionLabel(a: string | null | undefined, b: unknown): boolean {
+  const x = squash(a)
+  const y = typeof b === 'string' ? squash(b) : ''
+  return Boolean(x && y) && (x.startsWith(y) || y.startsWith(x))
+}
+
+// Among the pending tool calls, the one this permission prompt asks for. Only
+// the dialog counts, not the output above it: its detail as read from the
+// screen, else (a short pane scrolled it away) what follows the last rule. A
+// call is named by its file, its whole command, or failing that the start of
+// its command; it is taken only when it alone is named (parallel calls, a
+// lagging transcript): otherwise the screen's own key stays the identity.
+export function pickCall(calls: PendingCall[], text: string, c: Choices): PendingCall | null {
+  if (!calls.length || !(c.detail || isPermissionQuestion(c.question))) return null
+  const lines = text.split('\n')
+  const rule = lines.findLastIndex(l => /^\s*[─━═]{8,}\s*$/.test(l))
+  const dialog = squash(c.detail ? [c.detail.file, c.detail.command].join('') : lines.slice(rule + 1).join(''))
+  const only = (key: (d: PromptDetail) => string) => {
+    const named = calls.filter((k) => { const s = key(k.detail); return Boolean(s) && dialog.includes(s) })
+    return named.length === 1 ? named[0]! : named.length ? undefined : null
+  }
+  const whole = only(d => (d.file ? squash(d.file.split('/').pop()) : squash(d.command)))
+  return whole !== null ? whole ?? null : only(d => (d.file ? '' : squash(d.command).slice(0, LABEL_KEY))) ?? null
 }
 
 // On-screen prompt re-read before choose/nav; Claude questions can be
 // completed by the pending transcript call after their screen identity is set.
 export function screenChoices(text: string | null | undefined, agent: string | null | undefined, asked: ClaudeAsked[] = []): Choices | null {
-  const c = agent === 'devin' ? parseDevinDialog(text)
-    : agent === 'omp' ? parseOmpPrompt(text)
-    // OpenCode's boxed dialog does not speak the Claude/Codex option grammar;
-    // only its own permission shape is accepted (a generic match is a misread,
-    // see inputVisible's agent scoping).
-    : agent === 'opencode' ? parseOpenCodePermission(text)
-    // Command Code's own dialogs look like the generic grammar ("❯ 1. …")
-    // but are answered by their own keys — the terminal keeps them.
-    : agent === 'cmd' ? null
-    : parseChoices(text) || parseChoices(text, { strict: true })
-  if (c) c.identity = promptIdentity(text, agent)
+  const c = agent === 'omp' ? parseOmpPrompt(text) : parseChoices(text, { agent }) || parseChoices(text, { strict: true, agent })
+  if (c) c.identity = looseIdentity(c)
   return c && agent === 'claude' ? completeClaudeAsk(c, asked) : c
-}
-
-// Visible input field = a "❯" (Claude) or "›" (Codex) line at the bottom of
-// the screen. Some commands (/usage, /context all…) open a full-screen
-// panel that hides it until Escape is pressed.
-// Full-screen panel (/usage…) hiding the input, closed by Esc before a send:
-// no prompt line at all. A menu's cursor line keeps it open (the user may be
-// going through it, e.g. an /mcp authentication). Claude and Codex only: other
-// agents' input has no "❯"/"›" line (omp: "╰─"), and Escape twice on an idle
-// omp opens its branch selector, which then swallows the message.
-export function panelOpen(text: string | null | undefined, agent: string | null | undefined): boolean {
-  if (agent !== 'claude' && agent !== 'codex') return false
-  const lines = String(text || '').replace(/\s+$/, '').split('\n').slice(-12)
-  return !lines.some((l, i) => /^\s*[❯›](\s|$)/.test(l) || bashInput(l, lines[i - 1]))
-}
-
-// Claude's input field in bash mode (a "!" typed first): "!" prompt right
-// under the (pink) rule, "! for shell mode" below. Not a panel or a menu:
-// Escape there would throw away what the field holds.
-const bashInput = (line: string, above: string | undefined) => /^!(\s|$)/.test(line) && /^\s*─{3,}/.test(above || '')
-
-// Claude's input line sits right under a ─── rule: a menu's cursor line
-// ("❯ 1. Yes, proceed", /mcp, /hooks…) is not its input field. omp's field
-// ends with a "╰─" line followed by the text typed, under its status line
-// ("π > Opus > ~/demo ▶─1%────1M─"); a box's bottom is a longer rule.
-export function inputVisible(text: string | null | undefined, agent?: string | null): boolean {
-  if (ompApprovalOpen(text)) return false
-  const t = String(text || '')
-  // Devin and OpenCode have their own composers: the ›/❯/╰─ recognizers can
-  // match glyphs inside their output, so only their box anchors count — and
-  // an OpenCode dialog marker anywhere on screen rules its field out.
-  if (agent === 'devin') return devinFieldOnScreen(t)
-  if (agent === 'opencode') return opencodeFieldOnScreen(t)
-  // Command Code's composer is a ❯ line inside its ─ box; its dialogs use the
-  // same glyph on option rows, so the box anchors alone cannot tell them apart.
-  if (agent === 'cmd') return cmdFieldOnScreen(t)
-  const lines = t.replace(/\s+$/, '').split('\n').slice(-12)
-  return lines.some((l, i) => /^\s*›(\s|$)/.test(l)
-    || (/^\s*❯(\s|$)/.test(l) && /^\s*─{3,}/.test(lines[i - 1] || ''))
-    || /^╰─(\s|$)/.test(l)
-    || bashInput(l, lines[i - 1]))
-    || devinFieldOnScreen(t)
-    || opencodeFieldOnScreen(t)
-}
-
-// Devin's composer (v3000.x): the last "❭" line on screen is its input field
-// only when the box's bottom rule follows — during a permission dialog the
-// last "❭" line is the dialog's ("❭ Allow ←…→ Once"), followed by its option
-// rows, not a rule. A "❭" replayed in the scrollback is followed by the
-// reply, not a rule either. Same anchor as devinFieldLine (unqueue.ts).
-function devinFieldOnScreen(text: string): boolean {
-  const lines = String(text || '').split('\n')
-  let at = -1
-  for (let i = lines.length - 1; i >= 0 && at < 0; i--) if (/^❭(?: |$)/.test(lines[i]!.replace(/\s+$/, ''))) at = i
-  if (at < 0) return false
-  // Below the field: blank rows and indented wrap continuations precede the
-  // box's bottom rule — a BARE "───" line. A titled rule ("─── Title ───")
-  // or the dialog's unindented legend ends the scan without a field.
-  for (let i = at + 1; i < lines.length; i++) {
-    const l = lines[i]!.replace(/\s+$/, '')
-    if (!l.trim()) continue
-    if (/^\s{2,}\S/.test(l)) continue
-    return /^─{2,}$/.test(l)
-  }
-  return false
-}
-
-// OpenCode 2.x composer: its "┃" input lines sit directly above the box's
-// "╹▀" bottom rule (the status footer follows that rule). A permission or
-// question dialog keeps that box on screen, so its markers must also be
-// absent — the same dialog rows herdr's opencode.toml detects as "blocked"
-// (the pane is an alternate-screen TUI: no scrollback replays to exclude).
-// Same conjunction herdr's opencode.toml uses for "blocked" — a lone word
-// like "enter confirm" in ordinary output must not keep a message held.
-const OPENCODE_DIALOG_TITLE = /△ Permission required/
-const OPENCODE_DIALOG_DISMISS = /esc dismiss/
-const OPENCODE_DIALOG_ACTION = /enter (confirm|submit|toggle)/
-const OPENCODE_DIALOG_NAV = /↑↓ select|⇆ tab/
-function opencodeFieldOnScreen(text: string): boolean {
-  const lines = String(text || '').split('\n')
-  const last = lines.length - 1
-  const bottom = lines.slice(Math.max(0, last - 12))
-  const dialog = bottom.some(l => OPENCODE_DIALOG_TITLE.test(l))
-    || (bottom.some(l => OPENCODE_DIALOG_DISMISS.test(l)) && bottom.some(l => OPENCODE_DIALOG_ACTION.test(l)) && bottom.some(l => OPENCODE_DIALOG_NAV.test(l)))
-  if (dialog) return false
-  for (let i = last; i >= Math.max(1, last - 8); i--) {
-    if (/^\s*╹▀{3,}/.test(lines[i]!.replace(/\s+$/, ''))) return /^\s*┃/.test(lines[i - 1]!)
-  }
-  return false
-}
-
-// Command Code's composer (v1.88.x), captured on a live pane:
-//
-//   ───────────────────────────
-//   ❯ Ask your question...
-//   ───────────────────────────
-//     ? for shortcuts
-//
-// The "❯" line is the input field only while boxed by bare rules AND holding
-// no text: a draft ("❯ /" opening the command menu below, or typed text)
-// receives whatever is typed and its Enter runs the highlighted menu entry —
-// never type over it. Its dialogs draw the same glyph on option rows
-// ("❯ 1. Yes, proceed" with "↑/↓ to navigate · enter to select" hints), and a
-// permission dialog can leave the composer box on screen below it, so any
-// option cursor or selection hints rule the whole screen out. An empty field
-// shows its placeholder text instead; other locales' placeholders read as a
-// draft and simply hold (fail closed).
-const CMD_OPTION_CURSOR = /^\s*❯\s*\d{1,2}\.\s/
-const CMD_DIALOG_HINTS = /↑\/↓ to navigate|enter to select|esc to exit/i
-function cmdFieldOnScreen(text: string): boolean {
-  const lines = String(text || '').split('\n').map(l => l.replace(/\s+$/, ''))
-  for (const l of lines) {
-    if (CMD_OPTION_CURSOR.test(l) || CMD_DIALOG_HINTS.test(l)) return false
-  }
-  let at = -1
-  for (let i = lines.length - 1; i >= 0 && at < 0; i--) if (/^\s*❯/.test(lines[i]!)) at = i
-  if (at < 1 || !/^\s*─{3,}/.test(lines[at - 1]!) || !/^\s*─{3,}/.test(lines[at + 1] || '')) return false
-  const content = lines[at]!.replace(/^\s*❯\s*/, '').trim()
-  return content === '' || /^ask your question/i.test(content)
-}
-
-// Devin's permission dialog (v3000.x), captured on a live pane:
-//
-//    ⏺ Running command
-//    └ $ sleep 45
-//
-//   ❭ Allow       ← ◼◼◼◼ → Once     Exec(sleep)
-//     Bypass mode
-//     Deny
-//
-//   ↑↓ select · ←→ scope · e edit · ↵ confirm · esc cancel
-//
-// The ❭ row is the cursor; "← ◼…◼ → <scope>" is Allow's scope slider, not a
-// separate option, and the right-aligned word is the requested action. Only
-// this exact legend marks the dialog — a scrollback "❭" echo of a sent
-// message must not read as a prompt.
-const DEVIN_LEGEND = /^\s*↑↓ select · ←→ scope · (?:e edit · )?↵ confirm · esc cancel\s*$/
-const DEVIN_OPTION = /^\s*(❭ )?(Allow|Bypass mode|Deny)(?:\s|←|$)/
-// "Allow       ← ◼◼◼◼ → Once     Exec(sleep)" → scope "Once", action
-// "Exec(sleep)". The scope is part of the question so a re-scoped dialog
-// fails the identity check at answer time.
-const DEVIN_ACTION = /→\s*(\S+)(?:\s{2,}(\S.*))?\s*$/
-
-export function parseDevinDialog(text: string | null | undefined): Choices | null {
-  if (!text) return null
-  const lines = String(text).split('\n').map(l => l.replace(/\s+$/, ''))
-  const legend = lines.findLastIndex(l => DEVIN_LEGEND.test(l))
-  if (legend < 0) return null
-  // A composer field (❭ + bottom rule, wrap continuations allowed) BELOW
-  // the legend means the dialog is scrollback replay above a live input.
-  if (devinFieldOnScreen(lines.slice(legend + 1).join('\n'))) return null
-  // The three option rows above the legend (blank rows may separate).
-  const opts: { label: string, cursor: boolean, i: number }[] = []
-  for (let i = legend - 1; i >= 0 && opts.length < 3; i--) {
-    const l = lines[i]!
-    if (!l.trim()) { if (opts.length) break; continue }
-    const m = DEVIN_OPTION.exec(l)
-    if (!m) break
-    opts.unshift({ label: m[2]!, cursor: Boolean(m[1]), i })
-  }
-  if (opts.length !== 3 || opts[0]!.label !== 'Allow' || opts[1]!.label !== 'Bypass mode' || opts[2]!.label !== 'Deny') return null
-  const cursor = opts.findIndex(o => o.cursor)
-  if (cursor < 0) return null
-  const m = DEVIN_ACTION.exec(lines[opts[0]!.i]!)
-  const scope = m?.[1]?.trim()
-  const action = m?.[2]?.trim()
-  const question = `Allow Devin to run${action ? `: ${action}` : ''}${scope ? ` — ${scope}` : '?'}`
-  return { question, cursor, options: opts.map(o => ({ label: o.label, hint: null })) }
-}
-
-// OpenCode 2.x permission dialog (captured live; 100 and 60 columns):
-//
-//   ┃
-//   ┃  △ Permission required
-//   ┃    # Shell command
-//   ┃
-//   ┃  - echo probe
-//   ┃
-//   ┃
-//   ┃   Allow once   Always allow   Reject
-//   ┃
-//   ┃  ctrl+f fullscreen  ⇆ select  enter confirm
-//   ┃
-//
-// "→ Edit probe.txt" replaces "# Shell command" / "- …" for file edits. The
-// cursor is only a background colour (no glyph), so the caller may pass the
-// ANSI screen to read it; without it the cursor stays -1. Answering does not
-// depend on the cursor: the permission API replies by decision.
-const OC_PERMISSION = /^\s*[┃│]?\s*△\s*Permission required\b/
-const OC_SELECT = /⇆\s*select|ctrl\+f\s+fullscreen/
-const OC_BOX = /^\s*[┃│]\s?/
-const OC_ACTION = /^(?:#|→|➜)\s+(\S.*)$/
-const OC_RESOURCE = /^-\s+(\S.*)$/
-const OC_DECISION: Record<string, string> = { 'Allow once': 'once', 'Always allow': 'always', 'Reject': 'reject' }
-
-export function opencodeDecision(label: string): 'once' | 'always' | 'reject' | null {
-  const d = OC_DECISION[String(label || '').trim()]
-  return d === 'once' || d === 'always' || d === 'reject' ? d : null
-}
-
-function opencodeCursor(ansi: string | null | undefined, labels: string[]): number {
-  if (!ansi) return -1
-  const rows = String(ansi).split('\n').map(ansiCells)
-  for (let r = rows.length - 1; r >= 0; r--) {
-    const row = rows[r]!
-    if (!labels.every(l => row.text.includes(l))) continue
-    // The row's background dominates; the selected label is painted on
-    // another one (the theme's accent, or reverse video).
-    const counts = new Map<string, number>()
-    for (const mark of row.marks) counts.set(mark, (counts.get(mark) || 0) + 1)
-    let base = ''
-    let most = -1
-    for (const [mark, n] of counts) if (n > most) { most = n; base = mark }
-    const lit: number[] = []
-    labels.forEach((label, i) => {
-      const at = row.text.indexOf(label)
-      if (at > 0 && row.marks.slice(at, at + label.length).some(m => m && m !== base)) lit.push(i)
-    })
-    if (lit.length === 1) return lit[0]!
-    return -1
-  }
-  return -1
-}
-
-export function parseOpenCodePermission(text: string | null | undefined, ansi?: string | null): Choices | null {
-  // The plain read gives the rows; the ANSI read is the same screen with the
-  // colours the cursor hides in. A caller with only ANSI passes null as text:
-  // its stripped text then supplies the rows.
-  const plain = text ? String(text) : ansi ? String(ansi).split('\n').map(l => ansiCells(l).text).join('\n') : ''
-  if (!plain.trim()) return null
-  const lines = plain.split('\n').map(l => l.replace(/\s+$/, ''))
-  const title = lines.findLastIndex(l => OC_PERMISSION.test(l))
-  if (title < 0) return null
-  const legend = lines.findIndex((l, i) => i > title && OC_SELECT.test(l))
-  if (legend < 0) return null
-  // Options sit on the legend row (wide pane) or on the last content row
-  // above it (narrow pane). Known labels only: the rest of the legend is
-  // "ctrl+f fullscreen", "⇆ select", "enter confirm".
-  const optionRows = [lines[legend]!, ...lines.slice(title + 1, legend).reverse()]
-  let labels: string[] = []
-  for (const l of optionRows) {
-    const parts = l.replace(OC_BOX, '').split(/\s{2,}/).map(s => s.trim()).filter(Boolean)
-    const hit = parts.filter(p => OC_DECISION[p])
-    if (hit.length >= 2) { labels = hit; break }
-  }
-  if (!labels.length) return null
-  let action = ''
-  let actionLabel = ''
-  const resources: string[] = []
-  const notes: string[] = []
-  for (const l of lines.slice(title + 1, legend)) {
-    const s = l.replace(OC_BOX, '').trim()
-    if (!s || OC_SELECT.test(s) || l === lines[legend]) continue
-    const a = OC_ACTION.exec(s)
-    if (a) {
-      actionLabel = a[1]!.trim()
-      if (/^edit\b/i.test(actionLabel)) {
-        action = 'edit'
-        const file = actionLabel.replace(/^edit\s*/i, '').trim()
-        if (file) resources.push(file)
-      } else if (/shell|command|bash/i.test(actionLabel)) action = 'bash'
-      // Other actions (web fetch, read, MCP…) have no captured screen yet:
-      // leave them to the terminal rather than inventing a mapping.
-      else return null
-      continue
-    }
-    const r = OC_RESOURCE.exec(s)
-    if (r) { resources.push(r[1]!.trim()); continue }
-    if (!labels.includes(s)) notes.push(s)
-  }
-  if (!action) return null
-  const resource = resources.join(' · ').slice(0, 400)
-  const detail: PromptDetail = { tool: actionLabel || action, ...(resource ? action === 'edit' ? { file: resource } : { command: resource } : {}), ...(notes.length ? { description: notes.join(' ').slice(0, 600) } : {}) }
-  const question = action === 'bash'
-    ? `Allow OpenCode to run${resource ? `: ${resource}` : ' a command'}?`
-    : action === 'edit'
-      ? `Allow OpenCode to edit${resource ? `: ${resource}` : ' a file'}?`
-      : `Allow OpenCode to ${actionLabel.toLowerCase() || action}${resource ? `: ${resource}` : ''}?`
-  return {
-    question,
-    // Never guess a colour-only cursor: callers that need it pass ANSI.
-    cursor: opencodeCursor(ansi, labels),
-    options: labels.map(label => ({ label, hint: null })),
-    detail,
-    horizontal: true,
-    permission: { action, resources },
-  }
 }

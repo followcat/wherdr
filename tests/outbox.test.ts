@@ -1,7 +1,7 @@
 // A message shows in the conversation from the tap on Send: one bubble, from
 // "sending" to the server's record to the transcript, never two, never lost.
 import { describe, expect, it } from 'vitest'
-import { type OutboxItem, REPEAT_MS, SETTLED_MS, addSending, failLocal, isRepeat, newOutboxId, prune, recentSends, resend, settle, withOutbox } from '../app/utils/outbox'
+import { GONE_MAX_MS, type OutboxItem, REPEAT_MS, SETTLED_MS, SendTimeout, addSending, chainSend, failLocal, fromSaved, isRepeat, mergeSaved, newOutboxId, prune, recentSends, resend, settle, toSave, withOutbox } from '../app/utils/outbox'
 import { pendingQueue } from '../app/utils/pendingQueue'
 import type { ChatItem, QueuedMessage } from '../shared/types'
 
@@ -28,7 +28,7 @@ describe('outbox: one bubble from the tap to the transcript', () => {
 
   it('takes the held state of the server, under the same id', () => {
     const box = settle(addSending([], 'w-a', 'hi', T0), 'w-a', { id: 'w-a', text: 'hi', at: T0 + 900, state: 'held', reason: 'busy' }, T0 + 900)
-    expect(shown([], box)).toEqual([expect.objectContaining({ id: 'w-a', state: 'held', reason: 'busy' })])
+    expect(shown([], box)).toEqual([expect.objectContaining({ id: 'w-a', state: 'held' })])
   })
 
   it('drops the bubble once the transcript has the message', () => {
@@ -37,8 +37,18 @@ describe('outbox: one bubble from the tap to the transcript', () => {
     expect(shown([], box, items)).toEqual([])
   })
 
-  it('removes the bubble when the server keeps no record (typed as an answer)', () => {
-    expect(settle(addSending([], 'w-a', 'yes', T0), 'w-a', null, T0 + 300)).toEqual([])
+  // herdr-core answers {ok, started}, never a record: the message was typed
+  // into the agent. The bubble stayed "sending" a moment, then vanished.
+  it('keeps the bubble as a sent message when the server keeps no record', () => {
+    const box = settle(addSending([], 'w-a', 'Fix the build', T0), 'w-a', null, T0 + 300)
+    expect(box).toEqual([{ id: 'w-a', text: 'Fix the build', at: T0, settledAt: T0 + 300 }])
+    expect(shown([], box)).toEqual([expect.objectContaining({ id: 'w-a', state: null })])
+    // Typed into an idle agent: shown as sent, not as still sending.
+    expect(pendingQueue({ mine: box, claude: [], items: [], screen: null, idle: true })).toEqual([expect.objectContaining({ id: 'w-a', phase: 'sent' })])
+    // Until a read made long enough after the send (see prune).
+    const gone = prune(box, [], T0 + 1000, T0 + 900)
+    expect(gone).toHaveLength(1)
+    expect(prune(gone, [], T0 + 12_000, T0 + 11_000)).toEqual([])
   })
 
   it('keeps messages typed in a row in the order of the taps', () => {
@@ -57,17 +67,11 @@ describe('outbox: a send that fails', () => {
     expect(shown([], box)).toEqual([expect.objectContaining({ id: 'w-a', raw: text, state: 'failed', local: true, photos: ['2026-01-01T10-00-00-000Z-a.jpg'] })])
   })
 
-  it('sends again under the same bubble on Retry', () => {
-    const box = resend(failLocal(addSending([], 'w-a', 'hi', T0), 'w-a'), 'w-a')
-    expect(box).toEqual([{ id: 'w-a', text: 'hi', at: T0, state: 'sending' }])
-  })
-
-  it('keeps the terminator through failure and Retry: not sent back as a plain Enter', () => {
-    let box = addSending([], 'w-a', 'Summarize the diff', T0, 'tab')
-    box = failLocal(box, 'w-a')
-    expect(box[0]).toMatchObject({ state: 'failed', local: true, submitKey: 'tab' })
-    box = resend(box, 'w-a')
-    expect(box).toEqual([{ id: 'w-a', text: 'Summarize the diff', at: T0, state: 'sending', submitKey: 'tab' }])
+  it('sends again under the same bubble on Retry, its photo still a photo', () => {
+    const text = 'hi\n/srv/core/files/t1/2026-01-01T10-00-00-000Z-a1b2c3.png'
+    const box = resend(failLocal(addSending([], 'w-a', text, T0), 'w-a'), 'w-a')
+    expect(box).toEqual([{ id: 'w-a', text, at: T0, state: 'sending' }])
+    expect(shown([], box)).toEqual([expect.objectContaining({ id: 'w-a', state: 'sending', photos: ['2026-01-01T10-00-00-000Z-a1b2c3.png'] })])
   })
 })
 
@@ -78,9 +82,29 @@ describe('outbox: prune on a new server state', () => {
     expect(prune(settled, [{ id: 'w-a', text: 'hi' }], T0 + 8100)).toEqual([])
   })
 
-  it('keeps an answered record a while after a slow send, then forgets it', () => {
-    expect(prune(settled, [], T0 + 9000)).toHaveLength(1)
-    expect(prune(settled, [], T0 + 8000 + SETTLED_MS)).toEqual([])
+  it('keeps a taken record until a read made well after it left, then forgets it', () => {
+    const gone = prune(settled, [], T0 + 9000)
+    expect(gone).toEqual([expect.objectContaining({ id: 'w-a', goneAt: T0 + 9000 })])
+    // A read that started too soon may predate the message in the transcript.
+    expect(prune(gone, [], T0 + 9000 + SETTLED_MS, T0 + 9500)).toHaveLength(1)
+    expect(prune(gone, [], T0 + 9000 + SETTLED_MS, T0 + 9000 + SETTLED_MS)).toEqual([])
+  })
+
+  // The agent took the message, then every read of the transcript failed
+  // (reconnecting): the bubble stayed 10 s, then vanished.
+  it('keeps a sent message shown while the transcript cannot be read', () => {
+    expect(GONE_MAX_MS).toBe(5 * 60_000)
+    let box = prune(settled, [], T0 + 9000, T0 + 7000)
+    for (let t = T0 + 10_000; t < T0 + 9000 + GONE_MAX_MS; t += 1500) box = prune(box, [], t, T0 + 7000)
+    expect(shown([], box)).toEqual([expect.objectContaining({ id: 'w-a', raw: 'hi' })])
+    // Never read again for that long: it goes anyway.
+    expect(prune(box, [], T0 + 9000 + GONE_MAX_MS, T0 + 7000)).toEqual([])
+  })
+
+  it('counts the wait from when the agent took a message held for a long time', () => {
+    // Listed (held) for minutes after the send's answer, then taken just now.
+    const taken = T0 + 300_000
+    expect(prune(settled, [], taken, taken - 500)).toHaveLength(1)
   })
 
   it('never forgets a bubble still sending or never delivered', () => {
@@ -119,5 +143,59 @@ describe('outbox: an echo of the message just sent', () => {
     const list = [{ text: 'old', at: T0 - REPEAT_MS }, { text: 'new', at: T0 - 1 }]
     expect(recentSends(list, T0)).toEqual([{ text: 'new', at: T0 - 1 }])
     expect(isRepeat(list, 'old', T0)).toBe(false)
+  })
+})
+
+describe('outbox: sends of a conversation, one after the other', () => {
+  it('a message queued behind a failed one is still sent', async () => {
+    const sent: string[] = []
+    const first = chainSend(undefined, async () => { sent.push('! cd /x\nls'); throw new Error('refused') })
+    const second = chainSend(first, async () => { sent.push('!'); return 'ok' })
+    await expect(first).rejects.toThrow('refused')
+    await expect(second).resolves.toBe('ok')
+    expect(sent).toEqual(['! cd /x\nls', '!'])
+  })
+
+  it('a send with no answer fails at its deadline and frees the ones behind it', async () => {
+    let aborted = false
+    // Never answers, and ignores the signal (the deadline still fires).
+    const hung = chainSend(undefined, (signal) => { signal.addEventListener('abort', () => { aborted = true }); return new Promise<string>(() => {}) }, 20)
+    const next = chainSend(hung, async () => 'sent', 20)
+    await expect(hung).rejects.toBeInstanceOf(SendTimeout)
+    expect(aborted).toBe(true)
+    await expect(next).resolves.toBe('sent')
+  })
+
+  it('waits for the earlier send before starting the next', async () => {
+    const order: string[] = []
+    let release!: () => void
+    const first = chainSend(undefined, () => new Promise<void>((r) => { release = () => { order.push('first'); r() } }))
+    const second = chainSend(first, async () => { order.push('second') })
+    await new Promise(r => setTimeout(r, 5))
+    expect(order).toEqual([])
+    release()
+    await second
+    expect(order).toEqual(['first', 'second'])
+  })
+})
+
+describe('outbox: across a page reload', () => {
+  it('keeps "Not sent" for Retry, sends back to the field what was sending, forgets what the server confirmed', () => {
+    let box = addSending([], 'w-a', 'not sent', T0)
+    box = failLocal(box, 'w-a')
+    box = addSending(box, 'w-b', 'was sending', T0 + 1)
+    box = settle(addSending(box, 'w-c', 'confirmed', T0 + 2), 'w-c', null, T0 + 3)
+    const back = fromSaved(JSON.parse(JSON.stringify({ p1: toSave(box) })))
+    expect(back.boxes).toEqual({ p1: [{ id: 'w-a', text: 'not sent', at: T0, state: 'failed', local: true }] })
+    expect(back.back).toEqual({ p1: [{ id: 'w-b', text: 'was sending', unsure: true }] })
+    expect(fromSaved('garbage')).toEqual({ boxes: {}, back: {} })
+  })
+
+  it('a tab saving a conversation keeps the records another tab saved there', () => {
+    const other = toSave(failLocal(addSending([], 'w-a', 'from tab A', T0), 'w-a'))
+    // Tab B confirmed its own message: nothing of its own left, tab A's stays.
+    expect(mergeSaved(other, new Set(['w-b']), [])).toEqual(other)
+    // A record the tab owns is replaced by what it holds now (gone once confirmed).
+    expect(mergeSaved(other, new Set(['w-a']), [])).toEqual([])
   })
 })

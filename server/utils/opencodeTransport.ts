@@ -1,288 +1,458 @@
-// Runs on the agent's machine, locally or over SSH. Credentials and loopback
-// addresses stay there. Reads are GETs against an already running v2 service
-// (the CLI's `api` command would auto-start one); writes are the fixed,
-// whitelisted operations below — model PATCH, permission/form replies, an
-// inbox delete verified against a fresh listing, and a shell run.
+// OpenCode transport runs on the agent's own machine: a local child process
+// here, machine.exec over the multiplexed connection on a remote core host.
+// Adapted from wherdr v2's OpenCode transport, reduced to fixed operations.
+// Credentials and the loopback address never leave that machine: replies are
+// a fixed error key, an HTTP status, sanitized metadata, or, for the fixed
+// chunk helper in opencodeChunk.ts only, a validated bounded piece of a
+// snapshot the caller already fingerprinted. Never a password, URL or
+// diagnostic. The single whitelisted write is the 'patch' op: a fixed
+// {model:{id,providerID,variant}} PATCH to the session's own /api/session/<id>
+// path, immediately re-read so the emitted descriptor proves the post-patch
+// snapshot like any other read — the chunk path then fetches its body under
+// the same fingerprint.
+// PY_COMMON is the shared half of every fixed helper: discovery, the bounded
+// debug probe, URL/credential validation and the authenticated /api/info
+// handshake that yields the opaque server generation. Each helper composes
+// it with a single-purpose main; nothing below is duplicated per op.
 // Keep the -c payload ASCII for service/SSH launchers that decode argv before
 // applying Python's UTF-8 setting.
-export const OPENCODE_READ = String.raw`
-import base64, hashlib, json, os, pathlib, re, shutil, subprocess, sys, urllib.request, urllib.error, urllib.parse
+import type { ExecResult, ShellExec } from './fsx'
+
+export const PY_COMMON = String.raw`
+import base64, hashlib, json, math, os, pathlib, re, select, shutil, signal, subprocess, sys, time
+import urllib.request, urllib.error, urllib.parse
 
 home = sys.argv[1]
-request = json.loads(sys.argv[2])
-limit = 24 * 1024 * 1024
+READ_LIMIT = 24 * 1024 * 1024
+REQUEST_LIMIT = 4096
 
 def emit(value):
     print(json.dumps(value, ensure_ascii=True), flush=True)
+
+class Fail(Exception):
+    def __init__(self, key):
+        super().__init__(key)
+        self.key = key
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
 
+# One bounded version shape everywhere: an optional single v, a bounded 2.x
+# numeric release and an optional suffix, at most 40 characters. Anything
+# else is not a version; only the numeric release is ever emitted, so a
+# supplied label can never be reflected back.
+VERSION = re.compile(r'v?(2\.\d+(?:\.\d+)?)(?:[-+][0-9A-Za-z.-]{1,30})?')
+def version(value):
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    m = VERSION.fullmatch(value)
+    return m.group(1) if m else None
+
+def kill(probe):
+    try:
+        os.killpg(probe.pid, signal.SIGKILL) if hasattr(os, 'killpg') else probe.kill()
+    except OSError:
+        pass
+    try:
+        probe.wait(timeout=1)
+    except Exception:
+        pass
+
+def debug_paths(binary, env):
+    # One bounded shot: at most 4 KiB is read while the CLI runs, and one
+    # four-second deadline covers output, EOF and exit. The owned process
+    # group dies on either breach; its output stays on the machine.
+    probe = subprocess.Popen([binary, 'debug', 'paths', 'state'], env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.monotonic() + 4
+    out = b''
+    live = True
+    try:
+        while len(out) <= 4096:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                live = False
+                break
+            if not select.select([probe.stdout], [], [], left)[0]:
+                live = False
+                break
+            chunk = os.read(probe.stdout.fileno(), 4097 - len(out))
+            if not chunk:
+                break
+            out += chunk
+        good = live and len(out) <= 4096
+        if good and probe.poll() is None:
+            left = deadline - time.monotonic()
+            if left > 0:
+                try:
+                    probe.wait(timeout=left)
+                except subprocess.TimeoutExpired:
+                    pass
+        return out if good and probe.poll() == 0 else None
+    finally:
+        # The owned group dies with the probe whether or not its leader is
+        # already gone: a detached descendant must never outlive discovery.
+        kill(probe)
+
 def discover():
     own = os.path.realpath(os.environ.get('HOME', '')) == os.path.realpath(home)
     state = pathlib.Path(os.environ.get('XDG_STATE_HOME', '') if own else '')
     # A relative XDG_STATE_HOME would resolve against our cwd, not the
-    # user's; only an absolute one is honored.
+    # account's; only an absolute one is honored.
     if not str(state) or str(state) == '.' or not state.is_absolute():
         state = pathlib.Path(home) / '.local' / 'state'
     file = state / 'opencode' / 'service.json'
     if not file.is_file():
+        # Fallback: ask the CLI where its state lives. Fixed argv, one bounded
+        # shot on a deadline; it never starts a service.
         candidates = [str(pathlib.Path(home) / p) for p in ['.opencode/bin/opencode', '.local/bin/opencode']]
         candidates += [shutil.which('opencode'), '/opt/homebrew/bin/opencode', '/usr/local/bin/opencode']
         binary = next((p for p in candidates if p and os.access(p, os.X_OK)), None)
         if binary:
-            env = dict(os.environ, HOME=home)
+            env = dict(os.environ, HOME=home, LC_ALL='C')
             if not own:
                 for k in ['XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME']:
                     env.pop(k, None)
-            result = subprocess.run([binary, 'debug', 'paths', 'state'], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
-            if result.returncode == 0:
-                file = pathlib.Path(result.stdout.decode('utf-8').strip()) / 'service.json'
+            try:
+                found = debug_paths(binary, env)
+            except OSError:
+                found = None
+            if found:
+                found = found.decode('utf-8', 'replace').strip()
+                if os.path.isabs(found):
+                    file = pathlib.Path(found) / 'service.json'
     if not file.is_file():
-        raise ValueError('OpenCode 2.x background service is not running')
-    if file.stat().st_size > 65536:
-        raise ValueError('Invalid OpenCode service state')
-    service = json.loads(file.read_text())
-    url = urllib.parse.urlsplit(service.get('url', ''))
-    if url.scheme not in ['http', 'https'] or url.hostname not in ['127.0.0.1', 'localhost', '::1'] or url.username or url.password or url.query or url.fragment or url.path not in ['', '/']:
-        raise ValueError('OpenCode service must use a loopback address')
-    if not str(service.get('version', '')).lstrip('v').startswith('2.'):
-        raise ValueError('OpenCode 2.x is required for conversation reading')
+        raise Fail('not_running')
+    # Bounded by the read itself, not a stat followed by an unbounded read.
+    try:
+        with file.open('rb') as body:
+            raw = body.read(65537)
+    except OSError:
+        raise Fail('state_invalid')
+    if len(raw) > 65536:
+        raise Fail('state_invalid')
+    try:
+        service = json.loads(raw)
+    except ValueError:
+        raise Fail('state_invalid')
+    if not isinstance(service, dict):
+        raise Fail('state_invalid')
+    raw_url = service.get('url')
+    # Userinfo is refused even when empty, delimiters even when bare, and any
+    # control or space anywhere in the raw text.
+    if not isinstance(raw_url, str) or re.search(r'[\x00-\x20\x7f?#]', raw_url):
+        raise Fail('url_unsafe')
+    try:
+        url = urllib.parse.urlsplit(raw_url)
+        port = url.port
+    except ValueError:
+        raise Fail('url_unsafe')
+    if url.scheme not in ('http', 'https') or url.hostname not in ('127.0.0.1', 'localhost', '::1') \
+            or url.username is not None or url.password is not None \
+            or port == 0 or url.path not in ('', '/'):
+        raise Fail('url_unsafe')
+    # The base is rebuilt from validated parts; nothing the parser kept,
+    # rewrote or defaulted can reach the request.
+    host = '[' + url.hostname + ']' if ':' in url.hostname else url.hostname
+    base = url.scheme + '://' + host + ':' + str(port or (443 if url.scheme == 'https' else 80))
+    if version(service.get('version')) is None:
+        raise Fail('unsupported')
+    registration = service.get('id')
+    if not isinstance(registration, str) or not registration or len(registration) > 256:
+        raise Fail('state_invalid')
     password = service.get('password')
     if not isinstance(password, str) or not password:
-        raise ValueError('OpenCode service credentials are unavailable')
+        raise Fail('credentials')
     auth = 'Basic ' + base64.b64encode(('opencode:' + password).encode()).decode()
-    return service, service['url'].rstrip('/'), auth
+    return base, auth, registration, password
 
-try:
-    service, base, auth = discover()
+def connect(base, auth, registration, password):
+    # Authenticate and check /api/info on every one-shot invocation; the
+    # opaque generation binds registration, endpoint, credentials and the
+    # running service instance.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    timeout = max(.1, min(10, request.get('seconds', 10)))
-    def get(path):
-        return opener.open(urllib.request.Request(base + path, headers={'Authorization': auth, 'Accept': 'text/event-stream' if path == '/api/event' else 'application/json'}), timeout=timeout)
-    with get('/api/info') as response:
-        info = json.loads(response.read(65537))
-    if not str(info.get('version', '')).lstrip('v').startswith('2.'):
-        raise ValueError('OpenCode 2.x is required for conversation reading')
-    server = hashlib.sha256(json.dumps([home, service.get('id'), base, info.get('pid')], sort_keys=True).encode()).hexdigest()[:24]
-    if request.get('stream'):
-        timeout = 300
-        with get('/api/event') as response:
-            emit({'server': server, 'ready': True})
-            while True:
-                line = response.readline(65537)
-                if not line or len(line) > 65536:
-                    break
-                if line.startswith(b'data:'):
-                    # v2 encodes an event as a JSON string within SSE data.
-                    raw = line[5:].strip()
-                    try:
-                        event = json.loads(raw)
-                        if isinstance(event, str): event = json.loads(event)
-                        def resets(value):
-                            if not isinstance(value, dict): return False
-                            kind = value.get('type', '')
-                            return kind in ['session.revert.staged', 'session.revert.cleared', 'session.revert.committed', 'session.compaction.ended'] or any(resets(value.get(k)) for k in ['event', 'payload', 'properties'])
-                        emit({'changed': True, 'reset': resets(event)})
-                    except (ValueError, TypeError):
-                        emit({'changed': True})
+    try:
+        with opener.open(urllib.request.Request(base + '/api/info',
+                headers={'Authorization': auth, 'Accept': 'application/json'}), timeout=8) as reply:
+            body = reply.read(65537)
+    except urllib.error.HTTPError as e:
+        raise Fail('auth' if e.code in (401, 403) else 'unreachable')
+    except Fail:
+        raise
+    except Exception:
+        raise Fail('unreachable')
+    if len(body) > 65536:
+        raise Fail('reply_invalid')
+    try:
+        info = json.loads(body)
+    except ValueError:
+        raise Fail('reply_invalid')
+    if not isinstance(info, dict):
+        raise Fail('reply_invalid')
+    name = version(info.get('version'))
+    if name is None:
+        if info.get('version') is None or not isinstance(info.get('version'), str):
+            raise Fail('reply_invalid')
+        raise Fail('unsupported')
+    pid = info.get('pid')
+    if not isinstance(pid, int) or isinstance(pid, bool) or not 0 < pid <= 4194304:
+        raise Fail('reply_invalid')
+    server = hashlib.sha256(json.dumps([registration, base, password, pid], sort_keys=True).encode()).hexdigest()[:32]
+    return opener, server, name
+
+# Canonical bytes come out of canon() in small pieces: the 24 MiB ceiling
+# applies while encoding, never to a finished whole-string allocation.
+# Scalars encode in bounded slices too: one JSONEncoder token can be an
+# entire escaped string, so its allocation is chunked here the same way the
+# aggregate is.
+ESCAPE = json.encoder.encode_basestring_ascii
+def canon(value):
+    if value is None:
+        yield 'null'
+    elif value is True:
+        yield 'true'
+    elif value is False:
+        yield 'false'
+    elif isinstance(value, str):
+        yield '"'
+        for i in range(0, len(value), 65536):
+            yield ESCAPE(value[i:i + 65536])[1:-1]
+        yield '"'
+    elif isinstance(value, (int, float)):
+        # Overflowed exponents (1e999) parse to non-finite floats; those
+        # have no standard JSON canonical form either.
+        if isinstance(value, float) and not math.isfinite(value):
+            raise Fail('reply_invalid')
+        yield json.dumps(value)
+    elif isinstance(value, list):
+        yield '['
+        for i, item in enumerate(value):
+            if i:
+                yield ','
+            yield from canon(item)
+        yield ']'
+    elif isinstance(value, dict):
+        yield '{'
+        for i, key in enumerate(sorted(value)):
+            if i:
+                yield ','
+            yield from canon(key)
+            yield ':'
+            yield from canon(value[key])
+        yield '}'
     else:
-        session = urllib.parse.quote(str(request.get('session', '')), safe='')
-        root = '/api/session/' + session
-        path = root
-        op = request.get('op')
-        if op == 'page':
-            query = {'limit': '120'}
-            if request.get('cursor'): query['cursor'] = request['cursor']
-            else: query['order'] = 'desc'
-            path += '/message?' + urllib.parse.urlencode(query)
-        elif op in ['message', 'image']:
-            path += '/message/' + urllib.parse.quote(request['message'], safe='')
-        elif op == 'models':
-            path = '/api/model'
-        elif op == 'inbox':
-            path += '/inbox'
-        elif op == 'pending':
-            # Pending permission requests and unanswered forms, in one run.
-            out = {}
-            for name, sub in [('permissions', '/permission'), ('forms', '/form')]:
-                try:
-                    with get(root + sub) as response:
-                        data = json.loads(response.read(limit + 1))
-                    out[name] = data.get('data') if isinstance(data.get('data'), list) else []
-                except urllib.error.HTTPError as e:
-                    emit({'server': server, 'status': e.code})
-                    sys.exit(0)
-            emit({'server': server, 'status': 200, 'data': out})
-            sys.exit(0)
-        elif op == 'reply':
-            # Answer a pending permission request. The decision enum and the
-            # request id shape are fixed; then re-list so the caller sees the
-            # request really leave the pending set.
-            rid = str(request.get('request', ''))
-            decision = request.get('decision')
-            message = request.get('message')
-            if not re.fullmatch(r'[\w-]{1,128}', rid) or decision not in ['once', 'always', 'reject'] \
-                    or (message is not None and (not isinstance(message, str) or len(message) > 4000)):
-                raise ValueError('Invalid OpenCode reply')
-            body = {'decision': decision}
-            if message: body['message'] = message
-            req = urllib.request.Request(base + root + '/permission/' + urllib.parse.quote(rid, safe='') + '/reply',
-                data=json.dumps(body, ensure_ascii=True).encode(), method='POST',
-                headers={'Authorization': auth, 'Accept': 'application/json', 'Content-Type': 'application/json'})
-            try:
-                with opener.open(req, timeout=timeout) as response:
-                    response.read(limit)
-            except urllib.error.HTTPError as e:
-                emit({'server': server, 'status': e.code})
-                sys.exit(0)
-            with get(root + '/permission') as response:
-                data = json.loads(response.read(limit + 1))
-            emit({'server': server, 'status': 200, 'data': {'pending': data.get('data') if isinstance(data.get('data'), list) else []}})
-            sys.exit(0)
-        elif op == 'form_reply':
-            # Answer one field of a pending form: {answer: {<key>: <value>}}.
-            fid = str(request.get('form', ''))
-            key = str(request.get('key', ''))
-            value = request.get('value')
-            scalar = isinstance(value, str) and len(value) <= 8000 or isinstance(value, bool) \
-                or isinstance(value, (int, float)) and not isinstance(value, bool)
-            items = isinstance(value, list) and len(value) <= 32 and all(isinstance(v, str) and len(v) <= 2000 for v in value)
-            if not re.fullmatch(r'[\w-]{1,128}', fid) or not re.fullmatch(r'[\w.-]{1,128}', key) or not (scalar or items):
-                raise ValueError('Invalid OpenCode reply')
-            req = urllib.request.Request(base + root + '/form/' + urllib.parse.quote(fid, safe='') + '/reply',
-                data=json.dumps({'answer': {key: value}}, ensure_ascii=True).encode(), method='POST',
-                headers={'Authorization': auth, 'Accept': 'application/json', 'Content-Type': 'application/json'})
-            try:
-                with opener.open(req, timeout=timeout) as response:
-                    response.read(limit)
-            except urllib.error.HTTPError as e:
-                emit({'server': server, 'status': e.code})
-                sys.exit(0)
-            with get(root + '/form') as response:
-                data = json.loads(response.read(limit + 1))
-            emit({'server': server, 'status': 200, 'data': {'pending': data.get('data') if isinstance(data.get('data'), list) else []}})
-            sys.exit(0)
-        elif op == 'inbox_delete':
-            # Cancel a queued message: DELETE /inbox/<id>, but only an id a
-            # fresh listing still shows; never a blind delete.
-            iid = str(request.get('item', ''))
-            if not re.fullmatch(r'[\w-]{1,128}', iid):
-                raise ValueError('Invalid OpenCode reply')
-            with get(root + '/inbox') as response:
-                data = json.loads(response.read(limit + 1))
-            items = data.get('data') if isinstance(data.get('data'), list) else []
-            if not any(isinstance(i, dict) and i.get('id') == iid for i in items):
-                emit({'server': server, 'status': 404})
-                sys.exit(0)
-            req = urllib.request.Request(base + root + '/inbox/' + urllib.parse.quote(iid, safe=''), method='DELETE',
-                headers={'Authorization': auth, 'Accept': 'application/json'})
-            try:
-                with opener.open(req, timeout=timeout) as response:
-                    response.read(limit)
-            except urllib.error.HTTPError as e:
-                emit({'server': server, 'status': e.code})
-                sys.exit(0)
-            with get(root + '/inbox') as response:
-                data = json.loads(response.read(limit + 1))
-            emit({'server': server, 'status': 200, 'data': {'items': data.get('data') if isinstance(data.get('data'), list) else []}})
-            sys.exit(0)
-        elif op == 'shell':
-            # Run a shell command in the session (the "!" of its composer).
-            cmd = request.get('command')
-            if not isinstance(cmd, str) or not cmd.strip() or len(cmd) > 8000:
-                raise ValueError('Invalid OpenCode shell command')
-            req = urllib.request.Request(base + root + '/shell',
-                data=json.dumps({'command': cmd}, ensure_ascii=True).encode(), method='POST',
-                headers={'Authorization': auth, 'Accept': 'application/json', 'Content-Type': 'application/json'})
-            try:
-                # The service answers when the command ends; that can be
-                # minutes, not the read budget's ten seconds. Still bounded:
-                # a longer run keeps going server-side while we report it
-                # unconfirmed (the transcript shows it land later).
-                with opener.open(req, timeout=max(1, min(290, request.get('seconds', 290)))) as response:
-                    response.read(limit)
-                emit({'server': server, 'status': 200, 'data': None})
-            except urllib.error.HTTPError as e:
-                emit({'server': server, 'status': e.code})
-            sys.exit(0)
-        elif op == 'model':
-            # PATCH the session's model with an id/providerID/variant body,
-            # then re-GET the session so the caller verifies the result.
-            # Any other field is refused.
-            model = request.get('model')
-            keys = set(model) if isinstance(model, dict) else None
-            valid = keys is not None and keys <= {'id', 'providerID', 'variant'} \
-                and all(isinstance(v, str) for v in model.values()) \
-                and bool(model.get('id')) and bool(model.get('providerID'))
-            if not valid:
-                raise ValueError('Invalid OpenCode model')
-            body = json.dumps({'model': model}, ensure_ascii=True).encode()
-            try:
-                req = urllib.request.Request(base + path, data=body, method='PATCH', headers={'Authorization': auth, 'Accept': 'application/json', 'Content-Type': 'application/json'})
-                with opener.open(req, timeout=timeout) as response:
-                    response.read(limit)
-                with get(path) as response:
-                    data = json.loads(response.read(limit + 1))
-                emit({'server': server, 'status': 200, 'data': data})
-            except urllib.error.HTTPError as e:
-                emit({'server': server, 'status': e.code})
-            sys.exit(0)
-        elif op != 'session':
-            raise ValueError('Invalid OpenCode read operation')
-        try:
-            with get(path) as response:
-                body = response.read(limit + 1)
-                if len(body) > limit: raise ValueError('OpenCode conversation exceeded its read limit')
-                data = json.loads(body)
-                # Every session read also carries the queued-message inbox:
-                # one shim run, coalesced, never a second process for it.
-                if op == 'session':
-                    try:
-                        with get(root + '/inbox') as box:
-                            items = json.loads(box.read(limit + 1))
-                        data['inbox'] = items.get('data') if isinstance(items.get('data'), list) else []
-                    # Auxiliary read: any failure means unknown, never empty;
-                    # an empty list would make a queued message look lost.
-                    except Exception:
-                        data['inbox'] = None
-                if op == 'image':
-                    message = data.get('data', {})
-                    slot = request.get('slot')
-                    mime_pattern = r'image/(png|jpeg|gif|webp|avif)'
-                    if slot == 'u' and message.get('type') == 'user':
-                        # User attachments arrive inline or as a file:/data: URI
-                        # on the agent machine; resolved below like tool files.
-                        files = [f for f in message.get('files', []) if re.fullmatch(mime_pattern, f.get('mime', '')) and (isinstance(f.get('data'), str) or isinstance(f.get('uri'), str))]
-                    else:
-                        part = next((p for p in message.get('content', []) if p.get('type') == 'tool' and 't' + p.get('id', '') == slot), {})
-                        files = [f for f in part.get('state', {}).get('content', []) if f.get('type') == 'file' and re.fullmatch(mime_pattern, f.get('mime', '')) and isinstance(f.get('uri'), str)]
-                    index = request.get('index', -1)
-                    image = files[index] if isinstance(index, int) and 0 <= index < len(files) else None
-                    if image and 'data' not in image:
-                        source_uri = image.get('uri', '')
-                        uri = urllib.parse.urlsplit(source_uri)
-                        if uri.scheme == 'file' and uri.netloc in ['', 'localhost'] and not uri.query and not uri.fragment:
-                            file = pathlib.Path(urllib.parse.unquote(uri.path))
-                            if file.is_file() and file.stat().st_size <= 16 * 1024 * 1024:
-                                with file.open('rb') as source:
-                                    blob = source.read(16 * 1024 * 1024 + 1)
-                                image = dict(image, data=base64.b64encode(blob).decode()) if len(blob) <= 16 * 1024 * 1024 else None
-                            else: image = None
-                        elif source_uri.startswith('data:' + image['mime'] + ';base64,'):
-                            image = dict(image, data=source_uri.split(',', 1)[1])
-                        else: image = None
-                    data = {'image': {'mime': image['mime'], 'data': image['data']} if image else None}
-                emit({'server': server, 'status': response.status, 'data': data})
-        except urllib.error.HTTPError as e:
-            emit({'server': server, 'status': e.code})
-except ValueError as e:
-    # Only our fixed messages may leave this helper; JSON/URL errors may contain secrets.
-    allowed = ['OpenCode 2.x background service is not running', 'Invalid OpenCode service state', 'OpenCode service must use a loopback address', 'OpenCode 2.x is required for conversation reading', 'OpenCode service credentials are unavailable', 'OpenCode conversation exceeded its read limit', 'Invalid OpenCode read operation', 'Invalid OpenCode model', 'Invalid OpenCode reply', 'Invalid OpenCode shell command']
-    emit({'error': str(e) if str(e) in allowed else 'Unable to read OpenCode conversation'})
+        raise Fail('reply_invalid')
+`
+
+export const OPENCODE_DISCOVER = PY_COMMON + String.raw`
+try:
+    base, auth, registration, password = discover()
+    opener, server, name = connect(base, auth, registration, password)
+    emit({'ok': True, 'server': server, 'version': name})
+except Fail as e:
+    emit({'error': e.key})
     sys.exit(1)
 except Exception:
-    emit({'error': 'Unable to reach the OpenCode 2.x service'})
+    emit({'error': 'helper_error'})
     sys.exit(1)
 `
+
+export const OPENCODE_META = PY_COMMON + String.raw`
+try:
+    # The request is fixed before any machine work: exact fields and types
+    # only, inside its own UTF-8 byte cap, before it is ever parsed.
+    raw_request = sys.argv[2] if len(sys.argv) > 2 else ''
+    if len(raw_request.encode('utf-8', 'surrogateescape')) > REQUEST_LIMIT:
+        raise Fail('invalid_request')
+    try:
+        request = json.loads(raw_request)
+    except ValueError:
+        raise Fail('invalid_request')
+    if not isinstance(request, dict) or set(request) - {'op', 'session', 'cursor', 'expect', 'model'}:
+        raise Fail('invalid_request')
+    op = request.get('op')
+    session = request.get('session')
+    cursor = request.get('cursor')
+    expect = request.get('expect')
+    model = request.get('model')
+    if op not in ('session', 'page', 'models', 'patch') \
+            or op != 'models' and (not isinstance(session, str) or not re.fullmatch(r'[0-9A-Za-z_-]{1,128}', session)) \
+            or op == 'models' and session is not None \
+            or op != 'page' and cursor is not None \
+            or cursor is not None and (not isinstance(cursor, str) or not re.fullmatch(r'[\x21-\x7e]{1,256}', cursor)) \
+            or expect is not None and (not isinstance(expect, str) or not re.fullmatch(r'[a-f0-9]{64}', expect)) \
+            or op == 'patch' and expect is not None \
+            or op != 'patch' and model is not None \
+            or op == 'patch' and (not isinstance(model, dict) or set(model) - {'id', 'providerID', 'variant'}
+                or not all(isinstance(v, str) and 0 < len(v) <= 256 and re.search(r'[\x00-\x1f\x7f]', v) is None for v in model.values())
+                or not model.get('id') or not model.get('providerID')):
+        raise Fail('invalid_request')
+    # Fixed paths only: a validated session id, the fixed catalog for models,
+    # and for a page the fixed descending page size with either its initial
+    # order or the opaque native cursor as an encoded query value. Never a
+    # numeric coercion.
+    path = '/api/model' if op == 'models' else '/api/session/' + urllib.parse.quote(session, safe='')
+    if op == 'page':
+        query = {'limit': '120'}
+        if cursor is None:
+            query['order'] = 'desc'
+        else:
+            query['cursor'] = cursor
+        path += '/message?' + urllib.parse.urlencode(query)
+    base, auth, registration, password = discover()
+    opener, server, name = connect(base, auth, registration, password)
+    if op == 'patch':
+        # The single whitelisted write: {model:{id,providerID[,variant]}} to
+        # the session's own fixed path — nothing else is ever a write body.
+        # The GET below then re-reads the same session, so the emitted
+        # descriptor proves the post-patch snapshot like any other read.
+        try:
+            with opener.open(urllib.request.Request(base + path, method='PATCH',
+                    data=json.dumps({'model': model}, ensure_ascii=True).encode(),
+                    headers={'Authorization': auth, 'Accept': 'application/json',
+                        'Content-Type': 'application/json'}), timeout=8) as reply:
+                reply.read(READ_LIMIT + 1)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise Fail('auth')
+            emit({'status': e.code, 'server': server})
+            sys.exit(0)
+        except Fail:
+            raise
+        except Exception:
+            raise Fail('unreachable')
+    try:
+        with opener.open(urllib.request.Request(base + path,
+                headers={'Authorization': auth, 'Accept': 'application/json'}), timeout=8) as reply:
+            body = reply.read(READ_LIMIT + 1)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise Fail('auth')
+        emit({'status': e.code, 'server': server})
+        sys.exit(0)
+    except Fail:
+        raise
+    except Exception:
+        raise Fail('unreachable')
+    if len(body) > READ_LIMIT:
+        raise Fail('too_large')
+    def reject(value):
+        raise ValueError(value)
+    try:
+        # The body must be standard JSON: NaN and Infinity literals are not.
+        data = json.loads(body, parse_constant=reject)
+    except ValueError:
+        raise Fail('reply_invalid')
+    digest = hashlib.sha256()
+    size = 0
+    for piece in canon(data):
+        chunk = piece.encode('utf-8')
+        size += len(chunk)
+        if size > READ_LIMIT:
+            raise Fail('too_large')
+        digest.update(chunk)
+    # The fingerprint binds this server generation, the fixed request fields
+    # and the canonical content; it is all the metadata a poll needs.
+    fingerprint = hashlib.sha256(json.dumps([server, session, op, cursor or '',
+        digest.hexdigest()], sort_keys=True).encode()).hexdigest()
+    emit({'status': 200, 'server': server, 'fingerprint': fingerprint, 'size': size,
+        'unchanged': expect == fingerprint})
+except Fail as e:
+    emit({'error': e.key})
+    sys.exit(1)
+except Exception:
+    emit({'error': 'helper_error'})
+    sys.exit(1)
+`
+
+export type OpencodeDiscovery =
+  | { ok: true, server: string, version: string }
+  | { ok: false, error: string }
+
+// Every failure a helper may report, and only those. Anything else on its
+// stdout is not a reply: it is treated as no reply at all. Home, timeout,
+// reply-envelope and transport-failure validation are the shared boundary
+// every fixed helper runs through.
+export const HELPER_ERRORS = new Set(['not_running', 'state_invalid', 'url_unsafe', 'unsupported',
+  'credentials', 'unreachable', 'auth', 'reply_invalid', 'helper_error'])
+export const REPLY_LIMIT = 8192
+// The largest reply any fixed helper may emit: the chunk envelope carries at
+// most one 4 MiB piece as base64 plus its fixed fields.
+export const CHUNK_REPLY_LIMIT = 4 * Math.ceil(4 * 1024 * 1024 / 3) + 256
+const VERSION_OK = /^2\.\d+(\.\d+)?$/
+export const SERVER_OK = /^[a-f0-9]{32}$/
+export const SESSION_OK = /^[0-9A-Za-z_-]{1,128}$/
+export const CURSOR_OK = /^[\x21-\x7e]{1,256}$/
+export const FINGERPRINT_OK = /^[a-f0-9]{64}$/
+// Snapshots stay under the helper's fixed 24 MiB raw/canonical ceiling.
+export const READ_LIMIT = 24 * 1024 * 1024
+
+// The fixed read target shared by the metadata and chunk requests: a session
+// or page op, an ASCII session id and an optional native page cursor only;
+// a cursor on a session op, or a null/malformed one, is invalid. Callers keep
+// their own allowed fields and extra descriptor checks on top.
+export const validReadTarget = (request: Record<string, unknown>) =>
+  ((request.op === 'session' || request.op === 'page')
+  && typeof request.session === 'string' && SESSION_OK.test(request.session)
+  && (request.cursor === undefined || (request.op === 'page' && typeof request.cursor === 'string' && CURSOR_OK.test(request.cursor))))
+  // 'models' is the server-wide /api/model catalog: no session, no cursor.
+  || (request.op === 'models' && request.session === undefined && request.cursor === undefined)
+  // A 'patch' descriptor is session-shaped too: chunk reads prove the
+  // post-write snapshot through the same fingerprinted session path.
+  || (request.op === 'patch' && typeof request.session === 'string' && SESSION_OK.test(request.session) && request.cursor === undefined)
+
+// The whitelisted model write body: {id,providerID[,variant]}, bounded
+// printable-ish strings, id and providerID required. Any other field or a
+// missing required one is refused before the request can leave this process.
+export const validPatchModel = (model: unknown): model is Record<string, string> =>
+  Boolean(model) && typeof model === 'object' && !Array.isArray(model)
+  && Object.keys(model as object).every(k => ['id', 'providerID', 'variant'].includes(k))
+  && Object.values(model as object).every(v => typeof v === 'string' && v.length > 0 && v.length <= 256 && !/[\x00-\x1f\x7f]/.test(v))
+  && Boolean((model as Record<string, unknown>).id)
+  && Boolean((model as Record<string, unknown>).providerID)
+
+export const validHome = (home: string) => home.startsWith('/') && !home.includes('\0') && Buffer.byteLength(home, 'utf8') <= 1024
+export const helperTimeout = (v?: number) => v === undefined ? 15000 : Number.isFinite(v) ? Math.min(Math.max(v, 1), 30000) : 15000
+
+// The bound is on the bytes received, before any decode or parse; a reply
+// must be one complete JSON envelope carrying exactly its allowed fields.
+// A caller may bound a differently shaped reply (the chunk envelope) with an
+// explicit positive integer no wider than the fixed chunk ceiling: anything
+// else (a fraction, zero, an unbounded value) is refused outright.
+export function replyObject(r: ExecResult, limit: number = REPLY_LIMIT): Record<string, unknown> | null {
+  if (!Number.isSafeInteger(limit) || limit <= 0 || limit > CHUNK_REPLY_LIMIT || r.stdout.length > limit) return null
+  let out: unknown
+  try { out = JSON.parse(r.stdout.toString('utf8').trim()) } catch { return null }
+  return out && typeof out === 'object' && !Array.isArray(out) ? out as Record<string, unknown> : null
+}
+export const failure = (r: ExecResult): 'unreachable' | 'unavailable' => r.code === 255 || r.code === 124 ? 'unreachable' : 'unavailable'
+
+// Discover and authenticate the machine's running OpenCode 2.x service.
+// Missing Python, a missing service and any helper failure read as
+// unavailable/unreachable; never a fallback to unsafe behavior.
+export async function opencodeDiscover(exec: ShellExec, home: string, opts: { timeoutMs?: number } = {}): Promise<OpencodeDiscovery> {
+  // No exec at all for a home that cannot name an account's directory.
+  if (!validHome(home)) {
+    return { ok: false, error: 'unavailable' }
+  }
+  let r
+  try {
+    r = await exec('exec python3 -X utf8 -c "$1" "$2"', [OPENCODE_DISCOVER, home], { timeoutMs: helperTimeout(opts.timeoutMs), maxBytes: REPLY_LIMIT })
+  } catch {
+    return { ok: false, error: 'unavailable' }
+  }
+  const reply = replyObject(r)
+  if (reply) {
+    const keys = Object.keys(reply).sort()
+    if (r.code === 0 && reply.ok === true && keys.join() === 'ok,server,version'
+      && typeof reply.server === 'string' && SERVER_OK.test(reply.server)
+      && typeof reply.version === 'string' && reply.version.length <= 40 && VERSION_OK.test(reply.version)) {
+      return { ok: true, server: reply.server, version: reply.version }
+    }
+    if (keys.join() === 'error' && typeof reply.error === 'string' && HELPER_ERRORS.has(reply.error)) {
+      return { ok: false, error: reply.error }
+    }
+  }
+  return { ok: false, error: failure(r) }
+}

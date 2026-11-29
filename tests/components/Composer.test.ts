@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import postcss from 'postcss'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type DOMWrapper, flushPromises } from '@vue/test-utils'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
@@ -20,6 +22,8 @@ const release = () => pending.shift()?.()
 // The next send once it reached the server (sends of a conversation go one after the other).
 const releaseNext = async () => { await vi.waitFor(() => expect(pending.length).toBeGreaterThan(0)); release() }
 const prompts: string[] = []
+// Bubbles of a conversation the server has not answered yet.
+const sendingIn = (paneId: string) => outboxFor(paneId).filter(q => q.state === 'sending')
 registerEndpoint('/api/prompt', {
   method: 'POST',
   handler: async (event) => {
@@ -62,19 +66,6 @@ describe('Composer send', () => {
   beforeEach(() => { eventsOpen.value = true })
   afterEach(() => { eventsOpen.value = false })
 
-  it('shows the quota card and its actions only while the parent displays conversation', async () => {
-    const p = { ...pane('w3:p9'), usageLimit: { resets: '11pm', automatic: true, credits: true, resetLink: true } }
-    const w = await mountSuspended(Composer, { props: { pane: p, paneId: p.id, sendKeys: async () => {} } })
-    expect(w.find('.usage-limit-card').exists()).toBe(false)
-    await w.setProps({ conversation: true })
-    expect(w.find('.usage-limit-card').exists()).toBe(true)
-    expect(w.findAll('.usage-limit-card button, .usage-limit-card a')).toHaveLength(3)
-    await w.setProps({ conversation: false })
-    expect(w.find('.usage-limit-card').exists()).toBe(false)
-    expect(w.findAll('.usage-limit-card button, .usage-limit-card a')).toHaveLength(0)
-    w.unmount()
-  })
-
   it('offers View terminal only while the terminal is not on screen', async () => {
     const p: Pane = { ...pane('w3:p7'), agent: 'codex', codexField: 'left over' }
     const termShown = ref(false)
@@ -116,7 +107,39 @@ describe('Composer send', () => {
     expect(outboxFor('w1:p1')).toMatchObject([{ text: 'Fix the cache', state: 'sending' }])
     release()
     await flushPromises()
-    await vi.waitFor(() => expect(outboxFor('w1:p1')).toHaveLength(0))
+    await vi.waitFor(() => expect(sendingIn('w1:p1')).toHaveLength(0))
+    // herdr-core keeps no record of it: the bubble stays, sent, until the transcript has it (utils/outbox.ts).
+    expect(outboxFor('w1:p1')).toMatchObject([{ text: 'Fix the cache' }])
+    w.unmount()
+  })
+
+  it('a lone "!" is nothing to send: no Send, and Enter neither sends nor stops', async () => {
+    prompts.length = 0
+    interrupts.length = 0
+    const w = await mountSuspended(Composer, { props: { pane: pane('w1:b1', 'working'), paneId: 'w1:b1', sendKeys: async () => {} } })
+    const field = w.find('textarea')
+    await field.setValue('!')
+    expect(w.find('button.prompt-send').attributes('disabled')).toBeDefined()
+    await field.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(outboxFor('w1:b1')).toHaveLength(0)
+    expect(prompts).toEqual([])
+    expect(interrupts).toEqual([])
+    expect((field.element as HTMLTextAreaElement).value).toBe('!')
+    w.unmount()
+  })
+
+  // Safari (iPhone) reports the Enter that confirms an IME candidate with isComposing false.
+  it('the Enter that confirms an IME candidate (keyCode 229) does not send; the next Enter does', async () => {
+    prompts.length = 0
+    const { w, field } = await mount('w1:ime')
+    await field.trigger('keydown', { key: 'Enter', keyCode: 229 })
+    await flushPromises()
+    expect(outboxFor('w1:ime')).toHaveLength(0)
+    await field.trigger('keydown', { key: 'Enter' })
+    await releaseNext()
+    await flushPromises()
+    expect(prompts).toEqual(['Fix the cache'])
     w.unmount()
   })
 
@@ -128,7 +151,7 @@ describe('Composer send', () => {
     expect(outboxFor('w1:p3')).toMatchObject([{ text, state: 'sending' }])
     release()
     await flushPromises()
-    await vi.waitFor(() => expect(outboxFor('w1:p3')).toHaveLength(0))
+    await vi.waitFor(() => expect(sendingIn('w1:p3')).toHaveLength(0))
     w.unmount()
   })
 
@@ -140,6 +163,44 @@ describe('Composer send', () => {
     expect((field.element as HTMLTextAreaElement).value).toBe('Fix the cache')
     expect(outboxFor('w1:p2')).toHaveLength(0)
     w.unmount()
+  })
+})
+
+// The field sized by CSS where the browser can (field-sizing: content): no JS
+// resize pass to truncate the conversation above; elsewhere the autoresize stays.
+// happy-dom's CSS.supports always says yes and cannot be spied on, so the whole
+// CSS global is stubbed.
+describe('Composer field sizing', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  it('marks the prompt sized-content where field-sizing is supported', async () => {
+    vi.stubGlobal('CSS', { supports: () => true })
+    const w = await mountSuspended(Composer, { props: { pane: pane('w1:f1'), paneId: 'w1:f1', sendKeys: async () => {} } })
+    expect(w.find('.prompt').classes()).toContain('sized-content')
+    w.unmount()
+  })
+
+  it('keeps the JS resize where field-sizing is not supported (iOS Safari)', async () => {
+    vi.stubGlobal('CSS', { supports: () => false })
+    const u = await mountSuspended(Composer, { props: { pane: pane('w1:f2'), paneId: 'w1:f2', sendKeys: async () => {} } })
+    expect(u.find('.prompt').classes()).not.toContain('sized-content')
+    u.unmount()
+  })
+
+  it('caps sized-content at 7 rows on desktop and keeps the touch cap on coarse pointers', () => {
+    const css = readFileSync('app/assets/css/main.css', 'utf8')
+    let baseMaxHeight = ''
+    let coarseMaxHeight = ''
+    postcss.parse(css).walkRules((rule) => {
+      const media = rule.parent?.type === 'atrule' ? (rule.parent as postcss.AtRule).params : ''
+      if (!rule.selectors.includes('.prompt.sized-content .prompt-input')) return
+      rule.walkDecls('max-height', (d) => {
+        if (!media) baseMaxHeight = d.value
+        else if (media.includes('pointer: coarse')) coarseMaxHeight = d.value
+      })
+    })
+    expect(baseMaxHeight).toBe('min(40vh, calc(7lh + 12px))')
+    expect(coarseMaxHeight).toBe('min(176px, calc(var(--vv-h, 100dvh) * .3))')
   })
 })
 
@@ -161,7 +222,7 @@ describe('Composer: no duplicate sends', () => {
     expect(outboxFor('w1:d1')).toHaveLength(1)
     release()
     await flushPromises()
-    await vi.waitFor(() => expect(outboxFor('w1:d1')).toHaveLength(0))
+    await vi.waitFor(() => expect(sendingIn('w1:d1')).toHaveLength(0))
     expect(prompts).toEqual(['Fix the cache'])
     w.unmount()
   })
@@ -174,7 +235,7 @@ describe('Composer: no duplicate sends', () => {
     expect(outboxFor('w1:d2').map(q => q.text)).toEqual(['Fix the cache', 'Fix the cache too'])
     await releaseNext()
     await releaseNext()
-    await vi.waitFor(() => expect(outboxFor('w1:d2')).toHaveLength(0))
+    await vi.waitFor(() => expect(sendingIn('w1:d2')).toHaveLength(0))
     w.unmount()
   })
 
@@ -184,11 +245,11 @@ describe('Composer: no duplicate sends', () => {
       const { w, field } = await mount('w1:d3')
       await enter(field)
       await releaseNext()
-      await vi.waitFor(() => expect(outboxFor('w1:d3')).toHaveLength(0))
+      await vi.waitFor(() => expect(sendingIn('w1:d3')).toHaveLength(0))
       vi.setSystemTime(Date.now() + 3500)
       await field.setValue('Fix the cache')
       await enter(field)
-      expect(outboxFor('w1:d3')).toHaveLength(1)
+      expect(sendingIn('w1:d3')).toHaveLength(1)
       await releaseNext()
       await vi.waitFor(() => expect(prompts).toEqual(['Fix the cache', 'Fix the cache']))
       w.unmount()
@@ -252,6 +313,32 @@ describe('Composer: Escape stops on the second press', () => {
     const { w } = await working('w1:e3')
     await w.find('button.prompt-send').trigger('click')
     await vi.waitFor(() => expect(interrupts).toEqual(['w1:e3']))
+    w.unmount()
+  })
+})
+
+// A double tap on Send must not stop the agent the message just reached.
+describe('Composer: Send does not turn into Stop under the finger', () => {
+  beforeEach(() => { eventsOpen.value = true; interrupts.length = 0 })
+  afterEach(() => { eventsOpen.value = false; vi.useRealTimers() })
+
+  it('stays Send for a moment after a send while the agent works', async () => {
+    const id = 'w1:g1'
+    const w = await mountSuspended(Composer, { props: { pane: pane(id, 'working'), paneId: id, sendKeys: async () => {} } })
+    await w.find('textarea').setValue('One more thing')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const btn = () => w.find('button.prompt-send')
+    await btn().trigger('click')
+    await nextTick()
+    expect(btn().classes()).not.toContain('stop')
+    await btn().trigger('click')
+    await flushPromises()
+    expect(interrupts).toEqual([])
+    vi.advanceTimersByTime(1500)
+    await nextTick()
+    expect(btn().classes()).toContain('stop')
+    vi.useRealTimers()
+    releaseNext()
     w.unmount()
   })
 })
@@ -363,5 +450,45 @@ describe('Composer paste event handling', () => {
     el.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertFromPaste', data: 'Native edit', bubbles: true, cancelable: false }))
     expect(el.value).toBe('Input words') // The browser owns non-cancellable edits.
     w.unmount()
+  })
+})
+
+// Upload in the test's hands: each call waits for its resolve() or reject().
+const uploads: { resolve: (r: { path: string, name: string }) => void, reject: (e: Error) => void }[] = []
+vi.mock('~/utils/photoUpload', () => ({
+  uploadPhoto: () => new Promise((resolve, reject) => uploads.push({ resolve, reject })),
+}))
+
+describe('Composer attachments (AttachTile)', () => {
+  it('a photo shows uploading, then idle; a failed one shows its reason; remove takes it away', async () => {
+    const id = 'att-1'
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:demo')
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const w = await mountSuspended(Composer, { props: { pane: pane(id), paneId: id, sendKeys: async () => {} } })
+    const vm = w.vm as unknown as { addImages: (f: File[]) => Promise<void> }
+    const photo = () => new File([new Uint8Array([1])], 'shot.png', { type: 'image/png' })
+    vm.addImages([photo()])
+    await vi.waitFor(() => expect(uploads).toHaveLength(1))
+    await nextTick()
+    const att = () => w.findAll('.att-tile')
+    expect(att()[0]!.attributes('data-status')).toBe('uploading')
+    expect(att()[0]!.find('[data-slot="image"]').attributes('src')).toBe('blob:demo')
+    expect(att()[0]!.find('.att-tile-badge').text()).toBe('PNG')
+    expect(att()[0]!.find('[data-slot="name"]').text()).toBe('shot.png')
+    uploads.shift()!.resolve({ path: '/tmp/shot.jpg', name: 'shot.jpg' })
+    await flushPromises()
+    expect(att()[0]!.attributes('data-status')).toBe('idle')
+
+    vm.addImages([photo()])
+    await vi.waitFor(() => expect(uploads).toHaveLength(1))
+    uploads.shift()!.reject(new Error('Disk full'))
+    await flushPromises()
+    expect(att()[1]!.attributes('data-status')).toBe('error')
+    expect(att()[1]!.find('[data-slot="description"]').text()).toContain('Disk full')
+
+    await att()[0]!.find('[data-slot="remove"]').trigger('click')
+    await att()[0]!.find('[data-slot="remove"]').trigger('click')
+    expect(att()).toHaveLength(0)
+    vi.restoreAllMocks()
   })
 })

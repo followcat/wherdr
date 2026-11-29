@@ -4,16 +4,10 @@
 // come from the agent's real /model menu (read by the server, then cached).
 // The change only applies to this agent session. Unavailable when
 // the agent is working or waiting for an answer.
-// `launch` (the Board's Start): no session yet; the models and levels a program
-// takes on a machine (`herdr-projects models`), picked for this start only
-// (v-model:model, v-model:effort). None picked: the program alone, as before.
 import type { EffortList, ModelInfo, ModelList, ModelOption, Pane } from '#shared/types'
-import { type StartModels, effortsFor } from '#shared/projectsTasks'
 import { currentModelOption } from '~/utils/modelSelection'
 
-const props = defineProps<{ pane?: Pane, launch?: { machine: string, program: string } }>()
-const launchModel = defineModel<string | null>('model', { default: null })
-const launchEffort = defineModel<string | null>('effort', { default: null })
+const props = defineProps<{ pane?: Pane }>()
 
 const modelOpen = ref(false)
 const effortOpen = ref(false)
@@ -40,13 +34,18 @@ watch(() => [props.pane?.model?.label, props.pane?.model?.effort], () => {
 })
 
 const why = computed(() => {
-  if (props.launch) return null
+  if (!props.pane) return null
   if (!eventsOpen.value || offlineView.value || paneStale(props.pane)) return t('Changes unavailable offline')
-  const s = props.pane!.status
-  if (s === 'working') return t('The agent is working — change the model once it’s done.')
-  // A dialog or menu owns the terminal even when the status stays "done"
-  // (Devin's permission card) — typing /model would answer it.
-  if (s === 'blocked' || props.pane!.prompt || props.pane!.menu || props.pane!.screen || props.pane!.interaction === 'terminal') return t('The agent is waiting for an answer — reply first.')
+  const p = props.pane!
+  if (p.status === 'working' || p.interaction === 'working') return t('The agent is working — change the model once it’s done.')
+  // A dialog, menu or any text already in the field owns the input even when
+  // the status stays "done" — typing /model would answer or append to it. On
+  // core the pane's menu/screen fields are never populated: `interaction`
+  // covers them, and only a confirmed live input ('input') is safe to type.
+  // `menuLeftOpen` marks a covered input the server itself is driving — its
+  // fresh-read gates still refuse a real prompt, this is only our echo.
+  if ((p.status === 'blocked' || p.prompt || p.draft || p.codexField || p.interaction !== 'input') && !p.menuLeftOpen)
+    return t('The agent is waiting for an answer — reply first.')
   return null
 })
 const locked = computed(() => Boolean(why.value) || switching.value)
@@ -74,10 +73,9 @@ async function loadEfforts() {
   } finally { effortsLoading.value = false }
 }
 watch(modelOpen, (o) => {
-  if (props.launch) return
   if (o && (!list.value || list.value.agent !== props.pane!.agent)) loadModels()
 })
-watch(effortOpen, (o) => { if (o && !efforts.value && !props.launch) loadEfforts() })
+watch(effortOpen, (o) => { if (o && !efforts.value) loadEfforts() })
 watch(() => [eventsOpen.value, props.pane?.status, props.pane?.model?.label, props.pane?.model?.effort], () => {
   if (props.pane && ['claude', 'codex', 'omp'].includes(props.pane!.agent || '') && ['idle', 'done'].includes(props.pane!.status || '') &&
       !props.pane!.model?.effort && props.pane!.model && !efforts.value && !why.value) loadEfforts()
@@ -189,55 +187,9 @@ const effortText = computed(() => {
 const showEffort = computed(() => ['claude', 'codex', 'omp'].includes(props.pane?.agent || '') &&
   Boolean(efforts.value?.levels.length || (model.value?.effort && !efforts.value)))
 
-// Start: what the program takes on that machine, read when the program changes.
-const startModels = ref<StartModels | null>(null)
-const startFailed = ref(false)
-let launchSeq = 0
-async function loadStartModels(refresh = false) {
-  const l = props.launch
-  if (!l) return
-  const id = ++launchSeq
-  modelsLoading.value = true
-  startFailed.value = false
-  try {
-    const r = await api<StartModels>(`/api/tasks/models?machine=${encodeURIComponent(l.machine)}&program=${encodeURIComponent(l.program)}${refresh ? '&refresh=1' : ''}`)
-    if (id === launchSeq) { startModels.value = r; startFailed.value = !r.models.length }
-  } catch {
-    if (id === launchSeq) { startModels.value = null; startFailed.value = true }
-  } finally { if (id === launchSeq) modelsLoading.value = false }
-}
-watch(() => props.launch && `${props.launch.machine}|${props.launch.program}`, (k) => {
-  startModels.value = null
-  launchModel.value = null
-  launchEffort.value = null
-  if (k) loadStartModels()
-}, { immediate: true })
-const launchLevels = computed(() => effortsFor(startModels.value, launchModel.value))
-// A level the new model does not take is dropped, not kept for it.
-watch(launchLevels, (lv) => { if (launchEffort.value && !lv.includes(launchEffort.value)) launchEffort.value = null })
-const launchModelItems = computed(() => {
-  const head = [{ type: 'label' as const, label: t('For this start only') }]
-  if (modelsLoading.value || !startModels.value) return [head, [{ label: t('Reading models…'), icon: 'i-lucide-loader-circle', disabled: true, class: 'model-loading' }]]
-  return [head, [
-    { type: 'checkbox' as const, label: t('Program’s default'), checked: !launchModel.value, onSelect: () => { launchModel.value = null } },
-    ...startModels.value.models.map(m => ({ type: 'checkbox' as const, label: m, checked: launchModel.value === m, onSelect: () => { launchModel.value = m } })),
-  ], [{ label: t('Reload list'), icon: 'i-lucide-refresh-cw', onSelect: (e: Event) => { e.preventDefault(); loadStartModels(true) } }]]
-})
-const launchEffortItems = computed(() => [[{ type: 'label' as const, label: t('For this start only') }], [
-  { type: 'checkbox' as const, label: t('Model’s default'), checked: !launchEffort.value, onSelect: () => { launchEffort.value = null } },
-  ...launchLevels.value.map(level => ({ type: 'checkbox' as const, label: level, checked: launchEffort.value === level, onSelect: () => { launchEffort.value = level } })),
-]])
-const shownModelItems = computed(() => (props.launch ? launchModelItems.value : modelItems.value))
-const shownEffortItems = computed(() => (props.launch ? launchEffortItems.value : effortItems.value))
-const modelText = computed(() => (props.launch ? launchModel.value || t('Model') : model.value ? model.value.label : t('Model')))
-const shownEffortText = computed(() => (props.launch ? launchEffort.value : effortText.value))
-const effortShown = computed(() => (props.launch ? Boolean(launchLevels.value.length) : showEffort.value))
-const modelShown = computed(() => !props.launch || !startFailed.value)
-// Start has nothing to explain (never locked): no tooltip around its menus.
-const UTooltip = resolveComponent('UTooltip')
-const Tip = computed(() => (props.launch ? 'span' : UTooltip))
-const modelTip = computed(() => (props.launch ? {} : { text: why.value || t('Change model'), disabled: !desk.value || (!why.value && modelOpen.value), content: { side: 'top' } }))
-const effortTip = computed(() => (props.launch ? {} : { text: why.value || t('Change effort'), disabled: !desk.value || (!why.value && effortOpen.value), content: { side: 'top' } }))
+const modelText = computed(() => (model.value ? model.value.label : t('Model')))
+const modelTip = computed(() => ({ text: why.value || t('Change model'), disabled: !desk.value || (!why.value && modelOpen.value), content: { side: 'top' as const } }))
+const effortTip = computed(() => ({ text: why.value || t('Change effort'), disabled: !desk.value || (!why.value && effortOpen.value), content: { side: 'top' as const } }))
 
 // Selector unavailable: the menu does not open, we explain (on the phone,
 // no tooltip). The button is not `disabled` so it receives the tap.
@@ -253,18 +205,17 @@ watch(locked, (l) => { if (l) { modelOpen.value = false; effortOpen.value = fals
 </script>
 
 <template>
-  <span v-if="!modelShown" class="model-pick-none" role="status">{{ t('Models could not be read: Start uses the program alone.') }}</span>
-  <component :is="Tip" v-if="modelShown" v-bind="modelTip">
+  <UTooltip v-bind="modelTip">
     <span class="model-pick-wrap">
       <UDropdownMenu
-        :open="modelOpen" :items="shownModelItems" :modal="false"
+        :open="modelOpen" :items="modelItems" :modal="false"
         :content="{ side: 'top', align: 'start', sideOffset: 6 }"
-        :ui="{ content: `hw-dropdown model-menu${launch ? ' z-[30]' : ''}`, itemDescription: 'model-hint', label: 'model-menu-label' }"
+        :ui="{ content: 'hw-dropdown model-menu', itemDescription: 'model-hint', label: 'model-menu-label' }"
         @update:open="setOpen('model', $event)"
       >
         <UButton
           color="neutral" variant="ghost" size="xs" class="model-pick" :class="{ off: locked }"
-          :aria-disabled="locked" :aria-label="`${t('Model')} : ${launch ? launchModel || t('Program’s default') : model ? model.label : t('Unknown model')}`"
+          :aria-disabled="locked" :aria-label="`${t('Model')} : ${model ? model.label : t('Unknown model')}`"
           :trailing-icon="switching ? 'i-lucide-loader-circle' : 'i-lucide-chevron-down'"
           :ui="{ trailingIcon: switching ? 'animate-spin model-caret' : 'model-caret' }"
         >
@@ -272,22 +223,22 @@ watch(locked, (l) => { if (l) { modelOpen.value = false; effortOpen.value = fals
         </UButton>
       </UDropdownMenu>
     </span>
-  </component>
-  <component :is="Tip" v-if="effortShown" v-bind="effortTip">
+  </UTooltip>
+  <UTooltip v-if="showEffort" v-bind="effortTip">
     <span class="model-pick-wrap effort-pick-wrap">
       <UDropdownMenu
-        :open="effortOpen" :items="shownEffortItems" :modal="false"
+        :open="effortOpen" :items="effortItems" :modal="false"
         :content="{ side: 'top', align: 'start', sideOffset: 6 }"
-        :ui="{ content: `hw-dropdown model-menu effort-menu${launch ? ' z-[30]' : ''}`, itemDescription: 'model-hint', label: 'model-menu-label' }"
+        :ui="{ content: 'hw-dropdown model-menu effort-menu', itemDescription: 'model-hint', label: 'model-menu-label' }"
         @update:open="setOpen('effort', $event)"
       >
         <UButton
           color="neutral" variant="ghost" size="xs" class="model-pick effort-pick" :class="{ off: locked }"
-          :aria-disabled="locked" :aria-label="`${t('Effort')} : ${shownEffortText || (launch ? t('Model’s default') : t('Unknown effort'))}`"
+          :aria-disabled="locked" :aria-label="`${t('Effort')} : ${effortText || t('Unknown effort')}`"
           :trailing-icon="switching ? 'i-lucide-loader-circle' : 'i-lucide-chevron-down'"
           :ui="{ trailingIcon: switching ? 'animate-spin model-caret' : 'model-caret' }"
-        ><span class="model-name">{{ shownEffortText || t('Effort') }}</span></UButton>
+        ><span class="model-name">{{ effortText || t('Effort') }}</span></UButton>
       </UDropdownMenu>
     </span>
-  </component>
+  </UTooltip>
 </template>

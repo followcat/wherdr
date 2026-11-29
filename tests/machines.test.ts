@@ -6,26 +6,22 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { PANE_RE, isSelfTarget, joinId, machineKey, machineOf, parseMachineList, parseStatusSocket, routeParams, splitId, targetHost } from '../shared/ids'
-import { type ShellExec, MAX_ARG_BYTES, STAT_SCRIPT, createShellFs, LIST_DIRS_SCRIPT, parseDirList, parseStatLine, shq } from '../server/utils/fsx'
-import { CMD_HEADERS_SCRIPT, createTranscripts, isMissing } from '../server/utils/transcripts'
+import { PANE_RE, machineOf, splitId } from '../shared/ids'
+import { type ShellExec, createShellFs, LIST_DIRS_SCRIPT, localFs, parseDirList, parseStatLine, shq } from '../server/utils/fsx'
+import { createTranscripts, isMissing } from '../server/utils/transcripts'
 import { FsError } from '../server/utils/fsx'
 
 const fx = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8')
 
 describe('IDs', () => {
   it('keeps local IDs as they are (links of notifications already sent)', () => {
-    expect(joinId('', 'w1:p1')).toBe('w1:p1')
     expect(splitId('w1:p1')).toEqual({ machine: '', local: 'w1:p1' })
     expect(PANE_RE.test('w1:p1')).toBe(true)
     expect(PANE_RE.test('wA:p12')).toBe(true)
   })
 
   it('prefixes the IDs of a remote machine', () => {
-    const k = machineKey('12345678123456781234567812345678')
-    expect(k).toBe('12345678')
-    const id = joinId(k, 'w1:p1')
-    expect(id).toBe('12345678~w1:p1')
+    const id = '12345678~w1:p1'
     expect(PANE_RE.test(id)).toBe(true)
     expect(splitId(id)).toEqual({ machine: '12345678', local: 'w1:p1' })
     expect(machineOf(id)).toBe('12345678')
@@ -38,85 +34,6 @@ describe('IDs', () => {
     for (const bad of ['', 'p1', 'w1', 'zz~w1:p1', '12345678~', '~w1:p1', '12345678~w1:p1;rm', '../w1:p1']) {
       expect(PANE_RE.test(bad)).toBe(false)
     }
-  })
-})
-
-describe('routage des appels Herdr', () => {
-  it('routes to the pane\'s machine and makes the ID local', () => {
-    expect(routeParams({ pane_id: '12345678~w1:p2', keys: ['enter'] }))
-      .toEqual({ machine: '12345678', params: { pane_id: 'w1:p2', keys: ['enter'] } })
-    expect(routeParams({ target: '12345678~w3:p1', text: 'salut' }))
-      .toEqual({ machine: '12345678', params: { target: 'w3:p1', text: 'salut' } })
-    expect(routeParams({ workspace_id: '12345678~w3' }).params).toEqual({ workspace_id: 'w3' })
-  })
-
-  it('stays local without a prefix, and without an ID', () => {
-    expect(routeParams({ pane_id: 'w1:p1' })).toEqual({ machine: '', params: { pane_id: 'w1:p1' } })
-    expect(routeParams({})).toEqual({ machine: null, params: {} })
-  })
-
-  it('refuses a call that mixes two machines', () => {
-    expect(() => routeParams({ pane_id: 'aaaa1111~w1:p1', workspace_id: 'w1' })).toThrow()
-  })
-})
-
-describe('herdr machine list --json', () => {
-  const raw = JSON.stringify([
-    { id: '12345678123456781234567812345678', label: 'Laptop', target: 'laptop', session: 'default', enabled: true, selected: false },
-    { id: '0123456789abcdef0123456789abcdef', label: 'Éteinte', target: 'box', session: 'default', enabled: false },
-    { id: 'abcdef0123456789abcdef0123456789', label: '', target: 'user@serveur', session: 'travail' },
-    { id: 'deadbeefdeadbeefdeadbeefdeadbeef', label: 'Piège', target: '-oProxyCommand=evil', session: 'default', enabled: true },
-    { id: 'ffffffff00000000ffffffff00000000', label: 'Session bizarre', target: 'h', session: '../x y', enabled: true },
-  ])
-  const list = parseMachineList(raw)
-
-  it('keeps the enabled profiles, with a short key', () => {
-    expect(list.map(m => m.key)).toEqual(['12345678', 'abcdef01', 'ffffffff'])
-    expect(list[0]).toEqual({ key: '12345678', id: '12345678123456781234567812345678', label: 'Laptop', target: 'laptop', session: 'default' })
-  })
-
-  it('takes the target as the default label, refuses option targets and invalid sessions', () => {
-    expect(list[1]!.label).toBe('user@serveur')
-    expect(list[1]!.session).toBe('travail')
-    expect(list.some(m => m.target.startsWith('-'))).toBe(false)
-    expect(list[2]!.session).toBe('default')
-  })
-
-  it('survives unreadable output', () => {
-    expect(parseMachineList('')).toEqual([])
-    expect(parseMachineList('{"a":1}')).toEqual([])
-  })
-
-  it('ignores profiles pointing at this machine itself (the computer has the server among its machines)', () => {
-    const raw2 = JSON.stringify([
-      { id: '11111111aaaaaaaa11111111aaaaaaaa', label: 'Server', target: 'alice@host-a', session: 'default', enabled: true },
-      { id: '22222222bbbbbbbb22222222bbbbbbbb', label: 'Server FQDN', target: 'host-a.example.ts.net', session: 'default', enabled: true },
-      { id: '33333333cccccccc33333333cccccccc', label: 'Moi', target: 'localhost', session: 'default', enabled: true },
-      { id: '44444444dddddddd44444444dddddddd', label: 'IP', target: 'alice@100.64.0.7:22', session: 'default', enabled: true },
-      { id: '12345678123456781234567812345678', label: 'Laptop', target: 'laptop', session: 'default', enabled: true },
-    ])
-    expect(parseMachineList(raw2, ['host-a', '100.64.0.7']).map(m => m.label)).toEqual(['Laptop'])
-    expect(isSelfTarget('127.0.0.1', [])).toBe(true)
-    expect(isSelfTarget('laptop', ['host-a'])).toBe(false)
-  })
-
-  it('deduplicates profiles pointing at the same host and session', () => {
-    const raw3 = JSON.stringify([
-      { id: '12345678123456781234567812345678', label: 'Laptop', target: 'laptop', session: 'default', enabled: true },
-      { id: 'aaaaaaaa00000000aaaaaaaa00000000', label: 'Laptop (FQDN)', target: 'alice@laptop.example.ts.net', session: 'default', enabled: true },
-      { id: 'bbbbbbbb00000000bbbbbbbb00000000', label: 'Laptop work', target: 'laptop', session: 'travail', enabled: true },
-    ])
-    expect(parseMachineList(raw3).map(m => m.label)).toEqual(['Laptop', 'Laptop work'])
-    expect(targetHost('alice@Laptop.example.ts.net.')).toBe('laptop')
-    expect(targetHost('user@[fd7a::1]:2222')).toBe('fd7a::1')
-    expect(targetHost('host:2222')).toBe('host')
-    expect(targetHost('10.0.0.5')).toBe('10.0.0.5')
-  })
-
-  it('reads the socket in `herdr status server`', () => {
-    const out = 'status: running\nversion: 0.9.1\nendpoint_compatible: yes\nsocket: /Users/alice/.config/herdr/herdr.sock\n'
-    expect(parseStatusSocket(out)).toBe('/Users/alice/.config/herdr/herdr.sock')
-    expect(parseStatusSocket('status: stopped\n')).toBeNull()
   })
 })
 
@@ -156,40 +73,26 @@ describe('files of a remote machine (shell)', () => {
     expect(parseStatLine('5 1758860000.123456789 12 regular file')!.mtimeMs).toBeCloseTo(1758860000123.456, 3)
   })
 
-  it('bounds stat batches by argument bytes', async () => {
-    const calls: string[][] = []
-    const exec = async (script: string, args: string[] = []) => {
-      expect(script).toBe(STAT_SCRIPT)
-      calls.push(args)
-      return { code: 0, stdout: Buffer.from(args.map(() => '10 1758860000 1 regular file').join('\n')), stderr: '' }
-    }
-    const fs = createShellFs(exec, { statTtlMs: 0 })
-    const paths = Array.from({ length: 1500 }, (_, i) => `/home/user/.commandcode/projects/project-${i}/${'s'.repeat(80)}${i}.jsonl`)
-    const stats = await fs.statMany(paths)
-    expect(stats).toHaveLength(1500)
-    expect(stats.every(s => s?.size === 10)).toBe(true)
-    expect(calls.length).toBeGreaterThan(1)
-    for (const args of calls) expect(args.reduce((n, p) => n + Buffer.byteLength(p) + 1, 0)).toBeLessThanOrEqual(MAX_ARG_BYTES)
-  })
-
-  it('marks a readable but unopenable header file as an error', async () => {
-    const file = path.join(home, 'projets/fichier.txt')
-    const dir = path.join(home, 'projets/notes')
-    const missing = path.join(home, 'absent.jsonl')
-    const r = await localSh(CMD_HEADERS_SCRIPT, [file, dir, missing])
-    expect(r.code).toBe(0)
-    const lines = r.stdout.toString('utf8').split('\n').filter(Boolean)
-    expect(lines).toContain(`${file}\tH0123456789`)
-    expect(lines).toContain(`${dir}\tE`)
-    expect(lines).toContain(`${missing}\tM`)
-  })
-
   it('reads a byte range, a file, a folder', async () => {
     const f = path.join(home, 'projets/fichier.txt')
     expect((await rfs.read(f, 3, 4)).toString()).toBe('3456')
     expect((await rfs.read(f, 8, 100)).toString()).toBe('89')
     expect(await rfs.readFile(f)).toBe('0123456789')
     expect((await rfs.readdir(path.join(home, 'projets'))).sort()).toEqual(['.cache', 'app', 'fichier.txt', "l'apostrophe et espaces", 'node_modules', 'notes'])
+  })
+
+  it('stat { fresh: true } bypasses the 700 ms stat cache', async () => {
+    const f = path.join(home, 'projets/fresh.txt')
+    writeFileSync(f, '0123456789')
+    const cached = createShellFs(localSh, { statTtlMs: 60_000 })
+    expect((await cached.stat(f)).size).toBe(10)
+    writeFileSync(f, '0123456789abcdef')
+    // A plain stat keeps answering the cached size within the TTL…
+    expect((await cached.stat(f)).size).toBe(10)
+    // …but a post-copy check must see the file as it is now.
+    expect((await cached.stat(f, { fresh: true })).size).toBe(16)
+    // The fresh answer replaces the cached one for the next plain stats.
+    expect((await cached.stat(f)).size).toBe(16)
   })
 
   it('lists subfolders (Git repositories marked, hidden ones and node_modules excluded)', async () => {
@@ -209,6 +112,60 @@ describe('files of a remote machine (shell)', () => {
     expect(shq("it's")).toBe(`'it'\\''s'`)
   })
 
+  it('lists the open files of a live process', async () => {
+    // /proc fd targets like "socket:[1]" or "pipe:[2]" are not paths: filtered out.
+    const files = await rfs.readProcessFiles!(process.pid)
+    expect(files).not.toBeNull()
+    expect(files!.length).toBeGreaterThan(0)
+    expect(files!.every(f => f.startsWith('/'))).toBe(true)
+  })
+
+  it('readProcessFiles: an empty answer means "scanned, no matching files"', async () => {
+    const fs = createShellFs(async () => ({ code: 0, stdout: Buffer.alloc(0), stderr: '' }))
+    expect(await fs.readProcessFiles!(1)).toEqual([])
+  })
+
+  it('readProcessFiles: a machine without /proc nor lsof answers null, never []', async () => {
+    // A dead pid has no /proc/<pid>/fd, and this env hides lsof: nothing to scan
+    // with → the "!" marker, reported as an unavailable scan.
+    const noScanSh: ShellExec = (script, args = []) => new Promise((resolve) => {
+      const child = spawn('env', ['-i', 'PATH=/nonexistent', '/bin/sh', '-c', script, 'sh', ...args], { stdio: ['pipe', 'pipe', 'pipe'] })
+      const out: Buffer[] = []
+      let err = ''
+      child.stdout.on('data', (b: Buffer) => out.push(b))
+      child.stderr.on('data', (b: Buffer) => { err += b.toString() })
+      child.on('close', code => resolve({ code, stdout: Buffer.concat(out), stderr: err }))
+      child.stdin.end()
+    })
+    expect(await createShellFs(noScanSh).readProcessFiles!(4194303)).toBeNull()
+    // Same contract when the marker comes from a distant shell verbatim.
+    const fs = createShellFs(async () => ({ code: 0, stdout: Buffer.from('!\n'), stderr: '' }))
+    expect(await fs.readProcessFiles!(1)).toBeNull()
+  })
+
+  it('readProcessFiles: an unreadable scan answers unknown, locally and remotely', async () => {
+    // No /proc entry (a process that just exited): the local reader says
+    // "unknown", never "no files".
+    const gone = 4194303
+    expect(await localFs.readProcessFiles!(gone)).toBeNull()
+    // The remote script must answer the same when lsof cannot inspect the pid
+    // (gone, another user, hidepid) instead of printing nothing.
+    const bin = mkdtempSync(path.join(tmpdir(), 'hw-lsof-'))
+    try {
+      writeFileSync(path.join(bin, 'lsof'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+      const lsofFailsSh: ShellExec = (script, args = []) => new Promise((resolve) => {
+        const child = spawn('env', ['-i', `PATH=${bin}:/usr/bin:/bin`, '/bin/sh', '-c', script, 'sh', ...args], { stdio: ['pipe', 'pipe', 'pipe'] })
+        const out: Buffer[] = []
+        let err = ''
+        child.stdout.on('data', (b: Buffer) => out.push(b))
+        child.stderr.on('data', (b: Buffer) => { err += b.toString() })
+        child.on('close', code => resolve({ code, stdout: Buffer.concat(out), stderr: err }))
+        child.stdin.end()
+      })
+      expect(await createShellFs(lsofFailsSh).readProcessFiles!(gone)).toBeNull()
+    } finally { rmSync(bin, { recursive: true, force: true }) }
+  })
+
   it('re-reads a remote transcript like a local one', async () => {
     const claudeDir = path.join(home, '.claude/projects/-Users-x')
     mkdirSync(claudeDir, { recursive: true })
@@ -225,6 +182,55 @@ describe('files of a remote machine (shell)', () => {
     const size = Buffer.byteLength(fx('claude-session.jsonl'))
     const older = await t.chat(pane, { before: Math.floor(size / 2) })
     expect(older.older).toBe(true)
+  })
+})
+
+// herdr-core's machine.exec keeps only the first part of a command's output
+// (8 MB), flagged `truncated`; with `maxBytes` the reader refuses a cut output
+// (server/utils/coreTranscripts.ts). Here the cap is 4 KB.
+describe('remote transcript larger than one exec output', () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'hw-capped-'))
+  afterAll(() => rmSync(home, { recursive: true, force: true }))
+  const CAP = 4096
+  const cappedSh: ShellExec = async (script, args = [], opts = {}) => {
+    const r = await localSh(script, args, opts)
+    const truncated = r.stdout.length > CAP
+    if (opts.maxBytes && truncated) return { code: 125, stdout: Buffer.alloc(0), stderr: 'output too large' }
+    return { ...r, stdout: r.stdout.subarray(0, CAP) }
+  }
+
+  it('keeps the whole turn after a screenshot line bigger than the cap', async () => {
+    // A turn as Claude Code writes it: a reply, a screenshot whose result is a
+    // multi-KB line, then a narration (thinking block, shown "· summary" in the
+    // terminal), more tool calls and the final answer.
+    let n = 0
+    const at = () => new Date(Date.UTC(2026, 0, 1, 13, 37, n++)).toISOString()
+    const say = (part: object) => JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [part] }, timestamp: at() })
+    const result = (id: string, content: unknown) => JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content }] }, timestamp: at() })
+    const shot = [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(6000) } }]
+    const lines = [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'Make the background move' }, timestamp: at() }),
+      say({ type: 'text', text: 'I check that the background really moves.' }),
+      say({ type: 'tool_use', id: 't1', name: 'mcp__chrome__screenshot', input: {} }),
+      result('t1', shot),
+      say({ type: 'thinking', thinking: 'The background looks right. I add a reduced-motion test.', signature: 'sig' }),
+      say({ type: 'tool_use', id: 't2', name: 'Bash', input: { command: 'npm test' } }),
+      result('t2', 'ok'),
+      say({ type: 'text', text: 'All pass. Committing and pushing.' }),
+      say({ type: 'text', text: 'Done: the background moves.' }),
+    ]
+    const dir = path.join(home, '.claude/projects/-x')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(path.join(dir, 'cap-1.jsonl'), lines.join('\n') + '\n')
+    const t = createTranscripts({ home, herdr: async () => { throw new Error('no Herdr') }, fs: createShellFs(cappedSh, { statTtlMs: 0, readChunk: 1000 }) })
+    const pane = { id: '12345678~w1:p1', agent: 'claude', cwd: '/x', agentSession: 'cap-1' }
+    const want = ['Make the background move', 'I check that the background really moves.', 'mcp__chrome__screenshot',
+      'The background looks right. I add a reduced-motion test.', 'npm test', 'All pass. Committing and pushing.', 'Done: the background moves.']
+    // First load, then the next poll from its start: the same whole turn.
+    const first = await t.chat(pane, {})
+    expect(first.items!.map(i => i.role === 'tool' ? i.name === 'Bash' ? i.text : i.name : i.text)).toEqual(want)
+    const next = await t.chat(pane, { from: first.start })
+    expect(next.items!.map(i => i.role === 'tool' ? i.name === 'Bash' ? i.text : i.name : i.text)).toEqual(want)
   })
 })
 

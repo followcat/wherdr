@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Pane } from '../shared/types'
-import { paneOwnTitle, paneTitle } from '../shared/paneTitle'
+import { cleanTitle, maskCreds, meaningfulTitle, paneOwnTitle, paneTitle } from '../shared/paneTitle'
 
 const pane = (overrides: Partial<Pane> = {}): Pane => ({
   id: 'w1:p1', workspace: 'w1', tab: 't1', tabLabel: null,
@@ -47,6 +47,36 @@ describe('name of a pane in a space with several panes', () => {
   })
 })
 
+describe('a Command Code pane', () => {
+  const cmd = (o: Partial<Pane> = {}) => pane({ agent: 'cmd', name: 'cmd', title: '', ...o })
+
+  it('is labelled by its kind when its name or title only repeats the agent', () => {
+    expect(paneTitle(cmd())).toBe('Command Code')
+    expect(paneTitle(cmd({ displayAgent: 'Command Code' }))).toBe('Command Code')
+    for (const title of ['cmd', 'cmdc', 'command-code', 'command_code', 'commandcode', 'Command Code'])
+      expect(paneTitle(cmd({ title })), title).toBe('Command Code')
+    for (const name of ['cmd', 'cmdc', 'command code', 'command-code', 'command_code', 'commandcode', 'Command Code'])
+      expect(paneTitle(cmd({ name })), name).toBe('Command Code')
+    expect(paneOwnTitle(cmd({ name: 'cmdc' }))).toBe('cmd')
+    expect(paneOwnTitle(cmd({ name: 'command-code' }))).toBe('cmd')
+    expect(paneOwnTitle(cmd())).toBe('cmd')
+  })
+
+  it('keeps a name or title that says something', () => {
+    expect(paneTitle(cmd({ label: 'Import fixer' }))).toBe('Import fixer')
+    expect(paneTitle(cmd({ name: 'Import fixer' }))).toBe('Import fixer')
+    expect(paneTitle(cmd({ name: 'review the migration' }))).toBe('review the migration')
+    expect(paneTitle(cmd({ title: 'Import regression sweep' }))).toBe('Import regression sweep')
+    expect(paneTitle(cmd({ name: null, title: 'Fixing the parser | cmd' }))).toBe('Fixing the parser')
+  })
+
+  it('never offers its own titles as the subject of the conversation', () => {
+    expect(meaningfulTitle({ agent: 'cmd', title: 'cmdc', cwd: '/home/user' })).toBe('')
+    expect(meaningfulTitle({ agent: 'cmd', title: 'Command Code', cwd: '/home/user' })).toBe('')
+    expect(meaningfulTitle({ agent: 'cmd', title: 'Migrate the parser', cwd: '/home/user' })).toBe('Migrate the parser')
+  })
+})
+
 describe('own title of a pane, without an added capital', () => {
   it('keeps the agent id of an unnamed agent pane as typed', () => {
     const unnamed = pane({ agent: 'omp', name: '', title: '' })
@@ -55,5 +85,20 @@ describe('own title of a pane, without an added capital', () => {
     expect(paneOwnTitle(pane({ agent: 'claude', name: 'claude', title: '' }))).toBe('claude')
     expect(paneOwnTitle(pane({ label: 'Mon agent' }))).toBe('Mon agent')
     expect(paneOwnTitle(pane({ agent: 'omp', name: 'build review', title: '' }))).toBe('build review')
+  })
+})
+
+describe('credentials in names', () => {
+  it('masks the userinfo of a URI pasted into a name', () => {
+    expect(maskCreds('HTTPS_PROXY=http://user1:secre7@10.0.0.1:3128')).toBe('HTTPS_PROXY=http://…@10.0.0.1:3128')
+    expect(maskCreds('postgres://alice:p%40ss@db.acme/app')).toBe('postgres://…@db.acme/app')
+  })
+  it('leaves names without a password alone', () => {
+    expect(maskCreds('ssh://git@github.com/acme/shop')).toBe('ssh://git@github.com/acme/shop')
+    expect(maskCreds('git@github.com:acme/shop.git')).toBe('git@github.com:acme/shop.git')
+    expect(maskCreds('mailto:alice@acme.dev')).toBe('mailto:alice@acme.dev')
+  })
+  it('cleanTitle masks too, so every title path is covered', () => {
+    expect(cleanTitle('PROXY=http://user1:secre7@proxy.local:8080')).toBe('PROXY=http://…@proxy.local:8080')
   })
 })

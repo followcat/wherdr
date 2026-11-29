@@ -1,29 +1,33 @@
-import { createHash } from 'node:crypto'
-import path from 'node:path'
-import { imageTagCount } from '../../shared/queuedMatch'
-import type { ChatItem, ChatResponse, ClaudeQueueEntry, CommandCodeStatus, CommandCodeToolUpdate, ModelInfo, PromptDetail } from '../../shared/types'
+import { createHash, type Hash } from 'node:crypto'
+import { imageTagCount, uploadNames, withoutUploads } from '../../shared/queuedMatch'
+import type { ChatItem, ChatResponse, ClaudeQueueEntry, ModelInfo, ToolUpdate } from '../../shared/types'
 import { ompToolCall, ompToolResult, ompUserRun } from './ompTools'
-import { pendingClaudeTool, pendingCodexTool, pendingOmpTool } from './promptDetail'
+import { pendingClaudeCalls, pendingCodexCalls, pendingOmpCalls, type PendingCall } from './promptDetail'
 import { type ClaudeAsked, type OmpAsked, pendingClaudeAsk, pendingOmpAsk } from './choices'
 import { cleanModelName, lastModel, mergeOmpModel, ompLastModel, ompModelComplete, ompModelLabel, ompModelResult } from './models'
-import { type MachineFs, type ShellExec, chunksByBytes, localFs } from './fsx'
-import { createDevinTranscripts } from './devinTranscripts'
-import { createOpenCodeTranscripts, type OpenCodeOptions } from './opencodeTranscripts'
-import type { ChildProcessWithoutNullStreams } from 'node:child_process' 
+import { type FsStat, type MachineFs, type ShellExec, localFs } from './fsx'
+import { machinePath } from './machinePath'
+import { fingerprintRefs, type CommandCodeResultRef } from './commandCodeWatch'
+import { createCommandCodeState, type CommandCodeFileHandle, type CommandCodeObservation } from './commandCodeState'
 import { searchFile } from './conversationSearch'
 import { hasTranscript, transcriptKind } from '../../shared/agentKind'
 import { type CommandTemplate, ompCommandTemplates } from './slash'
 import { fmt } from '../../shared/message'
 import { pastedBlocks } from '../../shared/pastedText'
 import { createActivity } from '../../shared/integrations'
+import { createDevinTranscripts } from './devinTranscripts'
+import { devinSession } from './devinSessions'
+import { codexDaemonReplyKey, type CodexHistory } from './codexDaemon'
+import { clip, isNoise } from './transcriptText'
+import { ANCHOR_BYTES, anchorHash, createBoundedReads, MAX_READ_BYTES, PAGE_ITEMS, WINDOW_BYTES, type BottomRead } from './boundedRead'
+import { createOpencodeTranscripts } from './opencodeTranscripts'
+import { createAgyTranscripts } from './agyTranscripts'
+import { agySession } from './agySessions'
+import { createClineTranscripts } from './clineTranscripts'
+import { clineSession } from './clineSessions'
+import { type HermesLoc, createHermesTranscripts, locateHermes } from './hermesTranscripts'
 
-// Backward reading by windows until there are enough messages: Claude's
-// transcripts embed images in base64, a few screenshots
-// weigh several MB for three lines of conversation.
-const WINDOW_BYTES = 2 * 1024 * 1024
-const MAX_READ_BYTES = 24 * 1024 * 1024 // per request
-const PAGE_ITEMS = 120
-const MAX_TEXT = 20000
+const PREVIEW_BYTES = 256 * 1024 // card previews read this much first (latestReply)
 
 export interface TranscriptPane {
   id: string
@@ -32,29 +36,33 @@ export interface TranscriptPane {
   agentSession?: string | null
   bornAt?: number
   status?: string | null
+  title?: string | null
 }
 
-interface Loc { file: string, session: string, guessed?: boolean }
+export interface Loc { file: string, session: string, guessed?: boolean, python?: string }
+const hermesLoc = (loc: Loc): HermesLoc => ({ db: loc.file, session: loc.session, ...(loc.python ? { python: loc.python } : {}) })
 interface CodexRollout { file: string, id: string, ts: number, mtimeMs: number }
 // Window in which a Codex's conversation is created around its appearance.
 const CODEX_BIRTH_BEFORE = 5000
 const CODEX_BIRTH_AFTER = 120000
-type Lines = string[] & { refs?: string[], raw?: string[] }
-type Parsed = ChatItem[] & { queue?: ClaudeQueueEntry[], popped?: ClaudeQueueEntry[], updates?: CommandCodeToolUpdate[] }
+// omp writes its conversation file with its first assistant message, not when it
+// starts: a "no file" for an omp pane is kept OMP_MISS_MS only (locate).
+const OMP_MISS_MS = 1000
+// A terminal-sessions file is the previous omp's of that tty until the new omp
+// rewrites it, a moment after it started: one older than the terminal (less this
+// margin) is not this omp's (locateOmpPane).
+const OMP_STALE_SLACK = 2000
+// Launch arguments with which omp keeps the terminal-sessions file it finds: it
+// continues the tty's previous session, so the file may be older than the terminal.
+const OMP_CONTINUES = /^(?:-c|-r|--continue|--resume|--restore|--session)(?:=|$)/
+export type Lines = string[] & { refs?: string[] }
+type Parsed = ChatItem[] & { queue?: ClaudeQueueEntry[], popped?: ClaudeQueueEntry[], updates?: ToolUpdate[], resultRefs?: CommandCodeResultRef[] }
 // `anchor`: fingerprint of the bytes just above `start` (see anchorAt).
-interface TailResult { start: number, items: ChatItem[], queue: ClaudeQueueEntry[], popped?: ClaudeQueueEntry[], updates?: CommandCodeToolUpdate[], anchor?: string }
+interface TailResult { start: number, items: ChatItem[], queue: ClaudeQueueEntry[], popped?: ClaudeQueueEntry[], anchor?: string, updates?: ToolUpdate[] }
 
-// Join check of a re-read from a cursor: the bytes just above it, hashed. A
-// transcript rewritten at the same size, or shortened but still longer than
-// the cursor, keeps the token's size and may keep a line start at the cursor,
-// so the client would splice a new bottom under pages of another file. The
-// token carries the anchor of its start (`/<start>.<hash>`) and a re-read from
-// that start checks it first.
-const ANCHOR_BYTES = 4096
-// A watched tool result is fingerprinted on this many leading bytes: enough
-// to notice a rewrite without transferring a huge output again on each poll.
-const WATCH_BYTES = 64 * 1024
-const anchorHash = (b: Uint8Array) => createHash('sha1').update(b).digest('hex').slice(0, 12)
+// The anchor in a client's token (`/<start>.<hash>`): the fingerprint the
+// bounded reads hash just above a page's start (see boundedRead.ts), checked
+// first on a re-read from that start.
 const ANCHOR = /\/(\d+)\.([0-9a-f]{12})(?=[~#]|$)/
 // Anchor of a token as the client sent it (other suffixes allowed after it).
 export function anchorOf(token: string | null | undefined): { start: number, hash: string } | null {
@@ -67,27 +75,19 @@ export function anchorOf(token: string | null | undefined): { start: number, has
 const genOf = (st: { mtimeMs: number, ino?: number }) => `${st.ino ? `${st.ino}-` : ''}${Math.round(st.mtimeMs * 1000)}`
 // State a client's token was read from: file, size, cursor, inode, mtime
 // (`!`: read before its mtime second was over, see SETTLE_MS).
-const HEAD = /^(.*):(\d+):(null|\d+):(?:(\d+)-)?(\d+)(!?)(?=[@/%~#]|$)/
-// Command Code invalidation generation carried by a token (`@N`, before the
-// anchor): a client whose generation is behind rebuilds the older pages it
-// kept. `~` stays the taken-back marker of server/api/chat.get.ts.
-const EPOCH = /@(\d+)(?=[/%~#]|$)/
-export function cmdEpochOf(token: string | null | undefined): number | null {
-  const m = EPOCH.exec(String(token || ''))
-  return m ? Number(m[1]) : null
-}
-// A restart drops the reader's remembered cross-page results: the instance
-// nonce makes an old token reload the pages instead of showing a tool without
-// its output.
-const READER = /%([a-z0-9]+)(?=[/~#]|$)/
-export function cmdReaderOf(token: string | null | undefined): string | null {
-  const m = READER.exec(String(token || ''))
-  return m ? m[1]! : null
-}
+const HEAD = /^(.*):(\d+):(null|\d+):(?:(\d+)-)?(\d+)(!?)(?=[/~#]|$)/
 export function headOf(token: string | null | undefined): { file: string, size: number, from: number | null, ino: number | null, gen: string, unsettled: boolean } | null {
   const m = HEAD.exec(String(token || ''))
   if (!m) return null
   return { file: m[1]!, size: Number(m[2]), from: m[3] === 'null' ? null : Number(m[3]), ino: m[4] ? Number(m[4]) : null, gen: `${m[4] ? `${m[4]}-` : ''}${m[5]}`, unsettled: m[6] === '!' }
+}
+// Command Code tokens also carry the file's generation stamp and this
+// reader's nonce (`~s<stamp>~r<reader>`): a page remembered under another
+// generation or another process must never splice under the current one.
+const CSTAMP = /~s(\d+)~r([a-z0-9]+)(?=[~/#]|$)/
+const tokenStamp = (token: string | null | undefined): { stamp: number, reader: string } | null => {
+  const m = CSTAMP.exec(String(token || ''))
+  return m ? { stamp: Number(m[1]), reader: m[2]! } : null
 }
 // A stat that gives whole seconds only (a remote `stat` without fractions, a
 // coarse file system): a rewrite at the same size within the second already
@@ -103,7 +103,6 @@ type HerdrCall = (method: string, params?: Record<string, unknown>, timeoutMs?: 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any
 
-const clip = (s: string, n = MAX_TEXT) => (s.length > n ? s.slice(0, n) + '…' : s)
 // Keep notification identities server-side. Absolute line offsets survive a
 // moving tail window; lengths and text can change while a reply streams.
 const replyKeys = new WeakMap<ChatItem, string>()
@@ -113,19 +112,23 @@ function replyItem(item: ChatItem, ref: string | undefined, block = 0): ChatItem
 }
 const firstLine = (s: unknown) => String(s || '').split('\n').find(l => l.trim()) || ''
 
-// "Technical" messages injected into the thread (system reminders, outputs of
-// local commands…): not real user messages.
-const isNoise = (t: string) => /^\s*<(?!command-name)[a-z_-]+[\s>]/i.test(t) || /^\s*Caveat:/.test(t)
 // "[Image #1]" (Claude Code), "[Image #1, 756x477]" (omp).
 const stripImageTags = (t: unknown) => String(t || '').replace(/\[Image #\d+(?:, \d+x\d+)?\]\s*/g, '').trim()
 // Pasted text (a multi-line send from wherdr is one): Claude Code
 // wraps it in <pasted_content id="…">…</pasted_content id="…">. It is a
 // real user message: we keep the text, without the tags; the long blocks
 // pasted next to typed words are also listed (`pasted`) to be shown as cards.
-const PASTED = /<pasted_content(?:\s[^>]*)?>\n?|\n?<\/pasted_content(?:\s[^>]*)?>/g
-export const unwrapPasted = (t: string) => (t.includes('<pasted_content') ? t.replace(PASTED, '').trim() : t)
+// A message from another terminal (`hc send` from an agent) comes wrapped in
+// <hc from="t7" reach="…">…</hc> (any attributes, in any order, as long as
+// one is `from`): left out too, so a photo path right after the opening tag is
+// a line of its own again, shown as a photo.
+const HC_OPEN = /<hc\s(?=(?:[^>]*\s)?from=")[^>]*>/
+const PASTED = new RegExp(`<pasted_content(?:\\s[^>]*)?>\\n?|\\n?<\\/pasted_content(?:\\s[^>]*)?>|${HC_OPEN.source}|<\\/hc>`, 'g')
+export const unwrapPasted = (t: string) => (/<pasted_content/.test(t) || HC_OPEN.test(t) ? t.replace(PASTED, '').trim() : t)
 // Prompt of a scheduled task (CronCreate, /loop…) wrapped by Claude Code.
 const SCHEDULED = /^\s*<scheduled-task(?:\s[^>]*)?>\n?([\s\S]*?)\n?<\/scheduled-task>\s*$/
+// A background task's notification (Claude Code), as a string or a text part.
+const TASK_NOTE = /^\s*<task-notification>/
 const scheduledText = (t: unknown) => (String(t || '').match(SCHEDULED) || [])[1]?.trim() || null
 // A message written by the user (after removing the paste wrappers).
 function humanText(t: unknown): string | null {
@@ -143,6 +146,17 @@ const pastedOf = (...parts: string[]) => {
 // Same message? (spaces, case and images ignored; Claude may group
 // several into one turn, hence inclusion rather than equality).
 const normMsg = (t: string) => stripImageTags(t).replace(/\s+/g, ' ').trim().toLowerCase()
+// A message from wherdr whose photos reached Claude as their paths, not as
+// images (WHR-440): one server log line per message, sizes only, so a
+// recurrence shows. Recent ones only: a parse of old history logs nothing.
+const PHOTO_PATHS_LOGGED = new Set<string>()
+function notePhotoPaths(uuid: unknown, ts: string | null, text: string) {
+  const photos = uploadNames(text).length
+  if (!photos || typeof uuid !== 'string' || PHOTO_PATHS_LOGGED.has(uuid) || !ts || Date.now() - Date.parse(ts) > 10 * 60_000) return
+  PHOTO_PATHS_LOGGED.add(uuid)
+  if (PHOTO_PATHS_LOGGED.size > 200) PHOTO_PATHS_LOGGED.delete(PHOTO_PATHS_LOGGED.values().next().value!)
+  console.warn(`[wherdr] message matched by its text only: ${photos} photo(s) reached Claude as paths, not images (${withoutUploads(text).length} chars of text)`)
+}
 export function sameMsg(queued: string, said: string): boolean {
   const q = normMsg(queued).slice(0, 60)
   return Boolean(q) && normMsg(said).includes(q)
@@ -150,8 +164,18 @@ export function sameMsg(queued: string, said: string): boolean {
 
 // Base64 images (Claude: source.data, Codex: data:image/…): we
 // empty them before JSON.parse, only their count matters to us.
+// One parameter only: `.map(stripBlobs)` must never pass the array index as a
+// second argument.
 export const stripBlobs = (line: string) => (line.length > 50000
   ? line.replace(/"data":"[A-Za-z0-9+/=]{500,}"/g, '"data":""').replace(/"data:image\/[^"]{500,}"/g, '""')
+  : line)
+
+// Command Code variant: for cmd the strip must not turn a rejected payload
+// into an accepted empty image — only shapes its filter would accept are
+// emptied, so an invalid data URL stays verbatim and stays rejected.
+export const stripCmdBlobs = (line: string) => (line.length > 50000
+  ? line.replace(/"data":"[A-Za-z0-9+/=]{500,}"/g, '"data":""')
+    .replace(/"data":"data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=]{500,}"/g, '"data":""')
   : line)
 
 export function toolSummary(name: string, input: Json, home = ''): string {
@@ -240,7 +264,23 @@ function assistantText(part: Json): string | null {
 }
 
 export function parseClaude(lines: Lines, home = ''): Parsed {
-  const items: Parsed = []
+  const p = claudeParser(home)
+  p.feed(lines)
+  return p.result()
+}
+
+// Claude's parser, fed line by line: a transcript only grows, so the bottom
+// of a conversation is parsed once and each poll feeds only the lines
+// appended since (see readTail). Its items keep changing as lines come (a
+// tool result marks its call, a "/" command becomes a user message…):
+// result() hands out copies, so a list already given never changes. The copy
+// of an item is made once and handed out again until the item changes
+// (touch): chatDelta signs each copy once.
+export type ClaudeParser = ReturnType<typeof claudeParser>
+export function claudeParser(home = '') {
+  const items: ChatItem[] = []
+  const copies = new WeakMap<ChatItem, ChatItem>()
+  const touch = (it: ChatItem) => { copies.delete(it) }
   const tools = new Map<string, ChatItem>()
   // Claude's own queue (messages typed while it works,
   // from the phone or the computer): enqueue, then dequeue (taken at the end of
@@ -293,7 +333,7 @@ export function parseClaude(lines: Lines, home = ''): Parsed {
     pendingCmd = it.role === 'cmd' ? it : null
   }
   // Output of the command just before; elsewhere (/model, /effort menus…) ignored.
-  const output = (text: string) => {
+  const output = (text: string, ts: string | null = null) => {
     const o = commandOutput(text)
     if (!o) return false
     if (open && !open.text) {
@@ -301,8 +341,12 @@ export function parseClaude(lines: Lines, home = ''): Parsed {
       return true
     }
     if (open && items[items.length - 1] === open && open.out === undefined) {
+      touch(open)
       open.out = o.out
       open.err = o.err
+      // A "!" command's run time: from its input to its output.
+      const ms = open.role === 'bash' && open.ts && ts ? Date.parse(ts) - Date.parse(open.ts) : NaN
+      if (ms >= 0) open.ms = ms
     }
     open = null
     return true
@@ -321,7 +365,7 @@ export function parseClaude(lines: Lines, home = ''): Parsed {
       said(bash, ts)
       return true
     }
-    return output(text)
+    return output(text, ts)
   }
   // Last user message typed by the user, with its place in the message tree.
   // Stop before any reply puts the prompt back into Claude's field: the next
@@ -330,187 +374,227 @@ export function parseClaude(lines: Lines, home = ''): Parsed {
   let lastSaid = null as { item: ChatItem, parent: string, uuid: string } | null
   const noteSaid = (d: Json) => {
     const item = items[items.length - 1]
-    lastSaid = item && item.role === 'user' && d.parentUuid ? { item, parent: d.parentUuid, uuid: d.uuid } : null
+    // A prompt Claude ran from its queue (promptSource "queued") is never put back into its field.
+    lastSaid = item && item.role === 'user' && d.parentUuid && d.promptSource !== 'queued' ? { item, parent: d.parentUuid, uuid: d.uuid } : null
   }
-  for (let li = 0; li < lines.length; li++) {
-    const line = lines[li]
-    const ref = lines.refs ? lines.refs[li] : undefined
-    if (!line) continue
-    let d: Json
-    try { d = JSON.parse(line) }
-    catch { continue }
-    if (lastSaid && d.type === 'user' && !d.isSidechain && d.parentUuid === lastSaid.parent && d.uuid !== lastSaid.uuid) {
-      const i = items.indexOf(lastSaid.item)
-      if (i >= 0 && !items.slice(i + 1).some(x => x.role === 'assistant' || x.role === 'tool')) items.splice(i, 1)
-      lastSaid = null
-    }
-    if (d.type === 'queue-operation') {
-      const raw = unwrapPasted(String(d.content || ''))
-      const text = stripImageTags(raw)
-      const images = imageTagCount(raw)
-      if (d.operation === 'enqueue') {
-        queue.push({ text, ts: d.timestamp || null, ...(images ? { images } : {}) })
-        const p = popped.findIndex(q => q.text === text)
-        if (p >= 0) popped.splice(p, 1)
-      } else {
-        if (d.operation === 'popAll' && !isNoise(text)) popped.push({ text, ts: d.timestamp || null, ...(images ? { images } : {}) })
-        const i = queue.findIndex(q => q.text === text)
-        queue.splice(i >= 0 ? i : 0, 1)
-        if (queue[0] !== started) started = null
+  // A background task's notification starts a turn Claude takes by itself: its
+  // first agent item is marked `own` (the notification itself never shows).
+  let ownAt = -1
+  const markOwn = () => {
+    if (ownAt < 0 || items.length <= ownAt) return
+    const it = items[ownAt]!
+    if (it.role === 'assistant' || it.role === 'tool' || it.role === 'thinking') it.own = true
+    ownAt = -1
+  }
+  function feed(lines: Lines) {
+    for (let li = 0; li < lines.length; li++) {
+      markOwn()
+      const line = lines[li]
+      const ref = lines.refs ? lines.refs[li] : undefined
+      if (!line) continue
+      let d: Json
+      try { d = JSON.parse(line) }
+      catch { continue }
+      // The sibling must be a new prompt: the result of a cancelled tool call shares the parent too.
+      if (lastSaid && d.type === 'user' && !d.isSidechain && d.parentUuid === lastSaid.parent && d.uuid !== lastSaid.uuid
+        && !(Array.isArray(d.message?.content) && d.message.content.some((c: Json) => c?.type === 'tool_result'))) {
+        const i = items.indexOf(lastSaid.item)
+        if (i >= 0 && !items.slice(i + 1).some(x => x.role === 'assistant' || x.role === 'tool')) items.splice(i, 1)
+        lastSaid = null
       }
-      continue
-    }
-    // End of turn: the head entry taken by this turn without a trace in the queue
-    // (no dequeue, modified text) has been handled.
-    if (d.type === 'system' && d.subtype === 'scheduled_task_fire') {
-      fire = typeof d.prompt === 'string' ? d.prompt : null
-      continue
-    }
-    if (d.type === 'system' && d.subtype === 'turn_duration') {
-      if (started) queue.splice(queue.indexOf(started), 1)
-      started = null
-      continue
-    }
-    if (d.isSidechain || d.isMeta) continue
-    const ts: string | null = d.timestamp || null
-    // Message taken during the turn: written as an attachment, not as a message.
-    if (d.type === 'attachment' && d.attachment && d.attachment.type === 'queued_command'
-      && d.attachment.commandMode === 'prompt' && (d.attachment.origin || {}).kind === 'human') {
-      const parts: Json[] = Array.isArray(d.attachment.prompt) ? d.attachment.prompt : [{ type: 'text', text: String(d.attachment.prompt || '') }]
-      const texts: string[] = parts.filter(p => p.type === 'text').map(p => String(p.text || ''))
-      const text = stripImageTags(unwrapPasted(texts.join('\n')))
-      const images = parts.filter(p => p.type === 'image').length
-      if (text || images) {
-        items.push({ role: 'user', text: clip(text), images, ref: images ? ref : undefined, ts: d.attachment.timestamp || ts, ...pastedOf(...texts) })
-        pendingCmd = null
-        said(text, d.attachment.timestamp || ts, images)
-      }
-      continue
-    }
-    if (d.type === 'attachment' && d.attachment && d.attachment.type === 'queued_command' && d.attachment.commandMode === 'prompt') {
-      const parts: Json[] = Array.isArray(d.attachment.prompt) ? d.attachment.prompt : [{ type: 'text', text: String(d.attachment.prompt || '') }]
-      const text = unwrapPasted(parts.filter(p => p.type === 'text').map(p => String(p.text || '')).join('\n'))
-      const kind = String((d.attachment.origin || {}).kind || '')
-      injected(scheduledText(text) || stripImageTags(text), d.attachment.timestamp || ts, /^(scheduled|cron)/.test(kind) || Boolean(scheduledText(text)))
-      continue
-    }
-    if (d.type === 'system' && d.subtype === 'compact_boundary') {
-      items.push({ role: 'system', text: 'Conversation compacted', ts })
-      continue
-    }
-    // Local command (/context, /usage…): recent versions of Claude Code
-    // write it as a system message, without its output (read from the screen).
-    if (d.type === 'system' && d.subtype === 'local_command' && typeof d.content === 'string') {
-      const cmd = d.content.match(/<command-name>([^<]*)<\/command-name>/)
-      const changed = effortChange(d.content) || modelChange(d.content)
-      if (changed) items.push({ role: 'system', text: changed, ts })
-      else if (cmd && isResetCmd(cmd[1]!)) swallow(ts)
-      else if (cmd && !isPickerCmd(cmd[1]!)) {
-        const args = (d.content.match(/<command-args>([^<]*)<\/command-args>/) || [])[1] || ''
-        pushCmd({ role: 'cmd', text: `${cmd[1]} ${args}`.trim(), ts })
-      } else if (cmd) open = null
-      else output(d.content)
-      continue
-    }
-    if (d.type !== 'user' && d.type !== 'assistant') continue
-    const content = d.message && d.message.content
-    if (d.type === 'assistant' && pendingCmd && Array.isArray(content) && content.some((c: Json) => c.type === 'tool_use' || assistantText(c))) {
-      const c: ChatItem = pendingCmd
-      c.role = 'user'
-      delete c.out
-      delete c.err
-      said(c.text, c.ts || null)
-      pendingCmd = null
-      if (open === c) open = null
-    }
-    if (d.type === 'user') {
-      if (d.isCompactSummary) continue
-      if (typeof content === 'string') {
-        const cmd = content.match(/<command-name>([^<]*)<\/command-name>/)
-        const changed = effortChange(content) || modelChange(content)
-        if (changed) items.push({ role: 'system', text: changed, ts })
-        else if (cmd && isResetCmd(cmd[1]!)) swallow(ts)
-        else if (cmd && isPickerCmd(cmd[1]!)) open = null
-        else if (cmd) {
-          const args = (content.match(/<command-args>([^<]*)<\/command-args>/) || [])[1] || ''
-          pushCmd({ role: 'cmd', text: `${cmd[1]} ${args}`.trim(), ts })
-        } else if (special(content, ts)) {
-          continue
-        } else if (/^\[Request interrupted/.test(content)) {
-          items.push({ role: 'system', text: 'Interrupted', ts })
-        } else if (scheduledText(content) || (fire && sameMsg(fire, content))) {
-          injected(scheduledText(content) || content, ts, true)
+      if (d.type === 'queue-operation') {
+        const raw = unwrapPasted(String(d.content || ''))
+        const text = stripImageTags(raw)
+        const images = imageTagCount(raw)
+        if (d.operation === 'enqueue') {
+          queue.push({ text, ts: d.timestamp || null, ...(images ? { images } : {}) })
+          const p = popped.findIndex(q => q.text === text)
+          if (p >= 0) popped.splice(p, 1)
         } else {
-          const text = humanText(content)
-          if (text) {
-            items.push({ role: 'user', text: clip(text), ts, ...pastedOf(content) })
-            pendingCmd = null
-            said(text, ts)
-            noteSaid(d)
-          }
+          if (d.operation === 'popAll' && !isNoise(text)) popped.push({ text, ts: d.timestamp || null, ...(images ? { images } : {}) })
+          const i = queue.findIndex(q => q.text === text)
+          queue.splice(i >= 0 ? i : 0, 1)
+          if (queue[0] !== started) started = null
         }
         continue
       }
-      if (!Array.isArray(content)) continue
-      let text = ''
-      const raw: string[] = []
-      let images = 0
-      // Images the line's tool results returned come after the message's
-      // own (see extractImage).
-      let toolImages = content.filter((p: Json) => p && p.type === 'image').length
-      for (const part of content) {
-        if (part.type === 'tool_result') {
-          const t = tools.get(part.tool_use_id)
-          if (t && part.is_error) t.error = true
-          const n = Array.isArray(part.content) ? part.content.filter((p: Json) => p && p.type === 'image').length : 0
-          if (t && n && ref) {
-            t.images = n
-            t.ref = ref
-            if (toolImages) t.imageAt = toolImages
-          }
-          toolImages += n
-        } else if (part.type === 'text') {
-          const sched = scheduledText(part.text) || (fire && sameMsg(fire, String(part.text || '')) ? String(part.text) : null)
-          if (sched) { injected(sched, ts, true); continue }
-          if (special(String(part.text || ''), ts)) continue
-          const t = humanText(part.text)
-          if (t === null) continue
-          raw.push(String(part.text || ''))
-          if (/^\[Request interrupted/.test(t)) items.push({ role: 'system', text: 'Interrupted', ts })
-          else text += (text ? '\n' : '') + unwrapPasted(t.replace(/\[Image #\d+\]\s*/g, ''))
-        } else if (part.type === 'image') images++
+      // End of turn: the head entry taken by this turn without a trace in the queue
+      // (no dequeue, modified text) has been handled.
+      if (d.type === 'system' && d.subtype === 'scheduled_task_fire') {
+        fire = typeof d.prompt === 'string' ? d.prompt : null
+        continue
       }
-      if (text.trim() || images) {
-        items.push({ role: 'user', text: clip(text.trim()), images, ref: images ? ref : undefined, ts, ...pastedOf(...raw) })
+      if (d.type === 'system' && d.subtype === 'turn_duration') {
+        if (started) queue.splice(queue.indexOf(started), 1)
+        started = null
+        continue
+      }
+      if (d.isSidechain || d.isMeta) continue
+      const ts: string | null = d.timestamp || null
+      // Message taken during the turn: written as an attachment, not as a message.
+      if (d.type === 'attachment' && d.attachment && d.attachment.type === 'queued_command'
+        && d.attachment.commandMode === 'prompt' && (d.attachment.origin || {}).kind === 'human') {
+        const parts: Json[] = Array.isArray(d.attachment.prompt) ? d.attachment.prompt : [{ type: 'text', text: String(d.attachment.prompt || '') }]
+        const texts: string[] = parts.filter(p => p.type === 'text').map(p => String(p.text || ''))
+        const text = stripImageTags(unwrapPasted(texts.join('\n')))
+        const images = parts.filter(p => p.type === 'image').length
+        if (text || images) {
+          items.push({ role: 'user', text: clip(text), images, ref: images ? ref : undefined, ts: d.attachment.timestamp || ts, ...pastedOf(...texts) })
+          pendingCmd = null
+          said(text, d.attachment.timestamp || ts, images)
+        }
+        continue
+      }
+      if (d.type === 'attachment' && d.attachment && d.attachment.type === 'queued_command' && d.attachment.commandMode === 'prompt') {
+        const parts: Json[] = Array.isArray(d.attachment.prompt) ? d.attachment.prompt : [{ type: 'text', text: String(d.attachment.prompt || '') }]
+        const text = unwrapPasted(parts.filter(p => p.type === 'text').map(p => String(p.text || '')).join('\n'))
+        const kind = String((d.attachment.origin || {}).kind || '')
+        injected(scheduledText(text) || stripImageTags(text), d.attachment.timestamp || ts, /^(scheduled|cron)/.test(kind) || Boolean(scheduledText(text)))
+        continue
+      }
+      if (d.type === 'system' && d.subtype === 'compact_boundary') {
+        items.push({ role: 'system', text: 'Conversation compacted', ts })
+        continue
+      }
+      // Local command (/context, /usage…): recent versions of Claude Code
+      // write it as a system message, without its output (read from the screen).
+      if (d.type === 'system' && d.subtype === 'local_command' && typeof d.content === 'string') {
+        const cmd = d.content.match(/<command-name>([^<]*)<\/command-name>/)
+        const changed = effortChange(d.content) || modelChange(d.content)
+        if (changed) items.push({ role: 'system', text: changed, ts })
+        else if (cmd && isResetCmd(cmd[1]!)) swallow(ts)
+        else if (cmd && !isPickerCmd(cmd[1]!)) {
+          const args = (d.content.match(/<command-args>([^<]*)<\/command-args>/) || [])[1] || ''
+          pushCmd({ role: 'cmd', text: `${cmd[1]} ${args}`.trim(), ts })
+        } else if (cmd) open = null
+        else output(d.content)
+        continue
+      }
+      if (d.type !== 'user' && d.type !== 'assistant') continue
+      const content = d.message && d.message.content
+      if (d.type === 'assistant' && pendingCmd && Array.isArray(content) && content.some((c: Json) => c.type === 'tool_use' || assistantText(c))) {
+        const c: ChatItem = pendingCmd
+        touch(c)
+        c.role = 'user'
+        delete c.out
+        delete c.err
+        said(c.text, c.ts || null)
         pendingCmd = null
-        said(text, ts, images)
-        noteSaid(d)
+        if (open === c) open = null
       }
-    } else if (Array.isArray(content)) {
-      for (const [block, part] of content.entries()) {
-        const reply = assistantText(part)
-        if (reply) {
-          items.push(replyItem({ role: 'assistant', text: clip(reply), ts }, ref, block))
-        } else if (part.type === 'tool_use') {
-          const t: ChatItem = { role: 'tool', name: part.name, text: clip(toolSummary(part.name, part.input, home), 300), ts }
-          tools.set(part.id, t)
-          items.push(t)
+      if (d.type === 'user') {
+        if (d.isCompactSummary) continue
+        if (typeof content === 'string') {
+          const cmd = content.match(/<command-name>([^<]*)<\/command-name>/)
+          const changed = effortChange(content) || modelChange(content)
+          if (changed) items.push({ role: 'system', text: changed, ts })
+          else if (cmd && isResetCmd(cmd[1]!)) swallow(ts)
+          else if (cmd && isPickerCmd(cmd[1]!)) open = null
+          else if (cmd) {
+            const args = (content.match(/<command-args>([^<]*)<\/command-args>/) || [])[1] || ''
+            pushCmd({ role: 'cmd', text: `${cmd[1]} ${args}`.trim(), ts })
+          } else if (TASK_NOTE.test(content)) {
+            ownAt = items.length
+          } else if (special(content, ts)) {
+            continue
+          } else if (/^\[Request interrupted/.test(content)) {
+            items.push({ role: 'system', text: 'Interrupted', ts })
+          } else if (scheduledText(content) || (fire && sameMsg(fire, content))) {
+            injected(scheduledText(content) || content, ts, true)
+          } else {
+            const text = humanText(content)
+            if (text) {
+              notePhotoPaths(d.uuid, ts, text)
+              items.push({ role: 'user', text: clip(text), ts, ...pastedOf(content) })
+              pendingCmd = null
+              said(text, ts)
+              noteSaid(d)
+            }
+          }
+          continue
+        }
+        if (!Array.isArray(content)) continue
+        let text = ''
+        const raw: string[] = []
+        let images = 0
+        // Images the line's tool results returned come after the message's
+        // own (see extractImage).
+        let toolImages = content.filter((p: Json) => p && p.type === 'image').length
+        for (const part of content) {
+          if (part.type === 'tool_result') {
+            const t = tools.get(part.tool_use_id)
+            if (t) touch(t)
+            if (t && part.is_error) t.error = true
+            const n = Array.isArray(part.content) ? part.content.filter((p: Json) => p && p.type === 'image').length : 0
+            if (t && n && ref) {
+              t.images = n
+              t.ref = ref
+              if (toolImages) t.imageAt = toolImages
+            }
+            toolImages += n
+          } else if (part.type === 'text') {
+            const sched = scheduledText(part.text) || (fire && sameMsg(fire, String(part.text || '')) ? String(part.text) : null)
+            if (sched) { injected(sched, ts, true); continue }
+            if (special(String(part.text || ''), ts)) continue
+            if (TASK_NOTE.test(String(part.text || ''))) { ownAt = items.length; continue }
+            const t = humanText(part.text)
+            if (t === null) continue
+            raw.push(String(part.text || ''))
+            if (/^\[Request interrupted/.test(t)) items.push({ role: 'system', text: 'Interrupted', ts })
+            else text += (text ? '\n' : '') + unwrapPasted(t.replace(/\[Image #\d+\]\s*/g, ''))
+          } else if (part.type === 'image') images++
+        }
+        if (text.trim() || images) {
+          items.push({ role: 'user', text: clip(text.trim()), images, ref: images ? ref : undefined, ts, ...pastedOf(...raw) })
+          pendingCmd = null
+          said(text, ts, images)
+          noteSaid(d)
+        }
+      } else if (Array.isArray(content)) {
+        for (const [block, part] of content.entries()) {
+          const reply = assistantText(part)
+          if (reply) {
+            items.push(replyItem({ role: 'assistant', text: clip(reply), ts }, ref, block))
+          } else if (part.type === 'tool_use') {
+            const t: ChatItem = { role: 'tool', name: part.name, text: clip(toolSummary(part.name, part.input, home), 300), ts }
+            tools.set(part.id, t)
+            items.push(t)
+          }
         }
       }
     }
+    markOwn()
   }
-  // Local commands: one "/cmd → useful output" line, without a block.
-  for (const it of items) {
-    if (it.role !== 'cmd') continue
-    const line = usefulOutput(it.out, it.err)
-    if (line) it.text = `${it.text} → ${line}`
-    delete it.out
-    delete it.err
+  function result(): Parsed {
+    const out: Parsed = items.map((orig) => {
+      let it = copies.get(orig)
+      if (it) return it
+      it = { ...orig }
+      copies.set(orig, it)
+      const key = replyKeys.get(orig) || codexDaemonReplyKey(orig)
+      if (key) replyKeys.set(it, key)
+      // Local commands: one "/cmd → useful output" line; the full output stays
+      // only when it says more than that line (opened by a tap, see ChatView);
+      // screen text copied there alone (no useful line) is dropped.
+      if (it.role !== 'cmd') return it
+      const line = usefulOutput(it.out, it.err)
+      if (line) it.text = `${it.text} → ${line}`
+      const full = [it.err, it.out].filter(Boolean).join('\n').trim()
+      if (!line || full === line) {
+        delete it.out
+        delete it.err
+      } else {
+        if (!it.out) delete it.out
+        if (!it.err) delete it.err
+      }
+      return it
+    })
+    // Queued task notifications: not user messages.
+    out.queue = queue.filter(q => !isNoise(q.text))
+    out.popped = [...popped]
+    return out
   }
-  // Queued task notifications: not user messages.
-  items.queue = queue.filter(q => !isNoise(q.text))
-  items.popped = popped
-  return items
+  return { feed, result }
 }
 
 export function codexCommand(input: unknown): string {
@@ -849,13 +933,12 @@ function ompCommandText(text: string, templates: readonly CommandTemplate[]): st
   return text
 }
 
-// `base`: position (in bytes) of `text` in the file. Each line keeps
-// its "start:length" position (lines.refs): messages with images
-// carry it, to re-read the image on demand (see image()).
 // Command Code (commandcode.ai): one JSONL session per project, shaped like
 // Claude's (message / model_change / session lines, tool_use + tool_result,
 // thinking, images). `meta.source` separates a human turn from tool results
 // and injected context; `model` on assistant lines is the session's model.
+// Format `version: 3`, as written by Command Code `1.93.0` (see
+// tests/cmdParserFixture.ts for an anonymised real sample).
 function commandCodeText(value: unknown): string {
   if (typeof value === 'string') return value
   if (!Array.isArray(value)) return ''
@@ -865,15 +948,18 @@ function commandCodeText(value: unknown): string {
 function commandCodeTool(name: string, input: Json): string {
   if (typeof input === 'string') return firstLine(input)
   const i = input && typeof input === 'object' ? input : {}
+  // Only string values are summarized: a malformed field must never throw on
+  // String coercion or leak an arbitrary object into the summary.
+  const s = (v: unknown) => typeof v === 'string' ? v : ''
   switch (name) {
-    case 'shell_command': return firstLine(i.description || i.command)
+    case 'shell_command': return firstLine(s(i.description) || s(i.command))
     case 'read_file': case 'write_file': case 'edit_file':
-      return firstLine(i.file_path || i.path)
-    case 'grep': return `${i.pattern || ''}${i.path ? ` · ${i.path}` : ''}`
-    case 'glob': return firstLine(i.pattern)
-    case 'agent': return firstLine(i.description || i.prompt)
-    case 'ask_user_question': return firstLine(i.questions && i.questions[0] && i.questions[0].question)
-    case 'search_tools': return firstLine(i.query)
+      return firstLine(s(i.file_path) || s(i.path))
+    case 'grep': return `${s(i.pattern)}${typeof i.path === 'string' && i.path ? ` · ${i.path}` : ''}`
+    case 'glob': return firstLine(s(i.pattern))
+    case 'agent': return firstLine(s(i.description) || s(i.prompt))
+    case 'ask_user_question': return firstLine(s(Array.isArray(i.questions) ? i.questions[0]?.question : ''))
+    case 'search_tools': return firstLine(s(i.query))
     default: {
       const v = Object.values(i).find(x => typeof x === 'string')
       return firstLine(v)
@@ -881,25 +967,114 @@ function commandCodeTool(name: string, input: Json): string {
   }
 }
 
-export type CommandCodeResult = { out?: string, error?: boolean, images?: number, ref?: string, imageAt?: number, at?: number, len?: number, hash?: string }
-export type CommandCodeWatch = { at: number, len: number, hash: string }
+// Outcome remembered for a call whose tool_use is in an older page than the
+// tool_result being parsed (see commandCodeParser). `at` is the result's
+// absolute byte offset: the revision chronology compares, never arrival
+// order. Images and the result watch fields arrive with their tasks.
+export type CommandCodeResult = { out?: string, error?: boolean, images?: number, ref?: string, imageAt?: number, at?: number }
 
-export function parseCommandCode(lines: Lines, results?: Map<string, CommandCodeResult>, updates?: CommandCodeToolUpdate[], watches?: Map<string, CommandCodeWatch>): Parsed {
-  const items: Parsed = []
-  const tools = new Map<string, ChatItem>()
+// Ids live in the bounded maps across parses: cap their bytes (a transcript
+// can carry an arbitrarily large one). An oversized id is rejected on call
+// and result alike — never truncated into a false match.
+const CMD_ID_MAX = 128
+const CMD_NAME_MAX = 100
+const cmdId = (v: unknown): string | null =>
+  typeof v === 'string' && v.length > 0 && Buffer.byteLength(v) <= CMD_ID_MAX ? v : null
+
+// State of an incremental Command Code parse (see commandCodeParser):
+// the items of the bottom fed so far, their served copies, the retained
+// call index, the outcome bookkeeping, and the opt-in cross-page map.
+interface CmdParseState {
+  items: ChatItem[]
+  copies: WeakMap<ChatItem, ChatItem>
+  tools: Map<string, ChatItem>
+  // Outcomes already on the wire per id: a repeat of the same revision must
+  // not amplify into repeated serialized updates, a changed outcome at the
+  // same offset (a rewritten record) still emits.
+  emitted: Map<string, ToolUpdate>
+  pending: Map<string, ToolUpdate>
+  updates: ToolUpdate[]
+  // The cross-page orphan map is opt-in: without it a result before its
+  // call is dropped for this parse, exactly as a lone window always was.
+  results?: Map<string, CommandCodeResult>
+  // Absolute positions of the result records parsed since the last result()
+  // — reader metadata for raw watch registration, drained once with the
+  // items, newest absolute offset per id (an equal offset may hold a
+  // changed record), bounded like the watch map.
+  resultRefs: Map<string, CommandCodeResultRef>
+}
+
+// Chronology on absolute result byte offsets (`at`): an outcome replaces
+// only an equal-or-older one, whichever order pages were parsed in.
+const cmdNewer = (at: number | undefined, was: number | undefined) => (at ?? -Infinity) >= (was ?? -Infinity)
+// Absolute position of a "start:length" ref: both halves well-formed,
+// non-negative safe integers and the record's end still on the number
+// line — anything else is no position at all (an impossible extent is
+// never revision or watch metadata), never a NaN/Infinity offset on the
+// wire or in the maps.
+const cmdRefPos = (ref: string | undefined): { at: number, len: number } | null => {
+  const m = ref && /^(\d+):(\d+)$/.exec(ref)
+  if (!m) return null
+  const at = Number(m[1])
+  const len = Number(m[2])
+  return at >= 0 && len >= 0 && Number.isSafeInteger(at) && Number.isSafeInteger(len) && Number.isSafeInteger(at + len) ? { at, len } : null
+}
+
+// Apply a result to a call item, if it is not older than what is shown.
+function cmdApply(p: CmdParseState, t: ChatItem, rec: CommandCodeResult) {
+  if (!cmdNewer(rec.at, t.toolAt)) return
+  p.copies.delete(t)
+  t.out = rec.out
+  t.error = rec.error || undefined
+  t.images = rec.images
+  t.ref = rec.ref
+  t.imageAt = rec.imageAt
+  if (rec.at !== undefined) t.toolAt = rec.at
+}
+
+// One update per id per feed, carrying the newest absolute revision.
+function cmdEmit(p: CmdParseState, id: string, rec: CommandCodeResult) {
+  const u: ToolUpdate = { id, out: rec.out ?? '', error: rec.error === true, images: rec.images ?? 0, ref: rec.ref ?? '', imageAt: rec.imageAt ?? 0 }
+  if (rec.at !== undefined) u.at = rec.at
+  const was = p.pending.get(id)
+  if (was && !cmdNewer(u.at, was.at)) return
+  if (was) p.pending.delete(id)
+  p.pending.set(id, u)
+}
+
+// The normalized outcome an update carries, without its revision: two
+// updates of one revision differ only by this (a record rewritten in place).
+const cmdSame = (a: ToolUpdate, b: ToolUpdate) =>
+  a.out === b.out && a.error === b.error && a.images === b.images && a.ref === b.ref && a.imageAt === b.imageAt
+
+// Command Code's parser, fed complete lines appended to a transcript: each
+// poll feeds only the new lines (a transcript grows); old lines are never
+// re-parsed. `tools` indexes retained calls for constant-time result
+// matching — its entries live and die with their items (see drop), never
+// with the separate bounded orphan-outcome map (`results`). Served items
+// are immutable: result() hands out copies made once per item (chatDelta
+// signs each); an outcome applied to a call already served touches it, so
+// the next result() returns a fresh object while served ones never change.
+
+function feedCommandCode(p: CmdParseState, lines: Lines) {
+  const { items, tools, results } = p
   for (let i = 0; i < lines.length; i++) {
     let d: Json
     try { d = JSON.parse(lines[i]!) } catch { continue }
     if (!d || d.type !== 'message' || !d.message || typeof d.message !== 'object') continue
     const m = d.message
     const ref = lines.refs?.[i]
-    const ts = typeof d.timestamp === 'string'
-      ? d.timestamp
-      : (Number.isFinite(m.meta?.createdAt) ? new Date(m.meta.createdAt).toISOString() : null)
+    const v = m.meta?.createdAt
+    const ts = typeof d.timestamp === 'string' ? d.timestamp
+      : Number.isFinite(v) && Math.abs(v) <= 8.64e15 ? new Date(v).toISOString() : null
     if (m.role === 'assistant') {
+      if (typeof m.content === 'string') {
+        if (m.content.trim()) items.push(replyItem({ role: 'assistant', text: clip(m.content), ts }, ref))
+        continue
+      }
       const content = Array.isArray(m.content) ? m.content : []
-      let images = 0
       let lastText: ChatItem | null = null
+      let own = 0
       for (const [block, part] of content.entries()) {
         if (!part || typeof part !== 'object') continue
         if (part.type === 'thinking' && typeof part.thinking === 'string' && part.thinking.trim()) {
@@ -907,34 +1082,35 @@ export function parseCommandCode(lines: Lines, results?: Map<string, CommandCode
         } else if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
           lastText = replyItem({ role: 'assistant', text: clip(part.text), ts }, ref, block)
           items.push(lastText)
-        } else if (part.type === 'tool_use' && typeof part.id === 'string') {
-          const name = typeof part.name === 'string' ? part.name : 'Tool'
-          const t: ChatItem = { role: 'tool', name, toolId: part.id, text: clip(commandCodeTool(name, part.input), 300), ts }
-          // Its result may have been parsed in a newer page (a page boundary
-          // between the call and the result): apply the remembered outcome.
-          const saved = results?.get(part.id)
+        } else if (part.type === 'tool_use') {
+          const id = cmdId(part.id)
+          if (!id) continue
+          const raw = typeof part.name === 'string' ? part.name : 'Tool'
+          const t: ChatItem = { role: 'tool', name: clip(raw, CMD_NAME_MAX), toolId: id, text: clip(commandCodeTool(raw, part.input), 300), ts }
+          // Its result may have been parsed in a newer page (a page
+          // boundary between the call and the result): the remembered
+          // outcome applies — then the page's own older result cannot.
+          const saved = results?.get(id)
           if (saved) {
-            if (saved.out) t.out = saved.out
-            if (saved.error) t.error = true
-            if (saved.images && saved.ref) {
-              t.images = saved.images
-              t.ref = saved.ref
-              if (saved.imageAt) t.imageAt = saved.imageAt
-            }
+            t.out = saved.out
+            t.error = saved.error || undefined
+            t.images = saved.images
+            t.ref = saved.ref
+            t.imageAt = saved.imageAt
+            if (saved.at !== undefined) t.toolAt = saved.at
           }
-          tools.set(part.id, t)
+          tools.set(id, t)
           items.push(t)
-        } else if (part.type === 'image') images++
-      }
-      if (images) {
-        // An assistant image belongs to the text reply, not to an extra empty
-        // turn that would replace the Copy/Reply target.
-        if (lastText) {
-          lastText.images = images
-          if (ref) lastText.ref = ref
-        } else {
-          items.push(replyItem({ role: 'assistant', text: '', images, ts, ...(ref ? { ref } : {}) }, ref))
+        } else if (part.type === 'image' && cmdLineImage(part)) {
+          own++
         }
+      }
+      // All accepted own images of the message form one ordered group on
+      // its last text reply (Copy/Reply identity stays the text's); with
+      // no text they are a single image reply — indices are the line's.
+      if (own) {
+        if (lastText) { lastText.images = own; lastText.ref = ref }
+        else items.push(replyItem({ role: 'assistant', text: '', images: own, ref, ts }, ref))
       }
       continue
     }
@@ -946,89 +1122,184 @@ export function parseCommandCode(lines: Lines, results?: Map<string, CommandCode
     const hidden = m.meta?.isMeta === true
     if (typeof content === 'string') {
       const text = content.trim()
-      if (text && source !== 'system' && !hidden) items.push({ role: 'user', text: clip(text), ts })
+      if (text && !hidden && (source === 'user' || !source)) items.push({ role: 'user', text: clip(text), ts })
       continue
     }
     if (!Array.isArray(content)) continue
     let text = ''
     let images = 0
-    // Images the line's tool results returned come after the message's own
-    // (see lineImages / extractImage).
-    let toolImages = content.filter((p: Json) => p && p.type === 'image').length
+    // Accepted images of a line are ordered own-first then per tool result
+    // (lineImages): the offset starts at the count of accepted own images
+    // and runs through every result, matched or not.
+    let toolImages = content.reduce((n, p) => n + (p && cmdLineImage(p) ? 1 : 0), 0)
     for (const part of content) {
       if (!part || typeof part !== 'object') continue
       if (part.type === 'text' && typeof part.text === 'string') {
         text += (text ? '\n' : '') + part.text
       } else if (part.type === 'image') {
-        images++
-      } else if (part.type === 'tool_result' && typeof part.tool_use_id === 'string') {
-        const t = tools.get(part.tool_use_id)
-        const n = Array.isArray(part.content) ? part.content.filter((p: Json) => p && p.type === 'image').length : 0
+        if (cmdLineImage(part)) images++
+      } else if (part.type === 'tool_result') {
+        const n = Array.isArray(part.content) ? part.content.reduce((s: number, q: Json) => s + (q && cmdLineImage(q) ? 1 : 0), 0) : 0
+        const id = cmdId(part.tool_use_id)
+        if (!id) { toolImages += n; continue }
         const out = commandCodeText(part.content)
-        // Watch every result record, whether its call is in this page or an
-        // older one: an in-place rewrite of shown output must invalidate the
-        // client pages that display it.
-        let watch: CommandCodeWatch | null = null
-        if (ref) {
-          const [at, len] = ref.split(':')
-          const raw = Buffer.from(lines.raw?.[i] ?? lines[i]!)
-          watch = { at: Number(at), len: Number(len), hash: createHash('sha256').update(raw.subarray(0, WATCH_BYTES)).digest('hex').slice(0, 16) }
-          if (watches) {
-            watches.set(part.tool_use_id, watch)
-            if (watches.size > 4096) watches.delete(watches.keys().next().value!)
+        // A result is the complete replacement of what the call showed: an
+        // empty or successful one clears out/error/images instead of
+        // preserving them. `at` is its absolute position: its revision.
+        const pos = cmdRefPos(ref)
+        const rec: CommandCodeResult = { out: out ? clip(out, 8000) : undefined, error: part.is_error === true, at: pos?.at }
+        // The record's own raw position, for the reader's result watch:
+        // newest absolute offset per id — an equal offset may hold a
+        // changed record. Bounded like the watch map; drained by result().
+        if (pos) {
+          const was = p.resultRefs.get(id)
+          if (!was || pos.at >= was.at) {
+            p.resultRefs.set(id, { id, at: pos.at, len: pos.len })
+            if (p.resultRefs.size > 4096) p.resultRefs.delete(p.resultRefs.keys().next().value!)
           }
         }
-        if (t) {
-          if (out) t.out = clip(out, 8000)
-          if (part.is_error) t.error = true
-          if (n && ref) {
-            t.images = n
-            t.ref = ref
-            if (toolImages) t.imageAt = toolImages
-          }
-        } else if (results) {
-          // The call is in an older page: remember its result for the page
-          // that will render it.
-          const rec: CommandCodeResult = {}
-          if (out) rec.out = clip(out, 8000)
-          if (part.is_error) rec.error = true
-          if (watch) {
-            rec.at = watch.at
-            rec.len = watch.len
-            rec.hash = watch.hash
-          }
-          if (n && ref) {
-            rec.images = n
-            rec.ref = ref
-            if (toolImages) rec.imageAt = toolImages
-          }
-          if (rec.out || rec.error || rec.images) {
-            results.set(part.tool_use_id, rec)
+        if (n && ref) {
+          rec.images = n
+          rec.ref = ref
+          if (toolImages) rec.imageAt = toolImages
+        }
+        const t = tools.get(id)
+        if (results) {
+          // The newest known outcome wins — this feed's record, the shared
+          // entry, or the outcome already shown on the call itself: a shared
+          // eviction must not let an older record downgrade other parsers.
+          const saved = results.get(id)
+          const shown: CommandCodeResult | undefined = t && t.toolAt !== undefined
+            ? { out: t.out, error: t.error === true, images: t.images, ref: t.ref, imageAt: t.imageAt, at: t.toolAt }
+            : undefined
+          let best = rec
+          if (saved && !cmdNewer(best.at, saved.at)) best = saved
+          if (shown && !cmdNewer(best.at, shown.at)) best = shown
+          if (best !== saved) {
+            results.set(id, best)
             if (results.size > 4096) results.delete(results.keys().next().value!)
             // The call may already be shown in an older page the client
-            // loaded: send the outcome so it updates without a reopen.
-            updates?.push({
-              id: part.tool_use_id,
-              ...(rec.out !== undefined ? { out: rec.out } : {}),
-              ...(rec.error ? { error: true } : {}),
-              ...(rec.images ? { images: rec.images, ref: rec.ref, imageAt: rec.imageAt } : {}),
-            })
+            // loaded: send the complete outcome so it updates — or clears.
+            if (!t) cmdEmit(p, id, best)
           }
         }
-        // lineImages() counts this result's images even when its call is
-        // outside the loaded page: the next matched tool's offset must skip them.
+        // Apply the newest outcome known for this call: the shared map may
+        // hold one another parser stored later than this feed's record.
+        if (t) cmdApply(p, t, results?.get(id) ?? rec)
         toolImages += n
       }
     }
     const human = !hidden && (source === 'user' || (!source && !content.some((p: Json) => p && p.type === 'tool_result')))
-    if (human && (text.trim() || images)) {
-      items.push({ role: 'user', text: clip(text.trim()), images, ...(images && ref ? { ref } : {}), ts })
-    }
+    if (human && (text.trim() || images)) items.push({ role: 'user', text: clip(text.trim()), ...(images ? { images, ref } : {}), ts })
   }
-  return items
 }
 
-export function parseLines(text: string, kind: string | null, base = 0, home = '', templates?: readonly CommandTemplate[], cwd = '', cmdResults?: Map<string, CommandCodeResult>, cmdWatches?: Map<string, CommandCodeWatch>): Parsed {
+export type CommandCodeParser = ReturnType<typeof commandCodeParser>
+export function commandCodeParser(shared?: Map<string, CommandCodeResult>) {
+  const p: CmdParseState = {
+    items: [],
+    copies: new WeakMap(),
+    tools: new Map(),
+    emitted: new Map(),
+    pending: new Map(),
+    updates: [],
+    results: shared,
+    resultRefs: new Map(),
+  }
+
+  // Items below `n` left the bottom (the reader's window slid): their calls
+  // leave the index with them; a later result then reports as an update.
+  function drop(n: number) {
+    const gone = new Set(p.items.splice(0, n))
+    if (!gone.size) return
+    for (const [id, t] of p.tools) if (gone.has(t)) p.tools.delete(id)
+  }
+
+  function result(): Parsed {
+    // Only a revision the wire has not carried crosses into the updates: a
+    // newer offset, or the same offset holding a different outcome.
+    for (const u of p.pending.values()) {
+      const e = p.emitted.get(u.id)
+      if (u.at === undefined || e === undefined || u.at > (e.at ?? -Infinity) || (u.at === e.at && !cmdSame(u, e))) {
+        p.updates.push(u)
+        if (u.at !== undefined) p.emitted.set(u.id, u)
+      }
+    }
+    p.pending.clear()
+    while (p.emitted.size > 4096) p.emitted.delete(p.emitted.keys().next().value!)
+    const out: Parsed = p.items.map((orig) => {
+      let it = p.copies.get(orig)
+      if (it) return it
+      it = { ...orig }
+      p.copies.set(orig, it)
+      const key = replyKeys.get(orig)
+      if (key) replyKeys.set(it, key)
+      return it
+    })
+    if (p.updates.length) out.updates = p.updates.splice(0)
+    if (p.resultRefs.size) {
+      out.resultRefs = [...p.resultRefs.values()]
+      p.resultRefs.clear()
+    }
+    return out
+  }
+  return { feed: (lines: Lines) => feedCommandCode(p, lines), result, drop }
+}
+
+// Stateless whole-lines parse: one feed of the window given. `updates`:
+// late outcomes for calls outside the parse (ChatResponse.toolUpdates).
+// The JSONL format read here (`session` / `message` / `model_change` records,
+// `version: 3`) is the one Command Code `1.93.0` writes; a record's shape is
+// read as documented in tests/cmdParserFixture.ts (REAL_SAMPLE).
+export function parseCommandCode(lines: Lines, results?: Map<string, CommandCodeResult>, updates?: ToolUpdate[]): Parsed {
+  const p = commandCodeParser(results)
+  p.feed(lines)
+  const out = p.result()
+  if (updates && out.updates) updates.push(...out.updates)
+  return out
+}
+
+// `base`: position (in bytes) of `text` in the file. Each line keeps
+// its "start:length" position (lines.refs): messages with images
+// carry it, to re-read the image on demand (see image()).
+const parseKind = (lines: Lines, kind: string | null, home: string, templates?: readonly CommandTemplate[], cwd = '', cmd?: { results?: Map<string, CommandCodeResult>, updates?: ToolUpdate[] }) =>
+  kind === 'omp' ? parseOmp(lines, home, templates, cwd) : kind === 'codex' ? parseCodex(lines) : kind === 'cmd' ? parseCommandCode(lines, cmd?.results, cmd?.updates) : parseClaude(lines, home)
+
+// Complete lines kept from one read to the next (see readTail): their
+// positions, the lines without their base64, and the content hashes of their
+// images (as parseLines gives them).
+interface LineStore { lines: Lines & { refs: string[] }, hashes: Map<string, string[]>, keep: boolean }
+export function storeLines(store: LineStore, text: string, base: number, kind?: string | null, memoPrefix?: string): Lines {
+  const added: Lines = []
+  added.refs = []
+  let off = base
+  for (const l of text.split('\n')) {
+    const n = Buffer.byteLength(l)
+    const ref = `${off}:${n}`
+    off += n + 1
+    const h = lineImageHashes(l, kind, memoPrefix ? `${memoPrefix}:${ref}` : undefined)
+    if (h.length) store.hashes.set(ref, h)
+    added.push(kind === 'cmd' ? stripCmdBlobs(l) : stripBlobs(l))
+    added.refs.push(ref)
+  }
+  if (store.keep) {
+    for (const l of added) store.lines.push(l)
+    for (const r of added.refs) store.lines.refs.push(r)
+  }
+  return added
+}
+export function withHashes(items: ChatItem[], hashes: Map<string, string[]>) {
+  for (const it of items) {
+    if (!it.images || !it.ref) continue
+    const all = hashes.get(it.ref)
+    if (!all) continue
+    const at = it.imageAt || 0
+    const own = all.slice(at, at + it.images)
+    if (own.length === it.images) it.hashes = own
+  }
+}
+
+export function parseLines(text: string, kind: string | null, base = 0, home = '', templates?: readonly CommandTemplate[], cwd = '', cmdResults?: Map<string, CommandCodeResult>, memoPrefix?: string): Parsed {
   const raw = text.split('\n')
   const refs: string[] = []
   let off = base
@@ -1037,20 +1308,26 @@ export function parseLines(text: string, kind: string | null, base = 0, home = '
     refs.push(`${off}:${n}`)
     off += n + 1
   }
-  const lines: Lines = raw.map(stripBlobs)
+  const lines: Lines = raw.map(l => (kind === 'cmd' ? stripCmdBlobs(l) : stripBlobs(l)))
   lines.refs = refs
-  lines.raw = raw
-  const cmdUpdates: CommandCodeToolUpdate[] = []
-  const items = kind === 'omp' ? parseOmp(lines, home, templates, cwd) : kind === 'codex' ? parseCodex(lines) : kind === 'cmd' ? parseCommandCode(lines, cmdResults, cmdUpdates, cmdWatches) : parseClaude(lines, home)
+  const cmdUpdates: ToolUpdate[] = []
+  const items = parseKind(lines, kind, home, templates, cwd, { results: cmdResults, updates: cmdUpdates })
   if (cmdUpdates.length) items.updates = cmdUpdates
   // Content hash of each image, to spot one shown twice (see shared/imageDupes.ts).
   const byRef = new Map<string, number>()
   refs.forEach((r, i) => byRef.set(r, i))
+  // A ref's hash list is computed once per parse however many items carry
+  // its images — for cmd each lookup pays a whole-line digest for its key.
+  const hashed = new Map<string, string[]>()
   for (const it of items) {
     if (!it.images || !it.ref) continue
-    const i = byRef.get(it.ref)
-    if (i === undefined) continue
-    const all = lineImageHashes(raw[i]!)
+    let all = hashed.get(it.ref)
+    if (!all) {
+      const i = byRef.get(it.ref)
+      if (i === undefined) continue
+      all = lineImageHashes(raw[i]!, kind, memoPrefix ? `${memoPrefix}:${refs[i]}` : undefined)
+      hashed.set(it.ref, all)
+    }
     const at = it.imageAt || 0
     const own = all.slice(at, at + it.images)
     if (own.length === it.images) it.hashes = own
@@ -1058,22 +1335,58 @@ export function parseLines(text: string, kind: string | null, base = 0, home = '
   return items
 }
 
+// A message the user typed: where a Codex or omp turn starts (see lastTurn).
+export function turnStart(line: string, kind: string | null): boolean {
+  if (!line.includes('"user"')) return false
+  let d: Json
+  try { d = JSON.parse(line) } catch { return false }
+  if (kind === 'omp') return d?.type === 'message' && d.message?.role === 'user' && !d.message.synthetic && d.message.attribution !== 'agent'
+  return d?.type === 'response_item' && d.payload?.type === 'message' && d.payload.role === 'user'
+}
+
 // Hashes are cached per line: transcripts only grow, a line never changes,
 // and its multi-MB base64 is decoded and hashed once, not at every poll.
 const HASH_CACHE_MAX = 2000
 const hashCache = new Map<string, string[]>()
-export function lineImageHashes(line: string): string[] {
-  if (!line.includes('"type":"image"') && !line.includes('"input_image"')) return []
-  const key = `${line.length}:${line.slice(0, 200)}:${line.slice(-200)}`
+// For cmd the cache key of a line is a digest of the whole line: computing it
+// re-hashes every multi-MB base64 row on each overlapping or backward read.
+// A `memoKey` (`<file generation>:<line position>`) remembers that digest, so
+// a re-read of the same position in the same generation never re-hashes the
+// line; a new generation (the file was rewritten) misses and recomputes.
+const LINE_DIGEST_CACHE_MAX = 2000
+const lineDigestCache = new Map<string, string>()
+export function lineImageHashes(line: string, kind?: string | null, memoKey?: string): string[] {
+  // The compact precheck matches how Claude/Codex/omp writers serialize; cmd
+  // transcripts may pretty-print `"type" : "image"`, so it uses a looser gate.
+  if (kind === 'cmd' ? !line.includes('"image"') : !line.includes('"type":"image"') && !line.includes('"input_image"')) return []
+  // The legacy key is approximate (length + first/last 200 chars): two large
+  // images differing only in the middle would collide. cmd needs exact
+  // identity — a digest of the whole line, never a retained payload.
+  const key = kind === 'cmd' ? cmdLineKey(line, memoKey) : `${line.length}:${line.slice(0, 200)}:${line.slice(-200)}`
   const hit = hashCache.get(key)
   if (hit) return hit
   let hashes: string[] = []
   try {
-    hashes = lineImages(JSON.parse(line)).map(img => 'blob' in img ? img.blob : createHash('sha256').update(Buffer.from(img.data, 'base64')).digest('hex'))
+    hashes = lineImages(JSON.parse(line), kind).map(img => 'blob' in img ? img.blob : createHash('sha256').update(Buffer.from(img.data, 'base64')).digest('hex'))
   } catch { hashes = [] }
   if (hashCache.size >= HASH_CACHE_MAX) hashCache.delete(hashCache.keys().next().value!)
   hashCache.set(key, hashes)
   return hashes
+}
+
+// Cache key of a cmd line: its whole-line digest, remembered per
+// (generation, line position) when the caller knows them.
+function cmdLineKey(line: string, memoKey?: string): string {
+  if (memoKey) {
+    const known = lineDigestCache.get(memoKey)
+    if (known) return known
+  }
+  const key = `c:${createHash('sha256').update(line).digest('hex')}`
+  if (memoKey) {
+    if (lineDigestCache.size >= LINE_DIGEST_CACHE_MAX) lineDigestCache.delete(lineDigestCache.keys().next().value!)
+    lineDigestCache.set(memoKey, key)
+  }
+  return key
 }
 
 // Types served as is: an SVG image (or any type written in the
@@ -1085,9 +1398,53 @@ const IMAGE_TYPES = /^image\/(?:png|jpeg|gif|webp)$/
 // ~/.omp/agent/blobs (see image()).
 export type TranscriptImage = { type: string, body: Buffer } | { type: string, blob: string }
 type LineImage = { type: string, data: string } | { type: string, blob: string }
+// Command Code accepts inline image payloads only — positive base64 or
+// data-URL shape, never a storage key, file/URL or path. Nothing a record
+// says can make this open a filesystem or network resource, so it can't
+// reach omp's blob store either. `''` counts: stripBlobs empties a large
+// payload before parse but the image's position survives.
+const B64 = /^[A-Za-z0-9+/=]*$/
+const DATA_URL = /^data:(image\/[\w.+-]+);base64,(.*)$/
+// One accepted-image rule shared by parse counting, hashing and extraction:
+// `{type:'image', source:{type:'base64', data}}` (Claude's shape) or flat
+// `{type:'image', data}` as inline base64 or a data: URL.
+function cmdLineImage(p: Json): LineImage | null {
+  if (!p || typeof p !== 'object' || p.type !== 'image') return null
+  if (p.source && typeof p.source === 'object' && !Array.isArray(p.source)) {
+    const s = p.source
+    return s.type === 'base64' && typeof s.data === 'string' && B64.test(s.data)
+      ? { type: typeof s.media_type === 'string' ? s.media_type : 'image/png', data: s.data } : null
+  }
+  if (typeof p.data !== 'string') return null
+  const mm = DATA_URL.exec(p.data)
+  if (mm && mm[2] !== undefined) return B64.test(mm[2]) ? { type: mm[1]!, data: mm[2] } : null
+  return B64.test(p.data)
+    ? { type: typeof p.mimeType === 'string' ? p.mimeType : 'image/png', data: p.data } : null
+}
 // Images of a line, in the order of the `i` of /api/chat/image.
-function lineImages(d: Json): LineImage[] {
+// A malformed record (`null`, a number, an array) carries no images.
+function lineImages(d: Json, kind?: string | null): LineImage[] {
   const found: LineImage[] = []
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return found
+  if (kind === 'cmd') {
+    // Exactly what parseCommandCode reads: the message's own images first,
+    // then each tool result's accepted images. attachment/payload metadata
+    // is not part of cmd messages and cannot shift these indices.
+    const content = d.message && Array.isArray(d.message.content) ? d.message.content : null
+    for (const p of content || []) {
+      const img = cmdLineImage(p)
+      if (img) found.push(img)
+    }
+    for (const p of content || []) {
+      if (p && p.type === 'tool_result' && Array.isArray(p.content)) {
+        for (const q of p.content) {
+          const img = cmdLineImage(q)
+          if (img) found.push(img)
+        }
+      }
+    }
+    return found
+  }
   const visit = (parts: Json[] | null) => {
     for (const p of parts || []) {
       if (p && p.type === 'image' && p.source && p.source.data) found.push({ type: p.source.media_type || 'image/png', data: p.source.data })
@@ -1112,8 +1469,8 @@ function lineImages(d: Json): LineImage[] {
   }
   return found
 }
-export function extractImage(d: Json, index: number): TranscriptImage | null {
-  const img = lineImages(d)[index]
+export function extractImage(d: Json, index: number, kind?: string | null): TranscriptImage | null {
+  const img = lineImages(d, kind)[index]
   if (!img) return null
   const lower = String(img.type).toLowerCase()
   const type = IMAGE_TYPES.test(lower) ? lower : 'application/octet-stream'
@@ -1132,74 +1489,70 @@ export function isMissing(e: unknown): boolean {
   return err.code === 'remote' && /no such file|not a directory|introuvable/i.test(err.message || '')
 }
 
-// One tab-separated line per file: `M` missing, `E` unreadable, `H` + first
-// line. `head` inside a pipeline hides its own failure behind the last
-// command's success: capture first, then take the line.
-export const CMD_HEADERS_SCRIPT = `for f in "$@"; do
-  if [ ! -e "$f" ]; then printf "%s\\tM\\n" "$f"
-  elif [ ! -r "$f" ]; then printf "%s\\tE\\n" "$f"
-  elif h=$(head -c 65536 "$f" 2>/dev/null) && h=$(printf "%s\\n" "$h" | head -n 1); then
-    printf "%s\\tH%s\\n" "$f" "$h"
-  else
-    printf "%s\\tE\\n" "$f"
-  fi
-done`
+// omp's name for a terminal in ~/.omp/agent/terminal-sessions: the tty without
+// `/dev/`, `/` -> `-` (`pts/3` -> `pts-3`, `ttys003` stays). `ps` may print
+// the macOS tty as `s003` and a process without terminal as `?`/`??`/`-`.
+export function ompTerminalName(tty: string | null | undefined): string | null {
+  let t = String(tty || '').trim().replace(/^\/dev\//, '')
+  if (/^s\d+$/.test(t)) t = `tty${t}`
+  t = t.replace(/\//g, '-')
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(t) && !t.includes('..') ? t : null
+}
 
-export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, exec, stream }: { home: string, herdr: HerdrCall, fs?: MachineFs, now?: () => number, exec?: ShellExec, stream?: (script: string, args: string[]) => ChildProcessWithoutNullStreams | null }) {
-  const devin = createDevinTranscripts({ home, fs })
-  const opencode = createOpenCodeTranscripts({ home, exec, stream })
-  // Command Code discovery/status caches: project headers change rarely, and
-  // an unchanged session must not be re-read on every 5 s status refresh.
-  const cmdHeaders = new Map<string, { size: number, mtimeMs: number, cwd: string | null, id: string | null }>()
-  const cmdStatsCache = new Map<string, { file: string, size: number, gen: string, stats: CommandCodeStatus | null, session: string | null }>()
-  // Tool results parsed in a newer page than their call (a page boundary):
-  // the call's page applies them when it is read. Scoped per transcript so a
-  // truncated or another session's call id cannot resurrect an old result.
-  const cmdResults = new Map<string, Map<string, CommandCodeResult>>()
-  // Fingerprints of every parsed tool result (matched or orphan), used to
-  // detect an in-place rewrite of output already shown in a loaded page.
-  const cmdWatches = new Map<string, Map<string, CommandCodeWatch>>()
-  const cmdSizes = new Map<string, { size: number, gen: string, ino?: number }>()
-  // Per-file invalidation generation: carried by tokens so a client that did
-  // not witness the rewrite still rebuilds the older pages it kept.
-  const cmdEpochs = new Map<string, number>()
-  // Identifies this reader instance: a restart empties the cross-page result
-  // map, so an old token must reload the pages instead of showing a tool
-  // without output that was parsed in another, now-forgotten page.
-  const readerId = Math.random().toString(36).slice(2, 10)
-  function evictCmdFile(file: string) {
-    // The evicted transcript's own epoch advances: only the clients that may
-    // have loaded its pages rebuild, not every open Command Code chat.
-    cmdEpochs.set(file, (cmdEpochs.get(file) ?? 0) + 1)
-    if (cmdEpochs.size > 4096) cmdEpochs.delete(cmdEpochs.keys().next().value!)
-    forgetCmdFile(file)
-    cmdSizes.delete(file)
-  }
-  function cmdResultsFor(file: string) {
-    let m = cmdResults.get(file)
-    if (!m) {
-      m = new Map()
-      cmdResults.set(file, m)
-      if (cmdResults.size > 64) evictCmdFile(cmdResults.keys().next().value!)
-    }
-    return m
-  }
-  function cmdWatchesFor(file: string) {
-    let m = cmdWatches.get(file)
-    if (!m) {
-      m = new Map()
-      cmdWatches.set(file, m)
-      if (cmdWatches.size > 64) evictCmdFile(cmdWatches.keys().next().value!)
-    }
-    return m
-  }
+export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, locateCommandCode, locateOpencode, ocExec, codexHistory, ttyOf }: { home: string, herdr: HerdrCall, fs?: MachineFs, now?: () => number, locateCommandCode?: (pane: TranscriptPane) => Promise<Loc | null>, locateOpencode?: (pane: TranscriptPane) => Promise<Loc | null>, ocExec?: ShellExec, codexHistory?: CodexHistory
+  // Controlling terminal of a process of this machine (`pts/3`), null if none or unknown.
+  ttyOf?: (pid: number) => Promise<string | null> }) {
+  // The machine's paths (POSIX for a remote Linux machine, even from a Windows host).
+  const path = machinePath(home)
+  // Devin's store reader runs its python3 query on the machine owning the
+  // store: spawned locally, or through the machine's shell channel (the one
+  // createShellFs is built on) for a remote core machine.
+  const devin = createDevinTranscripts({ home, fs, now, exec: fs === localFs ? undefined : ocExec })
+  // Command Code file generations of this machine (see commandCodeState):
+  // cross-page outcomes, result-record watches, the trusted stat, the
+  // invalidation stamps and the reader nonce client tokens carry.
+  const cmd = createCommandCodeState({ fs })
+  // OpenCode reads through the machine's verified snapshot transport —
+  // read-only, fingerprint-bound to the server generation (see
+  // opencodeTranscripts.ts). Without an exec there is no reader.
+  const oc = ocExec ? createOpencodeTranscripts({ exec: ocExec, home, fs }) : null
+  const agy = createAgyTranscripts({ home, fs, now })
+  // Cline: one JSON document per session, rewritten whole on every update (see
+  // clineTranscripts.ts).
+  const cline = createClineTranscripts({ home, fs, now })
+  const hermes = createHermesTranscripts({ fs })
   // File -> state (size, generation) and when this server first saw it, for
   // whole-second mtimes (see SETTLE_MS); `file|size|gen` -> checksum of the
   // file at first sight (null: could not be taken).
   const genSeen = new Map<string, { state: string, at: number }>()
   const firstSums = new Map<string, Promise<string | null>>()
   const sumKey = (file: string, size: number, gen: string) => `${file}|${size}|${gen}`
-  async function settledGen(file: string, st: { size: number, mtimeMs: number }, gen: string) {
+  // Command Code transcripts grow without bound: their continuity evidence
+  // is the head and tail 64 KiB windows of the claimed prefix — one read
+  // of the whole claim when they touch (<= 128 KiB), two disjoint reads
+  // otherwise — hashed with its size, inode and generation, whatever
+  // st.size says, instead of a whole-file digest a multi-GiB transcript
+  // could not afford. A rewrite strictly between the windows can evade
+  // this check: it is a sample, never a whole-content proof. A failed or
+  // short sample is *unknown* — the callers treat it as changed, and there
+  // is no digest fallback. Reads go through readExact, so a generation
+  // detached while the sample is in flight fails the proof instead of
+  // minting one.
+  const FINGER_BYTES = 64 * 1024
+  async function cmdFingerprint(file: string, claim: { size: number, ino?: number, gen: string, stamp: number }): Promise<string | null> {
+    const { size, ino, gen, stamp } = claim
+    if (!Number.isSafeInteger(size) || size < 0) return null
+    const windows = size <= 2 * FINGER_BYTES ? [[0, size]] : [[0, FINGER_BYTES], [size - FINGER_BYTES, FINGER_BYTES]]
+    const hash = createHash('sha1')
+    hash.update(`${gen}|${size}|${ino ?? 0}|`)
+    for (const [start, len] of windows) {
+      const b = len ? await cmd.io.readExact(file, start!, len!, stamp) : Buffer.alloc(0)
+      if (b === null || b.length !== len) return null
+      hash.update(b)
+    }
+    return hash.digest('hex')
+  }
+  async function settledGen(file: string, st: { size: number, mtimeMs: number, ino?: number }, gen: string, stamp?: number) {
     if (Math.round(st.mtimeMs * 1000) % 1_000_000) return true // sub-second mtime: exact
     const state = `${st.size}|${gen}`
     const seen = genSeen.get(file)
@@ -1207,10 +1560,12 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
     genSeen.delete(file)
     genSeen.set(file, { state, at: now() })
     if (genSeen.size > 64) genSeen.delete(genSeen.keys().next().value!)
-    if (fs.digest) {
+    const sum = stamp !== undefined
+      ? cmdFingerprint(file, { size: st.size, ino: st.ino, gen, stamp })
+      : fs.digest ? fs.digest(file, st.size).catch(() => null) : null
+    if (sum) {
       // Taken before the bottom is read: what any client reads of this
       // state comes after it.
-      const sum = fs.digest(file, st.size).catch(() => null)
       firstSums.set(sumKey(file, st.size, gen), sum)
       if (firstSums.size > 64) firstSums.delete(firstSums.keys().next().value!)
       await sum
@@ -1219,64 +1574,31 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
   }
   // A client list read from a state not settled yet: is its part of the file
   // (its first `size` bytes, appends only add after them) still the same?
-  async function stillThere(file: string, prev: { size: number, gen: string }) {
-    if (!fs.digest) return true // no checksum on this machine: cannot tell
+  async function stillThere(file: string, prev: { size: number, ino: number | null, gen: string }, stamp?: number) {
+    if (stamp === undefined && !fs.digest) return true // no checksum on this machine: cannot tell
     const before = await firstSums.get(sumKey(file, prev.size, prev.gen))
     if (!before) return false // forgotten (server restarted): start again to be safe
-    return await fs.digest(file, prev.size).catch(() => null) === before
+    const fresh = stamp !== undefined
+      ? await cmdFingerprint(file, { size: prev.size, ino: prev.ino ?? undefined, gen: prev.gen, stamp })
+      : await fs.digest!(file, prev.size).catch(() => null)
+    return fresh === before
   }
   const locCache = new Map<string, { at: number, loc: Loc | null, session?: string | null }>()
   const lastLoc = new Map<string, Loc>() // last file found, fallback if a lookup fails
-  const parseCache = new Map<string, { size: number, gen: string, settled: boolean, r: TailResult }>()
-  // A file's remembered results and parsed tails travel together: clearing one
-  // without the other would serve a cached page that no longer has them.
-  function forgetCmdFile(file: string) {
-    cmdResults.delete(file)
-    cmdWatches.delete(file)
-    for (const key of [...parseCache.keys()]) if (key.startsWith(`${file}|`)) parseCache.delete(key)
-  }
-
-  // A larger same-inode file may still be an in-place rewrite: every parsed
-  // result record (matched or orphan) must still fingerprint the same bytes.
-  // One bounded read covers the whole watch set: a per-record pipeline would
-  // launch thousands of processes on a tool-heavy session.
-  async function cmdResultsValid(file: string): Promise<boolean | null> {
-    const watches = cmdWatches.get(file)
-    if (!watches || !watches.size) return true
-    const records = new Map<string, CommandCodeWatch>()
-    for (const w of watches.values()) records.set(`${w.at}:${w.len}:${w.hash}`, w)
-    const all = [...records.values()].sort((a, b) => a.at - b.at)
-    // Only the sampled prefix is read: a huge result never exceeds the budget.
-    const sampleLen = (w: CommandCodeWatch) => Math.min(w.len, WATCH_BYTES)
-    let first = all[0]!.at
-    const last = all[all.length - 1]!
-    const end = last.at + sampleLen(last)
-    let selected = all
-    // Above the cap, validate the newest records that fit: the work stays
-    // bounded whatever the session size.
-    const CAP = 4 * 1024 * 1024
-    if (end - first > CAP) {
-      // Compare every candidate against the fixed end: adjacent records may
-      // be close while the whole watched span is much larger than the cap.
-      let i = all.length - 1
-      while (i > 0 && end - all[i - 1]!.at <= CAP) i--
-      selected = all.slice(i)
-      first = selected[0]!.at
-    }
-    let buf: Buffer
-    // Unknown, not valid: the caller keeps the previous size and retries on
-    // the next poll instead of trusting an unvalidated state.
-    try { buf = await fs.read(file, first, end - first) } catch { return null }
-    for (const w of selected) {
-      const from = w.at - first
-      const n = sampleLen(w)
-      if (from < 0 || from + n > buf.length) return null
-      const h = createHash('sha256').update(buf.subarray(from, from + n)).digest('hex').slice(0, 16)
-      if (h !== w.hash) return false
-    }
-    return true
-  }
+  // Command Code replies bound to their generation (see withGen): the
+  // file the reply was read from and an origin-bound live predicate.
+  // Stamps are reader-local — a foreign reader's contexts never match.
+  const contexts = new WeakMap<ChatResponse, { file: string, live: () => boolean }>()
+  // Latest observed Command Code selection per pane: each lookup takes an
+  // opaque ticket, so a lookup started before a forget (or a reused pane
+  // id) can never carry a ticket that is reissued — a late stale lookup
+  // never overwrites a newer observation. Publication guard only (see
+  // live) — never a locator or cache fallback.
+  const selections = new Map<string, { ticket: object, file: string | null }>()
+  const selSeq = new Map<string, object>()
+  const previewCache = new Map<string, { size: number, gen: string, reply: { key: string, text: string } }>()
   const metaCache = new Map<string, Json>()
+  const META_MAX = 2000
   // omp file commands of this machine (see parseOmp), re-read every 5 min.
   let ompTemplates: { at: number, list: CommandTemplate[] } = { at: 0, list: [] }
   async function refreshOmpTemplates() {
@@ -1285,11 +1607,27 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
   }
 
   // ------------------------------------------------------------ localisation
+  // Antigravity's binary and core's agent label use several names.
+  const PROCESS_NAMES: Record<string, string[]> = { agy: ['agy', 'antigravity', 'antigravity-cli'], hermes: ['hermes'] }
   async function paneProcess(paneId: string, kind: string) {
     const r = await herdr('pane.process_info', { pane_id: paneId }, 4000)
     const procs: Json[] = (r.process_info && r.process_info.foreground_processes) || []
-    const match = procs.find(p => p.name === kind || path.basename((p.argv && p.argv[0]) || '') === kind)
-    return match || procs[0] || null
+    const names = PROCESS_NAMES[kind] || [kind]
+    // Hermes is a Python script: `python …/bin/hermes`.
+    const match = procs.find(p => names.includes(p.name) || names.includes(path.basename((p.argv && p.argv[0]) || ''))
+      || (kind === 'hermes' && names.includes(path.basename((p.argv && p.argv[1]) || ''))))
+    return match || (kind === 'devin' || kind === 'agy' || kind === 'hermes' ? null : procs[0]) || null
+  }
+
+  // Cline's pane runs `node …/bin/cline -i …` (its argv[1] names the program)
+  // with the engine `.cline` under it: the pane's whole family counts, from
+  // core's foreground list and the process tree under the terminal.
+  const CLINE_NAMES = new Set(['cline', '.cline'])
+  async function clineProcesses(paneId: string): Promise<Json[]> {
+    const r = await herdr('pane.process_info', { pane_id: paneId }, 4000)
+    const procs: Json[] = (r.process_info && r.process_info.foreground_processes) || []
+    return procs.filter(p => CLINE_NAMES.has(String(p.name || ''))
+      || [p.argv && p.argv[0], p.argv && p.argv[1]].some(a => CLINE_NAMES.has(path.basename(String(a || '')))))
   }
 
   const encodeCwd = (cwd: string) => cwd.replace(/[^A-Za-z0-9]/g, '-')
@@ -1340,8 +1678,14 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
       const d = JSON.parse(first)
       if (d.type === 'session_meta') meta = d.payload
     } catch { meta = null }
-    // An incomplete line (brand new file): we will retry later.
-    if (meta) metaCache.set(file, meta)
+    // An incomplete line (brand new file): we will retry later. Only what the
+    // lookups use is kept (not the base instructions, tens of KB per conversation),
+    // for the files of the last days only.
+    if (meta) {
+      meta = { id: meta.id, cwd: meta.cwd, timestamp: meta.timestamp, parent_thread_id: meta.parent_thread_id, thread_source: meta.thread_source }
+      metaCache.set(file, meta)
+      if (metaCache.size > META_MAX) metaCache.delete(metaCache.keys().next().value!)
+    }
     return meta
   }
 
@@ -1421,16 +1765,83 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
     return best && { file: best.file, session: best.id, ...(best.id !== resumed ? { guessed: true } : {}) }
   }
 
+  // omp keeps a session folder per working directory: `-<path under home>` or
+  // `--<absolute path>--`, separators and drive colons as dashes. herdr-core reports no
+  // omp session, so the newest file there is the conversation, once it is no older than
+  // the terminal; `--continue` / `--resume` take up an older one.
+  const ompDirName = (cwd: string) => {
+    const rel = cwd === home || cwd.startsWith(`${home}/`) ? cwd.slice(home.length).replace(/^\/+/, '') : null
+    return rel !== null ? `-${rel.replace(/[/\\:]/g, '-')}` : `--${cwd.replace(/^\/+/, '').replace(/[/\\:]/g, '-')}--`
+  }
+  async function locateOmp(pane: TranscriptPane): Promise<Loc | null> {
+    if (!pane.cwd) return null
+    const dir = path.join(home, '.omp/agent/sessions', ompDirName(pane.cwd.replace(/\/+$/, '')))
+    const files = (await listDir(dir)).filter(n => n.endsWith('.jsonl') && !n.startsWith('.')).map(n => path.join(dir, n))
+    if (!files.length) return null
+    const stats = await fs.statMany(files)
+    const proc = await paneProcess(pane.id, 'omp').catch(() => null)
+    const argv: string[] = Array.isArray(proc?.argv) ? proc.argv : []
+    const continued = argv.some(a => a === '--continue' || a === '-c' || a === '--resume' || a === '-r' || a.startsWith('--resume='))
+    let best: { file: string, mtimeMs: number } | null = null
+    for (let i = 0; i < files.length; i++) {
+      const st = stats[i]
+      if (!st || !st.isFile) continue
+      if (!continued && pane.bornAt && st.mtimeMs < pane.bornAt - 5000) continue
+      if (!best || st.mtimeMs > best.mtimeMs) best = { file: files[i]!, mtimeMs: st.mtimeMs }
+    }
+    return best && { file: best.file, session: path.basename(best.file, '.jsonl'), guessed: true }
+  }
+
+  // omp writes `cwd`, the session file and a `cwdstat` line to
+  // ~/.omp/agent/terminal-sessions/<tty> (updated by /new, /resume): the file
+  // of the omp that owns the terminal, without any help from the terminal.
+  // A tty is reused by the next terminal and its file stays the previous omp's
+  // until the new omp rewrites it, so a file older than this terminal is
+  // ignored (it names another conversation) unless omp was asked to continue:
+  // no conversation yet, not the folder's guess, which may be that one too.
+  // Where the tty cannot be read or has no such file, that guess (locateOmp)
+  // is all there is.
+  async function locateOmpPane(pane: TranscriptPane): Promise<Loc | null> {
+    if (!ttyOf) return locateOmp(pane)
+    const proc = await paneProcess(pane.id, 'omp')
+    if (!proc || !Number.isSafeInteger(proc.pid) || proc.pid <= 0) return locateOmp(pane)
+    const name = ompTerminalName(await ttyOf(proc.pid))
+    if (!name) return locateOmp(pane)
+    const crumbFile = path.join(home, '.omp/agent/terminal-sessions', name)
+    let crumb: string
+    try {
+      // Dated before it is read: a file rewritten in between reads as too old
+      // (the next look finds it), never as the previous omp's.
+      const written = (await fs.stat(crumbFile)).mtimeMs
+      const continues = Array.isArray(proc.argv) && proc.argv.some((a: unknown) => OMP_CONTINUES.test(String(a)))
+      if (pane.bornAt && written < pane.bornAt - OMP_STALE_SLACK && !continues) return null
+      crumb = await fs.readFile(crumbFile)
+    } catch (e) {
+      if (isMissing(e)) return locateOmp(pane)
+      throw e
+    }
+    const line = crumb.split('\n')[1]?.trim()
+    if (!line || !path.isAbsolute(line)) return null
+    const f = path.normalize(line)
+    const root = path.join(home, '.omp/agent/sessions') + path.sep
+    if (!f.startsWith(root) || !f.endsWith('.jsonl') || transcriptKind(f) !== 'omp' || !await exists(f)) return null
+    return { file: f, session: f }
+  }
+
   // Codex panes of the machine (kept up to date by the state): for the claims.
   const codexPeers = new Map<string, TranscriptPane>()
   // Agents seen at work: they have a conversation (see shared/integrations.ts).
   const activity = createActivity()
   function observe(panes: TranscriptPane[]) {
-    opencode.observe(panes)
     codexPeers.clear()
     for (const p of panes) if (p.agent === 'codex') codexPeers.set(p.id, p)
     const live = new Set(panes.map(p => p.id))
     activity.prune(id => live.has(id))
+    // Agents come and go all day (the board's tasks): what was kept for a pane
+    // that is gone leaves with it, or the server's memory grows with every run.
+    for (const id of new Set([...locCache.keys(), ...lastLoc.keys(), ...modelCache.keys(), ...pendingCache.keys(), ...askCache.keys(), ...claudeAskCache.keys()])) {
+      if (!live.has(id)) forget(id)
+    }
     for (const p of panes) activity.observe({ id: p.id, agent: p.agent, status: p.status ?? null })
   }
 
@@ -1466,142 +1877,72 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
       // identifier: only an omp session (~/.omp/agent/sessions).
       const f = path.normalize(id)
       if (path.isAbsolute(f) && f.endsWith('.jsonl') && transcriptKind(f) === 'omp' && await exists(f)) found = f
-    } else if (kind === 'cmd') {
-      // ~/.commandcode/projects/<project-slug>/<session-id>.jsonl. The slug
-      // is not reversible (camelCase is split): scan the project folders.
-      const root = path.join(home, '.commandcode/projects')
-      const sid = path.basename(id).replace(/\.jsonl$/, '')
-      found = await firstExisting((await listDir(root)).map(d => path.join(root, d, `${sid}.jsonl`)))
     }
     if (found) bySession.set(id, found)
     return found
   }
 
-  // Command Code has no Herdr session integration yet: find the project by the
-  // `cwd` recorded in each session's first line, then the most recently
-  // written session there. A resumed session keeps appending to its file, so
-  // mtime follows the pane in use; two live panes in the same project would
-  // still share the newest file (see docs/conversation.md).
-  async function commandCodeSessions() {
-    const root = path.join(home, '.commandcode/projects')
-    let paths: string[] = []
-    // Remote: one `find` for every project, then one batched stat. Listing
-    // each project directory separately costs an SSH round-trip per folder.
-    if (exec) {
-      try {
-        const r = await exec('find "$1" -type f -name "*.jsonl" ! -name "*.checkpoints.jsonl" -print', [root], { timeoutMs: 4000 })
-        if (r.code === 0) paths = r.stdout.toString('utf8').split('\n').filter(Boolean)
-      } catch { paths = [] }
-    }
-    if (!paths.length) {
-      for (const d of await listDir(root)) {
-        const dir = path.join(root, d)
-        const files = (await listDir(dir)).filter(n => n.endsWith('.jsonl') && !n.endsWith('.checkpoints.jsonl'))
-        for (const n of files) paths.push(path.join(dir, n))
-      }
-    }
-    if (!paths.length) return []
-    const stats = await fs.statMany(paths)
-    const out: { file: string, mtimeMs: number, size: number }[] = []
-    for (let i = 0; i < paths.length; i++) if (stats[i]?.isFile) out.push({ file: paths[i]!, mtimeMs: stats[i]!.mtimeMs, size: stats[i]!.size })
-    return out.sort((a, b) => b.mtimeMs - a.mtimeMs)
-  }
-
-  // First line of every candidate in byte-bounded remote shell passes (one
-  // SSH command per batch, not one per session), falling back to local reads.
-  // `M` marks a missing file (not a candidate, as on disk); `E` marks a read
-  // failure, which must reach locate()'s last-known fallback instead of
-  // silently choosing an older session in the same folder.
-  async function commandCodeHeaders(paths: string[]): Promise<Map<string, string>> {
-    const out = new Map<string, string>()
-    if (!paths.length) return out
-    if (exec) {
-      try {
-        for (const chunk of chunksByBytes(paths)) {
-          const r = await exec(CMD_HEADERS_SCRIPT, chunk, { timeoutMs: 4000 })
-          if (r.code !== 0) throw new Error(`header batch failed: ${r.stderr || r.code}`)
-          for (const line of r.stdout.toString('utf8').split('\n')) {
-            const tab = line.indexOf('\t')
-            if (tab <= 0) continue
-            const file = line.slice(0, tab)
-            const rest = line.slice(tab + 1)
-            if (rest === 'E') throw new Error(`read failed: ${file}`)
-            if (rest === 'M') continue
-            if (rest.startsWith('H')) out.set(file, rest.slice(1))
-          }
-        }
-        return out
-      } catch { /* fall back to per-file reads */ }
-    }
-    for (const p of paths) {
-      try { out.set(p, (await fs.read(p, 0, 64 * 1024)).toString('utf8').split('\n')[0]!) } catch (e) {
-        if (isMissing(e)) continue
-        throw e
-      }
-    }
-    return out
-  }
-
-  async function locateCommandCode(pane: TranscriptPane): Promise<Loc | null> {
-    if (pane.agentSession) {
-      const f = await findSessionFile('cmd', pane.agentSession)
-      if (f) return { file: f, session: pane.agentSession }
-    }
-    if (!pane.cwd) return null
-    const sessions = await commandCodeSessions()
-    const missing = sessions.filter((s) => {
-      const c = cmdHeaders.get(s.file)
-      return !(c && c.size === s.size && c.mtimeMs === s.mtimeMs)
-    }).map(s => s.file)
-    const headers = await commandCodeHeaders(missing)
-    // Resolve the complete batch for this pass. The shared cache caps its
-    // size, so eviction must not hide a candidate from the selection below
-    // (newest-first insertion would otherwise drop the newest headers).
-    const resolved = new Map<string, Json | null>()
-    for (const s of sessions) {
-      const cached = cmdHeaders.get(s.file)
-      if (cached && cached.size === s.size && cached.mtimeMs === s.mtimeMs) {
-        resolved.set(s.file, cached.cwd === null ? null : { type: 'session', cwd: cached.cwd, id: cached.id })
-        continue
-      }
-      const first = headers.get(s.file)
-      if (first === undefined) continue
-      try { resolved.set(s.file, JSON.parse(first)) } catch { resolved.set(s.file, null) }
-    }
-    let best: { file: string, id: string, cwdLength: number } | null = null
-    for (const s of sessions) {
-      const d = resolved.get(s.file)
-      if (!d || d.type !== 'session' || typeof d.cwd !== 'string') continue
-      if (d.cwd !== pane.cwd && !pane.cwd.startsWith(d.cwd + '/')) continue
-      const hit = { file: s.file, id: typeof d.id === 'string' ? d.id : path.basename(s.file, '.jsonl'), cwdLength: d.cwd.length }
-      if (!best || hit.cwdLength > best.cwdLength) best = hit
-      if (d.cwd === pane.cwd) break // newest exact match
-    }
-    // Cache the valid headers now that the choice is made. Insert the oldest
-    // first so the cap keeps the recent sessions, and so the next pass does
-    // not reread the headers the exact-match break skipped.
-    for (let i = sessions.length - 1; i >= 0; i--) {
-      const s = sessions[i]!
-      const d = resolved.get(s.file)
-      if (!d || d.type !== 'session' || typeof d.cwd !== 'string') continue
-      const cached = cmdHeaders.get(s.file)
-      if (cached && cached.size === s.size && cached.mtimeMs === s.mtimeMs) continue
-      cmdHeaders.set(s.file, { size: s.size, mtimeMs: s.mtimeMs, cwd: d.cwd, id: typeof d.id === 'string' ? d.id : null })
-      if (cmdHeaders.size > 4096) cmdHeaders.delete(cmdHeaders.keys().next().value!)
-    }
-    return best ? { file: best.file, session: best.id, guessed: true } : null
-  }
-
   // `fresh`: a cached "no file" is not trusted (a brand new Claude writes its
-  // transcript with its first message, within those 8 s).
+  // transcript with its first message, within those 8 s). An omp pane's "no file"
+  // is kept OMP_MISS_MS only, `fresh` or not: omp's file comes with its first reply.
   async function locate(pane: TranscriptPane, fresh = false): Promise<Loc | null> {
+    // Command Code resolves through the machine's census-backed helper —
+    // never the pane-id/session caches, and never agentSession. Any earlier
+    // legacy entry for this pane is dropped so a later agent transition
+    // cannot resurrect it; a failed/unavailable lookup is "no location",
+    // not the failed-read path that preserves lastLoc. Without the callback
+    // there is no evidence at all: null.
+    if (pane.agent === 'cmd') {
+      locCache.delete(pane.id)
+      lastLoc.delete(pane.id)
+      const ticket = {}
+      selSeq.set(pane.id, ticket)
+      const l = locateCommandCode ? await locateCommandCode(pane).catch(() => null) : null
+      if (selSeq.get(pane.id) === ticket) selections.set(pane.id, { ticket, file: l?.file ?? null })
+      return l
+    }
+    // OpenCode resolves through the machine's scan/catalog-backed helper —
+    // the same fail-closed publication contract as Command Code: never the
+    // pane-id/session caches, never agentSession, and a lookup that finds
+    // nothing is "no conversation" (the pane stays on the terminal view).
+    if (pane.agent === 'opencode') {
+      locCache.delete(pane.id)
+      lastLoc.delete(pane.id)
+      const ticket = {}
+      selSeq.set(pane.id, ticket)
+      const l = locateOpencode ? await locateOpencode(pane).catch(() => null) : null
+      if (selSeq.get(pane.id) === ticket) selections.set(pane.id, { ticket, file: l?.file ?? null })
+      return l
+    }
     const hit = locCache.get(pane.id)
-    if (hit && (hit.loc || !fresh) && Date.now() - hit.at < 8000 && hit.session === pane.agentSession) return hit.loc
+    if (hit && (hit.loc || !fresh) && Date.now() - hit.at < (hit.loc || pane.agent !== 'omp' ? 8000 : OMP_MISS_MS) && hit.session === pane.agentSession) return hit.loc
     let loc: Loc | null = null
     let failed = false
     try {
-      if (pane.agent === 'codex') loc = await locateCodexPane(pane)
-      else if (pane.agent === 'cmd') loc = await locateCommandCode(pane)
+      if (pane.agent === 'devin') {
+        const proc = await paneProcess(pane.id, 'devin')
+        const id = proc ? await devinSession(fs, home, proc, fs === localFs) : pane.agentSession
+        const file = id && devin.pathOf(id)
+        if (file) loc = { file, session: id! }
+      } else if (pane.agent === 'agy') {
+        const proc = await paneProcess(pane.id, 'agy')
+        const guess = proc ? await agySession(fs, home, proc, fs === localFs) : null
+        const id = guess ? guess.id : pane.agentSession
+        const file = id && agy.pathOf(id)
+        if (file) loc = { file, session: id! }
+      } else if (pane.agent === 'cline') {
+        const procs = await clineProcesses(pane.id)
+        const guess = procs.length
+          ? await clineSession(fs, home, procs, { cwd: pane.cwd, bornAt: pane.bornAt }, fs === localFs)
+          : null
+        if (guess) loc = { file: guess.file, session: guess.id }
+      } else if (pane.agent === 'hermes') {
+        // Never the integration's session: only what the pane shows now.
+        const proc = await paneProcess(pane.id, 'hermes')
+        const screen = async () => String((await herdr('pane.screen', { pane_id: pane.id }, 4000)).text || '')
+        const h = proc ? await locateHermes(fs, home, proc, screen) : null
+        if (h) loc = { file: h.db, session: h.session, ...(h.python ? { python: h.python } : {}) }
+      } else if (pane.agent === 'codex') loc = await locateCodexPane(pane)
       else if (pane.agentSession) {
         const f = await findSessionFile(pane.agent, pane.agentSession)
         if (f) loc = { file: f, session: pane.agentSession }
@@ -1610,6 +1951,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
         const proc = await paneProcess(pane.id, 'claude')
         if (proc) loc = await locateClaude(proc)
       }
+      if (!loc && pane.agent === 'omp') loc = await locateOmpPane(pane)
     } catch { failed = true }
     // Failed read (SSH, timeout): we keep the last known file rather
     // than conclude "no conversation" (the view would empty for a second).
@@ -1623,16 +1965,262 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
   }
 
   // ------------------------------------------------------------ reading
-  // Reads bytes [start, end) of the file. If `start` falls in the middle of a
-  // line, it is skipped: the returned `start` is always a line start. A
-  // `start` already at a line start (the byte before is a newline) is kept:
-  // re-reading the bottom from a known start must not lose its first message.
-  async function readRange(file: string, start: number, end: number) {
-    if (start <= 0) return { start: 0, text: (await fs.read(file, 0, end)).toString('utf8') }
-    const buf = await fs.read(file, start - 1, end - start + 1)
+  // The bounded reads every transcript reader here shares (see
+  // boundedRead.ts): the windows, anchors and incremental bottoms, with the
+  // parsers of each kind plugged in.
+  const reads = createBoundedReads<Parsed>(fs)
+
+  // How a kind's lines parse, for the windows and slices of one file: omp's
+  // session folder (its paths shown relative to it) is read once per file,
+  // its file commands re-read every 5 min (see refreshOmpTemplates).
+  async function windowReader(file: string, kind: string | null, gen?: string) {
+    const cwd = kind === 'omp' ? await ompCwd(file) : ''
+    return {
+      label: String(kind),
+      parse: (text: string, base: number) => parseLines(text, kind, base, home, ompTemplates.list, cwd, undefined, gen),
+      join: (windows: Parsed[]) => {
+        const last = windows.at(-1)
+        return Object.assign(windows.flat(), { queue: last?.queue || [], popped: last?.popped || [] }) as Parsed
+      },
+      whole: kind === 'omp',
+      reduce: kind === 'cmd' ? stripCmdBlobs : stripBlobs,
+      bottom: () => bottomOf(kind, cwd, gen),
+    }
+  }
+
+  // The state kept between polls for one bottom (see reads.readBelow): an
+  // incremental parser for Claude's appended lines; Codex's and omp's lines
+  // are kept and their last turn parsed again (see lastTurn).
+  function bottomOf(kind: string | null, cwd: string, gen?: string) {
+    const store: LineStore = { lines: Object.assign([] as string[], { refs: [] as string[] }), hashes: new Map(), keep: kind === 'codex' || kind === 'omp' }
+    const claude = store.keep ? null : claudeParser(home)
+    const turns = { lines: 0, items: [] as ChatItem[], templates: ompTemplates.list }
+    let first: number | null = null
+    let end = 0
+    return {
+      feed(text: string, base: number) {
+        first ??= base
+        end = base + Buffer.byteLength(text) + 1
+        const added = storeLines(store, text, base, kind, gen)
+        claude?.feed(added)
+      },
+      result: () => {
+        const items = claude ? claude.result() : lastTurn(store, turns, kind, cwd)
+        withHashes(items, store.hashes)
+        return items
+      },
+      kept: () => (claude || first === null ? 0 : end - first),
+    }
+  }
+
+  // One poll's read, as the conversation API hands it out. `parsed` is a
+  // Parsed: its queue and popped ride on the array and must not go out on
+  // items (a reply's items is a plain list — extra keys would join the
+  // conversation and reach the client).
+  const toTail = (r: BottomRead<Parsed>): TailResult => ({
+    start: r.start,
+    items: r.parsed.slice(),
+    queue: r.parsed.queue || [],
+    ...(r.parsed.popped?.length ? { popped: r.parsed.popped } : {}),
+    ...(r.anchor ? { anchor: r.anchor } : {}),
+  })
+
+  // Goes back from `end` by windows up to PAGE_ITEMS messages (or the start).
+  // `gen`: the file generation, so image digests memoise per (generation, line).
+  async function readBackwards(file: string, end: number, kind: string | null, gen?: string): Promise<TailResult> {
+    return toTail(await reads.readBackwards(file, end, await windowReader(file, kind, gen)))
+  }
+
+  // Bottom of the conversation: from `from` (already shown on the phone) or,
+  // on first load, the last PAGE_ITEMS messages. Cached by
+  // (file, kind, size, generation, from), when read once the state settled.
+  // Reads in progress are shared: several devices on one pane cost one read
+  // and one parse per change.
+  async function tail(file: string, kind: string | null, size: number, gen: string, from: number | null, settled = true, ino?: number): Promise<TailResult> {
+    return toTail(await reads.tail(file, await windowReader(file, kind, gen), size, gen, from, settled, ino))
+  }
+
+  // Command Code generation-bound reading (raw exact-coverage reads, result
+  // record watch fingerprinting on raw bytes, and generation-scoped caches
+  // and retained bottoms so a replaced transcript never mixes bytes or drops
+  // in-flight errors into a newer generation).
+  type CmdCtx = { h: CommandCodeFileHandle, stamp: number, memo: string }
+  const CMD_CHECK_BYTES = 4096
+  const CMD_MAX_BELOW = 8
+  const CMD_MAX_KEPT_BYTES = 48 * 1024 * 1024
+  const cmdParseCache = new Map<string, { size: number, gen: string, settled: boolean, r: TailResult, stamp: number }>()
+  const cmdTailReads = new Map<string, Promise<TailResult>>()
+  const cmdBelow = new Map<string, { ino?: number, start: number, end: number, above: string, aligned: boolean, check: string, cmd: CommandCodeParser, cmdStamp: number }>()
+  const cmdQueues = new Map<string, Promise<unknown>>()
+  function cmdLocked<T>(key: string, run: () => Promise<T>): Promise<T> {
+    const r = (cmdQueues.get(key) || Promise.resolve()).then(run)
+    const done = r.catch(() => {})
+    cmdQueues.set(key, done)
+    void done.then(() => { if (cmdQueues.get(key) === done) cmdQueues.delete(key) })
+    return r
+  }
+  async function cmdRead(file: string, start: number, len: number, stamp: number): Promise<Buffer> {
+    const buf = await cmd.io.readExact(file, start, len, stamp)
+    if (!buf) throw new Error('command code transcript read unknown')
+    return buf
+  }
+  async function cmdReadRange(file: string, start: number, end: number, stamp: number) {
+    if (start <= 0) {
+      const buf = await cmdRead(file, 0, end, stamp)
+      return { start: 0, bufStart: 0, buf, text: buf.toString('utf8') }
+    }
+    const buf = await cmdRead(file, start - 1, end - start + 1, stamp)
     const nl = buf.indexOf(0x0a)
     const off = nl < 0 ? buf.length : nl + 1
-    return { start: start - 1 + off, text: buf.subarray(off).toString('utf8') }
+    return { start: start - 1 + off, bufStart: start - 1, buf, text: buf.subarray(off).toString('utf8') }
+  }
+  async function cmdAnchorAt(file: string, start: number, stamp: number) {
+    const s0 = Math.max(0, start - ANCHOR_BYTES)
+    const buf = start > 0 ? await cmdRead(file, s0, start - s0, stamp) : new Uint8Array()
+    return anchorHash(buf)
+  }
+  async function cmdReadBackwards(file: string, end: number, ctx: CmdCtx): Promise<TailResult> {
+    let start = end
+    let items: ChatItem[] = []
+    let queue: ClaudeQueueEntry[] | null = null
+    let popped: ClaudeQueueEntry[] | null = null
+    const updates = new Map<string, ToolUpdate>()
+    while (start > 0 && end - start < MAX_READ_BYTES) {
+      let w = WINDOW_BYTES
+      let r: Awaited<ReturnType<typeof cmdReadRange>>
+      for (;;) {
+        const s0 = Math.max(0, start - Math.min(w, MAX_READ_BYTES - (end - start)))
+        r = await cmdReadRange(file, s0, start, ctx.stamp)
+        if (r.start < start || s0 === 0 || start - s0 >= MAX_READ_BYTES - (end - start)) break
+        w *= 2
+      }
+      if (r.start === start) break
+      const parsed = parseLines(r.text, 'cmd', r.start, home, ompTemplates.list, '', ctx.h.results, ctx.memo)
+      for (const u of parsed.updates || []) {
+        const was = updates.get(u.id)
+        if (!was || cmdNewer(u.at, was.at)) { updates.delete(u.id); updates.set(u.id, u) }
+      }
+      if (parsed.resultRefs) for (const x of fingerprintRefs(r.buf, r.bufStart, parsed.resultRefs)) ctx.h.watch(x.id, x)
+      if (!queue) queue = parsed.queue || []
+      if (!popped) popped = parsed.popped || []
+      items = parsed.concat(items)
+      start = r.start
+      if (items.length >= PAGE_ITEMS) break
+    }
+    return { start, items, queue: queue || [], popped: popped || [], ...(updates.size ? { updates: [...updates.values()] } : {}) }
+  }
+  async function cmdReadSlice(file: string, size: number, from: number, ctx: CmdCtx): Promise<TailResult> {
+    const s0 = Math.max(0, from - ANCHOR_BYTES)
+    const buf = await cmdRead(file, s0, size - s0, ctx.stamp)
+    const above = buf.subarray(0, from - s0)
+    let off = from - s0
+    if (from > 0 && above[above.length - 1] !== 0x0a) {
+      const nl = buf.indexOf(0x0a, off)
+      off = nl < 0 ? buf.length : nl + 1
+    }
+    const items = parseLines(buf.subarray(off).toString('utf8'), 'cmd', s0 + off, home, ompTemplates.list, '', ctx.h.results, ctx.memo)
+    if (items.resultRefs) for (const x of fingerprintRefs(buf, s0, items.resultRefs)) ctx.h.watch(x.id, x)
+    if (!cmd.io.live(file, ctx.stamp)) throw new Error('command code transcript generation changed')
+    return { start: from, items, queue: items.queue || [], popped: items.popped || [], anchor: off === from - s0 ? anchorHash(above) : '', ...(items.updates?.length ? { updates: items.updates } : {}) }
+  }
+  async function cmdReadBelow(file: string, size: number, from: number, ino: number | undefined, ctx: CmdCtx): Promise<TailResult> {
+    const key = `${file}|cmd|${from}`
+    const s0 = Math.max(0, from - ANCHOR_BYTES)
+    const live = () => cmd.io.live(file, ctx.stamp)
+    const stale = (): never => { throw new Error('command code transcript generation changed') }
+    if (!live()) stale()
+    let b = cmdBelow.get(key)
+    if (b && b.cmdStamp !== ctx.stamp) b = undefined
+    let above: Buffer = Buffer.alloc(0)
+    let known: Buffer = Buffer.alloc(0)
+    let fresh: Buffer = Buffer.alloc(0)
+    const c0 = b ? Math.max(b.start, b.end - CMD_CHECK_BYTES) : 0
+    if (b && b.ino === ino && size >= b.end) {
+      if (c0 - from <= CMD_CHECK_BYTES) {
+        const buf = await cmdRead(file, s0, size - s0, ctx.stamp)
+        above = buf.subarray(0, from - s0)
+        known = buf.subarray(c0 - s0, b.end - s0)
+        fresh = buf.subarray(b.end - s0)
+      } else {
+        above = await cmdRead(file, s0, from - s0, ctx.stamp)
+        const buf = await cmdRead(file, c0, size - c0, ctx.stamp)
+        known = buf.subarray(0, b.end - c0)
+        fresh = buf.subarray(b.end - c0)
+      }
+      if (above.length !== from - s0 || known.length !== b.end - c0 || anchorHash(above) !== b.above || anchorHash(known) !== b.check) {
+        if (cmd.invalidate(file, b.cmdStamp)) cmdBelow.delete(key)
+        throw new Error('command code transcript rewritten')
+      }
+    }
+    if (!b || b.ino !== ino || size < b.end) {
+      const buf = await cmdRead(file, s0, size - s0, ctx.stamp)
+      above = buf.subarray(0, from - s0)
+      let off = from - s0
+      if (from > 0 && above[above.length - 1] !== 0x0a) {
+        const nl = buf.indexOf(0x0a, off)
+        off = nl < 0 ? buf.length : nl + 1
+      }
+      known = Buffer.alloc(0)
+      b = { ino, start: s0 + off, end: s0 + off, above: anchorHash(above), aligned: off === from - s0, check: anchorHash(known), cmd: commandCodeParser(ctx.h.results), cmdStamp: ctx.stamp }
+      fresh = buf.subarray(off)
+    }
+    const nl = fresh.lastIndexOf(0x0a)
+    let feedBase = b.end
+    if (nl >= 0) {
+      if (!live()) stale()
+      feedBase = b.end
+      const store: LineStore = { lines: Object.assign([] as string[], { refs: [] as string[] }), hashes: new Map(), keep: false }
+      const added = storeLines(store, fresh.subarray(0, nl).toString('utf8'), b.end, 'cmd', ctx.memo)
+      b.cmd.feed(added)
+      b.end += nl + 1
+      const tailBuf = Buffer.concat([known, fresh.subarray(0, nl + 1)])
+      b.check = anchorHash(tailBuf.subarray(Math.max(0, tailBuf.length - CMD_CHECK_BYTES)))
+    }
+    if (!live()) stale()
+    cmdBelow.delete(key)
+    cmdBelow.set(key, b)
+    while (cmdBelow.size > CMD_MAX_BELOW) {
+      const oldest = cmdBelow.keys().next().value!
+      if (oldest === key) break
+      cmdBelow.delete(oldest)
+    }
+    const partial = fresh.subarray(nl + 1)
+    if (partial.length) {
+      let whole2 = false
+      try { JSON.parse(stripCmdBlobs(partial.toString('utf8'))); whole2 = true }
+      catch { /* incomplete: ignored as the parsers would */ }
+      if (whole2) return await cmdReadSlice(file, size, from, ctx)
+    }
+    const items = b.cmd.result()
+    if (nl >= 0 && items.resultRefs) {
+      for (const x of fingerprintRefs(fresh.subarray(0, nl), feedBase, items.resultRefs)) ctx.h.watch(x.id, x)
+    }
+    if (!live()) stale()
+    return { start: from, items, queue: items.queue || [], popped: items.popped || [], anchor: b.aligned ? b.above : '', ...(items.updates?.length ? { updates: items.updates } : {}) }
+  }
+  async function cmdReadTail(file: string, size: number, from: number | null, ino: number | undefined, ctx: CmdCtx): Promise<TailResult> {
+    if (from !== null && from <= size && size - from <= MAX_READ_BYTES) {
+      return await cmdLocked(`${file}|cmd|${from}|${ctx.stamp}`, () => cmdReadBelow(file, size, from, ino, ctx))
+    }
+    const r = await cmdReadBackwards(file, size, ctx)
+    r.anchor = await cmdAnchorAt(file, r.start, ctx.stamp)
+    return r
+  }
+  async function cmdTail(file: string, size: number, gen: string, from: number | null, settled: boolean, ino: number | undefined, ctx: CmdCtx): Promise<TailResult> {
+    const key = `${file}|cmd|${from}`
+    const c = cmdParseCache.get(key)
+    if (c && c.settled && c.size === size && c.gen === gen && c.stamp === ctx.stamp && cmd.io.live(file, ctx.stamp)) return c.r
+    const flight = `${key}|${size}|${gen}|${ctx.stamp}`
+    let read = cmdTailReads.get(flight)
+    if (!read) {
+      read = cmdReadTail(file, size, from, ino, ctx).finally(() => { cmdTailReads.delete(flight) })
+      cmdTailReads.set(flight, read)
+    }
+    const r = await read
+    if (!cmd.io.live(file, ctx.stamp)) throw new Error('command code transcript generation changed')
+    cmdParseCache.set(key, { size, gen, settled, r, stamp: ctx.stamp })
+    if (cmdParseCache.size > 16) cmdParseCache.delete(cmdParseCache.keys().next().value!)
+    return r
   }
 
   // omp session folder, from the file's first line ("session" entry): the
@@ -1643,101 +2231,107 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
     if (known !== undefined) return known
     let cwd = ''
     try {
-      const d = JSON.parse((await readRange(file, 0, 4096)).text.split('\n')[0]!)
-      if (d && d.type === 'session' && typeof d.cwd === 'string') cwd = d.cwd.replace(/\/+$/, '')
-    } catch { /* first line longer than 4 KB or unreadable: paths stay under ~ */ }
+      // omp 19 writes a "title" entry before the "session" one.
+      for (const l of (await reads.readRange(file, 0, 4096)).text.split('\n').slice(0, 4)) {
+        let d: Json
+        try { d = JSON.parse(l) } catch { continue }
+        if (d && d.type === 'session' && typeof d.cwd === 'string') { cwd = d.cwd.replace(/\/+$/, ''); break }
+      }
+    } catch { /* unreadable: paths stay under ~ */ }
     ompCwds.set(file, cwd)
     if (ompCwds.size > 64) ompCwds.delete(ompCwds.keys().next().value!)
     return cwd
   }
 
-  async function anchorAt(file: string, start: number) {
-    const s0 = Math.max(0, start - ANCHOR_BYTES)
-    return anchorHash(start > 0 ? await fs.read(file, s0, start - s0) : new Uint8Array())
-  }
-
-  // Goes back from `end` by windows up to PAGE_ITEMS messages (or the start).
-  async function readBackwards(file: string, end: number, kind: string | null): Promise<TailResult> {
-    const cwd = kind === 'omp' ? await ompCwd(file) : ''
-    let start = end
-    let items: ChatItem[] = []
-    let queue: ClaudeQueueEntry[] | null = null
-    let popped: ClaudeQueueEntry[] | null = null
-    let updates: CommandCodeToolUpdate[] = []
-    // Command Code's result may sit in the newer window while its call is in
-    // the older one: the per-file results map bridges the windows. Other
-    // agents never allocate these caches.
-    const results = kind === 'cmd' ? cmdResultsFor(file) : undefined
-    while (start > 0 && end - start < MAX_READ_BYTES) {
-      // Window widened as long as it contains no line start (a
-      // multi-MB line: message with images), within the cap.
-      let w = WINDOW_BYTES
-      let r: { start: number, text: string }
-      for (;;) {
-        const s0 = Math.max(0, start - w)
-        r = await readRange(file, s0, start)
-        if (r.start < start || s0 === 0 || w >= MAX_READ_BYTES) break
-        w *= 2
-      }
-      if (r.start === start) break // giant line beyond the cap: stop there
-      // Each window is parsed alone; Command Code orphans are carried in the
-      // per-file results map, so a later window's call still gets its output.
-      const parsed = parseLines(r.text, kind, r.start, home, ompTemplates.list, cwd, results, kind === 'cmd' ? cmdWatchesFor(file) : undefined)
-      if (!queue) queue = parsed.queue || [] // the queue lives in the most recent window
-      if (!popped) popped = parsed.popped || []
-      if (parsed.updates?.length) updates = parsed.updates.concat(updates)
-      items = parsed.concat(items)
-      start = r.start
-      if (items.length >= PAGE_ITEMS) break
+  // Codex and omp read a turn as a whole (a tool's result marks its call, an
+  // image placeholder is declared after its message): the items of the turns
+  // before the last one are kept, and only the last turn is parsed again. A
+  // turn starts at a message the user typed. Kept items are handed out again
+  // as the same objects (chatDelta signs each once).
+  function lastTurn(store: LineStore, turns: { lines: number, items: ChatItem[], templates: readonly CommandTemplate[] }, kind: string | null, cwd: string): Parsed {
+    const all = store.lines
+    if (turns.templates !== ompTemplates.list) {
+      turns.lines = 0
+      turns.items = []
+      turns.templates = ompTemplates.list
     }
-    return { start, items, queue: queue || [], popped: popped || [], ...(updates.length ? { updates } : {}) }
-  }
-
-  // Bottom of the conversation: from `from` (already shown on the phone) or,
-  // on first load, the last PAGE_ITEMS messages. Cached by
-  // (file, kind, size, generation, from), when read once the state settled.
-  async function tail(file: string, kind: string | null, size: number, gen: string, from: number | null, settled = true): Promise<TailResult> {
-    const key = `${file}|${kind}|${from}`
-    const c = parseCache.get(key)
-    if (c && c.settled && c.size === size && c.gen === gen) return c.r
-    let r: TailResult
-    if (from !== null && from <= size && size - from <= MAX_READ_BYTES) {
-      // One read for the anchor above `from` and the bottom (as readRange: a
-      // `from` in the middle of a line skips to the next line start).
-      const s0 = Math.max(0, from - ANCHOR_BYTES)
-      const buf = await fs.read(file, s0, size - s0)
-      const above = buf.subarray(0, from - s0)
-      let off = from - s0
-      if (from > 0 && above[above.length - 1] !== 0x0a) {
-        const nl = buf.indexOf(0x0a, off)
-        off = nl < 0 ? buf.length : nl + 1
-      }
-      const items = parseLines(buf.subarray(off).toString('utf8'), kind, s0 + off, home, ompTemplates.list, kind === 'omp' ? await ompCwd(file) : '', kind === 'cmd' ? cmdResultsFor(file) : undefined, kind === 'cmd' ? cmdWatchesFor(file) : undefined)
-      // Start kept even when it moved to the next line: the client then sees a
-      // stale anchor (or another start) and reloads from the bottom.
-      r = {
-        start: from, items, queue: items.queue || [], popped: items.popped || [],
-        ...(items.updates?.length ? { updates: items.updates } : {}),
-        anchor: off === from - s0 ? anchorHash(above) : '',
-      }
-    } else {
-      r = await readBackwards(file, size, kind)
-      r.anchor = await anchorAt(file, r.start)
+    const parse = (from: number, to = all.length) => {
+      const lines: Lines = all.slice(from, to)
+      lines.refs = all.refs.slice(from, to)
+      return kind === 'omp' ? parseOmp(lines, home, ompTemplates.list, cwd) : parseCodex(lines)
     }
-    parseCache.set(key, { size, gen, settled, r })
-    if (parseCache.size > 16) parseCache.delete(parseCache.keys().next().value!)
-    return r
+    for (let i = all.length - 1; i > turns.lines; i--) {
+      if (!turnStart(all[i]!, kind)) continue
+      turns.items.push(...parse(turns.lines, i))
+      turns.lines = i
+      break
+    }
+    return turns.items.concat(parse(turns.lines))
   }
 
   // ------------------------------------------------------------ API
+  // Everything the reader keeps per file — caches keyed `file|…`, retained
+  // bottoms, and pane-keyed caches whose entry is about this file. A Command
+  // Code generation replaced or evicted purges all of it at once: old
+  // awaited work must not refill them afterwards.
+  function purgeFile(file: string) {
+    const p = `${file}|`
+    for (const k of cmdParseCache.keys()) if (k.startsWith(p)) cmdParseCache.delete(k)
+    for (const k of cmdTailReads.keys()) if (k.startsWith(p)) cmdTailReads.delete(k)
+    for (const k of cmdBelow.keys()) if (k.startsWith(p)) cmdBelow.delete(k)
+    for (const k of previewCache.keys()) if (k.startsWith(p)) previewCache.delete(k)
+    for (const k of firstSums.keys()) if (k.startsWith(p)) firstSums.delete(k)
+    metaCache.delete(file)
+    genSeen.delete(file)
+    for (const [k, v] of modelCache) if (v.file === file) modelCache.delete(k)
+    for (const [k, v] of pendingCache) if (v.file === file) pendingCache.delete(k)
+    for (const [k, v] of askCache) if (v.file === file) askCache.delete(k)
+    for (const [k, v] of claudeAskCache) if (v.file === file) claudeAskCache.delete(k)
+  }
+
   async function search(pane: TranscriptPane, query: string, deadline: number) {
-    if (pane.agent === 'devin') return devin.search(pane, query, deadline)
-    if (pane.agent === 'opencode') return opencode.search(pane, query, deadline)
     if (!hasTranscript(pane.agent)) return { hits: [], limited: false, kind: null }
     const loc = await locate(pane)
     if (!loc || Date.now() >= deadline) return { hits: [], limited: Date.now() >= deadline, kind: null }
+    if (pane.agent === 'devin') return devin.search({ ...pane, agentSession: loc.session }, query, deadline)
+    if (pane.agent === 'agy') return agy.search({ ...pane, agentSession: loc.session }, query, deadline)
+    if (pane.agent === 'cline') return cline.search({ ...pane, agentSession: loc.session }, loc.file, query, deadline)
+    if (pane.agent === 'hermes') return hermes.search(hermesLoc(loc), query, deadline)
+    if (pane.agent === 'opencode') {
+      const r = oc ? await oc.search(pane, loc, query, deadline) : { hits: [], limited: false, kind: 'opencode' }
+      // The known-selection veto: hits of a selection observed moving or
+      // lost while its pages awaited are another conversation's — none.
+      if (selections.get(pane.id)?.file !== loc.file) return { hits: [], limited: false, kind: null }
+      return r
+    }
     // The transcript path tells the real kind (closed agent mislabeled).
     const kind = transcriptKind(loc.file) || pane.agent
+    if (kind === 'cmd') {
+      const o = await cmd.observe(loc.file)
+      if (!o.st) throw new Error('command code transcript state unknown')
+      const h = cmd.handle(loc.file)
+      if (h.stamp !== o.stamp) throw new Error('command code transcript generation changed')
+      if (o.invalidated) purgeFile(loc.file)
+      const stamp = h.stamp
+      const bound: MachineFs = {
+        ...fs,
+        stat: async (p) => {
+          if (!cmd.io.live(p, stamp)) throw new Error('command code transcript generation changed')
+          const st = await fs.stat(p)
+          if (!cmd.io.live(p, stamp)) throw new Error('command code transcript generation changed')
+          return st
+        },
+        read: async (p, start, len, timeoutMs) => {
+          const buf = await cmd.io.readExact(p, start, len, stamp, timeoutMs)
+          if (!buf) throw new Error('command code transcript read unknown')
+          return buf
+        },
+      }
+      const r = await searchFile(bound, loc.file, kind, home, query, deadline)
+      if (!cmd.io.live(loc.file, stamp)) throw new Error('command code transcript generation changed')
+      if (selections.get(pane.id)?.file !== loc.file) return { hits: [], limited: false, kind: null }
+      return { ...r, kind }
+    }
     return { ...await searchFile(fs, loc.file, kind, home, query, deadline), kind }
   }
 
@@ -1747,28 +2341,72 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
   // opts.fresh : look for the file again if none was found lately (see locate)
   // opts.anchor: token as the client sent it, for the join check (anchorOf),
   //              when `since` was dropped (list the server no longer knows)
-  async function chat(pane: TranscriptPane, options: OpenCodeOptions & { fresh?: boolean } = {}): Promise<ChatResponse> {
+  async function chatOnce(pane: TranscriptPane, opts: { since?: string, from?: number | null, before?: number | null, fresh?: boolean, anchor?: string } = {}): Promise<ChatResponse> {
+    if (!hasTranscript(pane.agent)) return { available: false, reason: 'unsupported' }
+    if (pane.agent === 'codex' && codexHistory) {
+      const history = await codexHistory.chat(pane, opts)
+      if (history) return history
+    }
+    const loc = await locate(pane, Boolean(opts.fresh))
+    if (!loc) return { available: false, reason: 'not_found' }
     if (pane.agent === 'devin') {
-      const r = await devin.chat(pane, { since: options.since, from: typeof options.from === 'number' ? options.from : null, before: typeof options.before === 'number' ? options.before : null, anchor: options.anchor })
+      const r = await devin.chat({ ...pane, agentSession: loc.session }, opts)
       for (const item of r.items || []) if (item.role === 'assistant' && item.ref) replyKeys.set(item, `devin:${r.session}:${item.ref}`)
       return r
     }
+    if (pane.agent === 'agy') {
+      const r = await agy.chat({ ...pane, agentSession: loc.session }, opts)
+      for (const item of r.items || []) if (item.role === 'assistant' && item.ref) replyKeys.set(item, `agy:${r.session}:${item.ref}`)
+      return r
+    }
+    if (pane.agent === 'cline') {
+      const r = await cline.chat({ ...pane, agentSession: loc.session }, loc.file, opts)
+      for (const item of r.items || []) if (item.role === 'assistant' && item.ref) replyKeys.set(item, `cline:${r.session}:${item.ref}`)
+      return r
+    }
+    // OpenCode answers from its fingerprint-verified reader; the reply is
+    // bound to the selection identity (server generation + session) so the
+    // route's current/live checks veto it the moment the pane's selection
+    // moves or is lost — the same contract as Command Code.
     if (pane.agent === 'opencode') {
-      const r = await opencode.chat(pane, options)
+      if (!oc) return { available: false, reason: 'not_found' }
+      const r = await oc.chat(pane, loc, opts)
+      if (r.available) {
+        const file = loc.file
+        contexts.set(r, { file, live: () => true })
+      }
       for (const item of r.items || []) if (item.role === 'assistant' && item.ref) replyKeys.set(item, `opencode:${r.session}:${item.ref}`)
       return r
     }
-    // Numeric offsets remain exclusive to the existing file-backed readers.
-    const opts = { ...options, from: typeof options.from === 'number' ? options.from : null, before: typeof options.before === 'number' ? options.before : null }
-    if (!hasTranscript(pane.agent)) return { available: false, reason: 'unsupported' }
-    const loc = await locate(pane, Boolean(opts.fresh))
-    if (!loc) return { available: false, reason: 'not_found' }
-    let st
-    try { st = await fs.stat(loc.file) }
-    catch (e) {
-      // Failed read: an error (the client keeps what it shows), not an empty result.
-      if (!isMissing(e)) throw e
-      st = null
+    if (pane.agent === 'hermes') {
+      const r = await hermes.chat(hermesLoc(loc), opts)
+      for (const item of r.items || []) if (item.role === 'assistant' && item.ref) replyKeys.set(item, `hermes:${r.session}:${item.ref}`)
+      return r
+    }
+    // The transcript path tells the real kind: a pane whose agent changed while
+    // its session stayed must not read the file as another agent's (no message).
+    const kind = transcriptKind(loc.file) || pane.agent
+    if (kind === 'omp') await refreshOmpTemplates()
+    let st: FsStat | null = null
+    let h: CommandCodeFileHandle | null = null
+    if (kind === 'cmd') {
+      let o: CommandCodeObservation | null = null
+      try { o = await cmd.observe(loc.file) }
+      catch (e) { if (!isMissing(e)) throw e; o = null }
+      if (o && !o.st) throw new Error('command code transcript state unknown')
+      st = o ? o.st : null
+      if (st && st.isFile) {
+        h = cmd.handle(loc.file)
+        if (o && h.stamp !== o.stamp) throw new Error('command code transcript generation changed')
+        if (o && o.invalidated) purgeFile(loc.file)
+      }
+    } else {
+      try { st = await fs.stat(loc.file) }
+      catch (e) {
+        // Failed read: an error (the client keeps what it shows), not an empty result.
+        if (!isMissing(e)) throw e
+        st = null
+      }
     }
     // Gone, or a folder where the transcript was expected: no conversation.
     if (!st || !st.isFile) {
@@ -1777,109 +2415,151 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
       return { available: false, reason: 'not_found' }
     }
     const fileId = path.basename(loc.file)
-    let cmdInvalidated = false
-    if (transcriptKind(loc.file) === 'cmd') {
-      // A rewrite/truncation invalidates results remembered for the removed
-      // page; a still-growing file keeps them unless the bytes of a retained
-      // result changed (an in-place rewrite). Either way the client must
-      // rebuild its older pages, which may show the superseded output.
-      const prev = cmdSizes.get(loc.file)
-      const g = genOf(st)
-      const replaced = Boolean(prev) && (
-        st.size < prev!.size
-        || (prev!.ino !== undefined && st.ino !== undefined && prev!.ino !== st.ino)
-        || (st.size === prev!.size && prev!.gen !== g)
-      )
-      const grewInPlace = Boolean(prev) && st.size > prev!.size && prev!.ino === st.ino
-      const verdict = grewInPlace ? await cmdResultsValid(loc.file) : true
-      cmdInvalidated = replaced || verdict === false
-      if (cmdInvalidated) {
-        cmdEpochs.set(loc.file, (cmdEpochs.get(loc.file) ?? 0) + 1)
-        forgetCmdFile(loc.file)
-      }
-      // A failed validation keeps the previous size, so the next poll retries
-      // before trusting this state.
-      if (verdict !== null) {
-        cmdSizes.set(loc.file, { size: st.size, gen: g, ino: st.ino })
-        if (cmdSizes.size > 64) evictCmdFile(cmdSizes.keys().next().value!)
-      }
-    }
     const base = { available: true, file: fileId, session: loc.session, guessed: Boolean(loc.guessed) }
-    // The transcript path tells the real kind: a pane whose agent changed while
-    // its session stayed must not read the file as another agent's (no message).
-    const kind = transcriptKind(loc.file) || pane.agent
-    if (kind === 'omp') await refreshOmpTemplates()
-    if (opts.before !== null && opts.before !== undefined) {
-      const r = await readBackwards(loc.file, Math.min(opts.before, st.size), kind)
-      return { ...base, older: true, items: r.items, start: r.start, ...(r.updates?.length ? { toolUpdates: r.updates } : {}) }
+    const gen = genOf(st)
+    const ctx: CmdCtx | undefined = h ? { h, stamp: h.stamp, memo: `${gen}:s${h.stamp}` } : undefined
+    const withGen = <T extends ChatResponse>(r: T): T => {
+      if (h) {
+        const file = loc.file
+        const stamp = h.stamp
+        contexts.set(r, { file, live: () => cmd.io.live(file, stamp) })
+      }
+      return r
+    }
+    const sent = opts.anchor ?? opts.since
+    const tok = kind === 'cmd' ? tokenStamp(sent) : null
+    const noProof = kind === 'cmd' && (tok === null || tok.stamp !== h!.stamp || tok.reader !== cmd.reader)
+    const stale = noProof && (sent != null || opts.before != null)
+    if (opts.before !== null && opts.before !== undefined && !noProof) {
+      const r = ctx
+        ? await cmdReadBackwards(loc.file, Math.min(opts.before, st.size), ctx)
+        : await readBackwards(loc.file, Math.min(opts.before, st.size), kind, gen)
+      if (h && !cmd.io.live(loc.file, h.stamp)) throw new Error('command code transcript generation changed')
+      return withGen({ ...base, older: true, items: r.items, start: r.start, ...(r.updates?.length ? { toolUpdates: r.updates } : {}) })
     }
     const from = opts.from === undefined ? null : opts.from
-    const gen = genOf(st)
-    const settled = await settledGen(loc.file, st, gen)
-    const epoch = kind === 'cmd' ? cmdEpochs.get(loc.file) ?? 0 : 0
-    const sent = opts.anchor ?? opts.since
-    const prev = headOf(sent)
-    const same = prev !== null && prev.file === fileId
-    const sentEpoch = cmdEpochOf(opts.since || opts.anchor)
-    const sentReader = cmdReaderOf(opts.since || opts.anchor)
-    // A client that did not witness an invalidation (a preview read or
-    // another client consumed it), or that outlived a reader restart, still
-    // has an older state in its token: rebuild its pages. Cache eviction
-    // advances only the evicted transcript's own epoch (see evictCmdFile).
-    const readerChanged = kind === 'cmd' && same && sentReader !== readerId
-    const staleState = kind === 'cmd' && same && (readerChanged || (sentEpoch === null ? epoch > 0 : sentEpoch !== epoch))
+    const settled = await settledGen(loc.file, st, gen, h?.stamp)
+    if (h && !cmd.io.live(loc.file, h.stamp)) throw new Error('command code transcript generation changed')
     // Token: file, size, cursor, generation (unchanged as long as these are,
-    // once settled), Command Code invalidation generation and reader, then
-    // the anchor.
-    const head = `${fileId}:${st.size}:${from}:${gen}${settled ? '' : '!'}${epoch ? `@${epoch}` : ''}${kind === 'cmd' ? `%${readerId}` : ''}`
-    if (settled && !staleState && opts.since && opts.since.split('/')[0] === head) return { ...base, unchanged: true, token: opts.since }
-    let r = await tail(loc.file, kind, st.size, gen, from, settled)
+    // once settled), then the anchor of the reply's start.
+    const head = `${fileId}:${st.size}:${from}:${gen}${h ? `~s${h.stamp}~r${cmd.reader}` : ''}`
+    if (settled && opts.since && opts.since.split('/')[0] === head) return withGen({ ...base, unchanged: true, token: opts.since })
+    let r = ctx
+      ? await cmdTail(loc.file, st.size, gen, from, settled, st.ino, ctx)
+      : await tail(loc.file, kind, st.size, gen, from, settled, st.ino)
     // The client's list starts at the cursor, and the file was rewritten
     // above it: replaced by another file (inode), shorter, rewritten at the
-    // same size (appends always grow it), other bytes just above the cursor
+    // same size (appends always grow it), or other bytes just above the cursor
     // (anchor), or no line start there any more. Read back from the end, and
     // say so: the client starts again.
     const at = anchorOf(sent)
+    const prev = headOf(sent)
+    const same = prev !== null && prev.file === fileId
     // A list read before its state settled (whole-second mtimes): rewritten
     // within that second if its part of the file changed since.
-    const fileRewritten = from !== null && from > 0 && at !== null && at.start === from && (cmdInvalidated
-      || r.anchor !== at.hash
+    const rewritten = stale || (from !== null && from > 0 && at !== null && at.start === from && (r.anchor !== at.hash
       || (same && prev.ino !== null && st.ino !== undefined && prev.ino !== st.ino)
       || (same && st.size < prev.size)
       || (same && st.size === prev.size && prev.gen !== gen)
-      || (same && prev.unsettled && !await stillThere(loc.file, prev)))
-    const rewritten = staleState || fileRewritten
+      || (same && prev.unsettled && !await stillThere(loc.file, prev, h?.stamp))))
     if (rewritten) {
-      // A stale token only means this client must reload; it must not erase
-      // results another client collected from the unchanged transcript.
-      if (kind === 'cmd' && fileRewritten) forgetCmdFile(loc.file)
-      r = await tail(loc.file, kind, st.size, gen, null, settled)
+      r = ctx
+        ? await cmdTail(loc.file, st.size, gen, null, settled, st.ino, ctx)
+        : await tail(loc.file, kind, st.size, gen, null, settled, st.ino)
     }
-    const token = r.anchor ? `${head}/${r.start}.${r.anchor}` : head
-    return {
-      ...base, token, items: r.items, start: r.start, queue: r.queue || [],
-      ...(r.popped?.length ? { popped: r.popped } : {}),
-      ...(r.updates?.length ? { toolUpdates: r.updates } : {}),
-      ...(rewritten ? { rewritten: true } : {}),
+    const mark = `${fileId}:${st.size}:${from}:${gen}${settled ? '' : '!'}${h ? `~s${h.stamp}~r${cmd.reader}` : ''}`
+    const token = r.anchor ? `${mark}/${r.start}.${r.anchor}` : mark
+    if (h && !cmd.io.live(loc.file, h.stamp)) throw new Error('command code transcript generation changed')
+    return withGen({ ...base, token, items: r.items, start: r.start, queue: r.queue || [], ...(r.popped?.length ? { popped: r.popped } : {}), ...(rewritten ? { rewritten: true } : {}), ...(r.updates?.length ? { toolUpdates: r.updates } : {}) })
+  }
+
+  // Command Code post-read currency & generation check: at most one internal
+  // re-attempt if the generation detached mid-read, or not_found when gone.
+  async function chat(pane: TranscriptPane, opts: { since?: string, from?: number | null, before?: number | null, fresh?: boolean, anchor?: string } = {}): Promise<ChatResponse> {
+    if (pane.agent !== 'cmd') return await chatOnce(pane, opts)
+    for (let attempt = 0; ; attempt++) {
+      const r = await chatOnce(pane, opts)
+      if (!r.available) return r
+      const cur = await current(pane, r)
+      if (cur === 'gone') return { available: false, reason: 'not_found' }
+      if (cur === 'stale' || live(pane, r) === false) {
+        if (attempt === 0) continue
+        throw new Error('command code transcript generation changed')
+      }
+      return r
     }
+  }
+
+  async function current(pane: TranscriptPane, r: ChatResponse): Promise<'ok' | 'stale' | 'gone' | null> {
+    const ctx = contexts.get(r)
+    if (!ctx) return (pane.agent === 'cmd' || pane.agent === 'opencode') && r.available ? 'gone' : null
+    const loc = await locate(pane)
+    if (!loc || loc.file !== ctx.file) return 'gone'
+    return ctx.live() ? 'ok' : 'stale'
+  }
+
+  function live(pane: TranscriptPane, r: ChatResponse): boolean | null {
+    const ctx = contexts.get(r)
+    if (!ctx) return (pane.agent === 'cmd' || pane.agent === 'opencode') && r.available ? false : null
+    const sel = selections.get(pane.id)
+    if (!sel || sel.file !== ctx.file) return false
+    return ctx.live()
   }
 
   // Agent's last reply, for cards and notifications.
   // A stable message identity lets notifications distinguish a new reply
   // from another poll (or more streamed text in the same reply).
+  // Previews refresh every few seconds per working agent: the last
+  // PREVIEW_BYTES are read first (cached by size and generation once settled),
+  // the bottom of the conversation (chat) only if they hold no reply.
   async function latestReply(pane: TranscriptPane): Promise<{ key: string, text: string } | null> {
     try {
+      const short = await tailReply(pane)
+      if (short) return short
       const r = await chat(pane, {})
       if (!r.available || !r.items) return null
-      for (let i = r.items.length - 1; i >= 0; i--) {
-        const it = r.items[i]!
-        if (it.role === 'assistant' && it.text.trim()) {
-          const text = it.text.replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 180)
-          const key = replyKeys.get(it)
-          if (key) return { key, text }
-        }
-      }
+      if ((pane.agent === 'cmd' || pane.agent === 'opencode') && live(pane, r) !== true) return null
+      return lastReplyOf(r.items)
     } catch { /* no preview */ }
+    return null
+  }
+  async function tailReply(pane: TranscriptPane): Promise<{ key: string, text: string } | null> {
+    if (pane.agent === 'devin') return null // ATIF is a single JSON document, not JSONL.
+    // Command Code previews come from the guarded chat itself until the
+    // short-preview path carries generation evidence. OpenCode has no file
+    // tail either: previews come from the same verified chat.
+    if (pane.agent === 'cmd' || pane.agent === 'opencode') return null
+    if (pane.agent === 'agy' || pane.agent === 'hermes') return null // A SQLite database, not JSONL.
+    if (pane.agent === 'cline') return null // Cline rewrites one JSON document on every update.
+    if (!hasTranscript(pane.agent)) return null
+    const loc = await locate(pane)
+    if (!loc) return null
+    const st = await fs.stat(loc.file).catch(() => null)
+    // Missing (chat forgets the location) or short enough for one read anyway.
+    if (!st || !st.isFile || st.size <= PREVIEW_BYTES) return null
+    const kind = transcriptKind(loc.file) || pane.agent
+    const gen = genOf(st)
+    const key = `${loc.file}|${kind}`
+    const c = previewCache.get(key)
+    if (c && c.size === st.size && c.gen === gen) return c.reply
+    const settled = await settledGen(loc.file, st, gen)
+    if (kind === 'omp') await refreshOmpTemplates()
+    const r = await reads.readRange(loc.file, st.size - PREVIEW_BYTES, st.size)
+    const reply = lastReplyOf(parseLines(r.text, kind, r.start, home, ompTemplates.list, kind === 'omp' ? await ompCwd(loc.file) : '', undefined, gen))
+    previewCache.delete(key)
+    if (settled && reply) previewCache.set(key, { size: st.size, gen, reply })
+    if (previewCache.size > 64) previewCache.delete(previewCache.keys().next().value!)
+    return reply
+  }
+  function lastReplyOf(items: ChatItem[]): { key: string, text: string } | null {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i]!
+      if (it.role === 'assistant' && it.text.trim()) {
+        const text = it.text.replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 180)
+        const key = replyKeys.get(it) || codexDaemonReplyKey(it)
+        if (key) return { key, text }
+      }
+    }
     return null
   }
   async function preview(pane: TranscriptPane): Promise<string | null> {
@@ -1889,19 +2569,51 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
   // Image no. `index` of the message at `ref` ("start:length"): we re-read
   // that single line and decode the image it contains (base64).
   async function image(pane: TranscriptPane, fileId: string | null, ref: string | null, index: number) {
-    if (pane.agent === 'devin') return devin.image(pane, fileId, ref, index)
-    if (pane.agent === 'opencode') return opencode.image(pane, fileId, ref, index)
+    if (pane.agent === 'opencode') {
+      const loc = await locate(pane)
+      if (!loc || !oc) return null
+      const img = await oc.image(pane, loc, fileId, ref, index)
+      // Same known-selection veto as chat: a moved/lost selection while the
+      // pages awaited serves nothing.
+      return img && selections.get(pane.id)?.file === loc.file ? img : null
+    }
     const loc = await locate(pane)
-    if (!loc || path.basename(loc.file) !== fileId) return null
+    if (!loc) return null
+    // Devin goes before the basename check: a store page's file id is its
+    // `devin-<hash>` identity, not the ATIF name loc.file carries. Each
+    // reader still verifies the id against its own source.
+    if (pane.agent === 'devin') return devin.image({ ...pane, agentSession: loc.session }, fileId, ref, index)
+    if (path.basename(loc.file) !== fileId) return null
+    if (pane.agent === 'agy') return agy.image({ ...pane, agentSession: loc.session }, fileId, ref, index)
+    if (pane.agent === 'cline') return null // Cline's messages hold no images.
+    if (pane.agent === 'hermes') return null
     const m = /^(\d+):(\d+)$/.exec(String(ref || ''))
     if (!m) return null
     const off = Number(m[1])
     const len = Number(m[2])
     if (len > 60 * 1024 * 1024) return null
+    const kind = transcriptKind(loc.file) || pane.agent
+    if (kind === 'cmd') {
+      if (!Number.isSafeInteger(off) || off < 0 || !Number.isSafeInteger(len)
+        || len < 0 || len > 60 * 1024 * 1024 || !Number.isSafeInteger(off + len)) return null
+      const o = await cmd.observe(loc.file).catch(() => null)
+      if (!o || !o.st || !o.st.isFile) return null
+      const h = cmd.handle(loc.file)
+      if (h.stamp !== o.stamp) return null
+      if (o.invalidated) purgeFile(loc.file)
+      const buf = await cmd.io.readExact(loc.file, off, len, h.stamp)
+      if (!buf || !cmd.io.live(loc.file, h.stamp)) return null
+      if (selections.get(pane.id)?.file !== loc.file) return null
+      let d: Json
+      try { d = JSON.parse(buf.toString('utf8')) }
+      catch { return null }
+      const img = extractImage(d, index, kind)
+      return img && !('blob' in img) ? img : null
+    }
     let d: Json
     try { d = JSON.parse((await fs.read(loc.file, off, len)).toString('utf8')) }
     catch { return null }
-    const img = extractImage(d, index)
+    const img = extractImage(d, index, kind)
     if (!img || !('blob' in img)) return img
     const blob = path.join(home, '.omp/agent/blobs', img.blob)
     try {
@@ -1916,26 +2628,84 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
   // its kind, so the reading goes on until both are found (`raw`: partial).
   const MODEL_WINDOW = 512 * 1024
   const MODEL_MAX_BYTES = 16 * 1024 * 1024
-  const modelCache = new Map<string, { file: string, size: number, raw: ModelInfo | null, info: ModelInfo | null }>()
-  async function model(pane: TranscriptPane): Promise<ModelInfo | null> {
-    if (pane.agent === 'devin') return devin.model(pane)
-    if (pane.agent === 'opencode') return opencode.model(pane)
+  const modelCache = new Map<string, { file: string, size: number, raw: ModelInfo | null, info: ModelInfo | null, stamp?: number }>()
+  async function model(pane: TranscriptPane, opts: { walTailOnly?: boolean } = {}): Promise<ModelInfo | null> {
+    if (opts.walTailOnly) {
+      if (pane.agent !== 'agy') return null
+      const last = lastLoc.get(pane.id)
+      const session = last && (!pane.agentSession || last.session === pane.agentSession) ? last.session : pane.agentSession
+      const file = last?.file ?? (session ? agy.pathOf(session) : null)
+      if (!session || !file || !agy.hasKept(file)) return null
+      return agy.model({ ...pane, agentSession: session }, { walTailOnly: true })
+    }
+    if (pane.agent === 'devin') {
+      const loc = await locate(pane)
+      return loc ? devin.model({ ...pane, agentSession: loc.session }) : null
+    }
+    if (pane.agent === 'agy') {
+      const loc = await locate(pane)
+      return loc ? agy.model({ ...pane, agentSession: loc.session }) : null
+    }
+    if (pane.agent === 'cline') {
+      const loc = await locate(pane)
+      return loc ? cline.model({ ...pane, agentSession: loc.session }, loc.file) : null
+    }
+    if (pane.agent === 'opencode') {
+      const loc = await locate(pane)
+      if (!loc || !oc) return null
+      const m = await oc.model(pane, loc)
+      // A selection observed moving while the session record awaited is
+      // another conversation's model — none.
+      return m && selections.get(pane.id)?.file === loc.file ? m : null
+    }
+    if (pane.agent === 'hermes') {
+      const loc = await locate(pane)
+      return loc ? hermes.model(hermesLoc(loc)) : null
+    }
     if (!pane.agent || !['claude', 'codex', 'omp', 'cmd'].includes(pane.agent)) return null
     const loc = await locate(pane)
     if (!loc) return null
+    const kind = transcriptKind(loc.file) || pane.agent
+    const c = modelCache.get(pane.id)
+    let h: CommandCodeFileHandle | null = null
+    let size: number
     // A failed read (SSH dropped, timeout) says nothing about the model: keep
     // the last value of this file, or let the caller keep its own. Only a
-    // missing file means "no model".
+    // missing file means "no model". Command Code: only an entry proven of
+    // the file's CURRENT generation may stand in — never a prior selected
+    // file's or a detached generation's metadata.
     const stale = (e: unknown) => {
+      if (kind === 'cmd') {
+        if (isMissing(e)) return null
+        if (c && c.file === loc.file && c.stamp !== undefined && c.stamp === cmd.stampOf(loc.file)
+          && selections.get(pane.id)?.file === loc.file) return c.info
+        throw e
+      }
       if (c && c.file === loc.file) return c.info
       if (isMissing(e)) return null
       throw e
     }
-    const c = modelCache.get(pane.id)
-    let size: number
-    try { size = (await fs.stat(loc.file)).size }
-    catch (e) { return stale(e) }
-    if (c && c.file === loc.file && c.size === size) return c.info
+    if (kind === 'cmd') {
+      let o: CommandCodeObservation | null = null
+      try { o = await cmd.observe(loc.file) }
+      catch (e) { return stale(e) }
+      if (!o.st) {
+        if (c && c.file === loc.file && c.stamp !== undefined && c.stamp === o.stamp && cmd.io.live(loc.file, o.stamp)
+          && selections.get(pane.id)?.file === loc.file) return c.info
+        throw new Error('command code transcript state unknown')
+      }
+      if (!o.st.isFile) return null
+      h = cmd.handle(loc.file)
+      if (h.stamp !== o.stamp) throw new Error('command code transcript generation changed')
+      if (o.invalidated) purgeFile(loc.file)
+      size = o.st.size
+      if (c && c.file === loc.file && c.size === size && c.stamp === h.stamp
+        && selections.get(pane.id)?.file === loc.file) return c.info
+    } else {
+      try { size = (await fs.stat(loc.file)).size }
+      catch (e) { return stale(e) }
+      if (c && c.file === loc.file && c.size === size) return c.info
+    }
     const omp = pane.agent === 'omp'
     let raw: ModelInfo | null = null
     let done = size // end of the last complete line (a line being written will be re-read)
@@ -1943,105 +2713,59 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
       // Already read up to c.size: only what follows can bring something new. We
       // start from the byte before (the newline): readRange skips the line
       // started at the beginning of the window.
-      const floor = c && c.file === loc.file && c.size < size ? c.size : 0
+      const floor = c && c.file === loc.file && c.size < size && (kind !== 'cmd' || c.stamp === h!.stamp) ? c.size : 0
       let end = size
       let w = MODEL_WINDOW
       while (end > floor && size - end < MODEL_MAX_BYTES) {
-        const s0 = Math.max(floor ? floor - 1 : 0, end - w)
-        const r = await readRange(loc.file, s0, end)
+        const room = MODEL_MAX_BYTES - (size - end)
+        const s0 = Math.max(floor ? floor - 1 : 0, end - Math.min(w, room))
+        const r = h
+          ? await cmdReadRange(loc.file, s0, end, h.stamp)
+          : await reads.readRange(loc.file, s0, end)
         if (r.start >= end) {
           // No whole line in the window (message with images): we widen it.
-          if (s0 <= Math.max(0, floor - 1) || w >= MODEL_MAX_BYTES) break
+          if (s0 <= Math.max(0, floor - 1) || end - s0 >= room) break
           w *= 2
           continue
         }
         if (end === size && !r.text.endsWith('\n')) done = size - Buffer.byteLength(r.text.slice(r.text.lastIndexOf('\n') + 1))
-        const lines = r.text.split('\n').map(stripBlobs)
-        raw = omp ? mergeOmpModel(raw, ompLastModel(lines)) : lastModel(lines, pane.agent)
+        const lines = r.text.split('\n').map(l => (kind === 'cmd' ? stripCmdBlobs(l) : stripBlobs(l)))
+        raw = omp ? mergeOmpModel(raw, ompLastModel(lines)) : lastModel(lines, kind)
         if (omp ? ompModelComplete(raw) : raw) break
         end = r.start
       }
       if (floor && c) raw = omp ? mergeOmpModel(raw, c.raw) : raw || c.raw
     } catch (e) { return stale(e) }
+    if (h && !cmd.io.live(loc.file, h.stamp)) throw new Error('command code transcript generation changed')
+    if (h && selections.get(pane.id)?.file !== loc.file) return null
     const info = omp ? ompModelResult(raw) : raw
-    modelCache.set(pane.id, { file: loc.file, size: done, raw, info })
+    modelCache.set(pane.id, { file: loc.file, size: done, raw, info, stamp: h?.stamp })
     return info
   }
 
-  // Command Code: the last assistant turn's model and context, for the
-  // composer's status line. `/model` and `/effort` only change the default
-  // for new sessions, so this stays a read-only display.
-  async function commandCodeStats(pane: TranscriptPane): Promise<{ status: CommandCodeStatus | null, session: string | null }> {
-    if (pane.agent !== 'cmd') return { status: null, session: null }
-    const loc = await locate(pane)
-    if (!loc) return { status: null, session: null }
-    let st
-    try { st = await fs.stat(loc.file) } catch { return { status: null, session: loc.session } }
-    const gen = genOf(st)
-    const hit = cmdStatsCache.get(pane.id)
-    if (hit && hit.file === loc.file && hit.size === st.size && hit.gen === gen) {
-      return { status: hit.stats, session: hit.session }
-    }
-    const size = st.size
-    let context: number | null = null
-    let cost: number | null = null
-    // A single trailing record (a screenshot, a huge tool result) may be
-    // larger than the first window: widen backwards until a complete
-    // assistant usage is in view, not just a cut record.
-    for (let length = 256 * 1024; ; length *= 2) {
-      const start = Math.max(0, size - length)
-      let text: string
-      try { text = (await fs.read(loc.file, start, size - start)).toString('utf8') } catch { return { status: null, session: loc.session } }
-      const from = start > 0 ? text.indexOf('\n') + 1 : 0
-      for (const line of text.slice(from).split('\n')) {
-        let d: Json
-        try { d = JSON.parse(line) } catch { continue }
-        if (!d || d.type !== 'message' || !d.message || d.message.role !== 'assistant') continue
-        const u = d.usage
-        if (u && typeof u === 'object') {
-          // `inputTokens` already includes `cacheReadTokens` (a breakdown).
-          context = Number(u.inputTokens) || 0
-          cost = Number.isFinite(u.costUsd) ? Number(u.costUsd) : null
-        }
-      }
-      if (context !== null || start === 0 || length >= 16 * 1024 * 1024) break
-    }
-    if (context === null) {
-      // Cache the "no usage yet" answer too: a new session with no assistant
-      // turn must not rescan the file every five seconds.
-      cmdStatsCache.set(pane.id, { file: loc.file, size, gen, stats: null, session: loc.session })
-      if (cmdStatsCache.size > 256) cmdStatsCache.delete(cmdStatsCache.keys().next().value!)
-      return { status: null, session: loc.session }
-    }
-    const status: CommandCodeStatus = { contextTokens: context, costUsd: cost }
-    cmdStatsCache.set(pane.id, { file: loc.file, size, gen, stats: status, session: loc.session })
-    if (cmdStatsCache.size > 256) cmdStatsCache.delete(cmdStatsCache.keys().next().value!)
-    return { status, session: loc.session }
-  }
-
-  // Tool call waiting for a permission: the last one without a result, read
-  // from the end of the transcript (re-read only if the file has grown).
-  // `tool`: name shown on screen (omp's dialog title), to pick among parallel calls.
+  // Tool calls waiting for a permission: those without a result, read from the
+  // end of the transcript (re-read only if the file has grown). The screen
+  // says which one is asked (pickCall).
   const PENDING_WINDOW = 1024 * 1024
-  const pendingCache = new Map<string, { file: string, size: number, tool: string | null, detail: PromptDetail | null }>()
-  async function pendingTool(pane: TranscriptPane, tool: string | null = null): Promise<PromptDetail | null> {
-    if (pane.agent !== 'claude' && pane.agent !== 'codex' && pane.agent !== 'omp') return null
+  const pendingCache = new Map<string, { file: string, size: number, calls: PendingCall[] }>()
+  async function pendingTool(pane: TranscriptPane): Promise<PendingCall[]> {
+    if (pane.agent !== 'claude' && pane.agent !== 'codex' && pane.agent !== 'omp') return []
     const loc = await locate(pane)
-    if (!loc) return null
+    if (!loc) return []
     let size: number
     try { size = (await fs.stat(loc.file)).size }
-    catch { return null }
+    catch { return [] }
     const c = pendingCache.get(pane.id)
-    if (c && c.file === loc.file && c.size === size && c.tool === tool) return c.detail
-    let detail: PromptDetail | null = null
+    if (c && c.file === loc.file && c.size === size) return c.calls
+    let calls: PendingCall[] = []
     try {
-      const r = await readRange(loc.file, Math.max(0, size - PENDING_WINDOW), size)
+      const r = await reads.readRange(loc.file, Math.max(0, size - PENDING_WINDOW), size)
       const lines = r.text.split('\n').map(stripBlobs)
       const kind = transcriptKind(loc.file) || pane.agent
-      detail = kind === 'codex' ? pendingCodexTool(lines) : kind === 'omp' ? pendingOmpTool(lines, tool) : pendingClaudeTool(lines, home)
-    } catch { detail = null }
-    pendingCache.set(pane.id, { file: loc.file, size, tool, detail })
-    return detail
+      calls = kind === 'codex' ? pendingCodexCalls(lines) : kind === 'omp' ? pendingOmpCalls(lines) : pendingClaudeCalls(lines, home)
+    } catch { calls = [] }
+    pendingCache.set(pane.id, { file: loc.file, size, calls })
+    return calls
   }
 
   // omp: the "ask" call still unanswered (see pendingOmpAsk).
@@ -2056,7 +2780,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
     const c = askCache.get(pane.id)
     if (c && c.file === loc.file && c.size === size) return c.asked
     let asked: OmpAsked[] = []
-    try { asked = pendingOmpAsk((await readRange(loc.file, Math.max(0, size - PENDING_WINDOW), size)).text.split('\n').map(stripBlobs)) }
+    try { asked = pendingOmpAsk((await reads.readRange(loc.file, Math.max(0, size - PENDING_WINDOW), size)).text.split('\n').map(stripBlobs)) }
     catch { asked = [] }
     askCache.set(pane.id, { file: loc.file, size, asked })
     return asked
@@ -2074,25 +2798,40 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, e
     const c = claudeAskCache.get(pane.id)
     if (c && c.file === loc.file && c.size === size) return c.asked
     let asked: ClaudeAsked[] = []
-    try { asked = pendingClaudeAsk((await readRange(loc.file, Math.max(0, size - PENDING_WINDOW), size)).text.split('\n').map(stripBlobs)) }
+    try { asked = pendingClaudeAsk((await reads.readRange(loc.file, Math.max(0, size - PENDING_WINDOW), size)).text.split('\n').map(stripBlobs)) }
     catch { asked = [] }
     claudeAskCache.set(pane.id, { file: loc.file, size, asked })
     return asked
   }
 
   function forget(paneId: string) {
-    // File-scoped results/tails stay: another pane may share the session, and
-    // a rewrite/truncation invalidates them through cmdSizes anyway.
+    oc?.forget(paneId)
+    // The conversation's kept copy leaves with the pane (agyTranscripts).
+    const last = lastLoc.get(paneId)
+    if (last) agy.forgetFile(last.file)
     locCache.delete(paneId)
     lastLoc.delete(paneId)
+    selections.delete(paneId)
+    selSeq.delete(paneId)
     modelCache.delete(paneId)
     pendingCache.delete(paneId)
     askCache.delete(paneId)
     claudeAskCache.delete(paneId)
-    cmdStatsCache.delete(paneId)
   }
 
-  return { chat, preview, latestReply, image, forget, locate, model, commandCodeStats, observe, dispose: opencode.dispose, wasActive: activity.was, search, pendingTool, pendingAsk, pendingClaudeQuestions, opencodeModels: opencode.models, opencodePatchModel: opencode.patchModel, opencodePending: opencode.pending, opencodeReplyPermission: opencode.replyPermission, opencodeReplyForm: opencode.replyForm, opencodePermissionMatch: opencode.permissionMatch, opencodeInbox: opencode.inbox, opencodeInboxDelete: opencode.inboxDelete, opencodeShell: opencode.shell, opencodeStatus: opencode.status }
+  return { chat, preview, latestReply, image, forget, locate, model, observe, wasActive: activity.was, search, pendingTool, pendingAsk, pendingClaudeQuestions, current, live,
+    // The service's /api/model catalog (opencode only): the drive side of
+    // the picker reads it; the session-scoped PATCH is its whitelisted
+    // switch (A7). A pane that reselected while the write was in flight
+    // reports nothing — the same moved-selection guard as model().
+    opencodeModels: (p: TranscriptPane) => oc ? oc.models() : Promise.resolve([]),
+    opencodePatchModel: async (p: TranscriptPane, model: { id: string, providerID: string, variant?: string }) => {
+      if (!oc || p.agent !== 'opencode') return null
+      const loc = await locate(p)
+      if (!loc) return null
+      const d = await oc.patchModel(loc, model)
+      return d && selections.get(p.id)?.file === loc.file ? d : null
+    } }
 }
 
 export type Transcripts = ReturnType<typeof createTranscripts>

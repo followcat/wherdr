@@ -1,6 +1,8 @@
 node_modules/
 .nuxt/
 .output/
+.output.next/
+.output.prev/
 .output-demo/
 # `nuxt generate` (npm run build:demo) links its output here
 /dist
@@ -17,8 +19,6 @@ test-data-old/
 test-results/
 playwright-report/
 .e2e-tmp/
-# herdr-plugin.sh: folder chosen at plugin install time
-/.wherdr-dir
 blob-report/
 e2e-metrics/
 
@@ -26,6 +26,5 @@ e2e-metrics/
 __pycache__/
 *.pyc
 
-# Tutorial fonts, downloaded and verified by tools/tutorial-board/fontpin.py
-/tools/tutorial-board/fonts/
+# Packed npm tarballs (npm pack)
 *.tgz

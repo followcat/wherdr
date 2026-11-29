@@ -1,15 +1,20 @@
 <script setup lang="ts">
 // Raw terminal of the pane: xterm.js + touch layer (scrolling with a finger or
-// the wheel -> terminal.scroll, the history lives in Herdr; never ↑/↓
+// the wheel -> ctl.scroll: xterm's history on herdr-core, or wheel reports to a
+// program tracking the mouse, like Claude Code's fullscreen view; never ↑/↓
 // sent to the agent; click = keyboard to the terminal, a tap too except on
 // iOS: see utils/terminalTapFocus.ts).
 import '@xterm/xterm/css/xterm.css'
 import { createTerminalTouch } from '~/utils/terminalTouch'
-import { ansiToLines } from '~/utils/ansiToHtml'
-import type { TerminalCopySnapshot } from '~/utils/terminalCopy'
+import { takeTouchLines } from '~/utils/terminalWheel'
 import { mouseFromTouch, tapFocusesTerminal } from '~/utils/terminalTapFocus'
+import { kbOpen } from '~/composables/useViewport'
+import type { TerminalCopySnapshot } from '~/utils/terminalCopy'
 
-const props = defineProps<{ ctl: TerminalCtl }>()
+// `park` defaults to true: a view leaving keeps its xterm and stream (an
+// absent Boolean prop would otherwise be false). The interactive window, a
+// second viewer of the same pane, passes false and disposes instead.
+const props = withDefaults(defineProps<{ ctl: TerminalCtl, park?: boolean }>(), { park: true })
 const emit = defineEmits<{ copying: [active: boolean] }>()
 const host = ref<HTMLElement | null>(null)
 const copySnapshot = shallowRef<TerminalCopySnapshot | null>(null)
@@ -18,15 +23,17 @@ const copyMode = computed(() => copySnapshot.value !== null)
 
 let legacyLastY: number | null = null
 let legacyLastX: number | null = null
+let legacyStartX = 0, legacyStartY = 0
 let legacyAcc = 0
 let legacyPendingLines = 0
 let legacyRaf = 0
 let legacyMoved = false
-let legacyStartX = 0, legacyStartY = 0
+// Where the wheel or the finger is: a program tracking the mouse gets it there.
+let legacyPoint: { x: number, y: number } | null = null
 const legacyFlush = () => {
   legacyRaf = 0
   if (!legacyPendingLines) return
-  props.ctl.scroll(legacyPendingLines)
+  props.ctl.scroll(legacyPendingLines, legacyPoint?.x, legacyPoint?.y)
   legacyPendingLines = 0
 }
 const legacyQueue = (n: number) => {
@@ -49,16 +56,16 @@ function legacyOnTouchMove(e: TouchEvent) {
   const x = e.touches[0]!.clientX
   const dx = legacyLastX === null ? 0 : x - legacyLastX
   const dy = y - legacyLastY
-  if (Math.hypot(x - legacyStartX, y - legacyStartY) >= 5) {
-    legacyMoved = true
-    if (props.ctl.hasFocus()) props.ctl.blur()
-  }
   legacyLastX = x
+  // Any move beyond the tap slop owns the gesture — even out-and-back or
+  // sub-row motion can no longer release as a tap.
+  if (Math.hypot(x - legacyStartX, y - legacyStartY) >= 5) legacyMoved = true
   const scroller = host.value?.querySelector('.xterm') as HTMLElement | null
   if (scroller && scroller.scrollWidth > scroller.clientWidth && Math.abs(dx) > Math.abs(dy)) {
+    // Same release rule as the smooth horizontal axis: a pan is not typing.
+    if (props.ctl.hasFocus() && !props.ctl.imeBusy()) props.ctl.blur()
     scroller.scrollLeft -= dx
     legacyLastY = y
-    legacyMoved = true
     return
   }
   legacyAcc += dy
@@ -66,7 +73,11 @@ function legacyOnTouchMove(e: TouchEvent) {
   const { lines, rest } = takeLines(legacyAcc, props.ctl.rowHeight())
   legacyAcc = rest
   if (lines) {
+    // A scroll drag is not typing: release the keyboard it would keep, like
+    // the smooth path — never while an IME composition is in flight.
+    if (props.ctl.hasFocus() && !props.ctl.imeBusy()) props.ctl.blur()
     legacyMoved = true
+    legacyPoint = { x, y }
     legacyQueue(lines)
   }
 }
@@ -74,20 +85,38 @@ function legacyOnTouchEnd(e: TouchEvent) {
   const t = e.changedTouches[0]
   legacyLastY = null
   legacyLastX = null
-  if (!legacyMoved && !lpEntered && t && Math.hypot(t.clientX - legacyStartX, t.clientY - legacyStartY) < 5) {
-    const linked = props.ctl.tapLink(t.clientX, t.clientY)
-    if (!linked) props.ctl.tapMouse(t.clientX, t.clientY)
-    // Same as the smooth path: the cursor's own row asks for the keyboard,
-    // other taps close it.
-    if (!linked && tapFocuses && props.ctl.tapOnCursor(t.clientX, t.clientY)) props.ctl.focus()
-    else {
-      props.ctl.blur()
-      ;(document.activeElement as HTMLElement | null)?.blur?.()
-    }
-  }
-  // Complete intentional taps here; suppress compatibility mouse events for
-  // both taps and drags so they cannot reopen the keyboard afterward.
+  // A scroll release is not a tap: suppress the compatibility mousedown it
+  // would otherwise produce, which must not reopen the keyboard.
+  if (legacyMoved) { e.preventDefault(); return }
+  // The release position still counts when the browser coalesced the last
+  // moves of a drag.
+  if (!t || Math.hypot(t.clientX - legacyStartX, t.clientY - legacyStartY) >= 5) return
   e.preventDefault()
+  const linked = props.ctl.tapLink(t.clientX, t.clientY)
+  if (!linked) props.ctl.tapMouse(t.clientX, t.clientY)
+  // Same intent as the smooth path: only a tap on the cursor's own row asks
+  // to type; every other tap dismisses the keyboard.
+  if (!linked && tapFocuses && props.ctl.tapOnCursor(t.clientX, t.clientY)) props.ctl.focus()
+  else {
+    props.ctl.blur()
+    ;(document.activeElement as HTMLElement | null)?.blur?.()
+  }
+}
+// The wheel owns its own accumulator: onWheel cancels pending touch/hold
+// state on every event, and that cancellation must not drop the stream's
+// fractional rest or the rows already queued for the next frame.
+let wheelAcc = 0, wheelPendingLines = 0, wheelRaf = 0
+// Where the wheel or the finger is: a program tracking the mouse gets it there.
+let wheelPoint: { x: number, y: number } | null = null
+const wheelFlush = () => {
+  wheelRaf = 0
+  if (!wheelPendingLines) return
+  props.ctl.scroll(wheelPendingLines, wheelPoint?.x, wheelPoint?.y)
+  wheelPendingLines = 0
+}
+const wheelQueue = (n: number) => {
+  wheelPendingLines += n
+  if (!wheelRaf) wheelRaf = requestAnimationFrame(wheelFlush)
 }
 // The layer only receives the mouse on a touch screen (main.css): on a
 // computer, xterm receives it directly (selection, mouse mode).
@@ -103,121 +132,123 @@ function legacyOnWheel(e: WheelEvent) {
     return
   }
   const h = props.ctl.rowHeight()
-  legacyAcc -= wheelPixels(e.deltaY, e.deltaMode, h, props.ctl.pageRows())
-  const { lines, rest } = takeLines(legacyAcc, h)
-  legacyAcc = rest
-  if (lines) legacyQueue(lines)
+  wheelAcc -= wheelPixels(e.deltaY, e.deltaMode, h, props.ctl.pageRows())
+  const { lines, rest } = takeLines(wheelAcc, h)
+  wheelAcc = rest
+  wheelPoint = { x: e.clientX, y: e.clientY }
+  if (lines) wheelQueue(lines)
 }
 
 
-// The application owns the viewport. Only real frames move its contents:
-// translating a screenshot exposes missing rows and jumps when an ack arrives.
-let acc = 0, pendingLines = 0
+// The viewport is local: scrolling moves xterm over the history the attach
+// delivered. Only real buffer lines move — a translated screen would expose
+// missing rows and jump on every repaint.
+let acc = 0, pendingLines = 0, scrollDirection = 0
 let raf = 0
-let scrollX = 0, scrollY = 0, scrollDirection = 0
-let lastTouchAt = -Infinity, lastScrollAt = -Infinity
-let stoppingScroll = false, hadScroll = false, touching = false
-// Momentum clip bookkeeping: the glide is only worth frames while the pane
-// keeps up; scroll.ack (delivered lines, drag + momentum) is the feedback.
-let momStartAt = 0, momAckBase = 0, momSent = 0
+let lastTouchAt = -Infinity
+let lastScrollAt = -Infinity
+let stoppingScroll = false
+let touching = false
+// Where the finger is: a program tracking the mouse gets the wheel there.
+let scrollPoint: { x: number, y: number } | null = null
+const screenEl = () => host.value?.querySelector('.xterm-screen') as HTMLElement | null
 function flush() {
   raf = 0
   if (!pendingLines) return
   const n = pendingLines
   pendingLines = 0
-  if (!props.ctl.scroll(n, scrollX, scrollY, 0, true)) acc = 0
+  if (!props.ctl.scroll(n, scrollPoint?.x, scrollPoint?.y)) acc = 0
 }
 const scroller = () => host.value?.querySelector('.xterm') as HTMLElement | null
 const touch = createTerminalTouch({
   vertical(pixels, point) {
     if (!pixels) return
-    if (props.ctl.hasFocus()) props.ctl.blur()
+    // A scroll drag is not typing: release the keyboard it would otherwise
+    // keep (the programmatic blur stays silent — see useTerminal). Never
+    // disturb an active IME composition or its deferred commit.
+    if (props.ctl.hasFocus() && !props.ctl.imeBusy()) props.ctl.blur()
     lastScrollAt = performance.now()
-    scrollX = point.x; scrollY = point.y
+    scrollPoint = { x: point.x, y: point.y }
     acc += pixels
     const { lines, rest } = takeTouchLines(acc, props.ctl.rowHeight(), scrollDirection)
     acc = rest
-    // Reverse on an actual wheel step, not sensor noise or sub-row motion.
-    if (lines && scrollDirection && Math.sign(lines) !== scrollDirection) {
-      props.ctl.cancelTouchScroll()
-      cancelAnimationFrame(raf); raf = 0
-      pendingLines = 0
-    }
     if (lines) scrollDirection = Math.sign(lines)
-    momStartAt = 0 // a new drag re-arms the momentum clip baseline
     pendingLines += lines
-    hadScroll = true
     if (lines && !raf) {
-      // Send the first useful sample now. Subsequent motion in this rendering
-      // frame is coalesced; the server still owns wheel pacing/backpressure.
+      // Scroll the first row now; further motion coalesces to one buffer
+      // scroll per frame — xterm paints locally, there is no queue.
       flush()
       raf = requestAnimationFrame(flush)
     }
   },
   momentum(pixels, point) {
     lastScrollAt = performance.now()
-    if (!momStartAt) { momStartAt = lastScrollAt; momAckBase = props.ctl.scrollAck.value; momSent = 0 }
+    scrollPoint = { x: point.x, y: point.y }
     acc += pixels
     const { lines, rest } = takeTouchLines(acc, props.ctl.rowHeight(), scrollDirection)
     acc = rest
-    // After release there is no finger to follow. Let real application
-    // frames show the glide instead of accumulating a translated afterimage.
-    if (!lines) return
-    props.ctl.scroll(lines, point.x, point.y, 0, true, false)
-    momSent += Math.abs(lines)
-    // A delivered share far below what we sent means the tail is only
-    // queue noise expiring server-side: end the glide instead of ghosting.
-    if (lastScrollAt - momStartAt > 140 && momSent >= 6
-      && Math.abs(props.ctl.scrollAck.value - momAckBase) < momSent * .35) {
-      momStartAt = 0
-      // The queued momentum tail is expendable; cancel that phase only —
-      // any drag still owed to a finger is untouched.
-      props.ctl.cancelTouchScroll('momentum')
-      return false
-    }
+    if (lines) scrollDirection = Math.sign(lines)
+    if (lines) props.ctl.scroll(lines, point.x, point.y)
   },
-  horizontal(pixels) { lastScrollAt = performance.now(); const el = scroller(); if (el) el.scrollLeft -= pixels },
+  horizontal(pixels) {
+    lastScrollAt = performance.now()
+    // A pan is not typing either: same release rule as the vertical axis.
+    if (props.ctl.hasFocus() && !props.ctl.imeBusy()) props.ctl.blur()
+    const el = scroller(); if (el) el.scrollLeft -= pixels
+  },
   canHorizontal: () => { const el = scroller(); return !!el && el.scrollWidth > el.clientWidth },
   // A harder flick earns a longer glide: one page minimum, up to three.
   maxMomentum: (speed) => props.ctl.rowHeight() * props.ctl.pageRows() * Math.min(3, 1 + Math.abs(speed) * 1.5),
-  // Axis lock means a drag exists — however small the total displacement
-  // ends up — so a held finger can no longer become a long press.
   dragStart: () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = undefined } },
 })
 // Long press on the gesture surface opens copy mode; it must not be mistaken
 // for a slow tap or leak into the tap->focus path on release.
-let lpTimer: ReturnType<typeof setTimeout> | undefined, lpX = 0, lpY = 0, lpEntered = false
-const armLongPress = () => { clearTimeout(lpTimer); lpTimer = setTimeout(enterCopyMode, 480) }
+let lpTimer: ReturnType<typeof setTimeout> | undefined, lpX = 0, lpY = 0, lpEntered = false, lpScale = 1
+// The 480ms hold fired: its release belongs to the hold — whether copy
+// opened or was refused (IME busy, capture refused) — never to a tap.
+let lpHeld = false
+const armLongPress = () => { lpHeld = false; clearTimeout(lpTimer); lpTimer = setTimeout(enterCopyMode, 480) }
 let entryFinger = false
 let composing = false
-const compositionStart = () => { composing = true; clearTimeout(lpTimer) }
+const compositionStart = () => {
+  composing = true
+  // An armed hold the composition preempts still owns its release: the
+  // finger lands on an active IME, never on a tap.
+  if (lpTimer) lpHeld = true
+  clearTimeout(lpTimer); lpTimer = undefined
+}
 const compositionEnd = () => { composing = false }
 let suppressCopyContextUntil = 0
 function enterCopyMode() {
   lpTimer = undefined
+  lpHeld = true
   if (copyMode.value || composing || (window.visualViewport?.scale ?? 1) !== lpScale) return
+  // Capture before blur can resize the live terminal; the controller itself
+  // refuses while an IME composition or its deferred commit is in flight.
   const snapshot = props.ctl.captureScreen()
-  const screen = host.value?.querySelector('.xterm-screen')
+  const screen = screenEl()
   if (!snapshot || !screen) return
   const cs = getComputedStyle(screen)
   copyMetrics.value = {
-    fontFamily: snapshot.fontFamily || cs.fontFamily, fontSize: snapshot.fontSize ? `${snapshot.fontSize}px` : cs.fontSize, lineHeight: `${props.ctl.rowHeight()}px`,
-    letterSpacing: cs.letterSpacing, color: cs.color, width: `${screen.getBoundingClientRect().width}px`,
+    fontFamily: snapshot.fontFamily || cs.fontFamily,
+    fontSize: snapshot.fontSize ? `${snapshot.fontSize}px` : cs.fontSize,
+    lineHeight: `${props.ctl.rowHeight()}px`,
+    letterSpacing: cs.letterSpacing,
+    color: cs.color,
+    width: `${screen.getBoundingClientRect().width}px`,
   }
   lpEntered = entryFinger = true
   suppressCopyContextUntil = performance.now() + 1000
-  // Cancel both input paths and the remote queue, even if the last drag was
-  // already acknowledged. Capture before blur can resize the live terminal.
+  // Cancel both input paths and any pending gesture before freezing.
   cancelTouch()
-  sbHeld = false
-  cancelAnimationFrame(legacyRaf); legacyRaf = 0
-  legacyPendingLines = legacyAcc = 0
-  legacyLastX = legacyLastY = null
-  props.ctl.cancelTouchScroll()
+  props.ctl.clearVirtualModifiers()
+  copySnapshot.value = snapshot
+  // Close the owner's input gate before blurring: with focus reporting
+  // enabled, xterm emits ESC[O through onData on textarea blur — a
+  // synchronous path inert renders too late to cover.
+  emit('copying', true)
   props.ctl.blur()
   ;(document.activeElement as HTMLElement | null)?.blur?.()
-  copySnapshot.value = snapshot
-  emit('copying', true)
   haptic()
 }
 function exitCopyMode() {
@@ -237,28 +268,56 @@ function releaseEntryFinger(e: TouchEvent) {
 function copyContextMenu(e: Event) {
   if (entryFinger || performance.now() < suppressCopyContextUntil) e.preventDefault()
 }
-let lpScale = 1
-function cancelTouch() {
+// Touch/hold state only: the wheel's accumulation survives so consecutive
+// wheel events keep coalescing — onWheel calls this before each event.
+function cancelTouchState() {
   clearTimeout(lpTimer); lpTimer = undefined
   touch.cancel()
   touching = false
+  releaseDisqualified = false
   cancelAnimationFrame(raf); raf = 0
   pendingLines = acc = scrollDirection = 0
-  if (hadScroll) props.ctl.cancelTouchScroll()
-  hadScroll = false
+  // The legacy path too: its queued rows never flush and the cancelled
+  // gesture's release is never a tap.
+  cancelAnimationFrame(legacyRaf); legacyRaf = 0
+  legacyPendingLines = legacyAcc = 0
+  legacyLastX = legacyLastY = null
+  legacyMoved = true
 }
-// Keyboard and terminal resizing invalidate coordinates and inertia, but the
-// finger still owns its gesture. Keep its last position and drag/tap state.
+// Full cancellation: input, lifecycle, geometry, a new gesture or copy entry
+// also stops the wheel's queued rows — they were measured for a viewport and
+// gesture that no longer exist.
+function cancelTouch() {
+  cancelTouchState()
+  cancelAnimationFrame(wheelRaf); wheelRaf = 0
+  wheelPendingLines = wheelAcc = 0
+}
+// A resize (terminal, keyboard, viewport) invalidates coordinates and stops
+// inertia, but the finger still owns its gesture: keep the drag/tap state so
+// the release cannot turn into a tap, a hold or accidental input. In both
+// modes the pending hold dies and the release is disqualified; an already
+// opened copy surface is untouched.
+let releaseDisqualified = false
 function resizeTouch() {
+  clearTimeout(lpTimer); lpTimer = undefined
   touch.stopMomentum()
-  if (!touching) touch.cancel()
+  if (touching) releaseDisqualified = true
+  else touch.cancel()
+  legacyMoved = true
   cancelAnimationFrame(raf); raf = 0
   pendingLines = acc = scrollDirection = 0
-  if (hadScroll) props.ctl.cancelTouchScroll()
-  hadScroll = false
+  cancelAnimationFrame(legacyRaf); legacyRaf = 0
+  legacyPendingLines = legacyAcc = 0
+  cancelAnimationFrame(wheelRaf); wheelRaf = 0
+  wheelPendingLines = wheelAcc = 0
 }
 watch(props.ctl.scrollGeometryVersion, resizeTouch)
 watch(props.ctl.scrollInputVersion, cancelTouch)
+// A reconnect reloads the live screen in both scroll modes (the smooth path's
+// scrollInputVersion only bumps on some of them): a pending hold is tied to
+// the screen it measured, so it dies. An opened copy surface is untouched —
+// cancelTouch never leaves copy mode.
+watch(props.ctl.loading, loading => { if (loading) cancelTouch() })
 watch(pageVisible, visible => { if (!visible) cancelTouch() })
 watch(smoothTouchScrolling, () => {
   cancelTouch()
@@ -267,23 +326,29 @@ watch(smoothTouchScrolling, () => {
   legacyLastX = legacyLastY = null
 }, { flush: 'sync' })
 function onTouchStart(e: TouchEvent) {
-  if (copyMode.value) return
-  // Android Back can hide the IME while leaving xterm's textarea focused.
-  // Release that stale focus before another touch can reactivate the IME.
-  if (!kbOpen.value && props.ctl.hasFocus()) props.ctl.blur()
+  if (copyMode.value || props.ctl.loading.value) return
   lastTouchAt = performance.now()
-  // A scrolling finger must never trigger the browser's native focus action.
-  // An intentional tap focuses synchronously from touchend instead.
-  if (e.cancelable) e.preventDefault()
+  // A second finger arriving through a new touchstart kills the pending hold,
+  // without waiting for a move.
   if (e.touches.length !== 1) { cancelTouch(); legacyLastY = legacyLastX = null; return }
   lpEntered = false
   lpScale = window.visualViewport?.scale ?? 1
   lpX = e.touches[0]!.clientX; lpY = e.touches[0]!.clientY
-  if (!smoothTouchScrolling.value) { armLongPress(); return legacyOnTouchStart(e) }
-  // pointerdown has already stopped local momentum; keep its recency so the
-  // stopping tap cannot become a click or open the keyboard.
-  stoppingScroll = lastTouchAt - lastScrollAt < 700
+  // A new gesture owns the viewport in both modes: queued wheel or drag rows
+  // measured for the previous one must never flush into it.
   cancelTouch()
+  if (!smoothTouchScrolling.value) { armLongPress(); return legacyOnTouchStart(e) }
+  // Android Back can hide the IME while leaving xterm's textarea focused.
+  // Release that stale focus before another touch can reactivate the IME —
+  // but never while a composition or deferred commit is still in flight
+  // (the long-press capture refuses them; the blur must not precede it).
+  if (!kbOpen.value && props.ctl.hasFocus() && !props.ctl.imeBusy()) props.ctl.blur()
+  // A scrolling finger must never trigger the browser's native focus action.
+  // An intentional tap focuses synchronously from touchend instead.
+  if (e.cancelable) e.preventDefault()
+  // Retain this across pointerdown cancellation, which precedes touchstart.
+  // A tap during or just after scrolling only stops the viewport.
+  stoppingScroll = lastTouchAt - lastScrollAt < 700
   touching = true
   touch.start(e.touches[0]!.clientX, e.touches[0]!.clientY)
   armLongPress()
@@ -291,21 +356,29 @@ function onTouchStart(e: TouchEvent) {
 function onTouchMove(e: TouchEvent) {
   if (copyMode.value) return
   e.preventDefault()
+  // The same 5px that locks a scroll axis ends the hold — in both scroll
+  // modes, before anything else.
   const tm = e.touches[0]
-  if (tm && Math.hypot(tm.clientX - lpX, tm.clientY - lpY) > 8) { clearTimeout(lpTimer); lpTimer = undefined }
+  if (tm && Math.hypot(tm.clientX - lpX, tm.clientY - lpY) >= 5) { clearTimeout(lpTimer); lpTimer = undefined }
   if (e.touches.length !== 1) { cancelTouch(); legacyLastX = legacyLastY = null; return }
   if (!smoothTouchScrolling.value) return legacyOnTouchMove(e)
   touch.move(e.touches[0]!.clientX, e.touches[0]!.clientY)
 }
 function onTouchEnd(e: TouchEvent) {
-  if (copyMode.value || lpEntered) { e.preventDefault(); return }
+  // A release that belongs to a long hold is never a tap — whether the hold
+  // opened copy mode or was refused. It must not blur or focus either: an
+  // IME composition can still be in flight. Stamp the touch so a stray
+  // compatibility mouse cannot reopen the keyboard either.
+  if (copyMode.value || lpHeld) { touching = false; lastTouchAt = performance.now(); e.preventDefault(); return }
   lastTouchAt = performance.now()
   clearTimeout(lpTimer); lpTimer = undefined
   if (!smoothTouchScrolling.value) return legacyOnTouchEnd(e)
   touching = false
   const t = e.changedTouches[0]
-  const tapped = touch.end(t ? { x: t.clientX, y: t.clientY } : undefined)
-  // Flush the drag before any momentum tick so both directions retain order.
+  // The coalesced release point decides tap versus sub-slop drag — unless a
+  // geometry change already disqualified this release.
+  const tapped = !releaseDisqualified && touch.end(t ? { x: t.clientX, y: t.clientY } : undefined)
+  // Flush the drag before any momentum tick so every sample stays in order.
   if (raf) { cancelAnimationFrame(raf); raf = 0; flush() }
   if (tapped && !stoppingScroll && !lpEntered && t) {
     const linked = props.ctl.tapLink(t.clientX, t.clientY)
@@ -319,192 +392,59 @@ function onTouchEnd(e: TouchEvent) {
       ;(document.activeElement as HTMLElement | null)?.blur?.()
     }
   }
-  // The action has already run in this trusted touch event. Do not depend on
-  // a compatibility mouse event, which can be absent or arrive twice on iOS.
+  // The action already ran in this trusted touch event. Do not depend on a
+  // compatibility mouse event, which can be absent or arrive twice on iOS.
   e.preventDefault()
 }
+// The layer only receives the mouse on a touch screen (main.css): on a
+// computer, xterm receives it directly (selection, mouse mode). A
+// compatibility mouse after a touch is never a focus request — touchend
+// already decided the tap's keyboard intent in both modes.
 function onMouseDown(e: MouseEvent) {
-  if (copyMode.value) return
+  if (copyMode.value || props.ctl.loading.value) return
   const fromTouch = mouseFromTouch((e as MouseEvent & { sourceCapabilities?: { firesTouchEvents?: boolean } }).sourceCapabilities?.firesTouchEvents, performance.now() - lastTouchAt)
+  // A touch-derived compatibility mouse is never a focus request: touchend
+  // already decided the tap's keyboard intent in both modes.
   if (fromTouch) return
   props.ctl.focus()
 }
+// Listened on the whole block, before xterm: on a computer the mouse reaches
+// xterm (selection), which would otherwise send the wheel to the program in mouse
+// mode. Herdr applies the application's mouse mode itself.
 function onWheel(e: WheelEvent) {
   if (copyMode.value) return
-  if (smoothTouchScrolling.value) cancelTouch()
+  // The replay under the cover is about to be replaced: the wheel goes nowhere.
+  if (props.ctl.loading.value) { e.preventDefault(); return }
+  // A wheel is another input device acting on the viewport: it cancels any
+  // pending touch or hold in either scroll mode — but not the wheel's own
+  // accumulation, which coalesces across consecutive events.
+  cancelTouchState()
   legacyOnWheel(e)
 }
 
-// Older Herdr panes without mouse support retain their native history dump.
-// Mouse-capable panes keep the gesture surface over the real live terminal.
-const sbEl = ref<HTMLElement | null>(null)
-const sbBody = ref<HTMLElement | null>(null)
-const sbCoarse = typeof matchMedia !== 'undefined' && matchMedia('(hover: none) and (pointer: coarse)').matches
-const sbInteractive = computed(() => sbCoarse && !props.ctl.mouseMode.value)
-const sbOpen = sbInteractive
-const sbRestPx = 8
-let sbFetchedAt = 0, sbWant = 800
-function lineDiv(spans: { text: string, color?: string, background?: string, bold?: boolean, dim?: boolean, italic?: boolean, underline?: boolean, strike?: boolean }[]) {
-  const line = document.createElement('div')
-  line.className = 'sb-line'
-  for (const s of spans) {
-    const span = document.createElement('span')
-    span.textContent = s.text
-    if (s.color) span.style.color = s.color
-    if (s.background) span.style.backgroundColor = s.background
-    if (s.bold) span.style.fontWeight = '600'
-    if (s.dim) span.style.opacity = '.55'
-    if (s.italic) span.style.fontStyle = 'italic'
-    if (s.underline || s.strike) span.style.textDecoration = [s.underline && 'underline', s.strike && 'line-through'].filter(Boolean).join(' ')
-    line.appendChild(span)
-  }
-  return line
-}
-function renderScrollback() {
-  const el = sbEl.value, body = sbBody.value
-  if (!el || !body) return
-  const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
-  const holder = document.createDocumentFragment()
-  for (const spans of ansiToLines(props.ctl.scrollback.value)) holder.appendChild(lineDiv(spans))
-  body.replaceChildren(holder)
-  // Match the terminal's metrics and geometry so history rows continue the
-  // live grid pixel-exactly (the term is centered/inset on phones).
-  const src = host.value?.querySelector('.xterm-screen')
-  if (src) {
-    const cs = getComputedStyle(src)
-    Object.assign(el.style, { fontFamily: cs.fontFamily, fontSize: cs.fontSize, lineHeight: cs.lineHeight, letterSpacing: cs.letterSpacing, color: cs.color })
-    el.style.setProperty('--sb-lh', cs.lineHeight)
-    // The screen canvas paints its own bg; the element itself is transparent,
-    // so take the page surface to hide the live grid behind history.
-    const bg = getComputedStyle(document.body).getPropertyValue('--bg') || 'black'
-    body.style.background = bg
-    const gap = el.querySelector('.sb-gap') as HTMLElement | null
-    if (gap) gap.style.background = ''
-    const wrap = el.getBoundingClientRect()
-    const sr = src.getBoundingClientRect()
-    Object.assign(body.style, {
-      paddingTop: `${Math.max(0, sr.top - wrap.top)}px`,
-      paddingLeft: `${Math.max(0, sr.left - wrap.left)}px`,
-      paddingRight: `${Math.max(0, wrap.right - sr.right)}px`,
-    })
-  }
-  // Keep the same distance from the bottom across refetches: the live view
-  // stays anchored at the gap, a wider window only grows lines above it.
-  // Near rest, snap to the gap so padding on an empty body cannot leave a
-  // few pixels of history peeking and blocking rest-state taps.
-  el.scrollTop = distFromBottom <= sbRestPx
-    ? el.scrollHeight
-    : Math.max(0, el.scrollHeight - el.clientHeight - distFromBottom)
-}
-// A chunk that lands mid-gesture rebuilds the DOM under a tracking finger
-// (or a native fling) and its scrollTop write fights the scroller. Hold it
-// until the gesture settles, bounded so a long read is not starved.
-let sbHeld = false, sbDirty = false
-let sbDeferTimer: ReturnType<typeof setTimeout> | undefined
-function flushScrollback() {
-  sbDeferTimer = undefined
-  if (!sbDirty) return
-  sbDirty = false
-  renderScrollback()
-}
-function deferScrollback() {
-  sbDirty = true
-  if (!sbDeferTimer) sbDeferTimer = setTimeout(flushScrollback, 600)
-}
-watch(props.ctl.scrollbackVersion, () => {
-  if (sbHeld || performance.now() - sbLastMoveAt < 500) return deferScrollback()
-  renderScrollback()
-})
-watch(props.ctl.frameTick, () => {
-  if (!sbFetchedAt && !props.ctl.mouseMode.value) {
-    sbFetchedAt = Date.now()
-    props.ctl.requestScrollback(sbWant)
-  }
-})
-watch(props.ctl.mouseMode, mouseCapable => {
-  if (sbEl.value && !copyMode.value) sbEl.value.scrollTop = sbEl.value.scrollHeight
-  if (!mouseCapable && !sbFetchedAt) {
-    sbFetchedAt = Date.now()
-    props.ctl.requestScrollback(sbWant)
-  }
-})
-let sbLastMoveAt = -Infinity, sbLastTop = -1
-function onSbScroll() {
-  const el = sbEl.value
-  if (!el || !sbOpen.value) return
-  if (sbLastTop >= 0 && Math.abs(el.scrollTop - sbLastTop) > 2) sbLastMoveAt = performance.now()
-  sbLastTop = el.scrollTop
-  // A refetch rebuilds the text surface and would destroy a live selection.
-  if (copyMode.value) return
-  const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
-  if (distFromBottom > sbRestPx && Date.now() - sbFetchedAt > 2500) {
-    sbFetchedAt = Date.now()
-    props.ctl.requestScrollback(sbWant)
-  }
-  if (el.scrollTop < el.clientHeight && sbWant < 4000) {
-    sbWant = Math.min(4000, sbWant + 1000)
-    sbFetchedAt = Date.now()
-    props.ctl.requestScrollback(sbWant)
-  }
-}
-watch(props.ctl.scrollInputVersion, () => {
-  // Copy mode is a still document: inputs and reconnects must not yank the
-  // reading position out from under an in-progress selection.
-  if (sbEl.value && !copyMode.value) sbEl.value.scrollTop = sbEl.value.scrollHeight
-})
-let sbAX = 0, sbAY = 0, sbStartTop = 0
-let sbTouchSent = false, sbWasMoving = false
-function tapGap(x: number, y: number) {
-  const el = sbEl.value
-  if (el && el.scrollHeight - el.scrollTop - el.clientHeight > sbRestPx) return false
-  if (sbWasMoving || (el && Math.abs(el.scrollTop - sbStartTop) > 2)) return true
-  if (!props.ctl.tapLink(x, y)) props.ctl.tapMouse(x, y)
-  props.ctl.blur()
-  ;(document.activeElement as HTMLElement | null)?.blur?.()
-  return true
-}
-function onGapTap(e: MouseEvent) {
-  if (sbTouchSent) { sbTouchSent = false; return }
-  tapGap(e.clientX, e.clientY)
-}
-function onSbTouchStart(e: TouchEvent) {
-  if (e.touches.length !== 1) { cancelTouch(); return }
-  lpEntered = false
-  lpX = e.touches[0]!.clientX; lpY = e.touches[0]!.clientY
-  lpScale = window.visualViewport?.scale ?? 1
-  // Only the live gap enters screen-copy. History above it retains ordinary
-  // native scrolling/selection; it must never be mislabelled as a live capture.
-  if ((e.target as HTMLElement)?.closest('.sb-gap')) armLongPress()
-  sbTouchSent = false
-  sbHeld = true
-  sbAX = e.touches[0]!.clientX
-  sbAY = e.touches[0]!.clientY
-  sbStartTop = sbEl.value?.scrollTop ?? 0
-  sbWasMoving = performance.now() - sbLastMoveAt < 400
-}
-function onSbTouchMove(e: TouchEvent) {
-  // Same contract as the xterm axis lock: past the 5px slop it is a drag,
-  // not a hold — a short move must not become a long press.
-  if (e.touches.length !== 1 || Math.hypot(e.touches[0]!.clientX - lpX, e.touches[0]!.clientY - lpY) > 5) {
-    clearTimeout(lpTimer); lpTimer = undefined
-  }
-}
-function onSbTouchEnd(e: TouchEvent) {
-  clearTimeout(lpTimer); lpTimer = undefined
-  if (copyMode.value || lpEntered) { e.preventDefault(); return }
-  sbHeld = false
-  if (sbDirty && !sbDeferTimer) sbDeferTimer = setTimeout(flushScrollback, 300)
-  const t = e.changedTouches[0]
-  if (!t || Math.hypot(t.clientX - sbAX, t.clientY - sbAY) > 10) return
-  if (!(e.target as HTMLElement | null)?.closest?.('.sb-gap')) return
-  if (tapGap(t.clientX, t.clientY)) { sbTouchSent = true; e.preventDefault() }
-}
-
 let fitTimer: ReturnType<typeof setTimeout> | undefined
+let fitSettleTimer: ReturnType<typeof setTimeout> | undefined
+// The quiet the viewport needs before a moving fit lands: roughly the
+// keyboard's slide animation, restarted by each new frame of it.
+const VIEWPORT_SETTLE_MS = 280
 // Throttle rather than debounce: long divider drags must keep fitting while
 // the pointer moves, without sending every intermediate pixel to Herdr.
+// A viewport still moving (the keyboard animating, a pinch) wants the
+// opposite: one fit once it settles, not a pane resize per animation frame.
 function scheduleFit() {
-  if (smoothTouchScrolling.value) resizeTouch()
+  // fitNow may resize locally before the echoed frame — there is no resized
+  // callback to bump scrollGeometryVersion, so invalidate directly here in
+  // both scroll modes: a hold measured against the old geometry dies, the
+  // finger's release stays disqualified.
+  resizeTouch()
+  if (viewportMoving(VIEWPORT_SETTLE_MS)) {
+    clearTimeout(fitSettleTimer)
+    fitSettleTimer = setTimeout(() => {
+      fitSettleTimer = undefined
+      props.ctl.fitNow(true)
+    }, VIEWPORT_SETTLE_MS)
+    return
+  }
   if (fitTimer) return
   fitTimer = setTimeout(() => {
     fitTimer = undefined
@@ -512,6 +452,7 @@ function scheduleFit() {
   }, 50)
 }
 watch(layoutTick, scheduleFit)
+watch(() => props.ctl.kbdOn?.value, (on) => { if (on) scheduleFit() })
 let ro: ResizeObserver | null = null
 onMounted(() => {
   document.addEventListener('pointerdown', cancelTouch, true)
@@ -520,10 +461,15 @@ onMounted(() => {
   document.addEventListener('contextmenu', copyContextMenu, true)
   document.addEventListener('compositionstart', compositionStart, true)
   document.addEventListener('compositionend', compositionEnd, true)
-  props.ctl.mount(host.value!)
-  nextTick(() => {
-    props.ctl.fitNow(false)
-    if (!props.ctl.hasBanner()) props.ctl.connect(false)
+  // xterm is downloaded on the first terminal shown (utils/xtermLoader.ts):
+  // the first fit and the connection wait for it. An adopted xterm is already
+  // connected: this mount only puts it back on screen.
+  void props.ctl.mount(host.value!).then((ready) => {
+    if (!ready) return
+    nextTick(() => {
+      props.ctl.fitNow(false)
+      if (!props.ctl.isConnected() && !props.ctl.hasBanner()) props.ctl.connect(false)
+    })
   })
   ro = new ResizeObserver(scheduleFit)
   ro.observe(host.value!)
@@ -539,9 +485,14 @@ onUnmounted(() => {
   cancelTouch()
   ro?.disconnect()
   clearTimeout(fitTimer)
-  clearTimeout(sbDeferTimer)
+  clearTimeout(fitSettleTimer)
   cancelAnimationFrame(legacyRaf)
-  props.ctl.dispose()
+  // The terminal is parked by default: its xterm and its stream stay, so the
+  // next mount adopts them (the pane's AgentView owns the cross-pane cache).
+  // A view that does not park (the interactive window, a second viewer of the
+  // same pane) disposes as before.
+  if (props.park === false) props.ctl.dispose()
+  else props.ctl.park()
 })
 </script>
 
@@ -549,22 +500,16 @@ onUnmounted(() => {
   <div id="termWrap" :class="{ 'smooth-touch': smoothTouchScrolling, 'copying-screen': copyMode }" @wheel.capture="onWheel">
     <div id="term" ref="host" :inert="copyMode" />
     <div
-      id="touch" aria-hidden="true" :inert="copyMode"
+      id="touch" aria-hidden="true" :inert="copyMode || ctl.loading.value"
       @touchstart="onTouchStart" @touchmove="onTouchMove" @touchend="onTouchEnd" @touchcancel="cancelTouch"
       @mousedown.prevent="onMouseDown"
     />
-    <div
-      id="scrollback" ref="sbEl" :inert="copyMode"
-      :style="{ pointerEvents: sbOpen ? 'auto' : 'none', visibility: sbOpen ? 'visible' : 'hidden' }"
-      @scroll.passive="onSbScroll"
-      @touchstart.passive="onSbTouchStart" @touchmove.passive="onSbTouchMove"
-      @touchend="onSbTouchEnd"
-      @touchcancel.passive="sbHeld = false; cancelTouch()"
-    >
-      <div ref="sbBody" class="sb-body" />
-      <div class="sb-gap" @click="onGapTap" />
-    </div>
     <TerminalCopyLayer v-if="copySnapshot" :snapshot="copySnapshot" :metrics="copyMetrics" @close="exitCopyMode" />
+    <!-- The deep history is on its way: a short strip at the top, above the
+         terminal the person is reading, never a cover and never focusable. -->
+    <div v-if="ctl.loadingEarlier.value" class="term-earlier" role="status" aria-live="polite">
+      {{ t('Loading earlier output') }}
+    </div>
     <div v-if="ctl.loading.value" class="term-loading"><span class="spinner" /></div>
     <div v-if="ctl.selectionHint.visible.value" class="terminal-selection-hint">
       {{ tl('Shift + drag to select', 'Shift + glisser pour sélectionner') }}

@@ -36,16 +36,37 @@ export function usesTerminalException(o: { text: string, agent?: string | null, 
 
 // Search the full field, including long drafts and wrapped status bars. Native
 // recognition runs first, so a recognized menu cursor never becomes a field.
-export function confirmedInput(text: string): boolean {
+export function confirmedInput(text: string, agent?: string | null): boolean {
   const lines = text.trimEnd().split('\n')
-  // Devin's prompt glyph is ❭ (U+276D), not the Claude ❯ (U+276F): without it
-  // every ready Devin screen fell through to the terminal fallback.
-  const at = lines.findLastIndex(l => /^\s*[❯›❭](?:\s|$)/.test(l) || /^!(?:\s|$)/.test(l) || /^╰─(?:\s|$)/.test(l))
+  const at = lines.findLastIndex(l => /^\s*[❯›](?:\s|$)/.test(l) || /^!(?:\s|$)/.test(l) || /^╰─(?:\s|$)/.test(l)
+    || (agent === 'devin' && /^\s*❭(?:\s|$)/.test(l)) || (agent === 'agy' && /^\s*>(?:\s|$)/.test(l)))
   if (at < 0) return false
   const line = lines[at]!
   const below = lines.slice(at + 1).join('\n')
-  if (/\b(?:enter|esc|escape)\s+(?:to\s+)?(?:select|open|back|cancel|confirm|close)\b/i.test(below)) return false
+  if (/\b(?:enter|esc|escape)\s+(?:to\s+)?(?:select|open|back|cancel|confirm|close|collapse)\b/i.test(below)) return false
   if (/^\s*[❯›❭]\s+\d{1,2}\.\s/.test(line)) return false
+  // Cline's field: `❯ Ask anything...` between full-width rules, above the
+  // status footer (`ClinePass: …`, the workspace, `Auto-approve all …`).
+  if (agent === 'cline') return /^\s*─{3,}/.test(lines[at - 1] || '') && /^\s*─{3,}/m.test(below)
+    && /\bAuto-approve all (?:enabled|disabled)\b/i.test(below)
+  // Antigravity's prompt is a plain `>` between rules. Its footer varies:
+  // `? for shortcuts` at rest, the mode/status line (`auto · Gemini … · high`)
+  // on a narrow phone, `Press up to edit queued messages` while a message is
+  // queued, or the left hint truncated away by the width.
+  if (agent === 'agy' && /^\s*>(?:\s|$)/.test(line)) return /^\s*─{3,}/.test(lines[at - 1] || '')
+    && /^\s*─{3,}/m.test(below)
+    && (/\?\s+for shortcuts/i.test(below)
+      || /\b(?:accept-edits|auto|plan)\s*·/i.test(below)
+      || /\bPress up to edit queued messages\b/i.test(below))
+  // Devin's field: a rule above (it may carry the session title), a rule
+  // below, then the footer. The footer's words change with the mode, the
+  // session and the width (model only, `· smart`, `ctrl+o …`, a quota or
+  // `/session-stats`, cut short on a phone), so only its presence counts:
+  // a frame still being painted has none.
+  if (/^\s*❭(?:\s|$)/.test(line)) {
+    const rule = lines.findIndex((l, i) => i > at && /^\s*─{3,}/.test(l))
+    return /^\s*─/.test(lines[at - 1] || '') && rule !== -1 && Boolean(lines[rule + 1]?.trim())
+  }
   if (/^╰─(?:\s|$)/.test(line)) return true
   if (/^\s*›(?:\s|$)/.test(line)) return /for shortcuts|context left|\b(?:gpt-[\w.-]+|o[1-9](?:-[\w.-]+)?)\b.*·/i.test(below)
   return /^\s*─{3,}/.test(lines[at - 1] || '')
@@ -65,10 +86,6 @@ export function classifyScreen(o: {
   // Unsupported agents already have their permanent Terminal view. An absent
   // transcript/input recognizer is not evidence of an interactive screen.
   if (o.status === 'unknown' || !hasTranscript(o.agent) || !o.text.trim()) return 'unknown'
-  // OpenCode and Command Code have no reliable screen recognizer yet. A
-  // readable transcript alone must not turn an ordinary idle screen into a
-  // modal; a blocked one is a dialog the terminal must own.
-  if (o.agent === 'opencode' || o.agent === 'cmd') return o.status === 'blocked' ? 'terminal' : 'unknown'
-  if (confirmedInput(o.text)) return 'input'
+  if (confirmedInput(o.text, o.agent)) return 'input'
   return 'terminal'
 }

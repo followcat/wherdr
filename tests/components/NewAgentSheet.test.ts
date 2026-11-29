@@ -1,121 +1,107 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import { mockNuxtImport, mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import NewAgentSheet from '~/components/NewAgentSheet.vue'
 import { newAgentOpen } from '~/composables/useUi'
-import { herdrState } from '~/composables/useHerdr'
-import { newSplit } from '~/composables/useSpaces'
+import { herdrState, lastMachine } from '~/composables/useHerdr'
+import { newTabSpace } from '~/composables/useSpaces'
+import { proxies, proxyLast } from '~/composables/useProxies'
+import { machineBarSaved, machineGroups } from '~/composables/useMachineBar'
+import { BAR_ALL } from '~/utils/machineBar'
 
 const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }))
 mockNuxtImport('navigateTo', () => navigate)
 
-registerEndpoint('/api/tasks/links', () => ({ version: '1', machines: [{ machine: '', tasks: [], coordinators: [], repos: [{ repo: 'demo', root: '/repos/demo', branch: 'main', behind: 0 }] }, { machine: 'remote', tasks: [], coordinators: [], repos: [{ repo: 'remote-demo', root: '/srv/demo', branch: 'main', behind: 0 }] }] }))
-registerEndpoint('/api/isgit', () => ({ git: true }))
-registerEndpoint('/api/config', () => ({ kinds: ['claude', 'codex'], home: '/repos', dirs: ['/repos'], machines: [{ key: '', label: 'Local', local: true, online: true, home: '/repos', dirs: [], kinds: ['claude'] }, { key: 'remote', label: 'Remote', local: false, online: true, home: '/srv', dirs: [], kinds: ['codex'] }], push: { enabled: false, key: null, devices: 0 } }))
-
-// What the machine says of a folder (GET), and adding it to the board (POST).
-const folders: Record<string, Record<string, unknown>> = {
-  '|/repos/demo': { state: 'known', repo: 'demo', root: '/repos/demo' },
-  '|/repos/new-demo': { state: 'new', repo: 'new-demo', root: '/repos/new-demo' },
-  '|/repos/notes': { state: 'notgit' },
-  '|/repos/gone': { state: 'missing' },
-  'remote|/repos/new-demo': { state: 'new', repo: 'new-demo-2', root: '/repos/new-demo' },
-}
-const registered: unknown[] = []
-registerEndpoint('/api/tasks/project', async (event: { method?: string, node?: { req: { method?: string, url?: string } }, path?: string, _body?: unknown }) => {
-  const method = event.method || event.node?.req.method
-  const url = new URL(event.path || event.node?.req.url || '', 'http://x')
-  if (method === 'POST') {
-    const { readBody } = await import('h3')
-    const b = await readBody(event as never) as { machine: string, folder: string }
-    registered.push(b)
-    return { repo: folders[`${b.machine}|${b.folder}`]!.repo, root: b.folder, added: true }
-  }
-  return folders[`${url.searchParams.get('machine')}|${url.searchParams.get('folder')}`] ?? { state: 'missing' }
+let configMachines: Record<string, unknown>[] | undefined
+registerEndpoint('/api/config', () => ({ kinds: ['claude', 'codex'], home: '/repos', dirs: ['/repos'], machines: configMachines, push: { enabled: false, key: null, devices: 0 } }))
+registerEndpoint('/api/proxies', () => ({ proxies: proxies.value, last: proxyLast.value }))
+const created: Record<string, unknown>[] = []
+registerEndpoint('/api/agents', async (event) => {
+  const { readBody } = await import('h3')
+  created.push(await readBody(event as never))
+  return { pane_id: 'w1:p9' }
 })
 
-const stubs = {
-  AppSheet: { template: '<section><slot /><slot name="footer" /></section>' },
-  DirBrowser: { name: 'DirBrowser', props: ['machine'], emits: ['choose', 'cancel'], template: '<button class="choose-demo" @click="$emit(\'choose\', \'/repos/new-demo\')">Choose</button>' },
-}
+const stubs = { AppSheet: { template: '<section><slot /><slot name="footer" /></section>' } }
+afterEach(() => { newAgentOpen.value = false; created.length = 0; navigate.mockClear(); herdrState.value = { ok: false, workspaces: [], panes: [] }; proxies.value = []; proxyLast.value = {} })
 
-describe('New project coordinator', () => {
-  afterEach(() => { newAgentOpen.value = false; newSplit.value = null; navigate.mockClear(); herdrState.value = { ok: false, workspaces: [], panes: [] } })
+it('starts a new tab in its space, in the folder of that space, then opens it', async () => {
+  herdrState.value = { ok: true, workspaces: [{ id: 'w1', label: 'api', number: 1, status: null, worktree: false }], panes: [{ id: 'w1:p1', workspace: 'w1', tab: 'w1:t1', tabLabel: null, agent: 'claude', name: null, label: null, status: 'idle', title: null, cwd: '/repos/api', agentSession: null }] }
+  const w = await mountSuspended(NewAgentSheet, { global: { stubs } })
+  newTabSpace.value = 'w1'
+  newAgentOpen.value = true
+  await flushPromises()
+  expect(w.text()).toContain('New tab')
+  expect(w.find('[data-kind="project"]').exists()).toBe(false)
+  await w.get('.launch-btn').trigger('click')
+  await vi.waitFor(() => expect(created).toHaveLength(1))
+  expect(created[0]).toMatchObject({ kind: 'claude', cwd: '/repos/api', workspace: 'w1' })
+  await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith('/a/w1%3Ap9'))
+  w.unmount()
+})
 
-  it('offers board repositories before the folder browser, without agent-only fields', async () => {
-    const w = await mountSuspended(NewAgentSheet, { global: { stubs } })
+it('offers the saved proxies of the machine, preselects the remembered one and sends it', async () => {
+  proxies.value = [
+    { id: 'px1', name: 'office', url: 'http://alice:•••@proxy.example:3128' },
+    { id: 'px2', name: 'vps only', url: 'http://proxy.example:8080', machines: ['vps'] },
+  ]
+  proxyLast.value = { '': 'px1' }
+  const w = await mountSuspended(NewAgentSheet, { global: { stubs } })
+  newAgentOpen.value = true
+  // The machine's remembered choice is preselected (the trigger shows it).
+  const trigger = w.get('[data-testid="new-proxy"]')
+  await vi.waitFor(() => expect(trigger.text()).toContain('office'))
+  // Only the entries of this machine: 'vps only' is not offered here.
+  await trigger.trigger('click')
+  await vi.waitFor(() => expect([...document.querySelectorAll('[role="option"]')].length).toBe(2))
+  const options = [...document.querySelectorAll('[role="option"]')].map(o => o.textContent)
+  expect(options).toEqual(['None', 'office'])
+  // Sent on Launch.
+  await w.get('.launch-btn').trigger('click')
+  await vi.waitFor(() => expect(created).toHaveLength(1))
+  expect(created[0]).toMatchObject({ kind: 'claude', proxy: 'px1' })
+  w.unmount()
+})
+
+it('shows no Proxy row when nothing is offered on the machine', async () => {
+  proxies.value = [{ id: 'px2', name: 'vps only', url: 'http://proxy.example:8080', machines: ['vps'] }]
+  const w = await mountSuspended(NewAgentSheet, { global: { stubs } })
+  newAgentOpen.value = true
+  await flushPromises()
+  expect(w.find('[data-testid="new-proxy"]').exists()).toBe(false)
+  await w.get('.launch-btn').trigger('click')
+  await vi.waitFor(() => expect(created).toHaveLength(1))
+  expect(created[0]!.proxy).toBeUndefined()
+  w.unmount()
+})
+
+it('names the host with its HOST badge and preselects a machine of the current tab', async () => {
+  const machine = (key: string, label: string, status: 'online' | 'offline' = 'online') => ({ key, label, local: !key, status, error: null })
+  configMachines = [['', 'home-server'], ['build', 'build'], ['work', 'work']].map(([key, label]) => ({ key, label, local: !key, home: '/srv', dirs: [], kinds: ['claude'] }))
+  herdrState.value = { ok: true, workspaces: [], panes: [], machines: [machine('', 'home-server'), machine('build', 'build', 'offline'), machine('work', 'work')] }
+  machineGroups.value = [{ id: '*group:office', name: 'Office', machines: ['build', 'work'] }]
+  const w = await mountSuspended(NewAgentSheet, { global: { stubs } })
+  const opens = async (tab: string, machine: string) => {
+    machineBarSaved.value = tab
     newAgentOpen.value = true
-    await flushPromises()
-    await w.get('[data-kind="coordinator"]').trigger('click')
-    const vm = w.vm as unknown as { repoItems: { value: string }[], repoPick: string, dir: string, project: string, launch: () => Promise<void> }
-    expect(vm.repoItems.map(r => r.value)).toEqual(['demo', '__other'])
-    expect(vm.project).toBe('demo')
-    await vm.launch()
-    expect(navigate).toHaveBeenLastCalledWith({ path: '/board', query: { machine: '', coordinator: 'demo' } })
-    expect(w.find('#newPrompt').exists()).toBe(false)
-    expect(w.find('#newName').exists()).toBe(false)
-    // Another folder already on the board: its coordinator, nothing added.
-    vm.repoPick = '__other'
-    vm.dir = '/repos/demo'
-    await vi.waitFor(() => expect(w.find('[data-testid="project-folder-state"]').attributes('data-state')).toBe('known'))
-    expect(vm.project).toBe('demo')
-    expect(w.get('[data-testid="project-folder-state"]').text()).toContain('demo')
-    // Not a Git repository, or missing: said, and nothing opens.
-    for (const [dir, state, words] of [['/repos/notes', 'notgit', 'not a Git repository'], ['/repos/gone', 'missing', 'does not exist']] as const) {
-      vm.dir = dir
-      await vi.waitFor(() => expect(w.find('[data-testid="project-folder-state"]').attributes('data-state')).toBe(state))
-      expect(w.get('[data-testid="project-folder-state"]').text()).toContain(words)
-      expect(vm.project).toBe('')
-      expect(w.get('.launch-btn').attributes('disabled')).toBeDefined()
-    }
-    // A Git folder the board does not know: added first, then opened by its name.
-    await w.get('.dir-pick').trigger('click')
-    await w.get('.choose-demo').trigger('click')
-    await vi.waitFor(() => expect(w.find('[data-testid="project-folder-state"]').attributes('data-state')).toBe('new'))
-    expect(w.get('[data-testid="project-folder-state"]').text()).toContain('new-demo')
-    expect(w.get('.launch-btn').text()).toContain('Add and open')
-    registered.length = 0
-    await vm.launch()
-    expect(registered).toEqual([{ machine: '', folder: '/repos/new-demo' }])
-    expect(navigate).toHaveBeenLastCalledWith({ path: '/board', query: { machine: '', coordinator: 'new-demo' } })
-    newAgentOpen.value = true
-    await flushPromises()
-    expect(w.find('.choose-demo').exists()).toBe(false)
-    await w.get('[data-kind="claude"]').trigger('click')
-    expect(w.find('#newPrompt').exists()).toBe(true)
-    w.unmount()
-  })
-
-  it('uses the selected machine for its repositories, browser and conversation', async () => {
-    herdrState.value = { ok: true, workspaces: [], panes: [], machines: [{ key: '', label: 'Local', local: true, status: 'online', error: null }, { key: 'remote', label: 'Remote', local: false, status: 'online', error: null }] }
-    const w = await mountSuspended(NewAgentSheet, { global: { stubs } })
-    newAgentOpen.value = true
-    await flushPromises()
-    const vm = w.vm as unknown as { machine: string, repoPick: string, dir: string, project: string, launch: () => Promise<void> }
-    await vi.waitFor(() => expect(w.find('[data-machine="remote"]').exists()).toBe(true))
-    await w.get('[data-machine="remote"]').trigger('click')
-    await flushPromises()
-    await w.get('[data-kind="coordinator"]').trigger('click')
-    expect(vm.project).toBe('remote-demo')
-    await vm.launch()
-    expect(navigate).toHaveBeenLastCalledWith({ path: '/board', query: { machine: 'remote', coordinator: 'remote-demo' } })
-    vm.repoPick = '__other'
-    await flushPromises()
-    await w.get('.dir-pick').trigger('click')
-    expect(w.findComponent({ name: 'DirBrowser' }).props('machine')).toBe('remote')
-    await w.get('.choose-demo').trigger('click')
-    await vi.waitFor(() => expect(w.find('[data-testid="project-folder-state"]').attributes('data-state')).toBe('new'))
-    registered.length = 0
-    await vm.launch()
-    expect(registered).toEqual([{ machine: 'remote', folder: '/repos/new-demo' }])
-    expect(navigate).toHaveBeenLastCalledWith({ path: '/board', query: { machine: 'remote', coordinator: 'new-demo-2' } })
-    w.unmount()
-  })
-
-  it('keeps splits limited to agents and terminals', async () => {
-    newSplit.value = { paneId: 'w1:p1', direction: 'right' }
-    const w = await mountSuspended(NewAgentSheet, { global: { stubs } })
-    expect(w.find('[data-kind="coordinator"]').exists()).toBe(false)
-    w.unmount()
-  })
+    await vi.waitFor(() => expect(w.get('.machine-seg .on').attributes('data-machine')).toBe(machine))
+  }
+  // A tab without the host: its first online machine (build is offline).
+  await opens('*group:office', 'work')
+  newAgentOpen.value = false
+  await flushPromises()
+  // The all-machines view: the host, even after a machine was picked by hand.
+  await opens(BAR_ALL, 'local')
+  await w.get('[data-machine="work"]').trigger('click')
+  newAgentOpen.value = false
+  await flushPromises()
+  await opens(BAR_ALL, 'local')
+  // The host, by its name, with the HOST badge.
+  const host = w.get('[data-machine="local"]')
+  expect(host.text()).toContain('home-server')
+  expect(host.get('.machine-local-badge').text()).toBe('HOST')
+  w.unmount()
+  configMachines = undefined
+  machineGroups.value = []
+  lastMachine.value = ''
 })

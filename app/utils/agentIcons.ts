@@ -6,8 +6,11 @@ export const AGENT_ICON: Record<string, string> = {
   omp: 'i-herdr-omp',
   gemini: 'i-lucide-sparkles',
   opencode: 'i-lucide-code-xml',
-  cmd: 'i-lucide-square-terminal',
   kimi: 'i-lucide-moon-star',
+  cmd: 'i-lucide-square-terminal',
+  agy: 'i-lucide-orbit',
+  cline: 'i-lucide-braces',
+  hermes: 'i-lucide-feather',
 }
 
 export const agentIcon = (agent: string | null | undefined): string | null =>

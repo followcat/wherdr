@@ -1,11 +1,10 @@
 // Machine bar of the home list (utils/machineBar.ts): its settings and the
-// current choice. The home list's machine order (server side,
-// /api/machine/order) lives here too: the bar and its settings list follow it
-// for the machines they do not place.
-import { boardTabChoice } from '~/utils/boardScope'
-import { sortMachines } from '#shared/machineOrder'
+// current choice.
 import { flag, syncedRef } from './useSyncedSettings'
-import { BAR_ALL, groupedBarItems, barMachineSelection, barPick, readBarList, readBarPick, readMachineGroups, setBarItemShown } from '~/utils/machineBar'
+import { readProjectTabs } from '#shared/settings'
+import { BAR_ALL, groupedBarItems, barMachineSelection, barPick, readBarList, readBarPick, readMachineGroups } from '~/utils/machineBar'
+import { projectTabMachines, tabHolds } from '~/utils/projectTabs'
+import { projectCoordinators } from './useCoordinators'
 
 const store = {
   get(k: string) { try { return localStorage.getItem(k) } catch { return null } },
@@ -19,38 +18,12 @@ export const machineBarOrder = syncedRef<string[]>('machineBarOrder', readBarLis
 export const machineBarHidden = syncedRef<string[]>('machineBarHidden', readBarList, v => JSON.stringify(v), { deep: true })
 // The item last tapped (BAR_ALL, a group's ID, or a machine's base key).
 export const machineBarSaved = ref<string | null>(readBarPick(store.get('machineBarPick')))
-watch(machineBarSaved, (v) => {
-  store.set('machineBarPick', JSON.stringify(v))
-  // Another tab chosen (tapped, or opened from a link): the Board's scope
-  // chosen by hand on the previous one no longer holds.
-  boardTabChoice.forget()
-})
+watch(machineBarSaved, (v) => { store.set('machineBarPick', JSON.stringify(v)) })
 
 export const machineGroups = syncedRef('machineGroups', readMachineGroups, v => JSON.stringify(v), { deep: true })
 
-// ------------------------------------------------------------ machine order
-export const machineOrder = ref<string[]>([])
-let orderLoad = 0
-export async function loadMachineOrder() {
-  const request = ++orderLoad
-  try {
-    const { order } = await api<{ order: string[] }>('/api/machine/order')
-    if (request === orderLoad) machineOrder.value = order
-  }
-  catch { /* Herdr's order stays available offline. */ }
-}
-export async function saveMachineOrder(order: string[]) {
-  ++orderLoad
-  const previous = machineOrder.value
-  machineOrder.value = order
-  try { machineOrder.value = (await api<{ order: string[] }>('/api/machine/order', { order })).order }
-  catch (err) { machineOrder.value = previous; toast((err as Error).message, true) }
-}
-
-// Machines in the home list's order, and their base keys (a named session
-// counts as its machine).
-export const orderedMachines = computed(() => sortMachines(machines.value, machineOrder.value))
-export const machineBaseKeys = computed(() => [...new Set(orderedMachines.value.map(m => m.baseKey ?? m.key))])
+// Base keys of the machines (a named session counts as its machine).
+export const machineBaseKeys = computed(() => [...new Set(machines.value.map(m => m.baseKey ?? m.key))])
 // The machines the bar offers: with a single machine Herdr's state may list
 // none, and that machine is the local one ('').
 const barMachines = computed(() => (machineBaseKeys.value.length ? machineBaseKeys.value : ['']))
@@ -64,28 +37,38 @@ export const machineBarShown = computed(() => (machineBarOn.value
   ? machineBarItems.value.filter(x => x.shown).map(x => x.id)
   : []))
 export const machineBarPick = computed(() => barPick(machineBarSaved.value, machineBarShown.value))
-// Track tab changes even while the Board is closed: returning to a previous
-// tab starts from that tab's scope rather than an earlier manual choice.
-watch(machineBarPick, pick => boardTabChoice.followTab(pick), { immediate: true, flush: 'sync' })
 // Ordered base keys shown by the selection, or null for every machine.
 export const machineBarSelection = computed(() => barMachineSelection(machineBarPick.value, machineGroups.value))
 export function pickMachineBar(id: string) {
   machineBarSaved.value = id
-}
-// A conversation opened from outside the list (a remote coordinator link):
-// its machine's bar item becomes current, shown again if hidden, as if the
-// conversation had been opened from the list.
-export function showMachineInBar(machine: string) {
-  const base = machineInfo(machine)?.baseKey ?? machine
-  const only = machineBarSelection.value
-  if (only === null || only.includes(base) || !machineBarItems.value.some(x => x.id === base)) return
-  if (machineBarHidden.value.includes(base)) machineBarHidden.value = setBarItemShown(machineBarHidden.value, base, true)
-  pickMachineBar(base)
-  const keys = machines.value.filter(m => (m.baseKey ?? m.key) === base).map(m => m.key)
-  if (keys.some(k => collapsedMachines.value.includes(k))) collapsedMachines.value = collapsedMachines.value.filter(k => !keys.includes(k))
 }
 export function resetMachineBar() {
   machineBarOrder.value = []
   machineBarHidden.value = []
   machineBarSaved.value = BAR_ALL
 }
+
+// Which home tab shows each project (utils/projectTabs.ts): fixed project key -> group id or '*'.
+export const projectTabs = syncedRef('projectTabs', readProjectTabs, v => JSON.stringify(v), { deep: true })
+
+// Each project's tab machines (utils/projectTabs.ts), by its fixed key.
+// Alfred is not in it: it shows on every tab. A workspace not pinned shows
+// under its tab group; its members (no coordinator of their own) show where it does.
+export const projectTabPlaces = computed(() => new Map(projectCoordinators.value.flatMap((c) => {
+  const place = projectTabMachines({ machines: c.machines ?? [], paused: c.paused, busy: c.busy }, projectTabs.value[c.project] ?? c.workspace?.group, machineGroups.value)
+  return [[c.project, place] as const, ...(c.workspace?.members ?? []).map(m => [m.key, place] as const)]
+})))
+// The home tab picked shows this project (a project not loaded yet shows).
+export const projectOnBar = (project: string) => tabHolds(projectTabPlaces.value.get(project), machineBarSelection.value)
+// Whether a bar item (its id) holds a project.
+export const projectOnBarItem = (project: string, id: string) => tabHolds(projectTabPlaces.value.get(project), barMachineSelection(id, machineGroups.value))
+// A bar item's name: All, a group's name, or its machine's.
+export function barItemLabel(id: string) {
+  if (id === BAR_ALL) return t('All')
+  const group = machineGroups.value.find(g => g.id === id)
+  const m = machines.value.find(x => (x.baseKey ?? x.key) === id)
+  return group?.name || (m && machineName(m.key)) || id || t('This machine')
+}
+// Where each running coordinator's conversation belongs (machineConversation.ts).
+export const coordinatorPlaces = computed(() => projectCoordinators.value.flatMap(c =>
+  c.terminal ? [{ terminal: c.terminal, tabMachines: projectTabPlaces.value.get(c.project) ?? null }] : []))

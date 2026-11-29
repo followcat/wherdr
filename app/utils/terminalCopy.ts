@@ -1,19 +1,26 @@
+// Frozen copy of the visible terminal and the scoped clipboard helpers of the
+// phone copy surface. Only the visible grid, captured once: no history read,
+// no guess about whether unrelated TUI rows belong to the same paragraph.
 import type { Terminal } from '@xterm/xterm'
 import { screenSpans } from './screenSpans'
 import { trimSelection } from './terminalSelection'
 
-// Only the visible grid, captured once. No history requests or guesses about
-// whether unrelated TUI rows belong to the same paragraph.
 export function captureTerminalScreen(term: Terminal) {
-  return { lines: screenSpans(term), columns: term.cols, fontFamily: term.options.fontFamily, fontSize: term.options.fontSize }
+  return {
+    lines: screenSpans(term),
+    columns: term.cols,
+    fontFamily: term.options.fontFamily,
+    fontSize: term.options.fontSize,
+  }
 }
 export type TerminalCopySnapshot = ReturnType<typeof captureTerminalScreen>
 
-export function selectedCopyText(root: HTMLElement, selection = document.getSelection()): string {
+// Text of the current native selection restricted to the frozen snapshot
+// `root`. Android's system Select all can cover the whole page, including the
+// hidden xterm grid: each range is intersected with the snapshot, without
+// rewriting the selection or disturbing its native handles.
+export function selectedCopyText(root: HTMLElement, selection: Selection | null = document.getSelection()): string {
   if (!selection?.rangeCount || selection.isCollapsed) return ''
-  // Android's system Select all can cover the entire page, including the
-  // hidden xterm grid. Intersect ranges with the snapshot without rewriting
-  // the browser selection or disturbing its native handles.
   const bounds = document.createRange()
   bounds.selectNodeContents(root)
   const pieces: string[] = []
@@ -27,8 +34,11 @@ export function selectedCopyText(root: HTMLElement, selection = document.getSele
   return trimSelection(pieces.join('\n'))
 }
 
-// The fallback acts on the existing native selection: never create/focus an
-// offscreen input (which would lose the handles and can open the phone IME).
+// Copies `text`: the Clipboard API first, synchronously inside the caller's
+// gesture, then `execCommand('copy')` on the existing native selection. The
+// fallback never creates or focuses a temporary input (which would lose the
+// handles and can open the phone IME) and never rewrites the selection; a
+// refusal leaves it intact so the user can use the system's Copy.
 export async function copyNativeSelection(text: string, stillSelected: () => boolean): Promise<boolean> {
   if (!text) return false
   try {
@@ -37,6 +47,8 @@ export async function copyNativeSelection(text: string, stillSelected: () => boo
       return true
     }
   } catch { /* Keep the native selection for the synchronous fallback. */ }
+  // A failed async write may complete after the selection changed or the
+  // layer closed: without a live target there is nothing safe to copy.
   if (!stillSelected()) return false
   try { return document.execCommand('copy') } catch { return false }
 }

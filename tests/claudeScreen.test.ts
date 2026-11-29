@@ -2,7 +2,7 @@
 // screen shows it running (bug t-0106: wherdr showed "En attente").
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { elapsedMs, parseClaudeNotice, parseClaudeScreen } from '../server/utils/claudeScreen'
+import { elapsedMs, parseClaudeActivity, parseClaudeBackground, parseClaudeScreen } from '../server/utils/claudeScreen'
 import { queuedPhase } from '../shared/queuedPhase'
 
 const fx = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8')
@@ -62,6 +62,19 @@ describe('Claude Code screen', () => {
     expect(parseClaudeScreen('  ctrl+enter to send now\n\n' + fx('claude-idle.txt'))?.sendNow).toBeUndefined()
   })
 
+  it('Claude Code 2.1.3xx: queue drawn above the activity line, not against the field', () => {
+    const screen = fx('claude-queued-above-activity.txt')
+    const s = parseClaudeScreen(screen, NOW)!
+    expect(s.queued).toEqual(['first queued note, please answer with ONE', 'second queued note, please answer with TWO'])
+    expect(s.sendNow).toBe(true)
+    expect(s.sent).toBe('Run ./work.sh with the Bash tool, then reply done.')
+    expect(queuedPhase('second queued note, please answer with TWO', s)).toBe('queued')
+    // Same screen once the queue is taken: no hint, so the message above the activity line is the one sent.
+    const taken = parseClaudeScreen(screen.replace(/❯ (first|second) queued.*\n/g, '').replace('  ctrl+enter to send now\n', ''), NOW)!
+    expect(taken.queued).toEqual([])
+    expect(taken.sent).toBe('Run ./work.sh with the Bash tool, then reply done.')
+  })
+
   it('existing screen without command or queue', () => {
     const s = parseClaudeScreen(fx('claude-working.txt'), NOW)!
     expect(s.shell).toBeNull()
@@ -113,26 +126,44 @@ describe('queued message against the screen', () => {
   })
 })
 
-describe('parseClaudeNotice', () => {
-  const screen = (foot: string) => [
-    ' ▐▛███▜▌   Claude Code',
-    '',
-    '❯ /clear',
-    '',
-    '─'.repeat(40),
-    '❯ ',
-    '─'.repeat(40),
-    foot,
-  ].join('\n')
-  it('reads "Update installed" on the right of the footer', () => {
-    expect(parseClaudeNotice(screen('  ? for shortcuts                 ✔ Update installed · Restart to update'))).toBe('✔ Update installed · Restart to update')
+describe('parseClaudeActivity', () => {
+  it('reads Claude\'s own verb above the input field, whatever the glyph', () => {
+    expect(parseClaudeActivity(fx('claude-working.txt'))).toBe('Boondoggling')
+    expect(parseClaudeActivity(fx('core-screens/claude-working-spinner.txt'))).toBe('Simmering')
+    const field = '\n' + '─'.repeat(40) + '\n❯ \n' + '─'.repeat(40)
+    for (const l of ['* Orbiting… (3s)', '✻ Orbiting...', '· Orbiting… (1h 2m 3s · ↑ 12.5k tokens · esc to interrupt)']) {
+      expect(parseClaudeActivity(l + field), l).toBe('Orbiting')
+    }
+    expect(parseClaudeActivity('✻ Kneading the dough… (5s)' + field)).toBe('Kneading the dough')
   })
-  it('lit le statut au-dessus du cadre', () => {
-    const s = ['❯ /clear', '                ✔ Update installed · Restart to update', '─'.repeat(40), '❯ ', '─'.repeat(40)].join('\n')
-    expect(parseClaudeNotice(s)).toBe('✔ Update installed · Restart to update')
+  it('nothing once the turn is over, in the conversation, or too far up', () => {
+    const field = '\n' + '─'.repeat(40) + '\n❯ \n' + '─'.repeat(40)
+    expect(parseClaudeActivity(fx('claude-done.txt'))).toBeNull()
+    for (const l of ['✻ Worked for 2m 31s', '  ✻ Orbiting… (4s)', '⏺ Running npx vitest run…', '· A list item']) {
+      expect(parseClaudeActivity(l + field), l).toBeNull()
+    }
+    expect(parseClaudeActivity(['✻ Orbiting… (4s)', ...Array(25).fill('  line')].join('\n') + field)).toBeNull()
+    expect(parseClaudeActivity(null)).toBeNull()
   })
-  it('ignore un statut inconnu ou absent', () => {
-    expect(parseClaudeNotice(screen('  ? for shortcuts'))).toBeNull()
-    expect(parseClaudeNotice(null)).toBeNull()
+})
+
+describe('parseClaudeBackground', () => {
+  it('counts the jobs left running once the turn is over, from the footer or the turn\'s last line', () => {
+    const bg = fx('claude-done-background.txt')
+    expect(parseClaudeBackground(bg)).toBe('1 shell')
+    expect(parseClaudeBackground(bg.replace('· 1 shell · ↓ to manage', '· 2 shells · 1 background task'))).toBe('2 shells, 1 background task')
+    // No count in the footer: the "done … · N shells still running" line.
+    expect(parseClaudeBackground(bg.replace(' · 1 shell · ↓ to manage', '').replace('1 shell still', '2 shells still'))).toBe('2 shells')
+  })
+  it('nothing while a turn runs or when no job is left', () => {
+    expect(parseClaudeBackground(fx('claude-done-time.txt'))).toBeNull()
+    expect(parseClaudeBackground(fx('claude-done-background.txt').replace('✻ Brewed for 7s · done 12:49 PM · 1 shell still running', '✻ Brewing… (3s)'))).toBeNull()
+    expect(parseClaudeBackground(null)).toBeNull()
+    // The jobs ended and a newer turn followed: the older "still running" line is stale.
+    const later = fx('claude-done-background.txt').replace(' · 1 shell · ↓ to manage', '')
+      .replace('1 shell still running\n', '1 shell still running\n\n❯ Thanks.\n\n● You are welcome.\n\n✻ Worked for 2s\n')
+    expect(parseClaudeBackground(later)).toBeNull()
+    // A newer turn without its end line yet: no stale count either.
+    expect(parseClaudeBackground(later.replace('\n✻ Worked for 2s\n', '\n'))).toBeNull()
   })
 })

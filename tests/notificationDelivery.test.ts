@@ -1,23 +1,30 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { defaultNotifications, type NotificationSettings } from '../shared/notificationRules'
-import { coordinatorFromFile, linksFromTaskFile, socketSession, tasksFromFiles } from '../shared/boardLinks'
+import { coordinatorTarget, defaultNotifications, type NotificationSettings } from '../shared/notificationRules'
 
-const deps = vi.hoisted(() => ({ readSettings: vi.fn(), readBoardLinks: vi.fn(), pushSend: vi.fn(), allowed: vi.fn(), findPane: vi.fn() }))
-vi.mock('../server/utils/settings', () => ({ readSettings: deps.readSettings }))
-vi.mock('../server/utils/boardLinks', () => ({ readBoardLinks: deps.readBoardLinks }))
-vi.mock('../server/utils/machines', () => ({ getMachine: () => undefined, machineOfPane: () => undefined,
-  allMachines: () => [], multiMachine: () => false, onMachinesChange: () => {} }))
+const deps = vi.hoisted(() => ({ readSettings: vi.fn(), pushSend: vi.fn(), allowed: vi.fn(), findPane: vi.fn() }))
+vi.mock('../server/utils/settings', () => ({ readSettings: deps.readSettings, loadSettings: deps.readSettings }))
+vi.mock('../server/utils/machines', () => ({ getMachine: () => undefined, machineOfPane: () => undefined }))
 
-import { notificationAllowed, notificationPresence } from '../server/utils/notificationRules'
+import { notificationAllowed, notificationPresence, projectNotificationAllowed } from '../server/utils/notificationRules'
 
 let policy: NotificationSettings
 beforeEach(() => {
   policy = defaultNotifications()
   deps.readSettings.mockImplementation(async () => ({ notificationRules: JSON.stringify(policy) }))
-  deps.readBoardLinks.mockResolvedValue({ version: '1', machines: [] })
 })
 
 describe('server notification gate', () => {
+  // First: the gate keeps the rules it last read, so it must not have read any yet.
+  it('an unreadable settings file: nothing notified until the rules were read once, then the last ones kept', async () => {
+    deps.readSettings.mockRejectedValue(new Error('settings_unreadable'))
+    const source = { machine: '', conversation: 'w9:p1' }
+    expect(await notificationAllowed('finished', { workspaces: [] }, undefined, source)).toBe(false)
+    policy.default.events = []
+    deps.readSettings.mockImplementation(async () => ({ notificationRules: JSON.stringify(policy) }))
+    expect(await notificationAllowed('finished', { workspaces: [] }, undefined, source)).toBe(false)
+    deps.readSettings.mockRejectedValue(new Error('settings_unreadable'))
+    expect(await notificationAllowed('finished', { workspaces: [] }, undefined, source)).toBe(false)
+  })
   it('reads the shared policy anew after a device changes it', async () => {
     policy.default.events = []
     const source = { machine: '', conversation: 'w1:p1' }
@@ -25,43 +32,6 @@ describe('server notification gate', () => {
     policy.exceptions.push({ kind: 'conversation', machine: '', id: 'w1:p1', label: 'Example', events: ['needs-you'], subagents: false, until: null })
     expect(await notificationAllowed('needs-you', { workspaces: [] }, undefined, source)).toBe(true)
     expect(await notificationAllowed('finished', { workspaces: [] }, undefined, source)).toBe(false)
-  })
-  it('follows a coordinator exception by identity and keeps linked helpers silent by default', async () => {
-    policy.default.events = []
-    policy.exceptions.push({ kind: 'coordinator', machine: '', id: 'default/top/', label: 'Coordinator', events: ['finished'], subagents: false, until: null })
-    deps.readBoardLinks.mockResolvedValue({ version: '1', machines: [{ machine: '',
-      coordinators: [{ pane: 'w1:p9', level: 'top', session: 'default' }], tasks: [{ panes: [{ id: 'w2:p1' }], repo: 'example' }],
-    }] })
-    expect(await notificationAllowed('finished', { workspaces: [] }, { id: 'w1:p9', workspace: 'w1' })).toBe(true)
-    expect(await notificationAllowed('finished', { workspaces: [] }, { id: 'w2:p1', workspace: 'w2' })).toBe(false)
-  })
-  it('lets a board event through with sub-agents off, but not a task agent’s own message', async () => {
-    deps.readBoardLinks.mockResolvedValue({ version: '1', machines: [{ machine: '', coordinators: [], tasks: [{ panes: [{ id: 'w2:p1' }], repo: 'example' }] }] })
-    const p = { id: 'w2:p1', workspace: 'w2' }
-    expect(await notificationAllowed('needs-you', { workspaces: [] }, p, { machine: '', project: 'example', board: true })).toBe(true)
-    expect(await notificationAllowed('needs-you', { workspaces: [] }, p)).toBe(false)
-  })
-  it('keeps a project coordinator’s exception to the tasks of its own Herdr session, even one with no coordinator', async () => {
-    const name = (s: unknown) => socketSession(s, 'default')
-    const key = (s: unknown) => (s ? 'abcd' : '')
-    const task = (n: number, socket?: string) => linksFromTaskFile({ id: `shop/${n}`, link: { ...(socket ? { socket } : {}), pane: 'w2:p1' } }, key, name)!
-    const coordinators = [coordinatorFromFile('project', { pane: 'w1:p2' }, key, 'shop', 'default')!]
-    deps.readBoardLinks.mockResolvedValue({ version: '1', machines: [{ machine: '', coordinators,
-      tasks: tasksFromFiles([task(1), task(2, '/run/sessions/other/herdr.sock')], {}) }] })
-    const other = { id: 'abcd~w2:p1', workspace: 'abcd~w2' }
-    const mine = { id: 'w2:p1', workspace: 'w2' }
-    // Default muted, default/project/shop at all activity with its sub-agents.
-    policy.default.events = []
-    policy.exceptions.push({ kind: 'coordinator', machine: '', id: 'default/project/shop', label: 'shop', events: ['needs-you', 'finished', 'message', 'scheduled'], subagents: true, until: null })
-    expect(await notificationAllowed('needs-you', { workspaces: [] }, other)).toBe(false)
-    expect(await notificationAllowed('needs-you', { workspaces: [] }, other, { machine: '', project: 'shop', board: true, session: 'other' })).toBe(false)
-    expect(await notificationAllowed('needs-you', { workspaces: [] }, mine)).toBe(true)
-    // Default on with sub-agents, default/project/shop muted: the other session keeps the default.
-    policy.default = { events: ['needs-you'], subagents: true }
-    policy.exceptions[0]!.events = []
-    expect(await notificationAllowed('needs-you', { workspaces: [] }, other)).toBe(true)
-    expect(await notificationAllowed('needs-you', { workspaces: [] }, other, { machine: '', project: 'shop', board: true, session: 'other' })).toBe(true)
-    expect(await notificationAllowed('needs-you', { workspaces: [] }, mine)).toBe(false)
   })
   it('suppresses an enabled conversation for all recipients while another device views it', async () => {
     policy.default.events = ['message']
@@ -71,6 +41,12 @@ describe('server notification gate', () => {
     // An expired lease permits push without the browser ever disconnecting.
     notificationPresence.heartbeat('desktop', source.conversation, true, Date.now() - 30000)
     expect(await notificationAllowed('message', { workspaces: [] }, undefined, source)).toBe(true)
+  })
+  it('a project\'s own pushes (decisions, an unanswered coordinator) follow its coordinator\'s Muted', async () => {
+    expect(await projectNotificationAllowed('SHOP')).toBe(true)
+    policy.exceptions.push({ kind: 'coordinator', machine: '', id: coordinatorTarget('SHOP'), label: 'SHOP coordinator', events: [], subagents: false, until: null })
+    expect(await projectNotificationAllowed('SHOP')).toBe(false)
+    expect(await projectNotificationAllowed('CO')).toBe(true)
   })
   it('applies the default to unscoped custom and scheduled notices', async () => {
     policy.default.events = ['scheduled']

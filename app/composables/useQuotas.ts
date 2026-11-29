@@ -4,17 +4,20 @@
 import type { Quotas } from '#shared/types'
 import { readQuotas, saveQuotas } from '~/utils/offlineCache'
 import { mayReadOffline, readOfflineAccess } from '~/utils/offlineAccess'
-import { claudeInstallCommand, claudeSetupRows, claudeSuggestion } from '~/utils/quotas'
+import { claudeInstallCommand, claudeSetupRows } from '~/utils/quotas'
+import { keepIfSame } from '~/utils/keepIfSame'
 
 export const quotaNow = ref(Date.now())
 
 export async function reloadQuotas() {
   try {
     const q = await api<Quotas>('/api/quotas')
-    homeQuotas.value = q
+    // Unchanged quotas keep the same object: the tables do not re-render.
+    homeQuotas.value = keepIfSame(homeQuotas.value ?? undefined, q)
     if (mayReadOffline(readOfflineAccess())) saveQuotas(q)
+    markHomeLoad('quotas', true)
   }
-  catch { /* retry on the next round */ }
+  catch { markHomeLoad('quotas', false) /* retry on the next round */ }
   quotaNow.value = Date.now()
 }
 
@@ -23,6 +26,7 @@ export function useQuotaLoader() {
   onMounted(() => {
     if (mayReadOffline(readOfflineAccess())) readQuotas().then((q) => { if (!homeQuotas.value) homeQuotas.value = q })
     if (showQuotas.value) reloadQuotas()
+    else markHomeLoad('quotas', true)
     timer = setInterval(() => { if (pageVisible.value && showQuotas.value) reloadQuotas() }, 60000)
   })
   onUnmounted(() => { if (timer) clearInterval(timer) })
@@ -79,12 +83,17 @@ export async function dismissClaudeQuotas(keys: string[], dismissed = true): Pro
 // Machines with Claude and their status line state (base machines only: a
 // named session shares its machine's ~/.claude).
 export const claudeSetupList = computed(() => {
-  const ms = appConfig.value.machines?.filter(m => !machineInfo(m.key)?.baseKey)
-    .map(m => ({ key: m.key, name: machineName(m.key) || m.label, online: m.local || machineInfo(m.key)?.status === 'online', kinds: m.kinds }))
+  const seen = new Set<string>()
+  const ms = appConfig.value.machines
+    ?.filter((m) => {
+      const info = machineInfo(m.key)
+      const base = info?.baseKey ?? m.key
+      if (info?.baseKey !== undefined && machines.value.some(s => s.key === base)) return false
+      if (seen.has(base)) return false
+      seen.add(base)
+      return true
+    })
+    .map(m => ({ key: machineInfo(m.key)?.baseKey ?? m.key, name: machineName(m.key) || m.label, online: m.local || machineInfo(m.key)?.status === 'online', kinds: m.kinds }))
     || [{ key: '', name: hostLabel.value || t('This machine'), online: true, kinds: appConfig.value.kinds }]
   return claudeSetupRows(homeQuotas.value, ms)
 })
-// Those to offer (install or update, not declined): the setup guide's Quotas step.
-export const claudeSuggested = computed(() => (showQuotas.value
-  ? claudeSetupList.value.filter(r => r.online && claudeSuggestion(homeQuotas.value, r.key, true, hiddenAgents.value)).map(r => r.key)
-  : []))

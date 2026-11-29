@@ -1,30 +1,48 @@
 import { describe, expect, it } from 'vitest'
-import { flatAgentRows, individualAgentRows, individualAgentTitle } from '../app/utils/homeAgentRows'
-import type { Pane } from '../shared/types'
+import { individualAgentRows, individualAgentTitle } from '../app/utils/homeAgentRows'
+import { spaceRows, sortReady } from '../shared/spaces'
+import { reduceSnapshot } from './helpers/snapshot'
 
-describe('individual agent list', () => {
-  const pane = (id: string, machine: string, tab: string, label: string, agent: string | null = 'codex') =>
-    ({ id, machine, workspace: machine ? `${machine}~w1` : 'w1', tab, tabLabel: label, agent, status: 'idle' }) as Pane
-  const panes = [pane('w1:p1', '', 't1', 'core-X'), pane('w1:p2', '', 't2', 'core-alpha-X'), pane('t14~w1:p1', 't14', 't14t1', 'cheshire-X'), pane('w2:p1', '', 't3', 'shell', null)]
-  const state = {
-    panes,
-    workspaces: [{ id: 'w1', machine: '', label: 'core' }, { id: 't14~w1', machine: 't14', label: 'core' }],
-    tabs: [{ id: 't1', workspace: 'w1', number: 1 }, { id: 't2', workspace: 'w1', number: 2 }, { id: 't14t1', workspace: 't14~w1', number: 1 }],
-  } as unknown as Parameters<typeof individualAgentRows>[0]
+const state = reduceSnapshot({
+  workspaces: [{ workspace_id: 'w1', label: 'Shared space', number: 1 }, { workspace_id: 'w2', label: 'Shells', number: 2 }],
+  tabs: [{ tab_id: 't1', workspace_id: 'w1', label: 'Zulu', number: 1 }, { tab_id: 't2', workspace_id: 'w1', label: 'Alpha', number: 2 }, { tab_id: 't3', workspace_id: 'w2', number: 1 }],
+  panes: [
+    { pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 't1', agent: 'codex', agent_status: 'idle' },
+    { pane_id: 'w1:p2', workspace_id: 'w1', tab_id: 't2', agent: 'claude', agent_status: 'idle' },
+    { pane_id: 'w1:p3', workspace_id: 'w1', tab_id: 't2', agent: null },
+    { pane_id: 'w2:p1', workspace_id: 'w2', tab_id: 't3', agent: null },
+  ],
+})
 
-  it('shows every agent in a multi-tab space separately and excludes shells', () => {
-    const rows = individualAgentRows(state)
-    expect(rows.map(r => r.pane.id)).toEqual(['w1:p1', 'w1:p2', 't14~w1:p1'])
-    expect(new Set(rows.map(r => r.key)).size).toBe(3)
+describe('individual standalone-agent rows', () => {
+  it('expands agent spaces in tab order without dropping terminal panes', () => {
+    const rows = individualAgentRows(spaceRows(state))
+    expect(rows.map(r => r.key)).toEqual(['w1:p1', 'w1:p2', 'w1:p3', 'w2:p1'])
+    expect(rows.filter(r => r.lead.agent).map(r => individualAgentTitle(r.lead))).toEqual(['Zulu', 'Alpha'])
+    expect(new Set(rows.map(r => r.key)).size).toBe(rows.length)
   })
-  it('uses the same machine scope as the machine count, with original names', () => {
-    expect(individualAgentRows(state, '').map(r => individualAgentTitle(r.pane))).toEqual(['core-X', 'core-alpha-X'])
-    expect(individualAgentRows(state, 't14').map(r => individualAgentTitle(r.pane))).toEqual(['cheshire-X'])
+
+  it('sorts names by the displayed agent label', () => {
+    const rows = individualAgentRows(spaceRows(state)).filter(r => r.lead.agent)
+    expect(sortReady(rows, 'name', r => individualAgentTitle(r.lead)).map(r => r.key)).toEqual(['w1:p2', 'w1:p1'])
   })
-  it('flat mode lists every machine in Herdr order, filtered by the bar selection', () => {
-    const base = (p: Pane) => p.machine || 'local'
-    expect(flatAgentRows(state, null, base).map(r => r.pane.id)).toEqual(['w1:p1', 'w1:p2', 't14~w1:p1'])
-    expect(flatAgentRows(state, ['t14'], base).map(r => r.pane.id)).toEqual(['t14~w1:p1'])
-    expect(flatAgentRows(state, [], base)).toEqual([])
+
+  it('respects machine filtering before expansion', () => {
+    const remote = { ...state, workspaces: state.workspaces.map(w => ({ ...w, machine: 'remote' })), tabs: state.tabs?.map(t => ({ ...t, machine: 'remote' })), panes: state.panes.map(p => ({ ...p, machine: 'remote' })) }
+    expect(individualAgentRows(spaceRows(remote, ''))).toEqual([])
+    expect(individualAgentRows(spaceRows(remote, 'remote'))).toHaveLength(4)
+  })
+})
+
+describe('coordinator panes', () => {
+  const addressed = { ...state, panes: state.panes.map(p => ({ ...p, coreAddress: `core:${p.id}` })) }
+
+  it('leaves coordinator panes out and keeps every other row', () => {
+    const rows = individualAgentRows(spaceRows(addressed), new Set(['core:w1:p2']))
+    expect(rows.map(r => r.key)).toEqual(['w1:p1', 'w1:p3', 'w2:p1'])
+  })
+
+  it('drops a space whose only pane is a coordinator', () => {
+    expect(individualAgentRows(spaceRows(addressed), new Set(['core:w2:p1'])).map(r => r.key)).toEqual(['w1:p1', 'w1:p2', 'w1:p3'])
   })
 })

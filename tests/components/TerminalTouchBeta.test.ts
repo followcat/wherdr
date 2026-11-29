@@ -15,24 +15,24 @@ beforeAll(async () => {
 let unmount: (() => void) | undefined
 const frames = new Map<number, FrameRequestCallback>()
 let id = 0
-async function mounted(enabled: boolean, coarse = false) {
+let roCallback: ResizeObserverCallback | undefined
+async function mounted(enabled: boolean) {
   smoothTouchScrolling.value = enabled
-  if (coarse) vi.stubGlobal('matchMedia', (query: string) => ({
-    matches: query.includes('pointer: coarse'), media: query,
-    addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {},
-  }))
-  let resize = () => {}
-  vi.stubGlobal('ResizeObserver', class { constructor(callback: () => void) { resize = callback } observe() {} disconnect() {} })
-  let focused = false
+  roCallback = undefined
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(cb: ResizeObserverCallback) { roCallback = cb }
+    observe() {} disconnect() {}
+  })
   const ctl = {
-    mount: vi.fn((el: HTMLElement) => { el.innerHTML = '<div class="xterm"><div class="xterm-screen">terminal grid</div></div>' }),
+    mount: vi.fn(async (el: HTMLElement) => { el.innerHTML = '<div class="xterm"><div class="xterm-screen">terminal grid</div></div>'; return true }),
     scroll: vi.fn(() => true), rowHeight: () => 16, pageRows: () => 24,
     fitNow: vi.fn(), hasBanner: () => true, connect: vi.fn(), dispose: vi.fn(),
-    focus: vi.fn(() => { focused = true }), blur: vi.fn(() => { focused = false }), hasFocus: () => focused, tapLink: vi.fn(() => false), tapMouse: vi.fn(), tapOnCursor: vi.fn(() => false),
-    cancelTouchScroll: vi.fn(), scrollInputVersion: ref(0), scrollGeometryVersion: ref(0), scrollAck: ref(0), frameTick: ref(0),
-    loading: ref(false), selectionHint: { visible: ref(false), dismiss: vi.fn() },
-    mouseMode: ref(coarse),
-    requestScrollback: vi.fn(), scrollback: ref(''), scrollbackVersion: ref(0), captureScreen: vi.fn(() => ({ lines: [[{ text: 'live row' }]], columns: 80 })),
+    focus: vi.fn(), blur: vi.fn(), hasFocus: vi.fn(() => false), imeBusy: vi.fn(() => false),
+    tapLink: vi.fn(() => false), tapMouse: vi.fn(), tapOnCursor: vi.fn(() => false),
+    captureScreen: vi.fn(() => null), clearVirtualModifiers: vi.fn(),
+    scrollInputVersion: ref(0), scrollGeometryVersion: ref(0), frameTick: ref(0),
+    loading: ref(false), loadingEarlier: ref(false), park: vi.fn(), isConnected: () => true,
+    selectionHint: { visible: ref(false), dismiss: vi.fn() },
   }
   const w = await mountSuspended(TerminalView, { props: { ctl: ctl as unknown as TerminalCtl } })
   vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => { frames.set(++id, fn); return id })
@@ -40,10 +40,10 @@ async function mounted(enabled: boolean, coarse = false) {
   vi.spyOn(window, 'requestAnimationFrame').mockImplementation(fn => { frames.set(++id, fn); return id })
   vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(n => { frames.delete(n) })
   unmount = () => w.unmount()
-  const send = async (type: string, y: number, count = 1) => {
-    await w.get('#touch').trigger(type, { touches: Array.from({ length: count }, () => ({ clientX: 50, clientY: y })), changedTouches: [{ clientX: 50, clientY: y }] })
+  const send = async (type: string, y: number, count = 1, x = 50) => {
+    await w.get('#touch').trigger(type, { touches: Array.from({ length: count }, () => ({ clientX: x, clientY: y })), changedTouches: [{ clientX: x, clientY: y }] })
   }
-  return { w, ctl, send, resize: () => resize(), screen: () => w.get('.xterm-screen').attributes('style') || '' }
+  return { w, ctl, send, roFire: () => roCallback?.([], {} as ResizeObserver), screen: () => w.get('.xterm-screen').attributes('style') || '' }
 }
 function paint() {
   for (const [n, fn] of [...frames]) { frames.delete(n); fn(performance.now()) }
@@ -51,147 +51,73 @@ function paint() {
 afterEach(() => {
   unmount?.(); unmount = undefined
   smoothTouchScrolling.value = false
-  localStorage.removeItem('smoothTouchScrolling')
   kbOpen.value = false
+  localStorage.removeItem('smoothTouchScrolling')
   frames.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers()
 })
 
 describe('terminal beta switch', () => {
-  it('releases any focus acquired by xterm while opening a link', async () => {
-    const r = await mounted(true)
-    r.ctl.tapLink.mockImplementation(() => { r.ctl.focus(); return true })
-    await r.send('touchstart', 100)
-    await r.send('touchend', 100, 0)
-    expect(r.ctl.hasFocus()).toBe(false)
-    expect(r.ctl.blur).toHaveBeenCalled()
-    expect(r.ctl.tapMouse).not.toHaveBeenCalled()
-  })
-  it('keeps an opaque application on the live touch surface without a guessed history document', async () => {
-    const r = await mounted(true, true)
-    expect(r.w.find('.lt-doc').exists()).toBe(false)
-    expect(r.w.get('#scrollback').attributes('style')).toContain('pointer-events: none')
-  })
-  it('sends only the distance dragged, without speculative read-ahead wheel ticks', async () => {
-    const r = await mounted(true)
-    let time = 1000
-    vi.spyOn(performance, 'now').mockImplementation(() => time)
-    await r.send('touchstart', 100)
-    time += 16
-    await r.send('touchmove', 132)
-    paint()
-    time += 16
-    await r.send('touchmove', 164)
-    paint()
-    expect(r.ctl.scroll.mock.calls.map(call => call[0])).toEqual([2, 2])
-  })
-  it.each([false, true])('releases the hidden keyboard focus before a drag with beta=%s', async enabled => {
-    const r = await mounted(enabled)
-    r.ctl.focus()
-    r.ctl.focus.mockClear()
-    kbOpen.value = false
-    await r.send('touchstart', 100)
-    await r.send('touchmove', 120)
-    expect(r.ctl.blur).toHaveBeenCalledOnce()
-    expect(r.ctl.hasFocus()).toBe(false)
-    await r.send('touchend', 120, 0)
-    expect(r.ctl.focus).not.toHaveBeenCalled()
-  })
-  it('sends the first small drag without waiting for a rendering frame', async () => {
-    const r = await mounted(true)
-    await r.send('touchstart', 100)
-    await r.send('touchmove', 110)
-    expect(r.ctl.scroll.mock.calls.map(call => call[0])).toEqual([1])
-    expect(r.screen()).not.toContain('translate')
-  })
-  it('keeps small finger backtracking from cancelling an intended wheel step', async () => {
-    const r = await mounted(true)
-    await r.send('touchstart', 100)
-    await r.send('touchmove', 110)
-    r.ctl.cancelTouchScroll.mockClear()
-    for (const y of [109, 110, 111]) await r.send('touchmove', y)
-    paint()
-    expect(r.ctl.cancelTouchScroll).not.toHaveBeenCalled()
-    expect(r.ctl.scroll.mock.calls.map(call => call[0])).toEqual([1])
-  })
-  it('cancels an old direction even after its preview has been acknowledged', async () => {
-    const r = await mounted(true)
-    await r.send('touchstart', 100)
-    await r.send('touchmove', 132)
-    paint()
-    r.ctl.scrollAck.value = 2
-    r.ctl.cancelTouchScroll.mockClear()
-    await r.send('touchmove', 116)
-    paint()
-    expect(r.ctl.cancelTouchScroll).toHaveBeenCalledOnce()
-    expect(r.ctl.scroll.mock.calls.at(-1)?.[0]).toBe(-1)
-  })
-  it('defaults to off and sends only legacy row scrolls without prediction or cancellation', async () => {
+  it('defaults to off and sends only legacy row scrolls', async () => {
     expect(smoothTouchScrolling.value).toBe(false)
     const r = await mounted(false)
     await r.send('touchstart', 100)
     await r.send('touchmove', 140)
     paint()
-    expect(r.ctl.scroll.mock.calls).toEqual([[2]])
+    expect(r.ctl.scroll.mock.calls).toEqual([[2, 50, 140]])
     expect(r.screen()).not.toContain('translate')
     await r.send('touchend', 140, 0)
     paint()
-    expect(r.ctl.cancelTouchScroll).not.toHaveBeenCalled()
     expect(r.ctl.scroll).toHaveBeenCalledTimes(1)
   })
-  it('keeps the rendered grid fixed through drag, repaint and acknowledgement', async () => {
+  it('scrolls locally: the first row follows the finger, later rows coalesce', async () => {
     const r = await mounted(true)
     await r.send('touchstart', 100)
-    for (const y of [140, 172, 124]) {
-      await r.send('touchmove', y)
-      expect(r.screen()).not.toContain('translate')
-      paint()
-      r.ctl.scrollAck.value += 2
-      r.ctl.frameTick.value++
-      await nextTick()
-      expect(r.screen()).not.toContain('translate')
-    }
-    r.ctl.scrollInputVersion.value++
-    await nextTick()
-    expect(frames.size).toBe(0)
-    expect(r.ctl.cancelTouchScroll).toHaveBeenCalled()
-  })
-  it('continues the same finger drag after terminal geometry changes', async () => {
-    const r = await mounted(true)
-    await r.send('touchstart', 100)
-    await r.send('touchmove', 132)
+    await r.send('touchmove', 140)
+    // takeTouchLines leads by half a row: 40px at 16px/row -> 3 lines now.
+    expect(r.ctl.scroll.mock.calls).toEqual([[3, 50, 140]])
+    expect(r.screen()).not.toContain('translate')
+    await r.send('touchmove', 172)
+    expect(r.ctl.scroll.mock.calls).toEqual([[3, 50, 140]])
     paint()
-    r.resize()
+    expect(r.ctl.scroll.mock.calls).toEqual([[3, 50, 140], [2, 50, 172]])
+    expect(r.screen()).not.toContain('translate')
+  })
+  it('keeps gesture ownership through a resize but disqualifies the release', async () => {
+    const r = await mounted(true)
+    await r.send('touchstart', 100)
+    await r.send('touchmove', 140)
     r.ctl.scrollGeometryVersion.value++
     await nextTick()
-    await r.send('touchmove', 164)
+    // The finger still owns its drag: motion keeps scrolling.
+    await r.send('touchmove', 180)
     paint()
-    expect(r.ctl.scroll.mock.calls.map(call => call[0])).toEqual([2, 2])
+    expect(r.ctl.scroll.mock.calls.length).toBeGreaterThan(1)
+    // Its release is disqualified: never a tap, a hold or accidental input.
+    await r.send('touchend', 180, 0)
+    expect(r.ctl.tapMouse).not.toHaveBeenCalled()
+    expect(r.ctl.tapLink).not.toHaveBeenCalled()
+    expect(r.ctl.focus).not.toHaveBeenCalled()
   })
-  it('does not discard real drag input while the finger holds still awaiting a frame', async () => {
+  it('cancels the gesture on input but lets the next touch start fresh', async () => {
     const r = await mounted(true)
-    vi.useFakeTimers()
+    let time = 1000
+    vi.spyOn(performance, 'now').mockImplementation(() => time)
     await r.send('touchstart', 100)
-    await r.send('touchmove', 164)
+    time += 16
+    await r.send('touchmove', 140)
+    r.ctl.scrollInputVersion.value++
+    await nextTick()
+    await r.send('touchmove', 180)
     paint()
-    r.ctl.cancelTouchScroll.mockClear()
-    vi.advanceTimersByTime(300)
-    expect(r.ctl.cancelTouchScroll).not.toHaveBeenCalled()
-  })
-  it.each([false, true])('does not turn a sub-row drag into a keyboard tap with beta=%s', async enabled => {
-    const r = await mounted(enabled)
-    await r.send('touchstart', 100)
-    await r.send('touchmove', 107)
-    await r.send('touchend', 107, 0)
-    await r.w.get('#touch').trigger('mousedown')
-    expect(r.ctl.focus).not.toHaveBeenCalled()
+    expect(r.ctl.scroll).toHaveBeenCalledTimes(1)
+    await r.send('touchend', 180, 0)
     expect(r.ctl.tapMouse).not.toHaveBeenCalled()
-  })
-  it.each([false, true])('checks the release point when no touchmove arrived with beta=%s', async enabled => {
-    const r = await mounted(enabled)
-    await r.send('touchstart', 100)
-    await r.send('touchend', 107, 0)
-    expect(r.ctl.focus).not.toHaveBeenCalled()
-    expect(r.ctl.tapMouse).not.toHaveBeenCalled()
+    // A tap right after scroll movement is still a stop-scroll tap; once the
+    // flick window passes, the next touch starts fresh.
+    time += 701
+    await r.send('touchstart', 180)
+    await r.send('touchend', 180, 0)
+    expect(r.ctl.tapMouse).toHaveBeenCalledOnce()
   })
   it('consumes the tap that stops a flick, including its compatibility mouse event', async () => {
     const r = await mounted(true)
@@ -211,25 +137,93 @@ describe('terminal beta switch', () => {
     expect(r.ctl.tapLink).not.toHaveBeenCalled()
     expect(r.ctl.focus).not.toHaveBeenCalled()
     time += 701
+    r.ctl.tapOnCursor.mockReturnValue(true)
     await r.send('touchstart', 160)
     await r.send('touchend', 160, 0)
     await r.w.get('#touch').trigger('mousedown')
     expect(r.ctl.tapMouse).toHaveBeenCalledOnce()
-    expect(r.ctl.focus).not.toHaveBeenCalled()
-    expect(r.ctl.blur).toHaveBeenCalled()
+    expect(r.ctl.focus).toHaveBeenCalledOnce()
   })
-  it.each([false, true])('sends a normal tap to the agent without opening the keyboard with beta=%s', async enabled => {
+  it.each([false, true])('focuses only a tap on the cursor row with beta=%s', async enabled => {
     const r = await mounted(enabled)
+    r.ctl.tapOnCursor.mockReturnValue(true)
     await r.send('touchstart', 100)
     await r.send('touchend', 100, 0)
-    await r.w.get('#touch').trigger('mousedown')
+    expect(r.ctl.tapMouse).toHaveBeenCalledOnce()
+    expect(r.ctl.focus).toHaveBeenCalledOnce()
+    // A tap elsewhere dismisses the keyboard; a stray compatibility
+    // mousedown is gated by the cursor row in both modes.
+    r.ctl.tapOnCursor.mockReturnValue(false)
+    r.ctl.tapMouse.mockClear(); r.ctl.focus.mockClear()
+    await r.send('touchstart', 300)
+    await r.send('touchend', 300, 0)
+    await r.w.get('#touch').trigger('mousedown', { clientX: 50, clientY: 300 })
     expect(r.ctl.tapMouse).toHaveBeenCalledOnce()
     expect(r.ctl.focus).not.toHaveBeenCalled()
     expect(r.ctl.blur).toHaveBeenCalled()
   })
+  it.each([false, true])('a touch-derived compatibility mousedown never refocuses with beta=%s', async enabled => {
+    const r = await mounted(enabled)
+    r.ctl.tapOnCursor.mockReturnValue(true)
+    await r.send('touchstart', 100)
+    await r.send('touchend', 100, 0)
+    // touchend already decided the tap's keyboard intent; a stray compat
+    // mousedown after a background tap must not reopen input.
+    await r.w.get('#touch').trigger('mousedown', { clientX: 50, clientY: 100 })
+    expect(r.ctl.focus).toHaveBeenCalledOnce()
+    r.ctl.tapOnCursor.mockReturnValue(false)
+    r.ctl.focus.mockClear()
+    await r.send('touchstart', 200)
+    await r.send('touchend', 200, 0)
+    await r.w.get('#touch').trigger('mousedown', { clientX: 50, clientY: 200 })
+    expect(r.ctl.focus).not.toHaveBeenCalled()
+  })
+  it('a legacy scroll drag releases the keyboard like a smooth one', async () => {
+    const r = await mounted(false)
+    r.ctl.hasFocus.mockReturnValue(true)
+    kbOpen.value = true
+    await r.send('touchstart', 100)
+    await r.send('touchmove', 140)
+    paint()
+    expect(r.ctl.scroll).toHaveBeenCalled()
+    expect(r.ctl.blur).toHaveBeenCalled()
+  })
+  it('a legacy scroll drag keeps the keyboard while an IME composition is in flight', async () => {
+    const r = await mounted(false)
+    r.ctl.hasFocus.mockReturnValue(true)
+    r.ctl.imeBusy.mockReturnValue(true)
+    kbOpen.value = true
+    await r.send('touchstart', 100)
+    await r.send('touchmove', 140)
+    paint()
+    expect(r.ctl.scroll).toHaveBeenCalled()
+    expect(r.ctl.blur).not.toHaveBeenCalled()
+  })
+  it.each([false, true])('out-and-back sub-row motion stays a drag with beta=%s', async enabled => {
+    const r = await mounted(enabled)
+    await r.send('touchstart', 100)
+    await r.send('touchmove', 106) // 6px: past the tap slop, under a row
+    await r.send('touchmove', 100)
+    await r.send('touchend', 100, 0)
+    expect(r.ctl.tapMouse).not.toHaveBeenCalled()
+    expect(r.ctl.focus).not.toHaveBeenCalled()
+  })
+  it('input cancellation drops queued legacy rows and disqualifies the release', async () => {
+    const r = await mounted(false)
+    await r.send('touchstart', 100)
+    await r.send('touchmove', 140)
+    r.ctl.scrollInputVersion.value++
+    await nextTick()
+    paint()
+    expect(r.ctl.scroll).not.toHaveBeenCalled()
+    await r.send('touchend', 140, 0)
+    expect(r.ctl.tapMouse).not.toHaveBeenCalled()
+    expect(r.ctl.focus).not.toHaveBeenCalled()
+  })
   it.each([false, true])('keeps the keyboard closed after a tap on WebKit with beta=%s', async enabled => {
     vi.spyOn(navigator, 'vendor', 'get').mockReturnValue('Apple Computer, Inc.')
     const r = await mounted(enabled)
+    r.ctl.tapOnCursor.mockReturnValue(true)
     await r.send('touchstart', 100)
     await r.send('touchend', 100, 0)
     await r.w.get('#touch').trigger('mousedown')
@@ -238,111 +232,223 @@ describe('terminal beta switch', () => {
   })
   it.each([false, true])('keeps the keyboard closed for links with beta=%s', async enabled => {
     const r = await mounted(enabled)
-    r.ctl.tapLink.mockReturnValue(true)
     r.ctl.tapOnCursor.mockReturnValue(true)
+    r.ctl.tapLink.mockReturnValue(true)
     await r.send('touchstart', 100)
     const end = new Event('touchend', { bubbles: true, cancelable: true })
     Object.defineProperty(end, 'changedTouches', { value: [{ clientX: 50, clientY: 100 }] })
     r.w.get('#touch').element.dispatchEvent(end)
     expect(end.defaultPrevented).toBe(true)
-    // Legacy relies on the browser suppressing compatibility mouse events;
-    // beta additionally guards against a mouse event delivered anyway.
+    // A compatibility mouse event delivered anyway cannot focus either.
     if (enabled) await r.w.get('#touch').trigger('mousedown')
     expect(r.ctl.tapLink).toHaveBeenCalledOnce()
     expect(r.ctl.tapMouse).not.toHaveBeenCalled()
     expect(r.ctl.focus).not.toHaveBeenCalled()
   })
-  it('previews a small drag without inventing a full row at the gesture threshold', async () => {
+  it('does not scroll until half a row accumulates', async () => {
     const r = await mounted(true)
     await r.send('touchstart', 100)
     await r.send('touchmove', 105)
     paint()
     expect(r.ctl.scroll).not.toHaveBeenCalled()
-    expect(r.screen()).not.toContain('translate')
   })
-  it('clears queued movement and styles immediately when disabled during a gesture', async () => {
+  it('a scroll drag releases the keyboard unless an IME composition is in flight', async () => {
+    const r = await mounted(true)
+    r.ctl.hasFocus.mockReturnValue(true)
+    await r.send('touchstart', 100)
+    await r.send('touchmove', 140)
+    expect(r.ctl.blur).toHaveBeenCalled()
+    r.ctl.blur.mockClear()
+    r.ctl.imeBusy.mockReturnValue(true)
+    await r.send('touchstart', 100)
+    await r.send('touchmove', 140)
+    expect(r.ctl.blur).not.toHaveBeenCalled()
+    expect(r.ctl.scroll).toHaveBeenCalled()
+  })
+  it('releases stale terminal focus at touchstart only while the keyboard is closed', async () => {
+    const r = await mounted(true)
+    r.ctl.hasFocus.mockReturnValue(true)
+    kbOpen.value = false
+    await r.send('touchstart', 100)
+    expect(r.ctl.blur).toHaveBeenCalledOnce()
+    r.ctl.blur.mockClear()
+    kbOpen.value = true
+    await r.send('touchstart', 100)
+    expect(r.ctl.blur).not.toHaveBeenCalled()
+  })
+  it('falls back to legacy row scrolls when disabled during a gesture', async () => {
     const r = await mounted(true)
     await r.send('touchstart', 100)
     await r.send('touchmove', 140)
-    const alreadySent = r.ctl.scroll.mock.calls.length
-    await r.send('touchmove', 156) // still coalesced in the same frame
+    expect(r.ctl.scroll.mock.calls).toEqual([[3, 50, 140]])
     smoothTouchScrolling.value = false
     await nextTick()
+    await r.send('touchmove', 180)
     paint()
-    expect(r.screen()).not.toContain('translate')
-    expect(r.ctl.scroll).toHaveBeenCalledTimes(alreadySent)
+    expect(r.ctl.scroll.mock.calls).toEqual([[3, 50, 140]])
+    await r.send('touchend', 180, 0)
     await r.send('touchstart', 100)
     await r.send('touchmove', 140)
     paint()
-    expect(r.ctl.scroll).toHaveBeenCalledTimes(alreadySent + 1)
-    expect(r.ctl.scroll.mock.calls.at(-1)).toEqual([2])
+    expect(r.ctl.scroll.mock.calls).toEqual([[3, 50, 140], [2, 50, 140]])
   })
   it('cancels multitouch and removes every scheduled frame on unmount', async () => {
     const r = await mounted(true)
     await r.send('touchstart', 100)
     await r.send('touchmove', 140)
-    const alreadySent = r.ctl.scroll.mock.calls.length
-    await r.send('touchmove', 156) // must not drain after multitouch cancels
     await r.send('touchmove', 160, 2)
     paint()
-    expect(r.ctl.scroll).toHaveBeenCalledTimes(alreadySent)
-    expect(r.ctl.cancelTouchScroll).toHaveBeenCalled()
-    expect(r.screen()).not.toContain('translate')
+    expect(r.ctl.scroll.mock.calls).toEqual([[3, 50, 140]])
     r.w.unmount(); unmount = undefined
     expect(frames.size).toBe(0)
-    expect(r.ctl.dispose).toHaveBeenCalledOnce()
+    // The terminal is parked, not disposed: the pane keeps it for the next mount.
+    expect(r.ctl.park).toHaveBeenCalledOnce()
+    expect(r.ctl.dispose).not.toHaveBeenCalled()
   })
-  it('opens a selectable copy surface on long press, even on mouse panes', async () => {
-    const r = await mounted(true, true)
+  it.each([false, true])('the resize observer kills an armed hold but keeps the finger with beta=%s', async enabled => {
     vi.useFakeTimers()
+    const r = await mounted(enabled)
     await r.send('touchstart', 100)
-    vi.advanceTimersByTime(500)
-    await nextTick()
-    expect(r.w.find('.terminal-copy-layer').exists()).toBe(true)
-    expect(r.w.get('.terminal-copy-text').text()).toBe('live row')
-    expect(r.w.get('#scrollback').attributes('style')).toContain('pointer-events: none')
-    expect(r.ctl.requestScrollback).not.toHaveBeenCalled()
+    // fitNow can resize locally before the echoed frame: no scrollGeometryVersion
+    // bump fires, so the actual ResizeObserver callback must invalidate both modes.
+    r.roFire()
+    vi.advanceTimersByTime(600)
+    expect(r.ctl.captureScreen).not.toHaveBeenCalled()
+    // The release of the resized gesture is never a tap.
+    await r.send('touchend', 100, 0)
+    expect(r.ctl.tapMouse).not.toHaveBeenCalled()
+    expect(r.ctl.focus).not.toHaveBeenCalled()
+    // A fresh hold still enters copy mode — the next gesture is unaffected.
+    await r.send('touchstart', 100)
+    vi.advanceTimersByTime(600)
     expect(r.ctl.captureScreen).toHaveBeenCalledOnce()
-    expect(r.w.findAll('.terminal-copy-tools button')).toHaveLength(2)
-    expect(r.w.get('.terminal-copy-tools').text()).not.toContain('Select all')
-    expect(r.w.emitted('copying')).toEqual([[true]])
-    // New data and geometry do not recapture or replace the frozen DOM.
-    const node = r.w.get('.terminal-copy-text').element.firstChild
-    r.ctl.frameTick.value++
-    r.ctl.scrollbackVersion.value++
-    r.ctl.scrollGeometryVersion.value++
-    await nextTick()
-    expect(r.w.get('.terminal-copy-text').element.firstChild).toBe(node)
+  })
+  it.each([false, true])('a wheel cancels a pending touch hold in either mode with beta=%s', async enabled => {
+    vi.useFakeTimers()
+    const r = await mounted(enabled)
+    await r.send('touchstart', 100)
+    await r.w.get('#termWrap').trigger('wheel', { deltaY: 40 })
+    vi.advanceTimersByTime(600)
+    expect(r.ctl.captureScreen).not.toHaveBeenCalled()
+    // The cancelled gesture's release is never a tap either.
+    await r.send('touchend', 100, 0)
+    expect(r.ctl.tapMouse).not.toHaveBeenCalled()
+    expect(r.ctl.focus).not.toHaveBeenCalled()
+  })
+  it.each([false, true])('a hold refused by an active IME releases without tap, blur or focus with beta=%s', async enabled => {
+    vi.useFakeTimers()
+    const r = await mounted(enabled)
+    r.ctl.hasFocus.mockReturnValue(true)
+    r.ctl.imeBusy.mockReturnValue(true)
+    // Composition still active while the hold matures: refused before the
+    // controller's capture is even consulted (document-level flag).
+    document.dispatchEvent(new Event('compositionstart'))
+    await r.send('touchstart', 100)
+    vi.advanceTimersByTime(600)
+    expect(r.ctl.captureScreen).not.toHaveBeenCalled()
+    await r.send('touchend', 100, 0)
+    expect(r.ctl.tapMouse).not.toHaveBeenCalled()
+    expect(r.ctl.tapLink).not.toHaveBeenCalled()
+    expect(r.ctl.blur).not.toHaveBeenCalled()
+    expect(r.ctl.focus).not.toHaveBeenCalled()
+    // Deferred commit: composition ended, the controller still refuses the
+    // capture — the release of that hold is consumed the same way.
+    document.dispatchEvent(new Event('compositionend'))
+    await r.send('touchstart', 100)
+    vi.advanceTimersByTime(600)
     expect(r.ctl.captureScreen).toHaveBeenCalledOnce()
     await r.send('touchend', 100, 0)
-    expect(r.ctl.focus).not.toHaveBeenCalled()
     expect(r.ctl.tapMouse).not.toHaveBeenCalled()
-    await r.w.get('.terminal-copy-tools button:last-child').trigger('click')
-    expect(r.w.find('.terminal-copy-layer').exists()).toBe(false)
-    expect(r.w.emitted('copying')).toEqual([[true], [false]])
-    expect(r.ctl.hasFocus()).toBe(false)
-  })
-  it('cancels the long press once the finger moves', async () => {
-    const r = await mounted(true, true)
-    vi.useFakeTimers()
+    expect(r.ctl.blur).not.toHaveBeenCalled()
+    expect(r.ctl.focus).not.toHaveBeenCalled()
+    // A short deliberate tap afterwards is untouched: it still acts and
+    // still dismisses the keyboard (the smooth path may also release the
+    // stale touchstart focus first — both blurs are intended).
+    r.ctl.imeBusy.mockReturnValue(false)
+    r.ctl.blur.mockClear()
     await r.send('touchstart', 100)
-    await r.send('touchmove', 120)
+    await r.send('touchend', 100, 0)
+    expect(r.ctl.tapMouse).toHaveBeenCalledOnce()
+    expect(r.ctl.blur).toHaveBeenCalled()
+  })
+  it.each([false, true])('a horizontal pan releases the keyboard like a vertical drag with beta=%s', async enabled => {
+    const r = await mounted(enabled)
+    const xterm = r.w.get('.xterm').element as HTMLElement
+    Object.defineProperties(xterm, { scrollWidth: { value: 600, configurable: true }, clientWidth: { value: 300, configurable: true } })
+    r.ctl.hasFocus.mockReturnValue(true)
+    kbOpen.value = true
+    await r.send('touchstart', 100)
+    await r.send('touchmove', 100, 1, 20)
+    paint()
+    expect(xterm.scrollLeft).toBeGreaterThan(0)
+    expect(r.ctl.blur).toHaveBeenCalled()
+  })
+  it.each([false, true])('a horizontal pan keeps the keyboard while an IME composition is in flight with beta=%s', async enabled => {
+    const r = await mounted(enabled)
+    const xterm = r.w.get('.xterm').element as HTMLElement
+    Object.defineProperties(xterm, { scrollWidth: { value: 600, configurable: true }, clientWidth: { value: 300, configurable: true } })
+    r.ctl.hasFocus.mockReturnValue(true)
+    r.ctl.imeBusy.mockReturnValue(true)
+    kbOpen.value = true
+    await r.send('touchstart', 100)
+    await r.send('touchmove', 100, 1, 20)
+    paint()
+    expect(xterm.scrollLeft).toBeGreaterThan(0)
+    expect(r.ctl.blur).not.toHaveBeenCalled()
+  })
+  it.each([false, true])('a wheel stream keeps its coalesced lines across per-event touch cancellation with beta=%s', async enabled => {
+    const r = await mounted(enabled)
+    // 4 x 24px at 16px/row: the fractional rests carry between events —
+    // -1/-2/-1/-2 whole lines coalesce to a single -6 flush.
+    for (let i = 0; i < 4; i++) await r.w.get('#termWrap').trigger('wheel', { deltaY: 24 })
+    paint()
+    const total = r.ctl.scroll.mock.calls.reduce((n: number, [lines]) => n + (lines as number), 0)
+    expect(total).toBe(-6)
+    // Preservation is only across consecutive wheel events: a new gesture
+    // kills the queued rows and their frame before it fires.
+    r.ctl.scroll.mockClear()
+    for (let i = 0; i < 2; i++) await r.w.get('#termWrap').trigger('wheel', { deltaY: 24 })
+    await r.send('touchstart', 100)
+    paint()
+    expect(r.ctl.scroll).not.toHaveBeenCalled()
+  })
+  it.each([false, true])('a composition started during an armed hold consumes its release with beta=%s', async enabled => {
+    vi.useFakeTimers()
+    const r = await mounted(enabled)
+    r.ctl.hasFocus.mockReturnValue(true)
+    r.ctl.imeBusy.mockReturnValue(true)
+    await r.send('touchstart', 100)
+    vi.advanceTimersByTime(200)
+    // The IME claims the keyboard mid-hold: the hold's timer dies but its
+    // release must still be consumed — it lands on an active composition.
+    document.dispatchEvent(new Event('compositionstart'))
     vi.advanceTimersByTime(600)
-    await nextTick()
-    expect(r.w.find('.terminal-copy-layer').exists()).toBe(false)
-    expect(r.ctl.requestScrollback).not.toHaveBeenCalled()
-  })
-  it.each(['touchcancel', 'multitouch', 'composition', 'zoom'])('cancels copy entry on %s', async reason => {
-    const r = await mounted(true, true)
-    vi.useFakeTimers()
+    expect(r.ctl.captureScreen).not.toHaveBeenCalled()
+    await r.send('touchend', 100, 0)
+    expect(r.ctl.tapMouse).not.toHaveBeenCalled()
+    expect(r.ctl.tapLink).not.toHaveBeenCalled()
+    expect(r.ctl.blur).not.toHaveBeenCalled()
+    expect(r.ctl.focus).not.toHaveBeenCalled()
+    // After the composition a short deliberate tap still works normally.
+    document.dispatchEvent(new Event('compositionend'))
+    r.ctl.imeBusy.mockReturnValue(false)
     await r.send('touchstart', 100)
-    if (reason === 'touchcancel') await r.send('touchcancel', 100, 0)
-    if (reason === 'multitouch') await r.send('touchstart', 100, 2)
-    if (reason === 'composition') document.dispatchEvent(new Event('compositionstart', { bubbles: true }))
-    if (reason === 'zoom') vi.stubGlobal('visualViewport', { scale: 2 })
-    vi.advanceTimersByTime(500)
-    await nextTick()
-    expect(r.w.find('.terminal-copy-layer').exists()).toBe(false)
+    await r.send('touchend', 100, 0)
+    expect(r.ctl.tapMouse).toHaveBeenCalledOnce()
   })
-
+  it.each([false, true])('a watching transform survives movement and cancellation with beta=%s', async enabled => {
+    const r = await mounted(enabled)
+    // The watching viewer's followCursor translateY belongs to the
+    // controller: no gesture, cancellation or release may rewrite it.
+    const screen = r.w.get('.xterm-screen').element as HTMLElement
+    screen.style.transform = 'translateY(-40px)'
+    await r.send('touchstart', 100)
+    await r.send('touchmove', 140)
+    paint()
+    expect(r.ctl.scroll).toHaveBeenCalled()
+    r.ctl.scrollInputVersion.value++
+    await nextTick()
+    await r.send('touchend', 140, 0)
+    expect(screen.style.transform).toBe('translateY(-40px)')
+  })
 })

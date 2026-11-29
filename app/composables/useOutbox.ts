@@ -1,15 +1,64 @@
 // Messages of each conversation shown before the server confirms them (see
 // utils/outbox.ts). Sends of a conversation go out one after the other, in
 // the order they were typed, whatever each one takes on the server.
-import { reactive } from 'vue'
+import { reactive, watch } from 'vue'
 import type { Pane, QueuedMessage } from '#shared/types'
-import { type OutboxItem, type RecentSend, addSending, failLocal, isRepeat, newOutboxId, prune, recentSends, resend, settle } from '~/utils/outbox'
+import { type OutboxItem, type RecentSend, SendTimeout, addSending, chainSend, failLocal, fromSaved, isRepeat, mergeSaved, newOutboxId, prune, recentSends, resend, returnHeld, settle, toSave } from '~/utils/outbox'
+import { tl } from '~/utils/i18n'
 import { sendMessage } from './useActions'
+import { ApiError, herdrState, toast } from './useHerdr'
+import { useDraft } from './useDraft'
+import { restoreDraft } from '~/utils/queuedCancel'
 
 // Plain module state: it outlives the views (switching conversations while sending).
 const boxes = reactive(new Map<string, OutboxItem[]>())
+// What still needs the user also outlives a reload (utils/outbox.ts toSave):
+// stored per conversation, gone once confirmed. Other tabs share that storage:
+// each one writes only its own records (mergeSaved).
+const KEY = 'outbox:'
+// Sending when the page went away: back into its field at the next state (outboxSync).
+const unsure = new Map<string, OutboxItem[]>()
+// The ids of each conversation this tab made or loaded.
+const owned = new Map<string, Set<string>>()
+const own = (paneId: string, list: OutboxItem[]) => {
+  const ids = owned.get(paneId) || new Set<string>()
+  for (const q of list) ids.add(q.id)
+  owned.set(paneId, ids)
+}
+const stored = (paneId: string): unknown => {
+  try { return JSON.parse(localStorage.getItem(KEY + paneId) || 'null') } catch { return null }
+}
+if (import.meta.client) {
+  const raw: Record<string, unknown> = {}
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (k?.startsWith(KEY)) raw[k.slice(KEY.length)] = stored(k.slice(KEY.length))
+    }
+  } catch { /* nothing restored */ }
+  const saved = fromSaved(raw)
+  for (const [id, list] of Object.entries(saved.boxes)) { boxes.set(id, list); own(id, list) }
+  for (const [id, list] of Object.entries(saved.back)) { unsure.set(id, list); own(id, list) }
+}
+function save(paneId: string) {
+  if (!import.meta.client) return
+  const mine = [...toSave(boxes.get(paneId) || []), ...(unsure.get(paneId) || [])]
+  own(paneId, [...(boxes.get(paneId) || []), ...mine])
+  const keep = mergeSaved(stored(paneId), owned.get(paneId)!, mine)
+  try {
+    if (keep.length) localStorage.setItem(KEY + paneId, JSON.stringify(keep))
+    else localStorage.removeItem(KEY + paneId)
+  } catch { /* storage full or blocked: kept for this page only */ }
+}
 const chains = new Map<string, Promise<unknown>>()
 const recent = new Map<string, RecentSend[]>()
+// When the last successful read of each conversation started (see utils/outbox.ts prune).
+const reads = new Map<string, number>()
+
+// ChatView: a read of this conversation's transcript, started at `at`, answered.
+export function outboxRead(paneId: string, at: number) {
+  if (at > (reads.get(paneId) ?? 0)) reads.set(paneId, at)
+}
 
 // The composer's submit, before it sends: false when the same text went to
 // this conversation a moment ago (utils/outbox.ts isRepeat), true otherwise,
@@ -32,26 +81,36 @@ const update = (paneId: string, f: (l: OutboxItem[]) => OutboxItem[]) => {
   const next = f(boxes.get(paneId) || [])
   if (next.length) boxes.set(paneId, next)
   else boxes.delete(paneId)
+  save(paneId)
 }
 
 export const outboxFor = (paneId: string): OutboxItem[] => boxes.get(paneId) || []
 
-// Send after the earlier sends of this conversation; the bubble moves to the
-// server's record, or to "Not sent" if the request fails (error rethrown).
-function deliver(p: Pane | undefined, paneId: string, id: string, text: string, submitKey?: string): Promise<QueuedMessage | null> {
-  const run = (chains.get(paneId) || Promise.resolve()).catch(() => {}).then(() => sendMessage(p, paneId, text, id, submitKey))
+// Send after the earlier sends of this conversation (utils/outbox.ts
+// chainSend); the bubble moves to the server's record, or to "Not sent" if the
+// request fails or gets no answer (error rethrown).
+function deliver(p: Pane | undefined, paneId: string, id: string, text: string): Promise<QueuedMessage | null> {
+  const run = chainSend(chains.get(paneId), signal => sendMessage(p, paneId, text, id, signal))
   chains.set(paneId, run)
   return run.then(
     (q) => { update(paneId, l => settle(l, id, q, Date.now())); return q },
-    (err) => { update(paneId, l => failLocal(l, id)); throw err },
+    (err) => {
+      // Typed, its Enter lost (or no answer from core): never "Not sent" with a
+      // Retry that would type it again; it stays as sent, the toast says to check.
+      if (err instanceof ApiError && (err.unconfirmed || err.code === 'timeout')) update(paneId, l => settle(l, id, null, Date.now()))
+      else update(paneId, l => failLocal(l, id))
+      throw err instanceof SendTimeout
+        ? new Error(tl('No answer from the server: check the conversation before sending it again.', 'Pas de réponse du serveur : vérifie la conversation avant de le renvoyer.'))
+        : err
+    },
   )
 }
 
-// A message: its bubble at once ("Queued · sending…"), then the send.
-export function outboxSend(p: Pane | undefined, paneId: string, text: string, submitKey?: string): Promise<QueuedMessage | null> {
+// A message: its bubble at once ("Sending…"), then the send.
+export function outboxSend(p: Pane | undefined, paneId: string, text: string): Promise<QueuedMessage | null> {
   const id = newOutboxId()
-  update(paneId, l => addSending(l, id, text, Date.now(), submitKey))
-  return deliver(p, paneId, id, text, submitKey)
+  update(paneId, l => addSending(l, id, text, Date.now()))
+  return deliver(p, paneId, id, text)
 }
 
 // Retry of a message the server never got.
@@ -59,7 +118,7 @@ export function outboxRetry(p: Pane | undefined, paneId: string, id: string): Pr
   const q = outboxFor(paneId).find(x => x.id === id)
   if (!q) return Promise.resolve(null)
   update(paneId, l => resend(l, id))
-  return deliver(p, paneId, id, q.text, q.submitKey)
+  return deliver(p, paneId, id, q.text)
 }
 
 // Cancel of a message the server never got: its text (photo paths included).
@@ -76,5 +135,36 @@ export function outboxAdd(paneId: string, q: QueuedMessage) {
 }
 
 export function outboxPrune(paneId: string, server: QueuedMessage[]) {
-  if (boxes.has(paneId)) update(paneId, l => prune(l, server, Date.now()))
+  if (boxes.has(paneId)) update(paneId, l => prune(l, server, Date.now(), reads.get(paneId) ?? 0))
 }
+
+// With each state, for every conversation with messages here (open or not):
+// Codex gone (exited, or stopped by its update) while messages waited for it on
+// the server: they come back into that conversation's message field, after what
+// is typed there. A held message whose sending timed out ('unseen': it may have
+// reached Codex) comes back too, for the user to check. Then the server's records
+// prune the rest. A failed or partial state (stateOk false) changes nothing.
+export function outboxSync(paneId: string, p: Pane | undefined, stateOk: boolean) {
+  if (!stateOk) return
+  const lost = unsure.get(paneId)
+  if (lost) {
+    unsure.delete(paneId)
+    save(paneId)
+    for (const q of lost) restoreDraft(useDraft(paneId), q.text, [], true)
+    toast(tl('A message was still sending when the page reloaded: it is back in the field, check the conversation before sending it again'))
+  }
+  const server = p?.queued || []
+  const gone = !p || Boolean(p.stopped)
+  const { kept, back } = returnHeld(outboxFor(paneId), server, gone)
+  if (back.length) {
+    update(paneId, () => kept)
+    for (const text of back) restoreDraft(useDraft(paneId), text, [], true)
+    toast(gone
+      ? tl('Codex stopped before your message reached it: it is back in the field')
+      : tl('Codex may not have received your message: it is back in the field, check before sending it again'))
+  }
+  outboxPrune(paneId, server)
+}
+watch(herdrState, (s) => {
+  for (const id of new Set([...boxes.keys(), ...unsure.keys()])) outboxSync(id, s.panes.find(x => x.id === id), s.ok)
+})

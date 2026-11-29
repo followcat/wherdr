@@ -4,10 +4,9 @@
 // (claude-trust, claude-security-guide, codex-trust: the machine already trusts ~).
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { completeOmpAsk, inputVisible, panelOpen, keysFor, ompActiveTab, opencodeDecision, parseChoices, parseOmpAsk, parseOmpField, parseOpenCodePermission, pendingOmpAsk, sameQuestion, screenChoices } from '../server/utils/choices'
+import { askedFromHtml, completeOmpAsk, keysFor, ompActiveTab, parseChoices, parseOmpAsk, pendingOmpAsk, sameQuestion, screenChoices } from '../server/utils/choices'
 
 const fx = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8')
-const cap = (name: string) => readFileSync(new URL(`./captures/${name}`, import.meta.url), 'utf8')
 
 describe('parseChoices', () => {
   it('reads a Claude AskUserQuestion question (numbered options, descriptions, separator)', () => {
@@ -42,6 +41,22 @@ describe('parseChoices', () => {
     expect(c.question).toMatch(/^Do you trust the contents of this directory\?/)
     expect(c.options.map(o => o.label)).toEqual(['Yes, continue', 'No, quit'])
     expect(c.cursor).toBe(0)
+  })
+
+  it('never reads a > markdown blockquote or the > input field as choices', () => {
+    const quote = ['The reply says:', '', '> Yes, I trust this folder', '> No, exit', '', '↑/↓ Navigate · enter Confirm'].join('\n')
+    expect(parseChoices(quote, { agent: 'agy' })).toBeNull()
+    const field = ['────────────────', '>', '────────────────', '? for shortcuts'].join('\n')
+    expect(parseChoices(field, { agent: 'agy' })).toBeNull()
+  })
+
+  it('reads Antigravity 1.5.14\'s unnumbered > picker with its navigation legend', () => {
+    const c = parseChoices(fx('agy-trust.txt'), { agent: 'agy' })!
+    expect(c.question).toBe('Do you trust the contents of this project?')
+    expect(c.options.map(o => o.label)).toEqual(['Yes, I trust this folder', 'No, exit'])
+    expect(keysFor(c, 1)).toEqual(['down', 'enter'])
+    // An unnumbered list is never trusted in strict mode.
+    expect(parseChoices(fx('agy-trust.txt'), { agent: 'agy', strict: true })).toBeNull()
   })
 
   it('does not take the "› Ask Codex…" field for a question', () => {
@@ -98,102 +113,6 @@ describe('keysFor', () => {
   })
 })
 
-describe('inputVisible', () => {
-  it('voit le champ de saisie de Claude et de Codex', () => {
-    expect(inputVisible(fx('claude-idle.txt'))).toBe(true)
-    expect(inputVisible(fx('codex-idle.txt'))).toBe(true)
-  })
-  it('does not see it when a panel hides it', () => {
-    expect(inputVisible('  Usage\n  ████ 40%\n\n  Esc to close')).toBe(false)
-  })
-  it('does not mistake a menu cursor for the input field', () => {
-    expect(inputVisible(fx('claude-trust.txt'))).toBe(false)
-    expect(inputVisible(fx('claude-model-1.txt'))).toBe(false)
-    expect(inputVisible(' Manage MCP servers\n\n ❯ 1. demo-server · authenticate\n   2. other-server\n\n Esc to cancel')).toBe(false)
-  })
-
-  // Devin v3000.x screens (probe): its composer is a boxed "❭" line — the
-  // last such line counts only with the box's bottom rule below it.
-  it('sees Devin’s composer field (boxed ❭ line), never a dialog’s ❭ row', () => {
-    const idle = ` done\n\n ⏺ /tmp\n─── Run a 60-Second Sleep Command ───\n❭ Ask Devin to build features, fix bugs, or work on your code\n───\nSWE-2 Max   Context: 16k / 262k tokens (6%)\n`
-    expect(inputVisible(idle)).toBe(true)
-    const workingQueue = `❭ do the thing\n\n⠀⡀ Running tools · 31s\n── 1 queued ─── ↑ edit · ↵ send now ──\n○ while it works\n─── Title ───\n❭ Press Enter to send queued messages now\n───\nSWE-2 Max\n`
-    expect(inputVisible(workingQueue)).toBe(true)
-  })
-  it('does not see Devin’s field during a permission dialog', () => {
-    const dialog = `❭ Use your exec tool to run: sleep 45.\n\n ⏺ Running command\n └ $ sleep 45\n\n❭ Allow       ← ◼◼◼◼ → Once     Exec(sleep)\n  Bypass mode\n  Deny\n\n↑↓ select · ←→ scope · e edit · ↵ confirm · esc cancel\n`
-    expect(inputVisible(dialog)).toBe(false)
-    // A "❭" echoed in the scrollback is followed by the reply, not a rule.
-    expect(inputVisible('❭ a scrolled-off message\n\n   the reply text')).toBe(false)
-  })
-
-  // OpenCode 2.x: its composer is a box — "┃" input lines ending on a "╹▀"
-  // bottom rule, just above the status footer.
-  it('sees OpenCode’s composer field (┃ lines ending on its ╹▀ rule)', () => {
-    const idle = ` some output\n\n┃ Ask anything…\n┃\n╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n opencode 2.0 · gpt-5 · ~/repo\n`
-    expect(inputVisible(idle)).toBe(true)
-  })
-  it('does not see OpenCode’s field during a permission dialog', () => {
-    // The dialog keeps the composer box on screen — its markers must fail it.
-    const dialog = `△ Permission required\n\n❯ Allow once   Always   Reject\n\n┃ run tests\n┃\n╹▀▀▀▀▀▀▀▀▀▀▀▀▀\n↑↓ select · enter confirm · esc dismiss\n`
-    expect(inputVisible(dialog)).toBe(false)
-    // No composer at all: no ┃ above the rule.
-    const scrolled = `output\n╹▀▀▀▀▀▀▀▀▀▀▀▀▀\nfooter\n`
-    expect(inputVisible(scrolled)).toBe(false)
-  })
-  it('keeps the OpenCode field when dialog words appear in ordinary text', () => {
-    // A lone "enter confirm" is prose, not the dialog footer — the markers
-    // need the same conjunction herdr uses (dismiss + action + nav).
-    const idle = ` some output\nThe shortcut is "enter confirm".\n┃ Ask anything…\n┃\n╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n opencode 2.0 · gpt-5\n`
-    expect(inputVisible(idle)).toBe(true)
-    expect(inputVisible(idle, 'opencode')).toBe(true)
-  })
-  it('scopes field recognition to the pane’s own agent composer', () => {
-    // A "›" or "❯" glyph inside OpenCode/Devin output is not an input field.
-    const ocOutput = `› some transcript line\n┃ Ask anything…\n┃\n╹▀▀▀▀▀▀▀▀▀▀▀▀▀\n opencode\n`
-    expect(inputVisible(ocOutput, 'opencode')).toBe(true)
-    const ocDialog = `△ Permission required\n› Allow once\n┃ run tests\n┃\n╹▀▀▀▀▀▀▀▀▀▀▀▀▀\n↑↓ select · enter confirm · esc dismiss\n`
-    expect(inputVisible(ocDialog, 'opencode')).toBe(false)
-    const devinOut = `› claude-looking output\n❭ Ask Devin anything\n───\nSWE-2 Max\n`
-    expect(inputVisible(devinOut, 'devin')).toBe(true)
-    expect(inputVisible(devinOut, 'opencode')).toBe(false)
-    // Without an agent hint the recognizers stay backward compatible.
-    expect(inputVisible(ocOutput)).toBe(true)
-  })
-
-  // Command Code v1.88.x: the composer is a "❯" line boxed by "─" rules.
-  // Its dialogs put the same glyph on option rows, and a "/" or any draft
-  // text in the field means the user's input owns it — type over nothing.
-  it('sees Command Code’s empty boxed composer, never a dialog or a draft', () => {
-    expect(inputVisible(fx('cmd-composer.txt'), 'cmd')).toBe(true)
-    // Trust/permission dialog: "❯ 1. …" option cursor + selection hints.
-    expect(inputVisible(fx('cmd-trust-dialog.txt'), 'cmd')).toBe(false)
-    // "/" command menu open, and a plain draft in the field.
-    expect(inputVisible(fx('cmd-slash-menu.txt'), 'cmd')).toBe(false)
-    expect(inputVisible(fx('cmd-draft.txt'), 'cmd')).toBe(false)
-    // A permission dialog with the composer still rendered below it: the
-    // option cursor and hints rule the whole screen out.
-    const dialogAboveField = `output\n\n❯ 1. Allow\n  2. Deny\n\n↑/↓ to navigate · enter to select · esc to exit\n\n───\n❯ Ask your question...\n───\n`
-    expect(inputVisible(dialogAboveField, 'cmd')).toBe(false)
-    // A "❯" outside the box (e.g. in output) is not the field — the last one
-    // boxed by rules is, even with stray glyphs above it.
-    expect(inputVisible('output\n❯ echoed line\nplain\n───\n❯ \n───\n', 'cmd')).toBe(true)
-    expect(inputVisible('output\n❯ echoed line\n───\n', 'cmd')).toBe(false)
-  })
-})
-
-describe('panelOpen', () => {
-  it('closes a full-screen panel but leaves a menu the user may be using', () => {
-    expect(panelOpen('  Usage\n  ████ 40%\n\n  Esc to close', 'claude')).toBe(true)
-    expect(panelOpen(fx('claude-trust.txt'), 'claude')).toBe(false)
-    expect(panelOpen(fx('claude-idle.txt'), 'claude')).toBe(false)
-  })
-
-  it('never sees a panel on omp: Escape there opens its branch selector', () => {
-    expect(panelOpen(fx('omp-idle-footer.txt'), 'omp')).toBe(false)
-  })
-})
-
 describe('parseOmpAsk', () => {
   // Real screens of omp's ask tool (two questions: single choice, checkboxes, then Submit).
   it('reads a single-choice question, without the tabs, "Other" as a free answer', () => {
@@ -226,14 +145,6 @@ describe('parseOmpAsk', () => {
     expect(parseOmpAsk(fx('claude-ask.txt'))).toBeNull()
     expect(screenChoices(fx('omp-ask-single.txt'), 'claude')).toBeNull()
     expect(screenChoices(fx('omp-ask-single.txt'), 'omp')!.options).toHaveLength(4)
-  })
-
-  it('never turns a Command Code dialog into a card — the terminal owns it', () => {
-    // The trust dialog matches the generic numbered grammar ("❯ 1. …"): the
-    // parser would read it, so the agent check is what keeps it a terminal UI.
-    expect(parseChoices(fx('cmd-trust-dialog.txt'))).not.toBeNull()
-    expect(screenChoices(fx('cmd-trust-dialog.txt'), 'cmd')).toBeNull()
-    expect(screenChoices(fx('cmd-composer.txt'), 'cmd')).toBeNull()
   })
 
   // Real screens: "Other" already answered, then its field reopened (prefilled).
@@ -273,9 +184,8 @@ describe('parseOmpAsk', () => {
     ' ◕ Opus 5.5 👁 · 🗑 /tmp',
   ].join('\n')
 
-  it('free-answer field open: its question, its text, its rows', () => {
+  it('free-answer field open: its question and its text', () => {
     const text = field(['│ > Teal                                      │', '│   with a hint of grey, wrapped onto a       │', '│   second row                                │'])
-    expect(parseOmpField(text)).toEqual({ question: 'Favourite colour?', value: 'Teal\nwith a hint of grey, wrapped onto a\nsecond row', rows: 3 })
     expect(parseOmpAsk(text)).toEqual({
       question: 'Favourite colour?', cursor: 0, typing: true,
       options: [{ label: 'Other (type your own)', hint: 'Teal with a hint of grey, wrapped onto a second row', free: true }],
@@ -284,17 +194,9 @@ describe('parseOmpAsk', () => {
 
   it('empty field; an Ask box shown below an old field wins', () => {
     const empty = field(['│ >                                           │'])
-    expect(parseOmpField(empty)).toEqual({ question: 'Favourite colour?', value: '', rows: 1 })
     expect(parseOmpAsk(empty)!.options[0]!.hint).toBeNull()
     const after = `${empty}\n${fx('omp-ask-single.txt')}`
-    expect(parseOmpField(after)).toBeNull()
     expect(parseOmpAsk(after)!.typing).toBeUndefined()
-  })
-
-  it('narrow pane: the legend on two rows; blank lines of the text kept', () => {
-    const narrow = ['│ ⏎ or ⌃Q submit  ⎋ cancel │', '│ ⌃G external editor     │']
-    expect(parseOmpField(field(['│ >                       │'], narrow))).toMatchObject({ value: '', rows: 1 })
-    expect(parseOmpField(field(['│ > Teal                  │', '│                         │', '│                         │'], narrow))).toMatchObject({ value: 'Teal\n\n', rows: 3 })
   })
 
   it('sameQuestion: cut on screen or completed from the transcript, but not another one', () => {
@@ -392,115 +294,99 @@ describe('completeOmpAsk', () => {
   })
 })
 
-describe('parseDevinDialog (screenChoices, devin)', () => {
-  // Live capture: Devin 3000.11.234 permission dialog (tests/devinScreen.test.ts DIALOG).
-  const dialog = `❭ Use your exec tool to run: sleep 45. Nothing else.
+describe('omp HTML-form ask (omp 19.1+)', () => {
+  // Real screens of the ask tool's <form> box (captured from omp 19.1.1 in a tmux pane, unicode and
+  // ascii symbol sets) and the shape of its transcript call; the texts are made up.
+  const intro = 'The service needs a datastore before the first release. Which one should the team provision first? Datastore'
 
- ⏺ Running command
- └ $ sleep 45
-
-❭ Allow       ← ◼◼◼◼ → Once     Exec(sleep)
-  Bypass mode
-  Deny
-
-↑↓ select · ←→ scope · e edit · ↵ confirm · esc cancel
-`
-  it('reads the three options, cursor, and the requested action', () => {
-    const c = screenChoices(dialog, 'devin')!
-    expect(c.options.map(o => o.label)).toEqual(['Allow', 'Bypass mode', 'Deny'])
+  it('reads a radio field: intro and legend as the question, wrapped option joined, Other as the free row', () => {
+    const c = parseOmpAsk(fx('omp-ask-form-single.txt'))!
+    expect(c.question).toBe(intro)
+    expect(c.options.map(o => o.label)).toEqual([
+      'Postgres: relational, JSONB support, the team already runs it in production and knows how to back it up (recommended)',
+      'SQLite: embedded, zero-ops',
+      'MongoDB: document store',
+      'Other (type your own)',
+    ])
+    expect(c.options[3]).toEqual({ label: 'Other (type your own)', hint: null, free: true })
     expect(c.cursor).toBe(0)
-    expect(c.question).toBe('Allow Devin to run: Exec(sleep) — Once')
-    expect(keysFor(c, 2)).toEqual(['down', 'down', 'enter'])
+    expect(c.form).toBe(true)
+    expect(c.multi).toBeUndefined()
+    expect(keysFor(c, 1)).toEqual(['down', 'enter'])
+    // Other takes its text where the cursor stands: only the way there, no Enter.
+    expect(keysFor(c, 3)).toEqual(['down', 'down', 'down'])
   })
 
-  it('cursor may sit on another option', () => {
-    const moved = dialog.replace('❭ Allow', '  Allow').replace('  Deny', '❭ Deny')
-    const c = screenChoices(moved, 'devin')!
-    expect(c.cursor).toBe(2)
-    expect(keysFor(c, 0)).toEqual(['up', 'up', 'enter'])
+  it('reads the Other row with the cursor on it, empty then typed', () => {
+    const empty = parseOmpAsk(fx('omp-ask-form-single-other.txt'))!
+    expect(empty.cursor).toBe(3)
+    expect(empty.options[3]).toEqual({ label: 'Other (type your own)', hint: null, free: true })
+    expect(keysFor(empty, 0)).toEqual(['up', 'up', 'up', 'enter'])
+    const typed = parseOmpAsk(fx('omp-ask-form-single-other-typed.txt'))!
+    expect(typed.options[3]).toEqual({ label: 'Other (type your own)', hint: 'Cats', free: true })
   })
 
-  it('a live composer below the legend = scrollback replay, not a prompt', () => {
-    const replayed = dialog + '\n─── composer ───\n❭ Ask Devin to build features\n───\nSWE-2 Max    Context: 12k / 262k tokens (4%)\n'
-    expect(screenChoices(replayed, 'devin')).toBeNull()
-    // The field may wrap: indented continuation rows before the bare rule.
-    const wrapped = dialog + '\n❭ a long draft that wraps\n    its continuation row\n───\nSWE-2 Max\n'
-    expect(screenChoices(wrapped, 'devin')).toBeNull()
-    expect(inputVisible(wrapped, 'devin')).toBe(true)
+  it('reads the ascii symbol set', () => {
+    const c = parseOmpAsk(fx('omp-ask-form-ascii.txt'))!
+    expect(c.question).toBe(intro)
+    expect(c.options).toHaveLength(4)
+    expect(c.options[0]!.label).toMatch(/^Postgres: .* \(recommended\)$/)
+    expect(c.cursor).toBe(0)
   })
 
-  it('a ❭ echo without the legend or options is not a dialog', () => {
-    expect(screenChoices('❭ sent message\n  Bypass mode\n───\n❭ field\n───\n', 'devin')).toBeNull()
-    expect(screenChoices('some text', 'devin')).toBeNull()
+  it('reads checkboxes: checked state, Space to toggle, no intro', () => {
+    const c = parseOmpAsk(fx('omp-ask-form-checkbox.txt'))!
+    expect(c.question).toBe('Which auth flows should ship in v1?')
+    expect(c.multi).toBe(true)
+    expect(c.options.map(o => [o.label, o.checked])).toEqual([
+      ['Email + password', true], ['OAuth (Google, GitHub)', false], ['Magic links', false], ['Other (type your own)', false],
+    ])
+    expect(keysFor(c, 1)).toEqual(['down', 'space'])
   })
 
-  it('a re-scoped dialog gets a different identity', () => {
-    const reScoped = dialog.replace('→ Once', '→ Always')
-    expect(screenChoices(reScoped, 'devin')!.question).toBe('Allow Devin to run: Exec(sleep) — Always')
-    expect(screenChoices(reScoped, 'devin')!.identity).not.toBe(screenChoices(dialog, 'devin')!.identity)
-  })
-})
-
-describe('parseOpenCodePermission (screenChoices, opencode)', () => {
-  // Live captures: OpenCode 2.2.5 permission dialog (100 and 60 columns).
-  const shell = cap('opencode-permission-shell.txt')
-  const edit = cap('opencode-permission-edit.txt')
-  const narrow = cap('opencode-permission-narrow.txt')
-
-  it('reads the shell request, its command and the three decisions', () => {
-    const c = parseOpenCodePermission(shell)!
-    expect(c.options.map(o => o.label)).toEqual(['Allow once', 'Always allow', 'Reject'])
-    expect(c.question).toBe('Allow OpenCode to run: echo hello?')
-    expect(c.detail).toMatchObject({ tool: 'Shell command', command: 'echo hello' })
-    expect(c.permission).toEqual({ action: 'bash', resources: ['echo hello'] })
-    expect(c.horizontal).toBe(true)
-    // The cursor is colour-only: without an ANSI read it is unknown, not 0.
-    expect(c.cursor).toBe(-1)
+  it('reads the field the cursor is in of a form with several fields, the folded ones apart', () => {
+    const radio = parseOmpAsk(fx('omp-ask-form-fields-radio.txt'))!
+    expect(radio.question).toBe('Which database?')
+    expect(radio.options.map(o => o.label)).toEqual(['Postgres', 'SQLite', 'Other (type your own)'])
+    const boxes = parseOmpAsk(fx('omp-ask-form-fields-checkbox.txt'))!
+    expect(boxes.question).toBe('Which auth flows?')
+    expect(boxes.multi).toBe(true)
+    expect(boxes.options.map(o => o.label)).toEqual(['Email + password', 'OAuth', 'Other (type your own)'])
+    expect(parseOmpAsk(fx('omp-ask-form-fields-other.txt'))!.cursor).toBe(2)
   })
 
-  it('reads a file edit and keeps its resource for the API match', () => {
-    const c = parseOpenCodePermission(edit)!
-    expect(c.question).toBe('Allow OpenCode to edit: notes.txt?')
-    expect(c.detail).toMatchObject({ tool: 'Edit notes.txt', file: 'notes.txt', description: 'No diff provided' })
-    expect(c.permission).toEqual({ action: 'edit', resources: ['notes.txt'] })
+  it('reads a text field as one free row, and the Submit row with the answers given', () => {
+    const text = parseOmpAsk(fx('omp-ask-form-fields-text.txt'))!
+    expect(text.question).toBe('Name')
+    expect(text.options).toEqual([{ label: 'Your answer', hint: null, free: true }])
+    expect(keysFor(text, 0)).toEqual([])
+    const submit = parseOmpAsk(fx('omp-ask-form-fields-submit.txt'))!
+    expect(submit.options).toEqual([{ label: 'Submit', hint: 'Which database?: Postgres · Name: Bob' }])
+    expect(keysFor(submit, 0)).toEqual(['enter'])
   })
 
-  it('finds options on the row above a separate legend (narrow pane)', () => {
-    expect(parseOpenCodePermission(narrow)!.options.map(o => o.label)).toEqual(['Allow once', 'Always allow', 'Reject'])
+  it('takes the form of the pending call: one question per fieldset, same text as the box', () => {
+    const lines = fx('omp-ask-form.jsonl').trim().split('\n')
+    const pending = pendingOmpAsk(lines.slice(0, 1))
+    expect(pending).toHaveLength(1)
+    expect(pending[0]!.question).toBe(intro)
+    expect(pending[0]!.options.map(o => o.label)).toEqual([
+      'Postgres: relational, JSONB support, the team already runs it in production and knows how to back it up (recommended)',
+      'SQLite: embedded, zero-ops',
+      'MongoDB: document store',
+    ])
+    const shown = parseOmpAsk(fx('omp-ask-form-single.txt'))!
+    expect(completeOmpAsk(shown, pending).question).toBe(pending[0]!.question)
+    expect(pendingOmpAsk(lines)).toEqual([])
   })
 
-  it('reads the colour-only cursor from ANSI, and only when exactly one is lit', () => {
-    const row = '  ┃  \x1b[48;2;30;30;30m   Allow once   \x1b[48;2;250;178;131m Always allow \x1b[48;2;30;30;30m  Reject   \x1b[0m'
-    expect(parseOpenCodePermission(shell, row)!.cursor).toBe(1)
-    const none = '\x1b[48;2;30;30;30m   Allow once   Always allow   Reject   \x1b[0m'
-    expect(parseOpenCodePermission(shell, none)!.cursor).toBe(-1)
-  })
-
-  it('maps labels to the permission API decision and never invents one', () => {
-    expect(opencodeDecision('Allow once')).toBe('once')
-    expect(opencodeDecision('Always allow')).toBe('always')
-    expect(opencodeDecision('Reject')).toBe('reject')
-    expect(opencodeDecision('Allow')).toBeNull()
-  })
-
-  it('is a native prompt, not an input field or a generic choice list', () => {
-    expect(screenChoices(shell, 'opencode')!.options).toHaveLength(3)
-    expect(inputVisible(shell, 'opencode')).toBe(false)
-    // An OpenCode form/question is not this shape: keep it in the terminal.
-    const form = `
-  ┃  Choose a flavour
-  ┃  Which flavour?  Note  Submit
-  ┃  1. [ ] Vanilla
-  ┃  2. [ ] Mint
-  ┃  ⇆ tab  ↑↓ select  enter toggle  esc dismiss
-`
-    expect(parseOpenCodePermission(form)).toBeNull()
-    expect(screenChoices(form, 'opencode')).toBeNull()
-  })
-
-  it('leaves an uncaptured permission action to the terminal', () => {
-    const web = shell.replace('# Shell command', '# Web fetch').replace('- echo hello', '- https://example.com')
-    expect(parseOpenCodePermission(web)).toBeNull()
-    expect(screenChoices(web, 'opencode')).toBeNull()
+  it('reads several fieldsets and a text field of a call, with entities decoded', () => {
+    const html = '<form><fieldset><legend>Pick &amp; choose</legend><label><input type="radio" name="a" value="1" checked> One &lt;1&gt;</label></fieldset>'
+      + '<fieldset><legend>Boxes</legend><label><input type="checkbox" name="b" value="x"> Ex</label></fieldset><label>Name <input type="text" name="n"></label></form>'
+    expect(askedFromHtml(html)).toEqual([
+      { question: 'Pick & choose', options: [{ label: 'One <1>', description: null }] },
+      { question: 'Boxes', options: [{ label: 'Ex', description: null }] },
+      { question: 'Name', options: [] },
+    ])
   })
 })

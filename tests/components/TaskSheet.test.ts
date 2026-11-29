@@ -1,1092 +1,409 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises } from '@vue/test-utils'
-import { readBody, setResponseStatus } from 'h3'
-import { mockNuxtImport, mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
+import { expect, it, vi } from 'vitest'
+import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import TaskSheet from '~/components/TaskSheet.vue'
-import type { TaskHandover, TaskRow } from '#shared/projectsTasks'
-import { cachedAt, hiddenAgents } from '~/composables/useHerdr'
+import { menuState } from '~/composables/useUi'
+import { initialState, planSteps, type StepState } from '#shared/pm/steps'
+import { company, wherdr } from '#shared/pm/examples'
+import { readBody } from 'h3'
+import { cardOf, linkLabel, mainLink, type Card } from '#shared/pm/board'
+import type { Task } from '#shared/pm/run'
+import { AGENT_ENDED } from '#shared/pm/release'
 
-const confirmation = vi.hoisted(() => ({ accepted: true }))
-mockNuxtImport('askConfirm', () => async () => confirmation.accepted)
-
-// Each action's reply is held until the test lets it go.
-const held: Array<() => void> = []
-function hold() { return new Promise(resolve => { held.push(() => resolve({ ok: true, msg: 'done' })) }) }
-let questionBody: unknown
-let questionFails = false
-let questionHeld = false
-registerEndpoint('/api/tasks/question', { method: 'POST', handler: async (event) => {
-  questionBody = await readBody(event)
-  if (questionHeld) return hold()
-  if (questionFails) throw createError({ statusCode: 502, message: 'Coordinator unavailable' })
-  return { ok: true }
+const badge = 'Look at the screenshots, then merge: merge: the PR head is not the task\'s commit'
+let release: () => void = () => {}
+registerEndpoint('/api/pm/step-user', { method: 'POST', handler: async () => {
+  await new Promise<void>((r) => { release = r })
+  return { task: { id: 'WHR-1', step: { ...initialState(), started: true, at: 1, yourTurn: { reason: 'action', badge } } } }
 } })
-registerEndpoint('/api/tasks/approve', { method: 'POST', handler: hold })
-let actionBody: unknown
-let actionFails = false
-registerEndpoint('/api/tasks/action', { method: 'POST', handler: hold })
-// What the details say, and how many times they were read.
-const shown: { handovers?: TaskHandover[], stage: string, failure: string, failureStage: string, attempts?: { letter: string, agent: string, standing: string, stage: string, stat: string }[], archived?: boolean, pane?: string | null } = { stage: 'approval', failure: '', failureStage: '' }
-let detailsReads = 0
-// Start's agent: the task's default (worker.agent, where it comes from) and the installed ones.
-let startReply: unknown = { agent: { value: 'claude', kind: 'claude', place: 'repo', from: 'your entry for demo' }, agents: ['claude', 'codex', 'pi'] }
-let startReads = 0
-registerEndpoint('/api/tasks/start', () => {
-  startReads++
-  if (!startReply) throw createError({ statusCode: 502, data: { error: 'herdr-projects did not answer' } })
-  return startReply
-})
-// `models <program>` on the task's machine, as the server reads it; null: it fails.
-const modelsAsked: string[] = []
-let modelsReply: ((program: string) => unknown) | null = program => ({
-  program, models: program === 'codex' ? ['gpt-6-sol', 'gpt-6-luna'] : ['opus', 'sonnet'],
-  efforts: ['low', 'high', 'ultra'], only: [{ models: ['gpt-6-luna'], levels: ['low', 'high'] }],
-})
-registerEndpoint('/api/tasks/models', (e) => {
-  const q = new URL(e.node.req.url || '', 'http://x').searchParams
-  modelsAsked.push(`${q.get('machine')}|${q.get('program')}`)
-  if (!modelsReply) throw createError({ statusCode: 502, data: { error: 'herdr-projects models: code 2' } })
-  return modelsReply(q.get('program') || '')
-})
-registerEndpoint('/api/tasks/details', () => {
-  detailsReads++
-  return { id: 'demo/1', title: 'Fix login', msg: '', description: '', agent: 'claude', pr: '', branch: '', worktree: '', failureAuth: false, pane: null as string | null, ...shown }
-})
 
-const task: TaskRow = {
-  id: 'demo/1', repo: 'demo', n: 1, state: 'blocked', kind: '', stage: 'approval', title: 'Fix login', msg: '', app: 'claude',
-  progress: null, eta: null, pr: '', review: null, reviewRound: 0, research: false, archived: false, queue: null, group: 'needs',
+const card: Card = {
+  id: 'WHR-1', project: 'WHR', title: 'A task', description: '', column: 'Merging', phase: 'working', step: 'merge', holder: 'none',
+  yourTurn: 'Look at the screenshots, then merge', userLabel: 'Merge', tags: [], links: [], log: [], plan: [], state: { ...initialState(), started: true, at: 1 },
 }
+const stubs = { AppSheet: { template: '<section><slot /></section>' } }
 
-interface SheetVm { busy: boolean, approve: () => Promise<void>, act: (a: string) => Promise<void> }
-async function sheet(embedded = false) {
-  const w = await mountSuspended(TaskSheet, { props: { embedded, task, machine: 'a', open: true, 'onUpdate:open': (v: boolean) => w.setProps({ open: v }) } })
-  await flushPromises()
-  return { w, vm: w.vm as unknown as SheetVm }
-}
-// A sent, held → the same task on machine B → A's reply.
-async function lateReply(start: (vm: SheetVm) => Promise<void>) {
-  const { w, vm } = await sheet()
-  const done = start(vm)
-  await flushPromises()
-  expect(held).toHaveLength(1)
-  await w.setProps({ machine: 'b' })
-  await flushPromises()
-  held.shift()!()
-  await done
-  await flushPromises()
-  return { w, vm }
-}
-
-describe('the task sheet after a late reply', () => {
-  it('Approve for A does not close the sheet of B', async () => {
-    const { w, vm } = await lateReply(vm => vm.approve())
-    expect(w.props('open')).toBe(true)
-    expect(vm.busy).toBe(false)
-    w.unmount()
-  })
-
-  it('Archive for A does not close the sheet of B', async () => {
-    const { w } = await lateReply(vm => vm.act('archive'))
-    expect(w.props('open')).toBe(true)
-    w.unmount()
-  })
-
-  it('B is not kept busy by A\'s request', async () => {
-    const { w, vm } = await sheet()
-    const done = vm.approve()
-    await flushPromises()
-    await w.setProps({ machine: 'b' })
-    await flushPromises()
-    expect(vm.busy).toBe(false)
-    held.shift()!()
-    await done
-    w.unmount()
-  })
-
-  it('closed and opened again on A during the request: the sheet stays open, not busy', async () => {
-    const { w, vm } = await sheet()
-    const done = vm.approve()
-    await flushPromises()
-    await w.setProps({ open: false })
-    await w.setProps({ open: true })
-    await flushPromises()
-    held.shift()!()
-    await done
-    await flushPromises()
-    expect(w.props('open')).toBe(true)
-    expect(vm.busy).toBe(false)
-    w.unmount()
-  })
-
-  it('stays open after Approve on its own task', async () => {
-    const { w, vm } = await sheet()
-    const approved = vm.approve()
-    await flushPromises()
-    held.shift()!()
-    await approved
-    await flushPromises()
-    expect(w.props('open')).toBe(true)
-    w.unmount()
-  })
-})
-
-describe('the task sheet while its task moves on', () => {
-  it('shows Retry when the open task fails, without reopening, and reads its details once more', async () => {
-    const working: TaskRow = { ...task, state: 'working', stage: 'working', group: 'working' }
-    Object.assign(shown, { stage: 'working', failure: '', failureStage: '' })
-    const w = await mountSuspended(TaskSheet, { props: { task: working, machine: 'a', open: true } })
-    await flushPromises()
-    const vm = w.vm as unknown as { actions: { retry: boolean, stop: boolean } }
-    const before = detailsReads
-    expect(vm.actions.retry).toBe(false)
-
-    // The agent's turn fails: the next read of the Board gives the same task, failed.
-    Object.assign(shown, { stage: 'failed', failure: 'tests failed', failureStage: 'send' })
-    await w.setProps({ task: { ...working, state: 'error', stage: 'failed', group: 'needs' } })
-    await vi.waitFor(() => expect(vm.actions.retry).toBe(true))
-    expect(detailsReads).toBe(before + 1)
-
-    // Another read of the Board, nothing changed: no new read of the details.
-    await w.setProps({ task: { ...working, state: 'error', stage: 'failed', group: 'needs' } })
-    await flushPromises()
-    await new Promise(r => setTimeout(r, 100))
-    expect(detailsReads).toBe(before + 1)
-    Object.assign(shown, { stage: 'approval', failure: '', failureStage: '' })
-    w.unmount()
-  })
-})
-
-describe('the task sheet after an action', () => {
-  it('Archive closes the sheet and hands the task to the Board (which offers Restore)', async () => {
-    Object.assign(shown, { stage: 'done', failure: '', failureStage: '' })
-    const done: TaskRow = { ...task, state: 'done', stage: 'done', group: 'done' }
-    const archived: Array<[string, string]> = []
-    const w = await mountSuspended(TaskSheet, { props: {
-      task: done, machine: 'far', open: true, 'onUpdate:open': (v: boolean) => w.setProps({ open: v }),
-      onArchived: (m: string, t: TaskRow) => archived.push([m, t.id]),
-    } })
-    await flushPromises()
-    const vm = w.vm as unknown as SheetVm & { actions: { archive: boolean } }
-    expect(vm.actions.archive).toBe(true)
-    const going = vm.act('archive')
-    await flushPromises()
-    held.shift()!()
-    await going
-    await flushPromises()
-    expect(w.props('open')).toBe(false)
-    expect(archived).toEqual([['far', 'demo/1']])
-    Object.assign(shown, { stage: 'approval' })
-    w.unmount()
-  })
-
-  it('reads the Board and the task again before its buttons come back, so they match the new state', async () => {
-    Object.assign(shown, { stage: 'todo', failure: '', failureStage: '' })
-    const todo: TaskRow = { ...task, state: 'idle', stage: 'todo', group: 'todo', app: '' }
-    let release: () => void = () => {}
-    const refresh = vi.fn(() => new Promise<void>((r) => { release = r }))
-    const w = await mountSuspended(TaskSheet, { props: { task: todo, machine: 'a', open: true, refresh } })
-    await flushPromises()
-    const vm = w.vm as unknown as SheetVm & { actions: { delegate: boolean, stop: boolean } }
-    const before = detailsReads
-    const going = vm.act('delegate')
-    await flushPromises()
-    held.shift()!()
-    await flushPromises()
-    // Started, the Board not read yet: still busy, Start not offered again.
-    await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce())
-    expect(vm.busy).toBe(true)
-    // The Board's read: the task is at work; its details are read again.
-    Object.assign(shown, { stage: 'working' })
-    await w.setProps({ task: { ...todo, state: 'working', stage: 'working', group: 'working', app: 'claude' } })
-    release()
-    await going
-    await flushPromises()
-    expect(vm.busy).toBe(false)
-    expect(detailsReads).toBeGreaterThan(before)
-    expect(vm.actions.delegate).toBe(false)
-    expect(vm.actions.stop).toBe(true)
-    Object.assign(shown, { stage: 'approval' })
-    w.unmount()
-  })
-
-  it('Approve keeps the sheet open and shows the new state once the Board and the task are read again', async () => {
-    Object.assign(shown, { stage: 'plan', failure: '', failureStage: '' })
-    const plan: TaskRow = { ...task, state: 'blocked', kind: 'permission', stage: 'plan', group: 'needs' }
-    let release: () => void = () => {}
-    const refresh = vi.fn(() => new Promise<void>((r) => { release = r }))
-    const w = await mountSuspended(TaskSheet, { props: { task: plan, machine: 'a', open: true, refresh, 'onUpdate:open': (v: boolean) => w.setProps({ open: v }) } })
-    await flushPromises()
-    const vm = w.vm as unknown as SheetVm & { actions: { approve: boolean, stop: boolean } }
-    expect(vm.actions.approve).toBe(true)
-    const before = detailsReads
-    const going = vm.approve()
-    await flushPromises()
-    held.shift()!()
-    await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce())
-    // Approved, the Board not read yet: open and busy, Approve not offered again meanwhile.
-    expect(w.props('open')).toBe(true)
-    expect(vm.busy).toBe(true)
-    // The Board's read: its agent builds the plan.
-    Object.assign(shown, { stage: 'working' })
-    await w.setProps({ task: { ...plan, state: 'working', kind: '', stage: 'working', group: 'working' } })
-    release()
-    await going
-    await flushPromises()
-    expect(w.props('open')).toBe(true)
-    expect(vm.busy).toBe(false)
-    expect(detailsReads).toBeGreaterThan(before)
-    expect(vm.actions.approve).toBe(false)
-    expect(vm.actions.stop).toBe(true)
-    Object.assign(shown, { stage: 'approval' })
-    w.unmount()
-  })
-
-  it('a refused action: its error stays in the sheet', async () => {
-    registerEndpoint('/api/tasks/action', { method: 'POST', handler: () => { throw createError({ statusCode: 400, data: { error: 'demo/1 is still active' } }) } })
-    const done: TaskRow = { ...task, state: 'done', stage: 'done', group: 'done' }
-    const w = await mountSuspended(TaskSheet, { props: { task: done, machine: 'a', open: true } })
-    await flushPromises()
-    await (w.vm as unknown as SheetVm).act('archive')
-    await flushPromises()
-    expect(w.props('open')).toBe(true)
-    await vi.waitFor(() => expect(document.querySelector('.task-sheet-error')?.textContent).toBeTruthy())
-    registerEndpoint('/api/tasks/action', { method: 'POST', handler: hold })
-    w.unmount()
-  })
-})
-
-describe('the sheet of an archived task', () => {
-  it('says Archived, offers Restore only (read-only, as in herdr-projects), then shows Archive once restored', async () => {
-    Object.assign(shown, { stage: 'done', failure: '', failureStage: '', archived: true })
-    const away: TaskRow = { ...task, state: 'done', stage: 'done', group: 'done', archived: true }
-    const restored: string[] = []
-    const w = await mountSuspended(TaskSheet, { props: { task: away, machine: 'a', open: true, onRestored: (_m: string, t: TaskRow) => restored.push(t.id) } })
-    await flushPromises()
-    const vm = w.vm as unknown as SheetVm & { actions: Record<string, boolean> }
-    expect(vm.actions).toMatchObject({ restore: true, archive: false, tell: false, approve: false, delegate: false })
-    await vi.waitFor(() => expect(document.querySelector('.task-archived')?.textContent).toContain('Archived'))
-    const labels = [...document.querySelectorAll('.task-sheet-actions button')].map(b => b.textContent?.trim())
-    expect(labels).toEqual(['Restore'])
-    expect(document.querySelector('.task-chat')).toBeNull()
-
-    const going = vm.act('restore')
-    await flushPromises()
-    Object.assign(shown, { archived: false })
-    held.shift()!()
-    await going
-    await flushPromises()
-    expect(restored).toEqual(['demo/1'])
-    // Its details now say it is back: Archive again, no tag.
-    await vi.waitFor(() => expect(vm.actions.archive).toBe(true))
-    expect(vm.actions.restore).toBe(false)
-    expect(document.querySelector('.task-archived')).toBeNull()
-    Object.assign(shown, { stage: 'approval', archived: false })
-    w.unmount()
-  })
-})
-
-describe('the sheet\'s chat button (no message field)', () => {
-  const working: TaskRow = { ...task, state: 'working', stage: 'working', group: 'working' }
-  const buttons = () => [...document.querySelectorAll<HTMLButtonElement>('.task-sheet-actions button')]
-  const chatButton = () => document.querySelector<HTMLButtonElement>('.task-sheet-actions .task-chat')
-
-  it('a task under way: Open the chat and Stop, no text field; the chat closes the sheet and asks for the panel', async () => {
-    Object.assign(shown, { stage: 'working', failure: '', failureStage: '', pane: 'p-42' })
-    const chats: Array<[string, string]> = []
-    const w = await mountSuspended(TaskSheet, { props: {
-      task: working, machine: 'far', open: true, 'onUpdate:open': (v: boolean) => w.setProps({ open: v }),
-      onChat: (m: string, t: TaskRow) => chats.push([m, t.id]),
-    } })
-    await vi.waitFor(() => expect(chatButton()?.disabled).toBe(false))
-    expect(buttons().map(b => b.textContent?.trim())).toEqual(['Ask the coordinator', 'Coordinator replies', 'Open the chat', 'Stop'])
-    expect(document.querySelector('.task-sheet textarea, .task-sheet input, .task-sheet form')).toBeNull()
-    chatButton()!.click()
-    await flushPromises()
-    expect(w.props('open')).toBe(false)
-    expect(chats).toEqual([['far', 'demo/1']])
-    Object.assign(shown, { stage: 'approval', pane: null })
-    w.unmount()
-  })
-
-  it('a plan that waits: Approve plan and Open the chat, one chat button only', async () => {
-    Object.assign(shown, { stage: 'plan', failure: '', failureStage: '', pane: 'p-7' })
-    const plan: TaskRow = { ...task, state: 'blocked', kind: 'permission', stage: 'plan', group: 'needs' }
-    const w = await mountSuspended(TaskSheet, { props: { task: plan, machine: 'a', open: true } })
-    await vi.waitFor(() => expect(chatButton()?.disabled).toBe(false))
-    const labels = buttons().map(b => b.textContent?.trim())
-    expect(labels).toEqual(expect.arrayContaining(['Approve plan', 'Open the chat']))
-    expect(labels.filter(l => l === 'Open the chat')).toHaveLength(1)
-    expect(labels).not.toContain('Open its agent')
-    expect(document.querySelector('.task-sheet textarea')).toBeNull()
-    Object.assign(shown, { stage: 'approval', pane: null })
-    w.unmount()
-  })
-
-  it('an agent herdr-projects takes a reply for, with no pane now: the chat still opens the panel (its reply goes through tell there)', async () => {
-    Object.assign(shown, { stage: 'working', failure: '', failureStage: '', pane: null })
-    const chats: string[] = []
-    const w = await mountSuspended(TaskSheet, { props: {
-      task: working, machine: 'a', open: true, 'onUpdate:open': (v: boolean) => w.setProps({ open: v }),
-      onChat: (_m: string, t: TaskRow) => chats.push(t.id),
-    } })
-    await vi.waitFor(() => expect(chatButton()?.disabled).toBe(false))
-    expect(document.querySelector('.task-sheet textarea')).toBeNull()
-    chatButton()!.click()
-    await flushPromises()
-    expect(chats).toEqual(['demo/1'])
-    expect(w.props('open')).toBe(false)
-    Object.assign(shown, { stage: 'approval' })
-    w.unmount()
-  })
-
-  it('a task of the backlog: no chat until it has an agent', async () => {
-    Object.assign(shown, { stage: 'todo', failure: '', failureStage: '', pane: null })
-    const todo: TaskRow = { ...task, state: 'idle', stage: 'todo', group: 'todo', app: '' }
-    const w = await mountSuspended(TaskSheet, { props: { task: todo, machine: 'a', open: true } })
-    await vi.waitFor(() => expect(buttons().map(b => b.textContent?.trim())).toContain('Start'))
-    expect(chatButton()).toBeNull()
-    Object.assign(shown, { stage: 'approval' })
-    w.unmount()
-  })
-})
-
-describe('Start: the agent it starts with', () => {
-  const todo: TaskRow = { ...task, state: 'idle', stage: 'todo', group: 'todo', app: '' }
-  const startButton = () => [...document.querySelectorAll<HTMLButtonElement>('.task-sheet-actions button')].find(b => /^Start/.test(b.textContent?.trim() || ''))
-  const chips = () => [...document.querySelectorAll<HTMLButtonElement>('.task-start-chip')]
-  // The bodies Start sends, answered at once.
-  let sent: Record<string, unknown>[] = []
-  async function open() {
-    sent = []
-    registerEndpoint('/api/tasks/action', { method: 'POST', handler: async (e) => { sent.push(await readBody(e)); return { ok: true, msg: 'demo/1: started' } } })
-    Object.assign(shown, { stage: 'todo', failure: '', failureStage: '', pane: null })
-    const w = await mountSuspended(TaskSheet, { props: { task: todo, machine: 'a', open: true } })
-    mounted = w
-    await vi.waitFor(() => expect(startButton()).toBeTruthy())
-    return w
-  }
-  let mounted: { unmount: () => void } | null = null
-  afterEach(() => {
-    registerEndpoint('/api/tasks/action', { method: 'POST', handler: hold })
-    Object.assign(shown, { stage: 'approval' })
-    startReply = { agent: { value: 'claude', kind: 'claude', place: 'repo', from: 'your entry for demo' }, agents: ['claude', 'codex', 'pi'] }
-    mounted?.unmount()
-    mounted = null
-  })
-  const done = (w: { unmount: () => void }) => { mounted = w }
-  const names = () => chips().map(c => `${c.querySelector('.task-start-name')?.textContent}${c.querySelector('small') ? ' (default)' : ''}`)
-
-  it('shows the default agent, preselected, and where it comes from; the other installed agents after it', async () => {
-    const w = await open()
-    await vi.waitFor(() => expect(chips()).toHaveLength(3))
-    expect(names()).toEqual(['claude (default)', 'codex', 'pi'])
-    expect(chips().map(c => c.getAttribute('aria-checked'))).toEqual(['true', 'false', 'false'])
-    expect(document.querySelector('.task-start-from')?.textContent).toBe('Default from your settings for demo')
-    await vi.waitFor(() => expect(startButton()!.textContent?.trim()).toBe('Start'))
-    done(w)
-  })
-
-  it('Start without a change: one click, no agent sent (the task\'s default, exactly as before)', async () => {
-    const w = await open()
-    await vi.waitFor(() => expect(chips()).toHaveLength(3))
-    startButton()!.click()
-    await vi.waitFor(() => expect(sent).toHaveLength(1))
-    expect(sent[0]).toEqual({ machine: 'a', id: 'demo/1', action: 'delegate' })
-    done(w)
-  })
-
-  it('another agent: sent for this start only, and the sheet says the default stays', async () => {
-    const w = await open()
-    await vi.waitFor(() => expect(chips()).toHaveLength(3))
-    chips()[1]!.click()
-    await flushPromises()
-    expect(chips().map(c => c.getAttribute('aria-checked'))).toEqual(['false', 'true', 'false'])
-    expect(startButton()!.textContent?.trim()).toBe('Start with codex')
-    expect(document.body.textContent).toContain('For this start only: the default stays.')
-    startButton()!.click()
-    await vi.waitFor(() => expect(sent).toHaveLength(1))
-    expect(sent[0]).toEqual({ machine: 'a', id: 'demo/1', action: 'delegate', agent: 'codex' })
-    // Receiving the request precedes its response and the Board refresh.
-    // Wait until the sheet accepts another choice before clicking its radio.
-    await vi.waitFor(() => expect(chips()[0]!.disabled).toBe(false))
-    // Back to the default: nothing sent again.
-    chips()[0]!.click()
-    await flushPromises()
-    await vi.waitFor(() => expect(startButton()!.textContent?.trim()).toBe('Start'))
-    done(w)
-  })
-
-  // The model and effort menus (ModelPicker, `launch`), and their items.
-  const modelButtons = () => [...document.querySelectorAll<HTMLButtonElement>('.task-start-model .model-pick')]
-  const menuItem = async (label: string) => {
-    let item: HTMLElement | undefined
-    await vi.waitFor(() => {
-      item = [...document.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]')].find(i => i.textContent?.trim() === label)
-      expect(item, label).toBeTruthy()
-    })
-    return item!
-  }
-  const pickFrom = async (button: number, label: string) => {
-    // The menu before has closed first.
-    await vi.waitFor(() => expect(document.querySelector('[role="menuitemcheckbox"]')).toBeNull())
-    const trigger = modelButtons()[button]!
-    trigger.click()
-    await flushPromises()
-    ;(await menuItem(label)).click()
-    await flushPromises()
-    // Closed, the menu hands focus back to its button, late (reka's FocusScope
-    // unmounts on a 0 ms timer). A menu opened before that sees the focus land
-    // outside it and closes: wait for it, whatever order Node runs that timer
-    // and flushPromises (setImmediate) in.
-    await vi.waitFor(() => expect(document.activeElement).toBe(trigger))
-  }
-
-  it('a model and an effort after the program: none by default; picked, sent with it for this start', async () => {
-    modelsAsked.length = 0
-    const w = await open()
-    await vi.waitFor(() => expect(modelButtons()).toHaveLength(1))
-    expect(modelsAsked).toEqual(['a|claude'])
-    expect(modelButtons()[0]!.textContent?.trim()).toBe('Model')
-    // Codex: its own list, read for its machine and program; nothing picked for the user.
-    chips()[1]!.click()
-    await vi.waitFor(() => expect(modelsAsked).toEqual(['a|claude', 'a|codex']))
-    expect(startButton()!.textContent?.trim()).toBe('Start with codex')
-    await pickFrom(0, 'gpt-6-luna')
-    expect(startButton()!.textContent?.trim()).toBe('Start with codex/gpt-6-luna')
-    // The levels that model takes, none picked until asked.
-    await vi.waitFor(() => expect(modelButtons()).toHaveLength(2))
-    await pickFrom(1, 'high')
-    startButton()!.click()
-    await vi.waitFor(() => expect(sent).toHaveLength(1))
-    expect(sent[0]).toEqual({ machine: 'a', id: 'demo/1', action: 'delegate', agent: 'codex/gpt-6-luna', effort: 'high' })
-    done(w)
-  })
-
-  it('a model on the default program; back to the program\'s default sends nothing again', async () => {
-    const w = await open()
-    await vi.waitFor(() => expect(modelButtons()).toHaveLength(1))
-    await pickFrom(0, 'opus')
-    expect(startButton()!.textContent?.trim()).toBe('Start with claude/opus')
-    await pickFrom(0, 'Program’s default')
-    expect(modelButtons()).toHaveLength(1)
-    startButton()!.click()
-    await vi.waitFor(() => expect(sent).toHaveLength(1))
-    expect(sent[0]).toEqual({ machine: 'a', id: 'demo/1', action: 'delegate' })
-    done(w)
-  })
-
-  it('models that cannot be read, or none: Start with the program alone, said quietly', async () => {
-    for (const reply of [null, (program: string) => ({ program, models: [], efforts: [], only: [] })]) {
-      modelsReply = reply
-      const w = await open()
-      await vi.waitFor(() => expect(document.querySelector('.model-pick-none')?.textContent).toBe('Models could not be read: Start uses the program alone.'))
-      expect(modelButtons()).toHaveLength(0)
-      startButton()!.click()
-      await vi.waitFor(() => expect(sent).toHaveLength(1))
-      expect(sent[0]).toEqual({ machine: 'a', id: 'demo/1', action: 'delegate' })
-      w.unmount()
-      mounted = null
-    }
-    modelsReply = program => ({ program, models: ['opus'], efforts: [], only: [] })
-  })
-
-  it('a model the CLI refuses: its words, as they are, in the sheet', async () => {
-    const w = await open()
-    const said = 'unknown model claude/opus for worker.agent.\nAccepted: claude/sonnet, claude/haiku'
-    registerEndpoint('/api/tasks/action', { method: 'POST', handler: (e) => { setResponseStatus(e, 502); return { code: 'projects_failed', error: said } } })
-    await vi.waitFor(() => expect(modelButtons()).toHaveLength(1))
-    await pickFrom(0, 'opus')
-    startButton()!.click()
-    await vi.waitFor(() => expect(document.querySelector('.task-sheet-error')?.textContent).toBe(said))
-    done(w)
-  })
-
-  it('the choice is per sheet: another task, or the sheet opened again, starts from its default', async () => {
-    const w = await open()
-    await vi.waitFor(() => expect(chips()).toHaveLength(3))
-    chips()[2]!.click()
-    await flushPromises()
-    expect(startButton()!.textContent?.trim()).toBe('Start with pi')
-    await w.setProps({ task: { ...todo, id: 'demo/2', n: 2 } })
-    await vi.waitFor(() => expect(chips()).toHaveLength(3))
-    expect(startButton()!.textContent?.trim()).toBe('Start')
-    expect(chips()[0]!.getAttribute('aria-checked')).toBe('true')
-    done(w)
-  })
-
-  it('a default model (codex/gpt-5.5) is shown as is; the same agent is not offered twice', async () => {
-    startReply = { agent: { value: 'codex/gpt-5.5', kind: 'codex', place: 'builtin', from: 'built in' }, agents: ['claude', 'codex'] }
-    const w = await open()
-    await vi.waitFor(() => expect(chips()).toHaveLength(2))
-    expect(names()).toEqual(['codex/gpt-5.5 (default)', 'claude'])
-    expect(document.querySelector('.task-start-from')?.textContent).toBe('herdr-projects’ built-in default')
-    done(w)
-  })
-
-  it('a default not installed on the task\'s machine: shown, not selectable; Start waits for an installed agent', async () => {
-    startReply = { agent: { value: 'gemini', kind: 'gemini', place: 'you', from: 'you' }, agents: ['codex'] }
-    const w = await open()
-    await vi.waitFor(() => expect(chips()).toHaveLength(2))
-    expect(names()).toEqual(['gemini (default)', 'codex'])
-    expect(chips()[0]!.disabled).toBe(true)
-    expect(chips().map(c => c.getAttribute('aria-checked'))).toEqual(['false', 'false'])
-    expect(chips()[0]!.textContent).toContain('not installed')
-    expect(document.querySelector('.task-start-missing')?.textContent).toBe('gemini is not installed on this machine: pick another agent to start it.')
-    expect(startButton()!.disabled).toBe(true)
-    startButton()!.click()
-    await flushPromises()
-    expect(sent).toEqual([])
-    chips()[1]!.click()
-    await flushPromises()
-    expect(startButton()!.disabled).toBe(false)
-    expect(document.querySelector('.task-start-missing')).toBeNull()
-    startButton()!.click()
-    await vi.waitFor(() => expect(sent).toHaveLength(1))
-    expect(sent[0]).toEqual({ machine: 'a', id: 'demo/1', action: 'delegate', agent: 'codex' })
-    done(w)
-  })
-
-  it('the machine\'s agents could not be checked (none found): Start keeps the task\'s default, as before', async () => {
-    startReply = { agent: { value: 'claude', kind: 'claude', place: 'builtin', from: 'built in' }, agents: [] }
-    const w = await open()
-    await vi.waitFor(() => expect(chips()).toHaveLength(1))
-    expect(chips()[0]!.disabled).toBe(false)
-    expect(chips()[0]!.getAttribute('aria-checked')).toBe('true')
-    expect(startButton()!.disabled).toBe(false)
-    done(w)
-  })
-
-  it('the options cannot be read: Start still starts with the task\'s default', async () => {
-    startReply = null
-    const before = startReads
-    const w = await open()
-    await vi.waitFor(() => expect(startReads).toBe(before + 1))
-    await flushPromises()
-    expect(chips()).toHaveLength(0)
-    startButton()!.click()
-    await vi.waitFor(() => expect(sent).toHaveLength(1))
-    expect(sent[0]).toEqual({ machine: 'a', id: 'demo/1', action: 'delegate' })
-    done(w)
-  })
-
-  it('agents unchecked in Settings › Agents are not offered; an unchecked default stays, marked', async () => {
-    hiddenAgents.value = ['codex', 'pi']
-    try {
-      const w = await open()
-      await vi.waitFor(() => expect(chips()).toHaveLength(1))
-      expect(names()).toEqual(['claude (default)'])
-      done(w)
-      w.unmount()
-      mounted = null
-      hiddenAgents.value = ['claude', 'pi']
-      const w2 = await open()
-      await vi.waitFor(() => expect(chips()).toHaveLength(2))
-      expect(names()).toEqual(['claude (default)', 'codex'])
-      expect(chips()[0]!.disabled).toBe(false)
-      expect(chips()[0]!.getAttribute('aria-checked')).toBe('true')
-      expect(chips()[0]!.querySelector('small')?.textContent).toBe('default · hidden in Settings')
-      done(w2)
-    } finally { hiddenAgents.value = [] }
-  })
-
-  it('a pick unchecked meanwhile falls back to the default', async () => {
-    try {
-      const w = await open()
-      await vi.waitFor(() => expect(chips()).toHaveLength(3))
-      chips()[1]!.click()
-      await flushPromises()
-      expect(startButton()!.textContent?.trim()).toBe('Start with codex')
-      hiddenAgents.value = ['codex']
-      await flushPromises()
-      expect(names()).toEqual(['claude (default)', 'pi'])
-      expect(startButton()!.textContent?.trim()).toBe('Start')
-      done(w)
-    } finally { hiddenAgents.value = [] }
-  })
-
-  it('not asked where the sheet offers no Start', async () => {
-    Object.assign(shown, { stage: 'approval', failure: '', failureStage: '', pane: null })
-    const before = startReads
-    const w = await mountSuspended(TaskSheet, { props: { task, machine: 'a', open: true } })
-    mounted = w
-    await flushPromises()
-    expect(startReads).toBe(before)
-    expect(document.querySelector('.task-start-agent')).toBeNull()
-    w.unmount()
-  })
-})
-
-describe('Finish, and a failure the task moved on from', () => {
-  const stopped: TaskRow = { ...task, state: 'blocked', stage: 'stopped', msg: 'Stopped at its 2h limit', group: 'needs' }
-  const buttons = () => [...document.querySelectorAll<HTMLButtonElement>('.task-sheet-actions button')].map(b => b.textContent?.trim())
-  let sent: Record<string, unknown>[] = []
-  afterEach(() => {
-    registerEndpoint('/api/tasks/action', { method: 'POST', handler: hold })
-    Object.assign(shown, { stage: 'approval', failure: '', failureStage: '', failureStale: undefined, failureTitle: undefined, failureAt: undefined })
-  })
-
-  it('a limit stop: Continue, Raise limit and Take as is; finish still sends finish', async () => {
-    sent = []
-    registerEndpoint('/api/tasks/action', { method: 'POST', handler: async (e) => { sent.push(await readBody(e)); return { ok: true, msg: 'demo/1: taking the work as it is' } } })
-    Object.assign(shown, { stage: 'stopped', failure: '', failureStage: '' })
-    const w = await mountSuspended(TaskSheet, { props: { task: stopped, machine: 'a', open: true } })
-    await vi.waitFor(() => expect(buttons()).toEqual(expect.arrayContaining(['Continue', 'Raise limit', 'Take as is'])))
-    expect(document.querySelector('.task-finish-why')?.textContent).toContain('new allowance')
-    await (w.vm as unknown as SheetVm).act('finish')
-    await flushPromises()
-    expect(sent).toEqual([{ machine: 'a', id: 'demo/1', action: 'finish' }])
-    w.unmount()
-  })
-
-  // #155: limits as gauges, and one tap per preset in the raise sheet.
-  it('shows each limit as a gauge, red past 90 %, and a limit not set as a word', async () => {
-    Object.assign(shown, { stage: 'stopped', failure: '', failureStage: '', limits: { time: '2h', timeUsed: '2m38s', timeUsedMs: 158_000, tokens: '30m', tokensUsed: 31_000_000, tokensCounted: 29_000_000 } })
-    const w = await mountSuspended(TaskSheet, { props: { task: stopped, machine: 'a', open: true } })
-    const value = (kind: string) => document.querySelector(`.task-limit[data-kind="${kind}"] .task-limit-value`)?.textContent?.replace(/\s+/g, ' ').trim()
-    await vi.waitFor(() => expect(value('time')).toBe('2 min 38 / 2 h'))
-    expect(value('tokens')).toBe('29 M / 30 M')
-    expect(document.querySelector('.task-limit[data-kind="tokens"]')!.classList).toContain('hot')
-    expect(document.querySelector('.task-limit[data-kind="time"]')!.classList).not.toContain('hot')
-    expect(document.querySelector('.task-limit-total')?.textContent).toContain('31 M')
-    expect(document.querySelectorAll('.task-limit-bar[role="meter"]')).toHaveLength(2)
-    w.unmount()
-    Object.assign(shown, { limits: { time: 'none', timeUsed: '', tokens: 'none', tokensUsed: 1200 } })
-    const n = await mountSuspended(TaskSheet, { props: { task: stopped, machine: 'a', open: true } })
-    await vi.waitFor(() => expect(value('time')).toBe('— / No limit'))
-    expect(value('tokens')).toBe('1.2 k / No limit')
-    expect(document.querySelectorAll('.task-limit-bar')).toHaveLength(0)
-    n.unmount()
-    delete (shown as Record<string, unknown>).limits
-  })
-
-  it('raises the limit that stopped it with one preset: set only, its value from the limit', async () => {
-    const limits: unknown[] = []
-    registerEndpoint('/api/tasks/limit', { method: 'POST', handler: async (e) => { limits.push(await readBody(e)); return { ok: true, msg: 'set' } } })
-    sent = []
-    registerEndpoint('/api/tasks/action', { method: 'POST', handler: async (e) => { sent.push(await readBody(e)); return { ok: true, msg: '' } } })
-    Object.assign(shown, { stage: 'stopped', failure: '', failureStage: '', limits: { time: '2h', timeUsed: '2h', tokens: 'none', tokensUsed: 0, stopped: 'time', stoppedUsed: 7_200_000 } })
-    const w = await mountSuspended(TaskSheet, { props: { task: stopped, machine: 'a', open: true } })
-    await vi.waitFor(() => expect(buttons()).toContain('Raise limit'))
-    ;[...document.querySelectorAll<HTMLButtonElement>('.task-sheet-actions button')].find(b => b.textContent?.trim() === 'Raise limit')!.click()
-    const presets = () => [...document.querySelectorAll<HTMLButtonElement>('.raise-limit-presets button')]
-    await vi.waitFor(() => expect(presets()).toHaveLength(3))
-    expect(presets().map(b => b.textContent?.replace(/\s+/g, ' ').trim())).toEqual(['+1 h3 h', '×24 h', 'No limit'])
-    presets()[0]!.click()
-    await vi.waitFor(() => expect(limits).toEqual([{ machine: 'a', id: 'demo/1', name: 'limit.time', value: '3h' }]))
-    expect(sent).toEqual([])
-    w.unmount()
-    delete (shown as Record<string, unknown>).limits
-  })
-
-  it('offers disabled a preset that would not go above what was used', async () => {
-    Object.assign(shown, { stage: 'stopped', failure: '', failureStage: '', limits: { time: 'none', timeUsed: '', tokens: '10m', tokensUsed: 25_000_000, tokensCounted: 25_000_000, stopped: 'tokens', stoppedUsed: 25_000_000 } })
-    const w = await mountSuspended(TaskSheet, { props: { task: { ...stopped, msg: 'stopped at 10m tokens' }, machine: 'a', open: true } })
-    await vi.waitFor(() => expect(buttons()).toContain('Raise limit'))
-    ;[...document.querySelectorAll<HTMLButtonElement>('.task-sheet-actions button')].find(b => b.textContent?.trim() === 'Raise limit')!.click()
-    const presets = () => [...document.querySelectorAll<HTMLButtonElement>('.raise-limit-presets button')]
-    await vi.waitFor(() => expect(presets()).toHaveLength(3))
-    expect(presets().map(b => b.textContent?.replace(/\s+/g, ' ').trim())).toEqual(['×220 M', '+10 M20 M', 'No limit'])
-    expect(presets().map(b => b.disabled)).toEqual([true, true, false])
-    w.unmount()
-    delete (shown as Record<string, unknown>).limits
-  })
-
-  it('an old failure is shown as history, not as a warning', async () => {
-    Object.assign(shown, { stage: 'stopped', failure: 'Review failed: no verdict', failureTitle: 'Review failed', failureStage: 'review', failureStale: true, failureAt: 1_792_500_000_000 })
-    const w = await mountSuspended(TaskSheet, { props: { task: stopped, machine: 'a', open: true } })
-    await vi.waitFor(() => expect(document.querySelector('.task-sheet-earlier')?.textContent).toContain('Review failed'))
-    expect(document.querySelector('.task-sheet-earlier h4')?.textContent).toContain('Earlier failure')
-    expect(document.querySelector('.plugin-input-note.warn')).toBeNull()
-    w.unmount()
-  })
-})
-
-describe('Queue and Start after…', () => {
-  const todo: TaskRow = { ...task, id: 'demo/1', state: 'idle', stage: 'todo', group: 'todo', app: '', repoKey: 'DEMO' }
-  const button = (re: RegExp) => [...document.querySelectorAll<HTMLButtonElement>('.task-sheet-actions button')].find(b => re.test(b.textContent?.trim() || ''))
-  const agent = { value: 'claude', kind: 'claude', place: 'repo', from: 'your entry for demo' }
-  // The Board as GET /api/tasks gives it: this machine and another one.
-  const board = { version: 'v1', machines: [
-    { machine: 'a', status: 'ready', version: '1.2.1', tasks: [
-      todo,
-      { ...task, id: 'demo/37', n: 37, title: 'Login page', state: 'working', stage: 'working', group: 'working', repoKey: 'DEMO' },
-      { ...task, id: 'demo/38', n: 38, title: 'Old', state: 'done', stage: 'done', group: 'done', repoKey: 'DEMO' },
-    ] },
-    { machine: 'b', status: 'ready', version: '1.2.1', tasks: [
-      { ...task, id: 'ela/3', repo: 'ela', n: 3, title: 'API endpoint', state: 'working', stage: 'working', group: 'working', repoKey: 'ELA' },
-    ] },
-  ] }
-  let sent: { url: string, body: Record<string, unknown> }[] = []
-  let refuse = ''
-  let mounted: { unmount: () => void } | null = null
-  const record = (url: string) => async (e: Parameters<typeof readBody>[0]) => {
-    const body = await readBody(e)
-    sent.push({ url, body })
-    // As the server says a refusal: its words in `error`.
-    if (refuse) { setResponseStatus(e, 400); return { error: refuse, code: 'projects_failed' } }
-    return { ok: true, msg: `${url}: done` }
-  }
-  async function open(row: TaskRow, details: Record<string, unknown> = {}) {
-    sent = []
-    refuse = ''
-    registerEndpoint('/api/tasks/action', { method: 'POST', handler: record('action') })
-    registerEndpoint('/api/tasks/after', { method: 'POST', handler: record('after') })
-    registerEndpoint('/api/tasks', () => board)
-    Object.assign(shown, { stage: row.stage, failure: '', failureStage: '', pane: null, ...details })
-    const w = await mountSuspended(TaskSheet, { props: { task: row, machine: 'a', open: true } })
-    mounted = w
-    await flushPromises()
-    return w
-  }
-  afterEach(() => {
-    registerEndpoint('/api/tasks/action', { method: 'POST', handler: hold })
-    Object.assign(shown, { stage: 'approval', after: undefined, queue: undefined })
-    startReply = { agent, agents: ['claude', 'codex', 'pi'] }
-    mounted?.unmount()
-    mounted = null
-  })
-
-  it('every slot taken: Start says Queue, with the place it would get; the action is the same delegate', async () => {
-    startReply = { agent, agents: ['claude'], slots: { max: 2, busy: 2, waiting: 2 } }
-    await open(todo)
-    await vi.waitFor(() => expect(button(/^Queue$/)).toBeTruthy())
-    expect(button(/^Start$/)).toBeUndefined()
-    expect(document.querySelector('.task-queue-place')?.textContent).toBe('3rd in the queue · all 2 slots are taken')
-    button(/^Queue$/)!.click()
-    await vi.waitFor(() => expect(sent).toHaveLength(1))
-    expect(sent[0]).toEqual({ url: 'action', body: { machine: 'a', id: 'demo/1', action: 'delegate' } })
-  })
-
-  it('a free slot (or slots not known): Start, no place', async () => {
-    startReply = { agent, agents: ['claude'], slots: { max: 2, busy: 1, waiting: 0 } }
-    await open(todo)
-    await vi.waitFor(() => expect(button(/^Start$/)).toBeTruthy())
-    expect(document.querySelector('.task-queue-place')).toBeNull()
-  })
-
-  it('Start after…: finds tasks of every machine by key or title, and sends delegate --after', async () => {
-    startReply = { agent, agents: ['claude'], slots: null }
-    await open(todo)
-    await vi.waitFor(() => expect(button(/^Start after…$/)).toBeTruthy())
-    button(/^Start after…$/)!.click()
-    const refs = () => [...document.querySelectorAll('.task-after-choice .mono')].map(e => e.textContent)
-    // Not itself, nor a done task; another machine's with its label.
-    await vi.waitFor(() => expect(refs()).toEqual(['DEMO-37', 'b:ELA-3']))
-    const input = document.querySelector<HTMLInputElement>('.task-after-search input')!
-    input.value = 'api'
-    input.dispatchEvent(new Event('input'))
-    await vi.waitFor(() => expect(refs()).toEqual(['b:ELA-3']))
-    document.querySelector<HTMLButtonElement>('.task-after-choice')!.click()
-    await flushPromises()
-    expect([...document.querySelectorAll('.task-after-pick .task-wait-chip')].map(c => c.textContent?.trim())).toEqual(['b:ELA-3'])
-    // A key typed for a task the Board does not list is taken as it is.
-    input.value = 'vm-str:ELA-9'
-    input.dispatchEvent(new Event('input'))
-    await vi.waitFor(() => expect(refs()).toEqual(['vm-str:ELA-9']))
-    document.querySelector<HTMLButtonElement>('.task-after-choice')!.click()
-    await flushPromises()
-    button(/^Start after 2 tasks$/)!.click()
-    await vi.waitFor(() => expect(sent).toHaveLength(1))
-    expect(sent[0]).toEqual({ url: 'action', body: { machine: 'a', id: 'demo/1', action: 'delegate', after: ['b:ELA-3', 'vm-str:ELA-9'] } })
-  })
-
-  it('the board\'s refusal (a circle, an unknown id, a machine that does not answer) is shown as it is', async () => {
-    startReply = { agent, agents: ['claude'], slots: null }
-    await open(todo)
-    await vi.waitFor(() => expect(button(/^Start after…$/)).toBeTruthy())
-    button(/^Start after…$/)!.click()
-    await vi.waitFor(() => expect(document.querySelector('.task-after-choice')).toBeTruthy())
-    document.querySelector<HTMLButtonElement>('.task-after-choice')!.click()
-    await flushPromises()
-    refuse = 'DEMO-1 cannot wait for that: tasks would wait on each other (DEMO-1 → DEMO-37 → DEMO-1). Nothing was changed.'
-    button(/^Start after DEMO-37$/)!.click()
-    await vi.waitFor(() => expect(document.querySelector('.task-sheet-error')?.textContent).toBe(refuse))
-    // The picker stays, with its pick, to change it.
-    expect(document.querySelector('.task-after-pick .task-wait-chip')?.textContent?.trim()).toBe('DEMO-37')
-  })
-
-  it('a task that waits: what for (its key, done or not), and Stop waiting sends after --clear', async () => {
-    const waiting: TaskRow = { ...todo, state: 'working', stage: 'after', group: 'working', msg: 'queued after DEMO-37' }
-    await open(waiting, { after: { waitsFor: ['demo/37', 'demo/36'], left: ['demo/37'], waiting: true, forYou: '', titles: { 'demo/37': 'Login page' } } })
-    await vi.waitFor(() => expect(document.querySelector('.task-wait')).toBeTruthy())
-    const chips = [...document.querySelectorAll('.task-wait .task-wait-chip')]
-    // Named by their keys, as the Board names them; the one done marked.
-    expect(chips.map(c => c.firstChild?.textContent?.trim())).toEqual(['DEMO-37', 'DEMO-36'])
-    expect(chips.map(c => c.querySelector('small')?.textContent ?? '')).toEqual(['', 'done'])
-    expect(document.querySelector('.task-wait-line')?.textContent).toContain('Waits for')
-    expect(chips[0]!.getAttribute('title')).toBe('Login page')
-    // Its line is not said twice.
-    expect(document.querySelector('.task-sheet-msg')).toBeNull()
-    document.querySelector<HTMLButtonElement>('.task-wait-clear')!.click()
-    await vi.waitFor(() => expect(sent).toHaveLength(1))
-    expect(sent[0]).toEqual({ url: 'after', body: { machine: 'a', id: 'demo/1' } })
-  })
-
-  it('a task in the queue: its place', async () => {
-    await open({ ...todo, state: 'working', stage: 'queued', group: 'working', queue: 2, msg: 'Waiting for a free slot' })
-    await vi.waitFor(() => expect(document.querySelector('.task-wait')?.textContent).toContain('Waiting for a free slot · 2nd in the queue'))
-    expect(document.querySelector('.task-wait h4')?.textContent).toBe('In the queue')
-  })
-
-  it('a task of the backlog that is to wait: said, with Start and Stop waiting', async () => {
-    startReply = { agent, agents: ['claude'], slots: null }
-    await open(todo, { after: { waitsFor: ['demo/37'], left: ['demo/37'], waiting: false, forYou: '', titles: {} } })
-    await vi.waitFor(() => expect(document.querySelector('.task-wait-line')?.textContent).toContain('Will wait for'))
-    expect(button(/^Start$/)).toBeTruthy()
-    expect(document.querySelector('.task-wait-clear')).toBeTruthy()
-  })
-})
-
-describe('asking the coordinator from the task sheet', () => {
-  it('offers a separate question for a to-do task on another machine, then opens the coordinator', async () => {
-    const { w } = await sheet(true)
-    await w.setProps({ task: { ...task, stage: 'todo', state: 'idle', group: 'todo' }, machine: 'remote' })
-    await flushPromises()
-    const ask = w.findAll('button').find(b => b.text() === 'Ask the coordinator')!
-    await ask.trigger('click')
-    await w.get('textarea').setValue('What does it need?')
-    await w.get('form.task-question').trigger('submit')
-    await flushPromises()
-    expect(questionBody).toEqual({ machine: 'remote', id: 'demo/1', text: 'What does it need?' })
-    await vi.waitFor(() => expect(w.emitted('coordinator')?.[0]).toEqual(['remote', expect.objectContaining({ id: 'demo/1' })]))
-    expect(held).toHaveLength(0)
-    w.unmount()
-  })
-  it('keeps a failed question editable and clears it when switching tasks', async () => {
-    questionFails = true
-    const { w } = await sheet(true)
-    await w.findAll('button').find(b => b.text() === 'Ask the coordinator')!.trigger('click')
-    await w.get('textarea').setValue('Why?')
-    await w.get('form.task-question').trigger('submit')
-    await flushPromises()
-    await vi.waitFor(() => expect(w.get('textarea').attributes('disabled')).toBeUndefined())
-    expect(w.props('open')).toBe(true)
-    expect((w.get('textarea').element as HTMLTextAreaElement).value).toBe('Why?')
-    expect(w.emitted('coordinator')).toBeUndefined()
-    await w.setProps({ machine: 'another' })
-    await flushPromises()
-    expect(w.find('form.task-question').exists()).toBe(false)
-    questionFails = false
-    w.unmount()
-  })
-})
-
-it('hides coordinator questions on archived task sheets', async () => {
-  const { w } = await sheet(true)
-  expect(w.text()).toContain('Ask the coordinator')
-  await w.setProps({ task: { ...task, archived: true } })
-  expect(w.text()).not.toContain('Ask the coordinator')
+it('shows the merge running, then a refusal in plain words under the button and on the badge', async () => {
+  const w = await mountSuspended(TaskSheet, { props: { card }, global: { stubs } })
+  await w.get('[data-testid="step-user"]').trigger('click')
+  await vi.waitFor(() => expect(w.find('[data-testid="step-user-busy"]').exists()).toBe(true))
+  release()
+  const said = 'The PR on GitHub is not at the task\'s latest commit'
+  await vi.waitFor(() => expect(w.get('[data-testid="step-user-refused"]').text()).toContain(said))
+  expect(w.find('[data-testid="step-user-busy"]').exists()).toBe(false)
+  expect(w.find('[data-testid="task-badge"]').exists()).toBe(false) // said once, under the button
+  // The board read again: the badge carries the refusal, phrased the same; a new step clears it.
+  await w.setProps({ card: { ...card, yourTurn: badge } })
+  expect(w.get('[data-testid="step-user-refused"]').text()).toContain(said)
+  await w.setProps({ card: { ...card, yourTurn: 'Deploy' } })
+  expect(w.find('[data-testid="step-user-refused"]').exists()).toBe(false)
+  expect(w.get('[data-testid="task-badge"]').text()).toBe('Deploy')
+  await w.setProps({ card: { ...card, yourTurn: 'Merge: merge: 2 check(s) failed' } })
+  expect(w.get('[data-testid="task-badge"]').text()).toContain('2 check(s) failed on the PR: the agent is asked to fix them')
   w.unmount()
 })
 
-it('a late question reply never opens the coordinator over another task', async () => {
-  questionHeld = true
-  const { w } = await sheet(true)
-  await w.findAll('button').find(b => b.text() === 'Ask the coordinator')!.trigger('click')
-  await w.get('textarea').setValue('What does it need?')
-  await w.get('form.task-question').trigger('submit')
-  await vi.waitFor(() => expect(held).toHaveLength(1))
-  await w.setProps({ machine: 'another' })
-  held.shift()!()
-  await flushPromises()
-  expect(w.emitted('coordinator')).toBeUndefined()
-  expect(w.props('open')).toBe(true)
-  questionHeld = false
+// Each case of a task waiting for the user opens on To do, with what it needs.
+const plan = planSteps(wherdr, { type: 'visual' })
+const at = (i: number, more: Partial<StepState> = {}): StepState => ({ ...initialState(), started: true, at: i, ...more })
+const waiting = (more: Partial<Card>): Card => ({ ...card, plan, userLabel: undefined, ...more })
+const cases: [string, Card, string, string[]][] = [
+  ['a visual merge', waiting({
+    yourTurn: 'Look at the screenshots, then merge', userLabel: 'Merge', links: [{ label: 'pr', url: 'https://github.com/o/r/pull/7' }],
+    state: at(4, { yourTurn: { reason: 'user', badge: 'Look at the screenshots, then merge' }, rounds: { review: 1 }, shots: { work: [{ file: 'aaaaaaaaaaaa.png', phase: 'after', at: 1 }] } }),
+  }), 'merge', ['todo-shots', 'step-user', 'todo-back', 'todo-pr', 'todo-review-note']],
+  ['a decision after send-backs', waiting({
+    yourTurn: 'Decide: review failed 4 times',
+    state: at(3, { yourTurn: { reason: 'rounds', badge: 'Decide: review failed 4 times', advice: { outcome: 'round', why: 'New finding: x', options: ['round', 'split'], findings: [] } } }),
+  }), 'decide', []],
+  ['a stopped task', waiting({ yourTurn: 'Stopped by the user: wrong way', stopped: { by: 'the user', why: 'wrong way', at: 1 }, state: at(1) }), 'stopped', []],
+  ['a step the user ends', waiting({ yourTurn: 'Deploy it', userLabel: 'Deployed', state: at(4, { yourTurn: { reason: 'user', badge: 'Deploy it' } }) }), 'step', ['step-user', 'todo-back']],
+  ['an agent question', waiting({ yourTurn: 'Which port?', asks: { kind: 'question', text: 'Which port?' }, state: at(1) }), 'ask', []],
+  ['a refused merge', waiting({ yourTurn: 'Merge: merge: 2 check(s) failed', state: at(4, { yourTurn: { reason: 'action', badge: 'Merge: merge: 2 check(s) failed' } }) }), 'refused', ['task-retry', 'task-more']],
+  ['a blocked task', waiting({ yourTurn: 'WHR-2, which this task starts after, failed', phase: 'todo', state: undefined }), 'blocked', ['task-start']],
+]
+
+it.each(cases)('%s opens on To do with what it needs', async (_, c, kind, shown) => {
+  const w = await mountSuspended(TaskSheet, { props: { card: c }, global: { stubs } })
+  expect(w.get('[role="tab"][aria-selected="true"]').attributes('data-tab')).toBe('todo')
+  expect(w.get('[data-testid="task-todo"]').attributes('data-todo')).toBe(kind)
+  for (const id of shown) expect(w.find(`[data-testid="${id}"]`).exists(), id).toBe(true)
+  if (kind === 'decide') expect(w.findAll('[data-choice]').map(b => b.attributes('data-choice'))).toEqual(['round', 'split'])
+  if (kind === 'stopped') expect(w.findAll('[data-resume]').map(b => b.attributes('data-resume'))).toEqual(['continue', 'as-is', 'archive'])
+  if (kind === 'ask') expect(w.get('[data-testid="task-badge"]').text()).toBe('Which port?')
   w.unmount()
 })
 
-it('opens coordinator replies in one tap without sending a question', async () => {
-  const { w } = await sheet(true)
-  expect(w.find('form.task-question').exists()).toBe(false)
-  await w.findAll('button').find(b => b.text() === 'Coordinator replies')!.trigger('click')
-  expect(w.emitted('coordinator')?.[0]).toEqual(['a', expect.objectContaining({ id: 'demo/1' })])
-  expect(w.props('open')).toBe(false)
+it('a task not waiting for the user opens as before, on its description', async () => {
+  const w = await mountSuspended(TaskSheet, { props: { card: { ...card, description: 'Do it', yourTurn: undefined, userLabel: undefined } }, global: { stubs } })
+  expect(w.get('[role="tab"][aria-selected="true"]').attributes('data-tab')).toBe('description')
+  expect(w.find('[data-tab="todo"]').exists()).toBe(false)
   w.unmount()
 })
 
-
-it('ends a waiting conversation on its machine and refreshes the sheet', async () => {
-  registerEndpoint('/api/tasks/action', { method: 'POST', handler: async event => {
-    actionBody = await readBody(event)
-    if (actionFails) { setResponseStatus(event, 502); return { error: 'Conversation is busy' } }
-    return hold()
-  } })
-  const { w, vm } = await sheet(true)
-  await w.setProps({ task: { ...task, chat: true, stage: 'asks', state: 'blocked' }, machine: 'remote' })
-  await flushPromises()
-  expect(w.find('.task-finish').text()).toBe('End conversation')
-  expect(w.text()).toContain('Conversation')
-  expect(w.text()).not.toContain('same limit')
-  const before = detailsReads
-  const done = vm.act('finish')
-  await flushPromises()
-  expect(actionBody).toEqual({ machine: 'remote', id: 'demo/1', action: 'finish' })
-  held.shift()!()
-  await done
-  await flushPromises()
-  expect(detailsReads).toBeGreaterThan(before)
-  actionFails = true
-  await vm.act('finish')
-  await flushPromises()
-  expect(w.text()).toContain('Conversation is busy')
-  actionFails = false
-  registerEndpoint('/api/tasks/action', { method: 'POST', handler: hold })
-  w.unmount()
-})
-
-describe('attempt choices in the task sheet', () => {
-  it('requires confirmation and disables unpassed or unavailable attempts', async () => {
-    shown.stage = 'pick'
-    shown.attempts = [
-      { letter: 'A', agent: 'claude', standing: 'passed', stage: 'tried', stat: '' },
-      { letter: 'B', agent: 'codex', standing: 'out', stage: 'failed', stat: '' },
-    ]
-    const { w } = await sheet(true)
-    await w.setProps({ task: { ...task, stage: 'pick' } })
-    await flushPromises()
-    const buttons = () => w.findAll('.task-attempt button')
-    await vi.waitFor(() => expect(buttons()).toHaveLength(2))
-    await vi.waitFor(() => expect(buttons()[0]!.attributes('disabled')).toBeUndefined())
-    expect(buttons()[1]!.attributes('disabled')).toBeDefined()
-    confirmation.accepted = false
-    await buttons()[0]!.trigger('click')
-    await flushPromises()
-    expect(w.find('.task-sheet-error').exists()).toBe(false)
-    expect(buttons()[0]!.attributes('disabled')).toBeUndefined()
-    cachedAt.value = Date.now()
-    await flushPromises()
-    expect(buttons()[0]!.attributes('disabled')).toBeDefined()
-    cachedAt.value = null
-    await w.setProps({ reachable: false })
-    expect(buttons()[0]!.attributes('disabled')).toBeDefined()
-    confirmation.accepted = true
-    shown.stage = 'approval'
-    delete shown.attempts
-    w.unmount()
-  })
-})
-
-
-describe('handover history in the task sheet', () => {
-  afterEach(() => { delete shown.handovers })
-
-  it('omits history for older details replies', async () => {
-    delete shown.handovers
-    const { w } = await sheet(true)
-    expect(w.find('.task-handovers').exists()).toBe(false)
-    w.unmount()
-  })
-
-  it('renders roles, full identities, reasons and dates, omitting missing fields', async () => {
-    shown.handovers = [
-      { at: 1000, role: 'worker', from: 'claude/opus', to: 'codex/model', why: 'Out of allowance until tomorrow' },
-      { at: 2000, role: 'reviewer', from: 'codex/model', to: 'claude/opus', why: 'Review rounds exhausted' },
-      { at: null, role: '', from: '', to: 'pi', why: '' },
-    ]
-    const { w } = await sheet(true)
-    const history = w.get('.task-handovers')
-    const rows = history.findAll('li')
-    expect(rows).toHaveLength(3)
-    expect(rows[0]!.text()).toContain('claude/opus')
-    expect(rows[0]!.text()).toContain('codex/model')
-    expect(rows[0]!.text()).toContain('Out of allowance until tomorrow')
-    expect(rows[0]!.text()).toContain('Agent')
-    expect(rows[1]!.text()).toContain('Reviewer')
-    expect(history.findAll('time').map(t => t.attributes('datetime'))).toEqual(['1970-01-01T00:00:01.000Z', '1970-01-01T00:00:02.000Z'])
-    expect(rows[2]!.find('time').exists()).toBe(false)
-    expect(rows[2]!.findAll('p')).toHaveLength(1)
-    w.unmount()
-  })
-})
-
-describe('description editor', () => {
-  let description = "Original\n\nIt's a task\n"
-  let writes: unknown[] = []
-  let refuses = false
-  registerEndpoint('/api/tasks/describe', { method: 'POST', handler: async e => {
-    const body = await readBody(e)
-    writes.push(body)
-    if (refuses) { setResponseStatus(e, 502); return { error: 'CLI refused the description' } }
-    // Match the installed CLI's describe contract.
-    description = body.text.replace(/\r/g, '').trim()
-    return { ok: true }
-  } })
-  async function editor() {
-    writes = []; refuses = false; description = "Original\n\nIt's a task\n"
-    registerEndpoint('/api/tasks/details', () => ({ ...task, pane: null, description }))
-    return (await sheet(true)).w
+// A PR the worker opened with its own tool (Bitbucket here), given as the pr step's link proof.
+it('a link proof that is a PR shows Open the PR at the merge step and on the card', async () => {
+  const url = 'https://bitbucket.org/example-org/example-repo/pull-requests/12'
+  const task: Task = {
+    id: 'WHR-1', project: 'WHR', title: 'A task', description: '', type: 'feature', state: 'working',
+    step: { ...initialState(), started: true, at: 4, proofs: { pr: { link: url } }, yourTurn: { reason: 'user', badge: 'Merge the PR on Bitbucket' } },
   }
-  it('prefills, cancels without writing, and saves multiline text explicitly', async () => {
-    const w = await editor()
-    const block = () => w.get('.task-description')
-    await block().get('button').trigger('click')
-    expect(block().get('textarea').element.value).toBe(description)
-    await block().get('textarea').setValue('discard')
-    await block().findAll('button')[1]!.trigger('click')
-    expect(writes).toEqual([])
-    await block().get('button').trigger('click')
-    expect(block().get('textarea').element.value).toBe(description)
-    const text = "\n  It's $(data); `literal`\n\nFinal line\n\n"
-    await block().get('textarea').setValue(text)
-    expect(writes).toEqual([])
-    await block().get('form').trigger('submit')
-    await flushPromises()
-    expect(writes).toEqual([{ machine: 'a', id: 'demo/1', text }])
-    const stored = text.replace(/\r/g, '').trim()
-    await vi.waitFor(() => expect(block().get('.task-sheet-text').element.textContent).toBe(stored))
-    await block().get('button').trigger('click')
-    expect(block().get('textarea').element.value).toBe(stored)
-    w.unmount()
-  })
-  it('keeps the draft and CLI error after refusal, then retries', async () => {
-    const w = await editor()
-    await w.get('.task-description button').trigger('click')
-    await w.get('.task-description textarea').setValue('My draft\nkept')
-    refuses = true
-    await w.get('.task-description form').trigger('submit'); await flushPromises()
-    expect(w.get('.task-description textarea').element.value).toBe('My draft\nkept')
-    await vi.waitFor(() => expect(w.get('.task-description [role=alert]').text()).toContain('CLI refused'))
-    refuses = false
-    await w.get('.task-description form').trigger('submit'); await flushPromises()
-    await vi.waitFor(() => expect(w.find('.task-description textarea').exists()).toBe(false))
-    w.unmount()
-  })
-  it('blocks offline and archived tasks, including a disconnect during editing', async () => {
-    const w = await editor()
-    await w.get('.task-description button').trigger('click')
-    await w.get('.task-description textarea').setValue('draft')
-    await w.setProps({ reachable: false })
-    await w.get('.task-description form').trigger('submit'); await flushPromises()
-    expect(writes).toEqual([])
-    expect(w.get('.task-description textarea').element.value).toBe('draft')
-    await w.setProps({ task: { ...task, archived: true }, reachable: true })
-    await w.get('.task-description form').trigger('submit'); await flushPromises()
-    expect(writes).toEqual([])
-    w.unmount()
-    const other = await editor()
-    await other.setProps({ reachable: false })
-    expect(other.get('.task-description button').attributes('disabled')).toBeDefined()
-    await other.setProps({ task: { ...task, archived: true } })
-    expect(other.find('.task-description button').exists()).toBe(false)
-    other.unmount()
-  })
+  const c = cardOf(task, planSteps(company, { type: 'feature' }), [])
+  expect(mainLink(c)).toEqual({ label: 'PR', url })
+  expect(linkLabel(mainLink(c)!)).toBe('PR #12')
+  const w = await mountSuspended(TaskSheet, { props: { card: c }, global: { stubs } })
+  expect(w.get('[data-testid="task-todo"]').attributes('data-todo')).toBe('step')
+  expect(w.get('[data-testid="todo-pr"]').attributes('href')).toBe(url)
+  expect(w.get('[data-testid="step-user"]').text()).toBe('I merged it')
+  w.unmount()
+  // A proof stored with the note's closing period is still the PR.
+  const dotted = cardOf({ ...task, step: { ...task.step!, proofs: { pr: { link: `${url}.` } } } }, planSteps(company, { type: 'feature' }), [])
+  expect(linkLabel(mainLink(dotted)!)).toBe('PR #12')
 })
 
-it('keeps research and conversation badges exclusive for typed tasks', async () => {
-  const w = await mountSuspended(TaskSheet, {
-    props: { task, machine: 'a', open: true },
-    global: { stubs: { AppSheet: { template: '<div><slot /></div>' } } },
+let sentBack: unknown
+let backGo: () => void = () => {}
+registerEndpoint('/api/pm/step-back', { method: 'POST', handler: async (e) => { sentBack = await readBody(e); await new Promise<void>((r) => { backGo = r }); return { task: {} } } })
+it('a step the user ends is sent back with a note too', async () => {
+  sentBack = undefined
+  const w = await mountSuspended(TaskSheet, { props: { card: cases.find(c => c[2] === 'step')![1] }, global: { stubs } })
+  await w.get('textarea[data-testid="todo-back-note"]').setValue('Deploy to staging first')
+  await w.get('[data-testid="todo-back"]').trigger('submit')
+  await vi.waitFor(() => expect(sentBack).toEqual({ id: 'WHR-1', note: 'Deploy to staging first' }))
+  backGo()
+  await vi.waitFor(() => expect(w.get('[data-testid="todo-back-send"]').text()).toBe('Sent back'))
+  w.unmount()
+})
+
+it('a decision or a stopped task has no Send back', async () => {
+  for (const k of ['decide', 'stopped']) {
+    const w = await mountSuspended(TaskSheet, { props: { card: cases.find(c => c[2] === k)![1] }, global: { stubs } })
+    expect(w.find('[data-testid="todo-back"]').exists(), k).toBe(false)
+    w.unmount()
+  }
+})
+
+it('a step with no agent step before it has no Send back', async () => {
+  const first = [{ ...plan[0]!, holder: 'none' as const, ends: 'user' as const }, ...plan.slice(1)]
+  const w = await mountSuspended(TaskSheet, { props: { card: waiting({ plan: first, userLabel: 'Approve', state: at(0, { yourTurn: { reason: 'user', badge: 'Approve' } }) }) }, global: { stubs } })
+  expect(w.find('[data-testid="todo-back"]').exists()).toBe(false)
+  w.unmount()
+})
+
+it('a visual merge is sent back with a note: Send back alone loads until the server answered, then says Sent back', async () => {
+  const w = await mountSuspended(TaskSheet, { props: { card: cases[0]![1] }, global: { stubs } })
+  await w.get('textarea[data-testid="todo-back-note"]').setValue('The button is cut on the phone')
+  await w.get('[data-testid="todo-back"]').trigger('submit')
+  const send = () => w.get('[data-testid="todo-back-send"]')
+  // At once, before the server answered: loading and disabled; the step's button disabled, not loading.
+  expect([send().html().includes('animate-spin'), send().attributes('disabled')]).toEqual([true, ''])
+  expect([w.get('[data-testid="step-user"]').html().includes('animate-spin'), w.get('[data-testid="step-user"]').attributes('disabled')]).toEqual([false, ''])
+  await vi.waitFor(() => expect(sentBack).toEqual({ id: 'WHR-1', note: 'The button is cut on the phone' }))
+  backGo()
+  await vi.waitFor(() => expect(send().text()).toBe('Sent back'))
+  expect([send().classes().includes('confirmed'), send().html().includes('animate-spin')]).toEqual([true, false])
+  await vi.waitFor(() => expect(send().text()).toBe('Send back'))
+  w.unmount()
+})
+
+// A review over its time limit, its reviewer gone: one plain sentence and Restart the review.
+let restarted: unknown
+registerEndpoint('/api/pm/review-restart', { method: 'POST', handler: async (e) => { restarted = await readBody(e); return { task: {} } } })
+it('a stalled review says why in plain words and restarts the review', async () => {
+  const review = plan.findIndex(p => p.id === 'review')
+  const c = waiting({ holder: 'reviewer', step: 'review', yourTurn: 'Check review: over 45m', state: at(review, { yourTurn: { reason: 'timeout', badge: 'Check review: over 45m' } }) })
+  const w = await mountSuspended(TaskSheet, { props: { card: c }, global: { stubs } })
+  expect(w.get('[data-testid="task-todo"]').attributes('data-todo')).toBe('review')
+  expect(w.get('[data-testid="task-badge"]').text()).toBe('The reviewer stopped without giving a verdict. Restart the review to review the PR\'s latest commit again.')
+  await w.get('[data-testid="todo-review-restart"]').trigger('click')
+  await vi.waitFor(() => expect(restarted).toEqual({ id: 'WHR-1' }))
+  // A reviewer that exited right after starting: the task waits on that failure, the restart is offered too.
+  await w.setProps({ card: { ...c, yourTurn: 'The reviewer (claude) stopped right after starting', state: at(review) } })
+  expect(w.get('[data-testid="task-todo"]').attributes('data-todo')).toBe('review')
+  w.unmount()
+})
+
+// A deploy the coordinator holds, past its time limit: what waits, and Ask the coordinator.
+let asked: unknown
+registerEndpoint('/api/pm/ask-coordinator', { method: 'POST', handler: async (e) => { asked = await readBody(e); return { task: {} } } })
+it('a coordinator-held step past its limit says what waits and asks the coordinator', async () => {
+  const deploy = planSteps(company, { type: 'feature' })
+  const over = { reason: 'timeout' as const, badge: 'Check deploy: over 90m' }
+  const c = waiting({ plan: deploy, holder: 'coordinator', step: 'deploy', yourTurn: over.badge, state: at(5, { since: Date.now() - 100 * 60_000, yourTurn: over }) })
+  const w = await mountSuspended(TaskSheet, { props: { card: c }, global: { stubs } })
+  expect(w.get('[data-testid="task-todo"]').attributes('data-todo')).toBe('coordinator')
+  expect(w.get('[data-testid="task-badge"]').text()).toBe('Waiting for the coordinator to check the deploy')
+  expect(w.get('[data-testid="todo-coordinator-wait"]').text()).toBe('At this step for 1 h 40 min')
+  expect(w.find('[data-testid="task-more"]').exists()).toBe(true)
+  await w.get('[data-testid="todo-ask-coordinator"]').trigger('click')
+  await vi.waitFor(() => expect(asked).toEqual({ id: 'WHR-1' }))
+  // The task read again: asked, off Your turn.
+  await w.setProps({ card: { ...c, yourTurn: undefined, state: at(5, { since: 1 }), log: [{ at: 2, by: 'user', text: 'asked the coordinator to check the deploy step' }] } })
+  expect(w.get('[data-testid="todo-ask-coordinator"]').text()).toBe('Asked')
+  expect(w.get('[data-testid="todo-ask-coordinator"]').attributes()).toHaveProperty('disabled')
+  w.unmount()
+})
+
+it('shows the spec changes under the description, newest last', async () => {
+  const specNotes = [{ at: 1, by: 'coordinator CO', text: 'Keep the light theme.' }, { at: 2, by: 'coordinator CO', text: 'No toggle.' }]
+  const w = await mountSuspended(TaskSheet, { props: { card: { ...card, yourTurn: undefined, description: 'A dark theme.', specNotes } }, global: { stubs } })
+  await w.get('[data-tab="description"]').trigger('click')
+  const html = w.get('[data-testid="task-panel"]').html()
+  expect(html.indexOf('task-description')).toBeLessThan(html.indexOf('task-spec-notes'))
+  expect(w.findAll('.task-spec-note').map(n => n.text().split(' ').slice(-2).join(' '))).toEqual(['light theme.', 'No toggle.'])
+  w.unmount()
+})
+
+it('renders the description as Markdown, with no raw HTML', async () => {
+  const description = 'Intro with **bold** and `npm test`.\n\n- one\n- two\n\n<img src=x onerror="alert(1)"><script>alert(2)</script><b style="color:red">raw</b>'
+  const w = await mountSuspended(TaskSheet, { props: { card: { ...card, yourTurn: undefined, description } }, global: { stubs } })
+  await w.get('[data-tab="description"]').trigger('click')
+  const desc = w.get('[data-testid="task-description"]')
+  expect(desc.find('strong').text()).toBe('bold')
+  expect(desc.find('code').text()).toBe('npm test')
+  expect(desc.find('code').attributes('role')).toBeUndefined() // not a chat control here
+  expect(desc.findAll('li').map(li => li.text())).toEqual(['one', 'two'])
+  expect(desc.find('script').exists()).toBe(false)
+  expect(desc.find('[onerror]').exists()).toBe(false)
+  expect(desc.find('[style]').exists()).toBe(false)
+  expect(desc.text()).toContain('<script>alert(2)</script>') // shown as text
+  w.unmount()
+})
+
+it('a merge step shows the worker\'s and the reviewer\'s notes, full width, folded, with Show more, as tabs on the phone', async () => {
+  const report = 'Added the **notes**.\n\n- Done when: both notes show\n- Tested: `npx vitest related`\n\nMore lines\n\nAnd more'
+  const fixed = { id: 'cut', severity: 'major' as const, title: 'Button cut on the phone', where: 'app/x.vue:3', proof: 'shot' }
+  const c = waiting({
+    yourTurn: 'Look at the screenshots, then merge', userLabel: 'Merge',
+    state: at(4, { yourTurn: { reason: 'user', badge: 'Look at the screenshots, then merge' }, rounds: { review: 1 }, proofs: { work: { report } },
+      reviews: { review: [{ findings: [fixed] }] }, minor: { review: [{ id: 'name', severity: 'minor', title: 'A clearer name' }] } }),
   })
-  await flushPromises()
-  await w.setProps({ task: { ...task, research: true, chat: false } })
-  expect(w.findAll('.task-chip').map(chip => chip.text())).toContain('research')
-  expect(w.findAll('.task-chip').map(chip => chip.text())).not.toContain('Conversation')
-  await w.setProps({ task: { ...task, research: false, chat: true } })
-  expect(w.findAll('.task-chip').map(chip => chip.text())).toContain('Conversation')
-  expect(w.findAll('.task-chip').map(chip => chip.text())).not.toContain('research')
-  await w.setProps({ task: { ...task, research: false, chat: false } })
-  expect(w.findAll('.task-chip').map(chip => chip.text())).not.toContain('research')
-  expect(w.findAll('.task-chip').map(chip => chip.text())).not.toContain('Conversation')
+  // Tall content: FoldText folds it (the test DOM has no layout).
+  const tall = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(1000)
+  const w = await mountSuspended(TaskSheet, { props: { card: c }, global: { stubs } })
+  const worker = w.get('[data-testid="todo-worker-note"]'), review = w.get('[data-testid="todo-review-note"]')
+  expect(worker.text()).toContain('Worker\'s note')
+  expect(worker.find('strong').text()).toBe('notes') // Markdown
+  expect(review.text()).toContain('Review passed, 1 send-back.')
+  expect(review.findAll('li').map(li => li.text())).toEqual(['[major] Button cut on the phone (app/x.vue:3)', 'A clearer name'])
+  for (const n of [worker, review]) {
+    expect(n.find('.msg-fold').classes()).toContain('folded')
+    expect(n.get('.msg-fold-btn').text()).toBe('Show more')
+  }
+  await worker.get('.msg-fold-btn').trigger('click')
+  expect(worker.find('.msg-fold').classes()).not.toContain('folded')
+  // Full width, stacked; on the phone (CSS) Worker / Reviewer tabs pick the one shown.
+  const notes = w.get('[data-testid="todo-notes"]')
+  expect(notes.findAll('[role="tab"]').map(t => t.text())).toEqual(['Worker', 'Reviewer'])
+  expect(notes.attributes('data-shown')).toBe('worker')
+  await notes.get('[data-note="review"]').trigger('click')
+  expect(notes.attributes('data-shown')).toBe('review')
+  expect(notes.get('[data-note="review"]').attributes('aria-selected')).toBe('true')
+  tall.mockRestore()
+  w.unmount()
+})
+
+// An approved merge, from the task the server keeps: the same on any device and after a reload.
+const approvedCard = (step: Partial<StepState>, more: Partial<Task> = {}) => cardOf({
+  id: 'WHR-3', project: 'WHR', title: 'Approved', description: '', type: 'visual', state: 'working', createdAt: 1,
+  step: at(4, { approved: { by: 'user', at: 1 }, shots: { work: [{ file: 'aaaaaaaaaaaa.png', phase: 'after', at: 1 }] }, ...step }), ...more,
+}, plan, [])
+
+it('an approved merge keeps Merge loading with what it waits for, until it merges or fails', async () => {
+  // Second in the merge queue, its last try refused by the queue (not the user's): loading, no Try again.
+  const queued = approvedCard({ yourTurn: { reason: 'action', badge: 'Merge: merge: checks still running', error: 'merge: checks still running' } }, { queue: 2 })
+  for (let reload = 0; reload < 2; reload++) {
+    const w = await mountSuspended(TaskSheet, { props: { card: queued }, global: { stubs } })
+    expect(w.get('[data-testid="task-todo"]').attributes('data-todo')).toBe('merge')
+    expect(w.get('[data-testid="step-user"]').attributes('disabled')).toBeDefined()
+    expect(w.get('[data-testid="step-user-waits"]').text()).toBe('Waiting: 2nd in merge queue')
+    expect(w.find('[data-testid="task-retry"]').exists()).toBe(false)
+    w.unmount()
+  }
+  // Its machine offline: said under the button.
+  const offline = await mountSuspended(TaskSheet, { props: { card: { ...approvedCard({}), held: 'its machine is offline' } }, global: { stubs } })
+  expect(offline.get('[data-testid="step-user-waits"]').text()).toBe('Waiting: its machine is offline')
+  offline.unmount()
+  // Merged: no longer Your turn, no button.
+  const merged = await mountSuspended(TaskSheet, { props: { card: approvedCard({ done: true }) }, global: { stubs } })
+  expect(merged.find('[data-testid="task-todo"]').exists()).toBe(false)
+  expect(merged.find('[data-testid="step-user"]').exists()).toBe(false)
+  merged.unmount()
+  // Failed, out of the queue: the user's again, Try again enabled with the reason in plain words.
+  const failed = await mountSuspended(TaskSheet, { props: { card: approvedCard({ yourTurn: { reason: 'action', badge: 'Merge: merge: 2 check(s) failed', error: 'merge: 2 check(s) failed' } }) }, global: { stubs } })
+  expect(failed.get('[data-testid="task-retry"]').attributes('disabled')).toBeUndefined()
+  expect(failed.get('[data-testid="task-badge"]').text()).toContain('2 check(s) failed')
+  expect(failed.find('[data-testid="step-user-waits"]').exists()).toBe(false)
+  failed.unmount()
+})
+
+// An approved merge stuck on a conflict no agent solves: no spinner, why in plain words, Start the worker.
+let startedWorker: unknown
+registerEndpoint('/api/pm/worker-start', { method: 'POST', handler: async (e) => { startedWorker = await readBody(e); return { task: {} } } })
+it('an approved merge stuck on its conflict offers Start the worker instead of a spinner', async () => {
+  const w = await mountSuspended(TaskSheet, { props: { card: approvedCard({ catchUp: { base: 'v3', from: 'abc1234', at: 0 } }) }, global: { stubs } })
+  expect(w.get('[data-testid="step-user"]').html()).not.toContain('animate-spin')
+  expect(w.find('[data-testid="step-user-waits"]').exists()).toBe(false)
+  expect(w.get('[data-testid="step-user-stuck"]').text()).toBe('Its PR conflicts with v3 and no agent is solving it. Start the worker to solve the conflict; the merge then goes on.')
+  await w.get('[data-testid="todo-worker-start"]').trigger('click')
+  await vi.waitFor(() => expect(startedWorker).toEqual({ id: 'WHR-3' }))
+  // Its worker on it: no button, the merge waits as before.
+  await w.setProps({ card: approvedCard({ catchUp: { base: 'v3', from: 'abc1234', at: 0 }, agent: { kind: 'catch-up', at: 1 } }) })
+  expect(w.find('[data-testid="todo-worker-start"]').exists()).toBe(false)
+  w.unmount()
+  // Its worker ended after its revival, no coordinator to take it: the user's turn, and still Start the worker.
+  const ended = approvedCard({ catchUp: { base: 'v3', from: 'abc1234', at: 0 }, agent: { kind: 'catch-up', at: 1, revived: 2, waits: AGENT_ENDED, told: 'user' } })
+  expect(ended.yourTurn).toBe(AGENT_ENDED)
+  const u = await mountSuspended(TaskSheet, { props: { card: ended }, global: { stubs } })
+  expect(u.get('[data-testid="task-badge"]').text()).toBe('The merge waits for its worker')
+  expect(u.get('[data-testid="step-user-stuck"]').text()).toContain('Its worker ended')
+  startedWorker = undefined
+  await u.get('[data-testid="todo-worker-start"]').trigger('click')
+  await vi.waitFor(() => expect(startedWorker).toEqual({ id: 'WHR-3' }))
+  u.unmount()
+})
+
+it('links a step\'s commit to the repository of its own PR, not a task-level link to another one', async () => {
+  const sha = '0123456789abcdef0123456789abcdef01234567'
+  const c: Card = { ...card, yourTurn: undefined, userLabel: undefined, plan: planSteps(wherdr, { type: 'simple' }),
+    links: [{ label: 'PR', url: 'https://github.com/example/other/pull/12' }, { label: 'PR', url: 'https://github.com/example/task/pull/34' }],
+    state: { ...initialState(), started: true, at: 2, proofs: { work: { commit: sha, link: 'https://github.com/example/task/pull/34' } } } }
+  const w = await mountSuspended(TaskSheet, { props: { card: c }, global: { stubs } })
+  await w.get('[data-tab="plan"]').trigger('click')
+  expect(w.get('[data-proof="commit"] a').attributes('href')).toBe(`https://github.com/example/task/commit/${sha}`)
+  w.unmount()
+})
+
+it('To do shows the TL;DR, the screenshots under it, then a link to Comments (the reports in order); History merges the log', async () => {
+  const report = 'Built **it**.'
+  const log = [
+    { at: 1, by: 'worker claude opus', text: 'work: done' },
+    { at: 2, by: 'engine', text: 'review: sent to the reviewer' },
+    { at: 3, by: 'reviewer codex gpt', text: 'review: verdict, 1 finding(s)' },
+    { at: 4, by: 'worker claude opus', text: 'work: done' },
+    { at: 5, by: 'reviewer codex gpt', text: 'review: verdict, 0 finding(s)' },
+  ]
+  const workReports = [{ step: 'work', text: 'First *try*.' }, { step: 'work', text: report }]
+  const c = waiting({
+    description: 'Do it', log, workReports, yourTurn: 'Look at the screenshots, then merge', userLabel: 'Merge', tldr: '- Adds a **CSV** export.\n- Merge goes to v3.',
+    state: at(4, { yourTurn: { reason: 'user', badge: 'Look at the screenshots, then merge' }, proofs: { work: { report } }, reviews: { review: [{ findings: [{ id: 'f', severity: 'major', title: 'Cut', proof: 'p' }] }] }, minor: { review: [] },
+      shots: { work: [{ file: 'aaaaaaaaaaaa.png', phase: 'after', at: 1 }] } }),
+  })
+  const w = await mountSuspended(TaskSheet, { props: { card: c }, global: { stubs } })
+  expect(w.findAll('[role="tab"]').map(t => t.attributes('data-tab'))).toEqual(['todo', 'description', 'plan', 'comments', 'history'])
+  const todo = w.get('[data-testid="task-todo"]').html()
+  expect(w.get('[data-testid="todo-tldr"] strong').text()).toBe('CSV')
+  expect(w.find('[data-testid="todo-notes"]').exists()).toBe(false)
+  expect(todo.indexOf('todo-tldr')).toBeLessThan(todo.indexOf('todo-shots'))
+  expect(todo.indexOf('todo-shots')).toBeLessThan(todo.indexOf('todo-comments'))
+  await w.get('[data-testid="todo-comments"]').trigger('click')
+  expect(w.get('[role="tab"][aria-selected="true"]').attributes('data-tab')).toBe('comments')
+  const comments = w.get('[data-testid="task-comments"]')
+  // Every report as it arrived, the first one too.
+  const said = comments.findAll('[data-kind]')
+  expect(said.map(li => li.attributes('data-label'))).toEqual(['Done', 'Sent back', 'Fixed', 'Passed'])
+  expect(said[0]!.find('em').text()).toBe('try')
+  expect(said[2]!.find('strong').text()).toBe('it')
+  await w.get('[data-tab="history"]').trigger('click')
+  const history = w.get('[data-testid="task-history"]')
+  expect(history.findAll('[data-kind]').map(li => li.attributes('data-label') ?? 'line')).toEqual(['Done', 'line', 'Sent back', 'Fixed', 'Passed'])
+  expect(history.get('.routine').text()).toContain('review: sent to the reviewer')
+  expect(w.find('[data-testid="task-summary"]').exists()).toBe(false)
+  w.unmount()
+  // A new TL;DR waiting for the pace: the notes, with a word.
+  const held = await mountSuspended(TaskSheet, { props: { card: { ...c, tldr: undefined, tldrWaits: true } }, global: { stubs } })
+  expect(held.get('[data-testid="todo-tldr-waits"]').text()).toBe('TL;DR waits for the pace')
+  expect(held.find('[data-testid="todo-worker-note"]').exists()).toBe(true)
+  held.unmount()
+})
+
+it('shows the PR as a badge on the branch line, in the header once that line scrolls away, not again under the description', async () => {
+  let seen: (e: { isIntersecting: boolean }[]) => void = () => {}
+  vi.stubGlobal('IntersectionObserver', class { constructor(cb: typeof seen) { seen = cb } observe() {} disconnect() {} })
+  const url = 'https://github.com/example/task/pull/646'
+  const c: Card = { ...card, yourTurn: undefined, userLabel: undefined, branch: 'feature/x', pr: { base: 'develop' }, description: 'Do it', tags: ['ui'],
+    links: [{ label: 'Jira', url: 'https://jira.example.com/browse/X-1' }, { label: 'PR', url }] }
+  const withLead = { AppSheet: { template: '<section><header><slot name="lead" /></header><slot /></section>' } }
+  const w = await mountSuspended(TaskSheet, { props: { card: c }, global: { stubs: withLead } })
+  const badge = w.get('[data-testid="task-branch-row"] [data-testid="task-pr"]')
+  expect([badge.attributes('href'), badge.attributes('target'), badge.text()]).toEqual([url, '_blank', 'PR #646open'])
+  expect(w.find('header [data-testid="task-pr-head"]').exists()).toBe(false)
+  seen([{ isIntersecting: false }])
+  await nextTick()
+  expect(w.get('header [data-testid="task-pr-head"]').attributes('href')).toBe(url)
+  expect(w.get('[data-testid="task-links"]').findAll('a').map(a => a.text())).toEqual(['Jira'])
+  w.unmount()
+  const none = await mountSuspended(TaskSheet, { props: { card: { ...c, links: [] } }, global: { stubs: withLead } })
+  expect(none.find('[data-testid="task-pr"]').exists()).toBe(false)
+  none.unmount()
+  vi.unstubAllGlobals()
+})
+
+it('the header: the step\'s button first, Stop only while the step\'s agent runs, Check on GitHub and Report a problem in the ⋯ menu', async () => {
+  const merge = waiting({
+    yourTurn: 'Look at the screenshots, then merge', userLabel: 'Merge', links: [{ label: 'pr', url: 'https://github.com/o/r/pull/7' }],
+    state: at(4, { yourTurn: { reason: 'user', badge: 'Look at the screenshots, then merge' }, proofs: { pr: { link: 'https://github.com/o/r/pull/7' } } }),
+  })
+  const w = await mountSuspended(TaskSheet, { props: { card: merge }, global: { stubs } })
+  expect(w.get('.task-sheet-actions').element.firstElementChild!.getAttribute('data-testid')).toBe('step-user')
+  expect(w.get('[data-testid="task-todo"]').find('[data-testid="step-user"]').exists()).toBe(false)
+  expect(w.get('[data-testid="task-pr-state"]').text()).toBe('open')
+  expect(w.find('[data-testid="task-stop"]').exists()).toBe(false)
+  expect(w.find('[data-testid="task-times"]').exists()).toBe(false)
+  await w.get('[data-testid="task-more"] button').trigger('click')
+  expect(menuState.items.map(i => i.label)).toEqual(['Check on GitHub', 'Report a problem'])
+  // The worker's conversation still open at the merge step: no Stop; an agent holding the step: Stop.
+  await w.setProps({ card: { ...merge, agents: { worker: 'core-1' } } })
+  expect(w.find('[data-testid="task-stop"]').exists()).toBe(false)
+  await w.setProps({ card: { ...merge, terminal: 'core-1' } })
+  expect(w.find('[data-testid="task-stop"]').exists()).toBe(true)
+  w.unmount()
+})
+
+// The sheet's close cross is shown (not hidden) and closes it.
+it('shows the close button, and a click closes the sheet', async () => {
+  const w = await mountSuspended(TaskSheet, { props: { card }, attachTo: document.body })
+  const close = await vi.waitFor(() => { const b = document.querySelector<HTMLButtonElement>('.hw-sheet-close'); expect(b).not.toBeNull(); return b! })
+  close.click()
+  await vi.waitFor(() => expect(w.emitted('closed')).toBeTruthy())
   w.unmount()
 })

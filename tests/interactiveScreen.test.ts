@@ -30,15 +30,9 @@ describe('terminal fallback after native recognition', () => {
     expect(classifyScreen({ text, agent: 'codex', choices: parseChoices(text), screen: {} })).toBe('terminal')
     expect(confirmedInput(text)).toBe(false)
   })
-  it.each(['codex-idle.txt', 'claude-idle.txt', 'omp-fresh-nerd.txt', 'omp-idle-footer.txt', 'devin-idle.txt'])(
+  it.each(['codex-idle.txt', 'claude-idle.txt', 'omp-fresh-nerd.txt', 'omp-idle-footer.txt'])(
     'confirms the real message field in %s', name => expect(confirmedInput(fx(name))).toBe(true),
   )
-  it('classifies an idle Devin screen as its input field, not the terminal fallback', () => {
-    const text = fx('devin-idle.txt')
-    expect(classifyScreen({ text, agent: 'devin' })).toBe('input')
-    // An echoed user line shares the ❭ prefix; only the boxed prompt counts.
-    expect(text.indexOf('❭ show me the docs')).toBeGreaterThanOrEqual(0)
-  })
   it.each(['claude', 'codex', 'omp'])('keeps long %s drafts and wrapped footers at the message field', agent => {
     const draft = Array.from({ length: 30 }, (_, i) => `  draft line ${i}`).join('\n')
     const text = agent === 'claude' ? `────────────────\n❯ draft\n${draft}\n────────────────\n  auto mode`
@@ -50,10 +44,36 @@ describe('terminal fallback after native recognition', () => {
   it.each(['pi', 'gemini', 'kimi', null])('does not infer a menu from an unsupported agent %s', agent => {
     expect(classifyScreen({ text: 'A normal reply without a known input marker', agent })).toBe('unknown')
   })
-  it('keeps OpenCode idle reading passive and offers its terminal for a reported block', () => {
-    const text = 'A normal reply without a known input marker'
-    expect(classifyScreen({ text, agent: 'opencode', status: 'idle' })).toBe('unknown')
-    expect(classifyScreen({ text, agent: 'opencode', status: 'blocked' })).toBe('terminal')
+  it.each([
+    '? for shortcuts                                                   auto · Gemini 4 Carbon · medium',
+    '                                                            auto · Gemini 4 Carbon · high',
+    'Press up to edit queued messages                                  auto · Gemini 4 Carbon · low',
+  ])('confirms the Antigravity field with its 1.5.14 footer %j', (footer) => {
+    const text = ['────────────────────────────────────────', '>', '────────────────────────────────────────', footer].join('\n')
+    expect(confirmedInput(text, 'agy')).toBe(true)
+    expect(classifyScreen({ text, agent: 'agy', status: 'idle' })).toBe('input')
+  })
+  it('never reads the Antigravity trust picker as the input field', () => {
+    expect(confirmedInput(fx('agy-trust.txt'), 'agy')).toBe(false)
+  })
+  it.each(['devin-idle.txt', 'devin-idle-quota.txt', 'devin-status-plain.txt', 'devin-idle-edits.txt', 'devin-idle-narrow.txt'])(
+    'confirms the Devin field in %s whatever its footer says', name => {
+      const text = fx(name)
+      expect(confirmedInput(text, 'devin')).toBe(true)
+      expect(classifyScreen({ text, agent: 'devin', status: 'idle' })).toBe('input')
+      // Mid-paint, before the footer is drawn, the field is not confirmed.
+      expect(confirmedInput(text.trimEnd().split('\n').slice(0, -1).join('\n'), 'devin')).toBe(false)
+    },
+  )
+  it.each(['devin-fusion-lead.txt', 'devin-fusion-sidekick.txt', 'devin-menu.txt'])('never reads the Devin picker %s as the field', name => {
+    expect(confirmedInput(fx(name), 'devin')).toBe(false)
+  })
+  it('reads an unrecognized opencode screen as a plain terminal like other transcript agents', () => {
+    expect(classifyScreen({ text: 'A normal reply without a known input marker', agent: 'opencode' })).toBe('terminal')
+  })
+  it.each(['devin-fusion-lead.txt', 'devin-fusion-sidekick.txt'])('excludes the Fusion picker %s by its legend, whatever its slider is drawn with', name => {
+    // Drawn with ─ instead of ━, the slider would pass for the field's lower rule.
+    expect(confirmedInput(fx(name).replaceAll('━', '─'), 'devin')).toBe(false)
   })
   it('never reads normal working output as an interactive fallback', () => {
     expect(classifyScreen({ text: 'Thinking…', agent: 'codex', status: 'working' })).toBe('working')

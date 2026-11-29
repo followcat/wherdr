@@ -17,9 +17,12 @@ export function stepAgent(step: 1 | -1): boolean {
 }
 
 // The next or previous tab chip of the viewed space, as shown
-// (AgentView header, or the TabView strip); the ends stop.
+// (AgentView header, or the TabView strip); the ends stop. Only the strip
+// holding the current chip steps — a view being left may still be rendered.
 export function stepTab(step: 1 | -1): boolean {
-  const chips = [...document.querySelectorAll<HTMLElement>('.space-tabs .tab-chip[data-tab]')]
+  const strips = [...document.querySelectorAll<HTMLElement>('.space-tabs')]
+  const strip = strips.find(s => s.querySelector('.tab-chip[data-tab][aria-current="page"]')) ?? strips[0]
+  const chips = [...(strip?.querySelectorAll<HTMLElement>('.tab-chip[data-tab]') ?? [])]
   if (!chips.length) return true
   const at = chips.findIndex(c => c.getAttribute('aria-current') === 'page')
   const next = chips[at < 0 ? (step > 0 ? 0 : chips.length - 1) : at + step]

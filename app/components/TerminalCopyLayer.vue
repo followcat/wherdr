@@ -1,4 +1,8 @@
 <script setup lang="ts">
+// Frozen copy of the visible terminal, for copy on the phone: the live screen
+// is selectable only inside this still document, scrolled and selected natively.
+// Text nodes keep hard newlines for both system Copy and our Copy button; every
+// span is interpolated text, never HTML.
 import type { TerminalCopySnapshot } from '~/utils/terminalCopy'
 import { copyNativeSelection, selectedCopyText } from '~/utils/terminalCopy'
 

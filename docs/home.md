@@ -4,51 +4,342 @@
 
 ## Features
 
-### Everywhere
+### Agents on herdr-core
 
-- **Home grouping**: Settings › Appearance › Home screen › **Group by** chooses **Machine**
-  (default, projects under their coordinator) or **State** (Needs you, Working, Ready merged
-  across online machines). State mode adds machine and project badges to flat cards; the
-  machine bar and its groups filter both modes. Compact/normal applies to both. In State mode,
-  a row of machine chips at the top opens each machine's menu (sessions, keep awake, board,
-  Claude quota setup), and offline or reconnecting machines stay on one line at the bottom.
-- **Live agent list**, one line per Herdr space, grouped by state (your turn, working, ready).
-  The list is normal by default; turn on Settings › Appearance › Home screen › **Compact list**
-  for one line per card (agent, title, project badge and state). When an agent asks for
-  permission or asks a question, its card opens on the question and its options: **answer in one
-  tap** without opening it; the card is one line again once answered. Board tasks use one line in
-  compact mode (agent, key, title, progress, duration, state and Your turn when needed); normal
-  mode adds the current activity and relevant limit or review labels on a second line. Task
-  details stay in the task sheet. A compact list turned on in 1.x goes back to normal once, on
-  the first 2.0 load; turning it on again is kept. Other agents
-  also use dense rows, with a last-answer preview in normal mode; waiting agents keep their
-  questions and one-tap answers in both modes.
-  With [herdr-projects](board.md#works-great-with-herdr-projects), the board's spaces follow Herdr's sidebar:
-  the Coordinators on top, then one group per repo, headed by its project coordinator (the repo's
-  name, the wherdr mark, **Coordinator** and its state), a bar that folds the group and sums up its
-  tasks (`4 TASKS · 1 YOUR TURN · 1 LIMIT`, the branch and `↓` commits behind its upstream, the
-  repo space's menu), then its tasks, indented (key, title, progress, time on it, the board's
-  current line). A remote coordinator link replaces the local coordinator above the bar.
-  Without a coordinator, the group starts with the bar; the repo terminal opens from its **…**
-  menu. Closing a space that holds task agents names the tasks it stops.
-- **New agent**: pick an installed agent (or a plain terminal), a folder, optionally a separate
-  Git **worktree** and branch, resume the last conversation, and queue a first message.
-- **Machine bar**: at the top of the list, “All”, then each machine with its state and count; a
-  tap shows one machine alone, without its header: its Claude and Codex quotas sit together at
-  the top, and an offline or reconnecting machine says so there. Right click (long press on a
-  phone) a machine's tab for its actions, those of its **…** menu; on a group's tab, for **Group
-  settings**. Settings › Appearance › Home screen › **Machine bar** orders its
-  items, takes some off it or hides it (saved on the server). A machine's **…** menu opens the
-  Board filtered on it (**Open the board**). In **Groups**, create a named selection of machines,
-  check its members and drag their handles to set their order. Groups appear after All by default,
-  with their combined task count and a group icon; order or hide them alongside the machines.
-  Choosing a group shows its members in the group's order. Groups follow you across devices.
-  Switching selections keeps the current conversation if it belongs there; otherwise the desktop
-  restores that selection's last conversation on this device, then its machine coordinator (a group's
-  first online machine), or the empty view. All always keeps the current conversation. Phones keep
-  the list first and check the same rule when reopening a conversation through browser history.
-  Explicit choices from search, cards or links open the chosen conversation. Unsent drafts stay saved.
-- **Global search** (magnifier, ⌘K) finds agents, conversations and Board tasks: a task's name
-  (`WHR-12`), title or description, with its machine, project and state. Choosing a task opens it on the Board.
-- **Named Herdr sessions**, **quotas** (remaining Claude and Codex usage limits), **Herdr plugin
-  actions** in the menus, **passkey lock** (Face ID, Touch ID, Windows Hello, Android…).
+- **Live list** of every hc terminal, on this machine and on each core machine, refreshed from
+  core's events. Terminals are placed as herdr-app places them: by their `herdr.space` /
+  `herdr.tab` labels, else by the tab of the machine's herdr-app layout that holds them (space
+  and tab names and the tab order come from it). Other terminals are grouped by machine and
+  folder. Details in [herdr-core › Inventory](core.md#inventory).
+- **States**: three only: **Your turn** (blocked: a question or a permission), **Working** and
+  **Ready** (idle or done; an agent that reports no status also counts as Ready, as in v2.5).
+  A space with several terminals follows its most urgent one. Three counters at the top (your
+  turn, working, ready) count what the tab lists: the same rows as the headings, plus Alfred and
+  the tab's running coordinators (one waiting for your answer counts in your turn). When core does not answer, the last
+  list stays visible, marked offline, and the home says **herdr-core is not responding**.
+  An omp card also shows its context usage as a thin line along its bottom edge (green, ochre
+  from 60 %, rose from 85 %; paler when it is the last reading); the figures are in the
+  conversation header. omp's own status line, gauge and welcome screen never stand as the card's
+  preview.
+- **Quick answers**: a waiting agent's card shows its question and options; **answer in one tap**
+  without opening it. The question is read again before the answer is sent; if the agent now
+  asks something else, the answer is refused. The same request still takes it, whatever the
+  terminal's size or a live line such as Claude's auto-block countdown: a permission is known by
+  its tool call in the transcript (Claude, Codex, omp), whose full command the card shows.
+- **Rows**: one line per card; an agent outside a task adds its current activity on a second
+  line, and terminal spaces are filed under Ready. Every agent terminal is its own row, with its
+  pane or tab label.
+- **Backlot studio groups**: terminals carrying `backlot.studio` fold into one collapsible row per
+  studio and machine, and Hollywood's terminals into one `Hollywood` row. The header shows the
+  group's state, machine and session, and how many roles wait for you; inside, each role keeps its
+  own agent row, state, activity and answers. A waiting role puts the group in **Your turn** and
+  opens it even if you folded it before. The `backlot-stage` and `backlot-server` daemons never
+  appear in the list or its counters.
+- **Studios and opening design decisions**: machines publishing a `backlot/1` document appear in the
+  **Studios** section with their blocking alarms and asks/questions count (waiting decisions count
+  with asks, never with blocking alarms). When a studio's opening design waits on you
+  (`waiting_user` or `suggest_skip`), its card and detail sheet show the round (or skip suggestion
+  reason), producer summary and up to three questions with recommendations and section references,
+  with **Read** (opens the Markdown document via `backlot report show` with jumpable `R<r>` and
+  `§R<r>.<W|D|P|U>` headings), **Reply** (messages the producer), **Sign off**, **Skip** and
+  **Discuss**. Sign-off and Skip ask for confirmation first, naming the mode and the document
+  that will be frozen; other active phases show a quiet status line (`design · R2 · proposal`).
+  Studios with newer unknown ledger kinds show a read-only **Upgrade backlot** banner with
+  actions disabled.
+- **Task agents**: an agent the [project engine](project-management.md) started for a task keeps
+  its own status, but its row is named after its task: the state square, the task id badge, the
+  task title (cut when long; a pane you renamed keeps your name, in the conversation header and
+  search too) and how long it has been in its state (`8 min`, `2 h`). A second line gives its
+  role, then its machine (when the list mixes several) and its last message: **DEV** (working on
+  the task), **REVIEW**, **FIX** (sent back by the review, red CI or you) or **CATCH-UP** (merging
+  the base branch). The line starts with the small icon of the agent that runs the role (Claude,
+  Codex…); a reviewer's verdict reads as a short line (`Passed, 0 findings`, `2 findings: 1 major,
+  1 minor`), never its raw JSON. Several agents of the
+  same task (the worker and its reviewer) share one row, in the group of the most urgent: the
+  title line, then one line per agent with its own state, which opens that agent; the row's menu
+  lists each agent's actions under its role. A reviewer kept between rounds shows dimmed. A
+  row keeps its task look after a restart of wherdr or herdr-core: an agent is found by its
+  task and role, even when it was resumed or its terminal re-attached.
+- **Order**: the header (logo, version, Search, Board, Settings; when the list is too
+  narrow, Search, then Board move into a ⋯ menu, Settings always stays a button), the counters, the quotas (a
+  machine's own quotas under them), Alfred, the [Tasks to review](#tasks-to-review) card, the
+  [coordinators](#coordinators), then the agents of
+  the machines shown, by state (Your turn, Working, Ready). When the list mixes several machines,
+  each card carries its machine's name. There is no section per machine. The list never scrolls
+  sideways: long titles and badges are cut with an ellipsis, and its scrollbar stays thin, shown
+  while the pointer is over the list.
+- **Long press**: on a phone, a long press on a row or card of the list (Alfred, Tasks to review,
+  a coordinator, an agent) opens its menu only: no text selection, no iOS callout, no icon drag.
+  Conversations, notes and fields keep their text selectable.
+- **First load**: until the quotas, Alfred, the coordinators, the tasks to review and the task
+  agents have all been read once, the list shows the shapes of its sections (headings and rows at their real
+  size) and the counters show no number, then everything appears at once in its final order.
+  Later refreshes keep what is shown. A read that fails, or has not answered after 10 seconds,
+  shows *Part of the list did not load* and **Try again**, never the list without that section.
+  The list kept on this device shows alone only while the network is down.
+
+### Alfred
+
+Alfred, wherdr's assistant, is always the first row of the agent list, even
+with no agent and projects off. Its row is a card of its own: its emblem (the
+wherdr ram in a bow tie, also in its conversation's header), *wherdr assistant*,
+and its state (*Not started*, *Ready*, *Working*…) with its
+agent. A tap on it opens its conversation. Its card keeps a faint mauve
+wash; like other rows, it looks selected (a mauve edge and left bar) only while its
+conversation is the one open. It helps you get started and, with projects
+on, coordinates all of them when you ask it: it has no autopilot, each
+project's coordinator runs its own. The first *Start* asks which agent (Claude,
+Codex, OMP…, those offered in Settings › Agents) runs it; the choice is kept, and wherdr
+never changes it on its own: if that agent is no longer offered, the **Agent**
+button in Alfred's conversation opens a window that says so, and you pick another there. The same window
+changes Alfred's agent for its next conversation. It runs with that agent's default
+model: change the model inside Alfred. Its menu (right click, or long press on a touch
+screen), *Restart with…*, moves it
+to another agent at once (when an account runs out of tokens, for instance): the old session
+stops and the new one carries on from the same home folder, `alfred/` in
+wherdr's data folder. Picking the agent it already runs (Claude, Codex or OMP) resumes
+its conversation instead of starting a new one. There, `AGENTS.md` (and `CLAUDE.md`, `GEMINI.md`,
+`QWEN.md`, which point to it) is wherdr's and rewritten at each start; `identity.md` (its name and tone) and `memory.md` (what it learns about
+you, cleaned up at each start) are its own. Give it another name and the row
+shows it as soon as its turn ends. Its replies are headed with its name, and the message field
+says *Message to Alfred…*. Its start instructions, sent by wherdr, show as a collapsed *Start instructions
+sent by wherdr* line, never as your message nor as the conversation's title. Alfred reads and changes projects, coordinators and settings with
+[`wherdr alfred`](alfred.md): it shows you each
+change first and makes it only after your yes.
+
+With no project yet, Alfred's first message also offers to set up the first one
+with you: here, one question at a time, or with the New › Project form, which it can open
+for you (Settings › Projects › *Add project*). A user coming from wherdr v2 gets
+the offer to set up their v2 projects instead. Alfred asks one question per message: with
+such an offer, it asks whether you want to give it another name only once the offer is answered.
+Home's empty list says so too: *Set up a project with Alfred* opens Alfred's conversation with the
+setup asked of it, and *Open the setup window* opens the same window. Coming from wherdr v2, it
+counts the v2 projects not set up yet instead (*3 projects from wherdr v2: set them up with Alfred.*),
+and *Set up with Alfred* asks Alfred to set them up.
+
+### Coordinators
+
+Under Alfred and [Tasks to review](#tasks-to-review), while project management is on, one row per running project coordinator, its
+project's key badge in the project's color, then its name: the project's, unless you named it
+in the project's General tab (*[WHR] wherdr*; the tooltip reads *Coordinator of wherdr*)
+([Project management](project-management.md)). A tap opens its conversation, shown as selected
+while it is open. A coordinator whose terminal ended (its machine restarted, say) stays, marked
+*Stopped*: a tap offers *Resume the conversation* (its last one, with the agent that ran it and
+the same options) or *New conversation*. One that never started (a workspace just added whose
+start failed, say) shows *Not started* with **Start**, which launches it with its saved agent; right
+after a failed start its row says *Did not start* and herdr-core's reason in full, with
+**Start again**. One whose first message never reached its session
+(running or stopped) says *First message not delivered*, and its menu starts with *Send again*
+(a new conversation when its session ended). Its menu (right click on a computer, long press on a
+phone, where it opens as a sheet) offers, in order: *Open the board* (filtered on its project),
+*Project settings* (its General tab), *Autopilot* (its tab, with a check while autopilot is on),
+*Rename…* (an inline field; empty gives it its project's name back), *Mute notifications* /
+*Unmute notifications* (the conversation header's levels, kept across its restarts), *Restart
+with…*, which picks another agent that becomes its default (its folder and memory stay, the
+current session stops; picking the agent it already runs resumes its conversation instead of starting a new one), and *Stop the coordinator*, after a short confirm: its agent ends and it
+starts again on the next message or wake. Mute and Stop show while it runs. Alfred's row keeps
+its own menu. A coordinator shows only in its own row, never again among the agents. Its
+conversation header's ⋯ menu (on a phone and a computer) starts with the same three entries,
+*Open the board*, *Project settings* (*Workspace settings* for a workspace) and *Autopilot*,
+before the conversation's own; Alfred's and other agents' menus have none of them.
+
+A [workspace](workspaces.md)'s coordinator is its **workspace row**, in the same list (its
+members have none of their own): its key badge and name, its coordinator's state, then its
+members' key badges with how many tasks are *working* and *waiting for you* (*2 working · 1
+waiting for you*: its members' and its own features'). A member with a task waiting has a small
+orange square on its badge. A tap on the badges lists the members, each opening its board and
+showing its own counts. *n waiting for you* is a link: one task opens its sheet; several open
+the workspace's board, or, on a member's line, *Tasks to review* filtered to that member. Its menu is a coordinator's, with *Workspace settings* for *Project settings*;
+*Open the board* shows the workspace's features and every member's tasks. It reorders and hides
+like any coordinator.
+
+Their order is yours and follows you to every device: drag a row by the ⠿ handle that shows on
+hover (or with the up and down arrows on it), or long press it on a phone, then drag. The menu's
+*Move to hidden* puts a coordinator in the **Hidden** group at the end of the section, as does
+dropping it there; the group stays collapsed behind a muted *Show hidden (3)* link, which opens
+it (*Hide* closes it again). Hidden rows look the same, a little muted; drag one back up, or
+pick *Move back* in its menu. A hidden coordinator still works as usual (wakes, tasks); when it
+needs you (a question, a block), its row comes back in the main list until you answer.
+
+Coordinators and **Tasks to review** follow the [machine tab](#machines-as-tabs): a tab shows the
+projects whose allowed machines it holds (a project on machines of several groups shows on each
+of those tabs), **All** shows every project, and Alfred shows on every tab. A workspace shows
+under its tab group (unless its *Shown in* says otherwise), and its members' tasks to review show
+where it does. An open coordinator
+conversation stays open on the tabs that show its project. The board follows the tab too when
+its picker is on *Follow machine tab* ([Board](project-management.md#board)); notifications stay
+global.
+
+### Tasks to review
+
+Right under Alfred, above the coordinators, while something waits for you on the tab's projects, one **Tasks to
+review** card with its count: tasks to approve, an agent's question, a failure to try again, a
+decision. Under its title, the ids of the first ones as their project's key badge, in its color, on
+one line (… when they do not all fit). A tap opens them one at a time (a sheet on the phone), with Approve, Reject and each
+item's own answers, and Snooze or Dismiss to hide an item for a while or until something new happens
+([Tasks to review](project-management.md#tasks-to-review)).
+
+### Offered agents
+
+Settings › Agents › **Offered agents** is the one list behind every agent choice: the New
+sheet, a project coordinator's agent, Alfred's. Uncheck a program to hide it everywhere; drag
+a row by its ⠿ handle (or use its arrows) to reorder: the first is the default and comes first
+in every picker. Programs only: each starts with its own default model, changed inside the
+agent. Alfred runs with any of Claude, Codex, OMP, Pi, OpenCode, Kimi, Gemini CLI, Qwen Code,
+Copilot, Amp, Droid, Devin, Cursor Agent and Antigravity CLI (other programs are left out of its picker: wherdr knows no instructions
+file they read). A project's coordinator runs with Claude, Codex or omp only: those are the ones that
+can be kept out of the project's repository. wherdr does it for Claude (a deny rule) and Codex (the
+sandbox). omp is kept out by its tool list: it starts without an edit tool (and without
+`ast_edit`, `eval`, `task`, `debug` and `lsp`; the `write` tool left only reaches omp's internal devices, not files), but its shell can still write, as Claude's can. So omp
+is offered for a project's coordinator but never picked for you: with no explicit choice, the first
+offered Claude or Codex is the default, even when omp is first in your order (omp is the default
+only when neither is offered). Choices and order follow you on every device.
+
+### Proxies
+
+Settings › Agents › **Proxies** keeps named proxies on the server (every device shares the list):
+a name, a URL (`http://`, `https://` or `socks5://`, optionally `user:pass@`), an optional
+comma-separated bypass list, and the machines it is offered on (all by default). Entries can be
+added, edited, deleted and reordered. A password never comes back: the list shows
+`user:•••@host:port`, and an edit that leaves `•••` keeps the stored password.
+
+A proxy is **machine-relative**: `127.0.0.1:7890` names that machine's own proxy. The one picked
+in the New sheet — or the machine's remembered choice for paths without a picker (a new tab like
+the current one, a task's worker, reviewer or coordinator) — reaches the program as environment
+(`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`, upper- and lowercase), never in its command
+line, so it stays out of titles and argv.
+
+### Named agents
+
+Settings › Agents › **Named agents** gives a name to a command on some machines: an
+executable on the machine's PATH (often a wrapper script) and its fixed options, for a second
+account of the same program (a subscription and an API key) or launch options such as
+`--thinking medium`. Each one has a name (`omp-sub`), the program it runs (claude, codex or
+omp: wherdr reads its conversation, choices and status as that program's), the command
+(`omp-sub --thinking medium`) and the machines that have it; *Add named agent*, then edit or
+remove a row. A workflow names it in `prefs.agent`, `reviewAgent` or `reviewFallbackAgent`
+([Worker and reviewer agents](project-management.md#worker-and-reviewer-agents)). The list
+follows you on every device and is read by the engine.
+
+**No secret ever goes in wherdr**: only a name and a command line (a command naming a key,
+token, secret or password, as `--api-key VALUE` or `TOKEN=…`, is refused). Options are split
+on spaces and passed as typed, so quotes are refused: an option whose value has spaces goes
+in the wrapper script. The wrapper script reads its key itself, from the
+keychain for instance:
+
+```sh
+#!/bin/sh
+# ~/bin/omp-sub: omp on the API account, its key from the keychain.
+OMP_API_KEY="$(secret-tool lookup service omp-api)" exec omp "$@"
+# macOS: security find-generic-password -s omp-api -w
+```
+
+### Machines as tabs
+
+When several hc sessions have terminals, the **session switcher** replaces the version text in the header: the current session's name with a chevron, plus a small square count of the panes waiting in the other sessions. Its menu lists the primary session first, then the others alphabetically — a square state mark, the name, the terminal count and a square waiting chip for each, with the current session checked — and ends with the version and **About**. Empty non-primary sessions are hidden and the choice is kept on the device. With one session the version link stays in the header. In the collapsed rail the sessions stay as square buttons. A session shows its own Home; opening a pane from a link, notification or search selects its session.
+
+The **machine tabs** at the top of the list are **All**, then one tab per machine (the host, the
+machine wherdr runs on, shown by its host name with a **HOST** badge, and each core machine,
+online or offline) with its count: the total of its counters (its rows,
+Alfred and its coordinators). A tap shows that machine alone, with its projects' coordinators
+and tasks to review,
+with its Claude and Codex quotas at the top; an offline or reconnecting machine says so there.
+The tabs hide when they would show a single machine. A machine's actions (New agent here, Keep awake,
+Reconnect, Machine settings) open on a right click or long press of its tab. With the tabs hidden,
+the list shows no machine chips while every machine is online: the New sheet picks the machine.
+An offline or reconnecting machine gets one compact line at the bottom (state, name, known
+agents) with **Reconnect**. Claude quota setup lives in Settings › Agents only.
+Settings › Appearance › Home screen › **Machine tabs** orders the tabs, hides some of them, or
+hides them all. In **Groups**, create a named selection of machines; groups follow you across
+devices; deleting a group puts the projects shown in it back to Automatic.
+Machines themselves are managed in [Settings › Machines](machines.md#manage-machines).
+
+A project's coordinator and its tasks to review show on the tabs holding one of its machines
+(**All** shows every project); a machine paused for the project counts only while one of its
+tasks still runs there. The project sheet's **Shown in** (General tab) keeps it on one
+group or on all tabs instead ([General](project-management.md#general)). Push notifications are
+not filtered by tab; the board is, when its picker follows the machine tab.
+
+### New agents and tabs
+
+- **New** opens a sheet: an agent (Claude Code, Codex…, those installed on that machine and offered
+  in Settings › Agents, in the order set there: the first is preselected) or
+  a plain terminal, the machine (the current machine tab's first online machine; on **All**, or
+  when none is online, the host), a folder (recent folders, a folder browser, Git detection), a
+  name, **resume** the last conversation, and an optional first message. The terminal is started
+  by core in that folder; it joins the space whose folder holds it, else a new space.
+  With saved proxies (below), a **Proxy** picker offers **None** plus the entries of the chosen
+  machine; the last choice on that machine is preselected, and remembered on the server at launch.
+- The **folder browser** (New sheet, project and workspace forms) shows the machine's folders as a
+  tree under its home, opened on the current folder with its parents expanded; a folder's
+  subfolders are read the first time it opens, Git repositories carry a **git** mark, and a big
+  tree draws only its visible rows. The path field at the top takes a pasted or typed path (Enter
+  opens it in the tree); past 8 subfolders, a field filters the selected folder's subfolders.
+  **Choose this folder** takes the selected one; a folder the system refuses to list says why
+  (macOS privacy protection, permissions).
+- **+** in a space's tab row starts at once a terminal like the space's current one (same kind,
+  same folder) in a new tab of that space. The new terminal carries the space's labels, so it
+  also appears in herdr-app.
+- A tab's menu (right click, or long press on its chip) has **New tab like this one** (same kind
+  and folder as that tab, when its folder is known), **New tab…** (opens the sheet), **Rename
+  tab** (a tab of one terminal not named in herdr-app's layout: the name is stored as that
+  terminal's name in core) and **Close tab**.
+- A space's menu (right click, or long press on its card; on an agent's row, its Space group)
+  has **Close space**, except for a project coordinator's or a task agent's space: its project
+  manages it.
+- Close tab and Close space first say how many terminals stop and how many agents are
+  interrupted, then close each terminal as **Close this terminal** does; one that could not be
+  closed is named, the others close all the same. Closing an agent's pane ends its program.
+- Splitting a pane is in its **…** menu ([Terminal](terminal.md)); move of tabs stays in herdr-app.
+- Worktrees are v2 only.
+
+### Search
+
+The magnifier (⌘K / Ctrl+K; in the header's ⋯ menu when the list is narrow) opens one palette
+for everything, full screen on a phone and a square window on a computer:
+
+- **Conversations**: the agents whose name, task or folder match; below the settings, the messages of the Claude
+  Code and Codex agents of online machines, grouped by agent, the match highlighted. Choosing a
+  message opens its conversation at that message.
+- **Tasks**: by id or title; opens the task's sheet.
+- **Projects**: opens the project's board.
+- **Settings**: each section and each setting an agent can point at (`ui targets`), a project's settings once per project; a setting opens
+  its section with the setting highlighted.
+- **Actions**: New agent, New task, Tasks to review, Notes and Keyboard shortcuts.
+
+With nothing typed it shows the recent conversations and the actions. ↑/↓ move, Enter opens, Esc
+closes.
+
+### Notes
+
+The Notes button in a conversation's header, beside Search (Mod+Alt+P on a computer), opens
+and closes the [notes](alfred.md#notes); it shows as pressed while they are open. When the
+header is narrow (a phone, a side-by-side cell, a narrow window) Notes is the first entry of
+the header's ⋯ menu instead (after a coordinator's board, settings and autopilot entries). Alfred and the coordinators write them for you:
+read-only, a short whiteboard. On a computer of
+at least 1280 px they open beside the conversation or Home's list, like Settings (drag the panel's left edge
+to resize it); otherwise in a sheet. On a page without the panel (the board, a settings page) the open
+panel hides rather than turning into a sheet, and is back beside the next conversation. The panel stays open after a reload, on the linked file it
+showed if that file still exists, kept on each device (the sheet does not reopen). They follow the home tab by default (**Follow
+tab**), with a muted line saying which (*Work · following the tab*); the menu at the top shows
+**All** or one tab instead (every group and every machine shown as its own tab, in the bar's
+order), and the choice follows you across devices. A tab shows its own notes and the ones
+scoped All; a group's tab also shows the notes of its machines, so a machine's note stays
+there when the machine joins a group. A tab with no note of its own says so (*No notes for
+Work yet*) above the All notes. Each note shows its title, its
+scope and its lines: headings, `---` separators drawn as a thin rule, checkboxes you cannot tick, project key badges (a task id opens its
+sheet), the agents' own badges, and links. A link to a place in wherdr opens it in place, a
+link to another note scrolls to it. A link to a Markdown file the agents wrote under the
+notes folder (`plans/x.md`, see [notes file put](alfred.md#notes)) opens it rendered in the
+same panel or sheet, with a back arrow to the notes; a long file scrolls there. Links in the
+file work the same way, relative to it (`steps.md`, `../other-note.md`), never outside the
+notes folder. A link that leads nowhere, or outside the folder, is muted; its tooltip says why. An agent's change shows
+within a few seconds, without a reload.
+
+### Also
+
+**Quotas** (remaining Claude and Codex usage, see [quotas](quotas.md)), **notifications**
+([Notifications](notifications.md)), the **passkey lock** (Face ID, Touch ID, Windows Hello,
+Android…) and optional [wherdr plugins](plugins.md#wherdr-plugins).
+
+Herdr sessions and Herdr plugin actions are v2 only.

@@ -3,9 +3,9 @@ import type { HerdrState, Pane } from '#shared/types'
 import { cleanTitle, paneTitle as sharedPaneTitle } from '#shared/paneTitle'
 export { paneOwnTitle } from '#shared/paneTitle'
 import { hasTranscript } from '#shared/agentKind'
-export { spaceTitle, conversationSubtitle } from '#shared/displayTitles'
+export { spaceTitle, conversationSubtitle, desktopHeaderTitle, homeTitle } from '#shared/displayTitles'
 
-export const KIND_LABEL: Record<string, string> = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini CLI', opencode: 'OpenCode', cmd: 'Command Code', kimi: 'Kimi', qodercli: 'Qoder CLI', mastracode: 'Mastra Code', copilot: 'Copilot', qwen: 'Qwen Code', pi: 'Pi', omp: 'omp' }
+export const KIND_LABEL: Record<string, string> = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini CLI', opencode: 'OpenCode', kimi: 'Kimi', qodercli: 'Qoder CLI', mastracode: 'Mastra Code', copilot: 'Copilot', qwen: 'Qwen Code', pi: 'Pi', omp: 'OMP', cmd: 'Command Code', agy: 'Antigravity', cline: 'Cline', hermes: 'Hermes' }
 export const kindLabel = (k: string | null | undefined) => (k && KIND_LABEL[k]) || (k ? k[0]!.toUpperCase() + k.slice(1) : 'Shell')
 export { cleanTitle }
 // Home folder -> ~ (Linux /home/<user>, macOS /Users/<user>).
@@ -32,6 +32,17 @@ export function fmtTime(ts: string | number) {
 // Full date and time (tooltip of a message's time).
 export function fmtDateTime(ts: string | number) {
   return new Date(ts).toLocaleString(locale(), { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
+
+// A message's time under it: "21:39" today, "Yesterday 21:39", then "12 Nov 21:39".
+export function fmtStamp(ts: string | number, now = Date.now()) {
+  const d = new Date(ts)
+  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
+  const days = Math.round((day(new Date(now)) - day(d)) / 86400000)
+  if (days === 0) return fmtTime(ts)
+  if (days === 1) return `${t('Yesterday')} ${fmtTime(ts)}`
+  const date = d.toLocaleDateString(locale(), { day: 'numeric', month: 'short', ...(d.getFullYear() === new Date(now).getFullYear() ? {} : { year: 'numeric' }) })
+  return `${date} ${fmtTime(ts)}`
 }
 
 export function dayLabel(ts: string) {

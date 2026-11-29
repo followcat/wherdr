@@ -1,5 +1,15 @@
+import { realpathSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitest/config'
 import { defineVitestProject } from '@nuxt/test-utils/config'
+
+// A worktree may share `node_modules` through a symlink to another checkout.
+// Nuxt's own runtime entry then resolves outside the project, which Vite
+// refuses by default (the workspace root): allow the real path too. On a
+// normal install it sits inside the project root.
+const root = fileURLToPath(new URL('.', import.meta.url))
+const modules = realpathSync(join(root, 'node_modules'))
 
 // Two projects:
 // - unit: pure server / shared / app / website modules, plain Node (fast, no Nuxt).
@@ -21,12 +31,13 @@ export default defineConfig({
           name: 'unit',
           include: ['tests/*.test.ts'],
           environment: 'node',
-          // Some tests spawn real subprocesses (plugin installs, socket
-          // responders); under a full parallel run 5s is not enough.
+          // Several tests exec real helper processes (python3 + a local
+          // peer); the 5 s default flakes under full-suite load.
           testTimeout: 30000,
         },
       },
       await defineVitestProject({
+        server: { fs: { allow: [root, modules] } },
         test: {
           name: 'components',
           include: ['tests/components/**/*.test.ts'],
@@ -34,6 +45,8 @@ export default defineConfig({
           environmentOptions: { nuxt: { domEnvironment: 'happy-dom' } },
           // The first mount builds the Nuxt app: slow on small machines.
           testTimeout: 20000,
+          // Scoped CSS of the components whose test checks their look.
+          css: { include: [/AlfredRow/] },
         },
       }),
     ],

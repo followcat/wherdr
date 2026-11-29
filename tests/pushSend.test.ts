@@ -103,4 +103,65 @@ describe('envoi Web Push', () => {
     expect(await push.pushSend({ title: 't', body: 'b', tag: 'x', url: '/' }, undefined, true)).toBe(2)
     await push.writeGlobalQuiet(null)
   })
+
+  it('Private notifications: every push shows one generic line, no user text, title or link', async () => {
+    await push.writeSubs([sub('https://push.example/a')])
+    const sent: string[] = []
+    sendNotification.mockReset()
+    sendNotification.mockImplementation(async (_s: unknown, body: string) => { sent.push(body) })
+    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ v: 1, settings: { privateNotifications: '1' } }))
+    const secret = { title: 'laptop · Fix login', titleFr: 'Corriger', body: 'Open https://login.example/x?code=1', bodyFr: 'Ouvre', tag: 'pane-w1:p1', url: '/#/a/w1%3Ap1', badge: 2 }
+    expect(await push.pushSend(secret)).toBe(1)
+    expect(JSON.parse(sent[0]!)).toEqual({ title: 'wherdr', body: 'An agent needs you', tag: 'pane-w1:p1', url: '/', badge: 2 })
+    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ v: 1, settings: {} }))
+    await push.pushSend(secret)
+    expect(JSON.parse(sent[1]!).body).toBe(secret.bodyFr)
+  })
+})
+
+describe('Web Push after Lock all devices', () => {
+  it('sends nothing to a subscription saved under an earlier lock generation, and removes it', async () => {
+    const { auth } = await import('../server/utils/http')
+    auth._db().credentials.push({ id: 'k1', publicKey: 'x', counter: 0, transports: [], name: 'iPhone', createdAt: '2026-01-01T00:00:00.000Z' })
+    const cookie = auth._sessionCookie({ headers: {} }).split(';')[0]!
+    const before = auth.generation()
+    // Subscribed while unlocked; an untagged one comes from an earlier version.
+    await push.writeSubs([{ ...sub('https://push.example/phone'), gen: before }, sub('https://push.example/legacy')])
+    sendNotification.mockReset()
+    sendNotification.mockResolvedValue(undefined)
+    expect(await push.pushSend({ title: 't', body: 'b', tag: 'x', url: '/' })).toBe(2)
+
+    auth.lockAll({ headers: { cookie } })
+    expect(auth.generation()).not.toBe(before)
+    sendNotification.mockClear()
+    // Even when the subscription is still on disk (saved by a request under way).
+    expect(await push.pushSend({ title: 't', body: 'b', tag: 'x', url: '/' }, undefined, true)).toBe(1)
+    expect(sendNotification.mock.calls.map(c => (c[0] as { endpoint: string }).endpoint)).toEqual(['https://push.example/legacy'])
+    expect((await push.readSubs()).map(s => s.endpoint)).toEqual(['https://push.example/legacy'])
+
+    // The Lock all devices route drops every subscription, untagged ones included.
+    expect(await push.dropAllSubs()).toBe(1)
+    sendNotification.mockClear()
+    expect(await push.pushSend({ title: 't', body: 'b', tag: 'x', url: '/' }, undefined, true)).toBe(0)
+    expect(sendNotification).not.toHaveBeenCalled()
+    // Once unlocked again, the device subscribes under the new generation.
+    await push.writeSubs([{ ...sub('https://push.example/phone'), gen: auth.generation() }])
+    expect(await push.pushSend({ title: 't', body: 'b', tag: 'x', url: '/' }, undefined, true)).toBe(1)
+  })
+})
+
+describe('subscriptions file', () => {
+  it('devices subscribing at the same time all stay listed', async () => {
+    await push.writeSubs([])
+    await Promise.all(['a', 'b', 'c'].map(n => push.updateSubs(all => [...all, sub(`https://push.example/${n}`)])))
+    expect((await push.readSubs()).map(s => s.endpoint).sort()).toEqual(['a', 'b', 'c'].map(n => `https://push.example/${n}`))
+  })
+  it('an unreadable file is never written over with an empty list', async () => {
+    const file = path.join(dir, 'push.json')
+    fs.writeFileSync(file, '{"subs":[{"endpoint":"https://push.example/a"')
+    await expect(push.dropAllSubs()).rejects.toThrow()
+    await expect(push.updateSubs(all => all)).rejects.toThrow()
+    expect(fs.readFileSync(file, 'utf8')).toBe('{"subs":[{"endpoint":"https://push.example/a"')
+    expect(await push.readSubs()).toEqual([])
+  })
 })

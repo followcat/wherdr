@@ -1,208 +1,187 @@
-import { EventEmitter } from 'node:events'
-import { PassThrough } from 'node:stream'
-import type { ChildProcessWithoutNullStreams } from 'node:child_process'
-import { afterEach, expect, it, vi } from 'vitest'
-import { createTranscripts } from '../server/utils/transcripts'
-import { parseOpenCode } from '../server/utils/opencodeTranscripts'
-import { opencodeMessage, opencodeReply, opencodeState } from './helpers/opencode-fixture.mjs'
+// OpenCode reader for a selected session: parseOpenCode shapes, and the
+// numeric-cursor paging contract over the snapshot seam (bottom joins,
+// older slices, unchanged tokens, proven absence vs transport unknown).
+import { expect, it } from 'vitest'
+import { parseOpenCode, createOpencodeTranscripts } from '../server/utils/opencodeTranscripts'
+import type { OpencodeSnapshot } from '../server/utils/opencodeSnapshot'
 import type { ShellExec } from '../server/utils/fsx'
+import type { Loc, TranscriptPane } from '../server/utils/transcripts'
 
-const cleanups: (() => Promise<void>)[] = []
-const pane = { id: 'p1', agent: 'opencode', cwd: '/projects/demo', agentSession: 'ses_example' }
-async function fixture() {
-  const state = opencodeState()
-  let clock = Date.now()
-  vi.spyOn(Date, 'now').mockImplementation(() => clock)
-  const exec: ShellExec = async (_script, args) => {
-    const request = JSON.parse(args![2]!)
-    state.requests.push({ method: 'GET', url: request.op })
-    return { code: 0, stdout: Buffer.from(JSON.stringify(opencodeReply(state, request.session, request.op, request))), stderr: '' }
-  }
-  let current: ChildProcessWithoutNullStreams
-  const stream = () => {
-    const p = new EventEmitter() as ChildProcessWithoutNullStreams
-    Object.assign(p, { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => { p.emit('close', 0); return true } })
-    current = p; state.connections++; return p
-  }
-  const reader = createTranscripts({ home: '/home/user', exec, stream, herdr: async () => ({}) })
-  cleanups.push(async () => { reader.dispose() })
-  return { state, reader, tick: () => { clock += 1000 }, event: (reset = false) => current.stdout.emit('data', Buffer.from(JSON.stringify({ changed: true, reset }) + '\n')), ready: () => current.stdout.emit('data', Buffer.from('{"ready":true}\n')), disconnect: () => current.emit('close', 0) }
-}
-afterEach(async () => { for (const f of cleanups.splice(0)) await f(); vi.restoreAllMocks() })
+type Json = Record<string, any>
+const T0 = 1762000000000
 
-it('reads the exact reported OpenCode session, never a nearby project or another session', async () => {
-  const { state, reader } = await fixture()
-  state.messages = [opencodeMessage(1, 'user', '中文 café request'), opencodeMessage(2, 'assistant', '**Current reply**')]
-  const r = await reader.chat(pane)
-  expect(r).toMatchObject({ available: true, session: 'ses_example', olderCursor: null })
-  expect(r.items?.map(i => [i.role, i.text])).toEqual([['user', '中文 café request'], ['assistant', '**Current reply**']])
-  expect(await reader.chat({ ...pane, agentSession: null })).toMatchObject({ available: false, reason: 'not_found' })
-  expect(await reader.chat({ ...pane, agentSession: 'missing' })).toMatchObject({ available: false, reason: 'not_found' })
-  expect(await reader.model(pane)).toMatchObject({ id: 'sample-model' })
-  expect(state.requests.every(r => r.method === 'GET')).toBe(true)
-  expect(JSON.stringify(r)).not.toContain('fixture-password')
-})
+// --- parseOpenCode ----------------------------------------------------------
 
-it('paginates without gaps and keeps the same tail anchor when new replies arrive', async () => {
-  const { state, reader, tick } = await fixture()
-  state.messages = Array.from({ length: 300 }, (_, id) => opencodeMessage(id, id % 2 ? 'assistant' : 'user', `Message ${id}`))
-  const tail = await reader.chat(pane)
-  expect(tail.items).toHaveLength(120)
-  const middle = await reader.chat(pane, { before: tail.olderCursor })
-  const first = await reader.chat(pane, { before: middle.olderCursor })
-  expect(first.olderCursor).toBeNull()
-  expect([...first.items!, ...middle.items!, ...tail.items!].map(i => i.text)).toEqual(state.messages.map(m => m.type === 'user' ? m.text : m.content[0].text))
-  expect(await reader.chat(pane, { since: tail.token, from: tail.start })).toMatchObject({ unchanged: true })
-  state.messages.push(opencodeMessage(300, 'assistant', 'Appended reply')); tick()
-  const next = await reader.chat(pane, { since: tail.token, from: tail.start })
-  expect(next.start).toBe(tail.start)
-  expect(next.rewritten).toBeUndefined()
-  expect(next.items).toHaveLength(121)
-  expect(next.items?.at(-1)?.text).toBe('Appended reply')
-  expect(await reader.latestReply(pane)).toMatchObject({ text: 'Appended reply', key: expect.stringContaining('msg_00300') })
-})
-
-it('coalesces simultaneous history, preview and model reads', async () => {
-  const { state, reader } = await fixture()
-  state.messages = [opencodeMessage(1, 'assistant', 'Shared snapshot')]
-  await Promise.all([reader.chat(pane), reader.preview(pane), reader.model(pane)])
-  expect(state.requests.filter(r => r.url === 'session')).toHaveLength(1)
-  expect(state.requests.filter(r => r.url === 'page')).toHaveLength(1)
-  expect(state.connections).toBe(1)
-})
-
-it('resets old pages after revert, compaction, invalid cursors, or a service restart', async () => {
-  const { state, reader, tick, event } = await fixture()
-  state.messages = Array.from({ length: 150 }, (_, id) => opencodeMessage(id, 'assistant', `Reply ${id}`))
-  const first = await reader.chat(pane)
-  expect(await reader.chat(pane, { from: 'forged', since: first.token })).toMatchObject({ rewritten: true })
-  expect(await reader.chat(pane, { before: 'forged' })).toMatchObject({ rewritten: true, items: [] })
-  state.revert = { messageID: 'msg_00010' }; state.messages.splice(10); tick()
-  expect(await reader.chat(pane, { from: first.start })).toMatchObject({ rewritten: true, items: expect.any(Array) })
-  expect(await reader.chat(pane, { before: first.olderCursor })).toMatchObject({ rewritten: true, items: [] })
-  const reverted = await reader.chat(pane)
-  event(true)
-  expect(await reader.chat(pane, { from: reverted.start })).toMatchObject({ rewritten: true })
-  const compacted = await reader.chat(pane)
-  state.pid++; tick()
-  expect(await reader.chat(pane, { from: compacted.start })).toMatchObject({ rewritten: true })
-})
-
-it('invalidates on SSE updates, shares one stream and refetches after disconnect', async () => {
-  const { state, reader, tick, event, ready, disconnect } = await fixture()
-  state.messages = [opencodeMessage(1, 'assistant', 'Before')]
-  const first = await reader.chat(pane)
-  ready()
-  await reader.model(pane); await reader.preview(pane)
-  expect(state.connections).toBe(1)
-  state.messages[0].content[0].text = 'After'; event()
-  expect((await reader.chat(pane, { from: first.start })).items?.[0]?.text).toBe('After')
-  disconnect(); tick()
-  expect(await reader.chat(pane, { from: first.start })).toMatchObject({ rewritten: true })
-  expect(state.connections).toBe(2)
-})
-
-it('keeps transient failures as errors, and never changes a failed read into a missing conversation', async () => {
-  const { state, reader, tick } = await fixture()
-  state.messages = [opencodeMessage(1, 'assistant', 'Saved reply')]
-  await reader.chat(pane)
-  state.fail = 503; tick()
-  await expect(reader.chat(pane)).rejects.toThrow('Unable to read OpenCode session')
-  state.fail = 0; tick()
-  expect((await reader.chat(pane)).items?.[0]?.text).toBe('Saved reply')
-})
-
-it('projects reasoning and mutable tool states using stable references, without system context', () => {
-  const m = opencodeMessage(1, 'assistant', '')
-  m.content = [
-    { type: 'reasoning', text: 'Public reasoning', providerState: { signature: 'PRIVATE_SIGNATURE' } },
-    { type: 'tool', id: 'call-1', name: 'bash', state: { status: 'running', input: { command: 'npm test' } }, time: { created: 10 } },
-    { type: 'text', text: 'Answer' },
-  ]
-  const before = parseOpenCode([{ id: 'system', type: 'system', text: 'PRIVATE_CONTEXT' }, m])
-  expect(before.map(i => i.role)).toEqual(['thinking', 'tool', 'assistant'])
-  expect(before[1]).toMatchObject({ ref: 'oc:msg_00001:tcall-1', toolStatus: 'running', text: 'npm test' })
-  m.content[1].state = { status: 'error', input: { command: 'npm test' }, content: [{ type: 'text', text: 'One failure' }] }
-  const after = parseOpenCode([m])
-  expect(after[1]).toMatchObject({ ref: before[1].ref, out: 'One failure', error: true, toolStatus: 'error' })
-  expect(JSON.stringify(after)).not.toMatch(/PRIVATE_/)
-  m.content[1].state = { status: 'error', input: {}, error: { type: 'failed', message: 'Execution failed' } }
-  expect(parseOpenCode([m])[1]).toMatchObject({ out: 'Execution failed', error: true })
-})
-
-it('searches older native pages with stable references and reports incomplete searches', async () => {
-  const { state, reader } = await fixture()
-  state.messages = Array.from({ length: 300 }, (_, id) => opencodeMessage(id, 'user', id === 0 ? 'Earliest café anchor' : `Message ${id}`))
-  const result = await reader.search(pane, 'cafe anchor', Date.now() + 5000)
-  expect(result).toMatchObject({ limited: false, kind: 'opencode', hits: [{ text: 'Earliest café anchor', offset: 'oc:msg_00000:u', ref: 'oc:msg_00000:u' }] })
-  expect(await reader.search(pane, 'message', Date.now() + 5000)).toMatchObject({ limited: true })
-  expect(await reader.search(pane, 'anchor', Date.now() - 1)).toMatchObject({ limited: true, hits: [] })
-})
-
-it('serves only a current session image and rejects stale files or arbitrary paths', async () => {
-  const { state, reader } = await fixture()
-  const m = opencodeMessage(1, 'user', 'Image')
-  m.files = [{ mime: 'image/png', data: Buffer.from('fixture-image').toString('base64'), source: { type: 'inline' } }]
-  state.messages = [m]
-  const r = await reader.chat(pane)
-  expect(r.items?.[0]?.images).toBe(1)
-  expect(await reader.image(pane, r.file!, r.items![0]!.ref!, 0)).toEqual({ type: 'image/png', body: Buffer.from('fixture-image') })
-  expect(await reader.image(pane, 'other-file', r.items![0]!.ref!, 0)).toBeNull()
-  expect(await reader.image(pane, r.file!, '/etc/passwd', 0)).toBeNull()
-  expect(await reader.image(pane, r.file!, r.items![0]!.ref!, -1)).toBeNull()
-})
-
-it('carries the session inbox as the queue — and omits it when the read fails', async () => {
-  const { state, reader, tick } = await fixture()
-  state.messages = [opencodeMessage(1, 'assistant', 'Working')]
-  state.inbox = [{ id: 'msg_q1', type: 'user', payload: { text: 'queued one' }, time: { created: 1700000050000 } },
-    { id: 'msg_q2', type: 'assistant', payload: {} },
-    { id: 'msg_q3', type: 'user', payload: { text: 'queued two' } }]
-  const r = await reader.chat(pane)
-  expect(r.queue).toEqual([
-    expect.objectContaining({ text: 'queued one' }),
-    expect.objectContaining({ text: 'queued two' }),
+it('user, assistant text/reasoning, tool and shell shape into chat items', () => {
+  const items = parseOpenCode([
+    { id: 'm1', type: 'user', text: 'say hi', time: { created: T0 },
+      files: [{ mime: 'image/png', data: 'AAAA' }] },
+    { id: 'm2', type: 'assistant', time: { created: T0 + 1000 }, content: [
+      { type: 'reasoning', text: 'thinking…' },
+      { type: 'text', text: 'hi there' },
+      { type: 'tool', id: 'call_1', name: 'bash', state: { input: { command: 'echo hi' }, content: 'hi\n', status: 'completed' },
+        time: { created: T0 + 1100, completed: T0 + 1400 } },
+    ] },
+    { id: 'm3', type: 'synthetic', metadata: { source: 'shell', exit: 1 }, time: { created: T0 + 2000 },
+      description: 'ls /tmp', text: '<shell id="j1" state="failed" command="ls /tmp">oops\n</shell>' },
+    { id: 'm4', type: 'system', text: 'session started', time: { created: T0 + 3000 } },
+    { id: 'm5', type: 'compaction', summary: 'compact', time: { created: T0 + 4000 } },
+    { id: 'm6', type: 'assistant', time: { created: T0 + 5000 }, content: [],
+      error: { message: 'provider blew up' } },
   ])
-  // A failed inbox read means unknown: no queue key at all, never "empty".
-  state.inboxFail = true
-  tick()
-  const r2 = await reader.chat(pane)
-  expect('queue' in r2).toBe(false)
+  expect(items.map(i => [i.role, i.name ?? '', i.text, i.out ?? '', i.error ?? false, i.images ?? 0, i.ms ?? 0])).toEqual([
+    ['user', '', 'say hi', '', false, 1, 0],
+    ['thinking', '', 'thinking…', '', false, 0, 0],
+    ['assistant', '', 'hi there', '', false, 0, 0],
+    ['tool', 'bash', 'echo hi', 'hi\n', false, 0, 300],
+    ['bash', '', 'ls /tmp', 'oops\n', true, 0, 0],
+    ['notice', '', 'session started', '', false, 0, 0],
+    ['notice', 'compaction', 'compact', '', false, 0, 0],
+    ['assistant', '', 'provider blew up', '', true, 0, 0],
+  ])
+  expect(items[0]!.ts).toBe(new Date(T0).toISOString())
+  expect(items[0]!.ref).toBe('oc:m1:u')
+  expect(items[3]!.ref).toBe('oc:m2:tcall_1')
 })
 
-it('reports session tokens and cost as the composer status', async () => {
-  const { state, reader, tick } = await fixture()
-  state.messages = [opencodeMessage(1, 'assistant', 'Working')]
-  expect(await reader.opencodeStatus(pane)).toBeNull()
-  state.tokens = { input: 448249, output: 58819, reasoning: 62856, cache: { read: 58993664, write: 1458 } }
-  state.cost = 0
-  tick()
-  expect(await reader.opencodeStatus(pane)).toEqual({ line: 'OpenCode · sample-model', meters: '448k in · 59k out · 63k reason' })
-  state.cost = 1.237
-  tick()
-  expect(await reader.opencodeStatus(pane)).toEqual({ line: 'OpenCode · sample-model', meters: '448k in · 59k out · 63k reason · $1.24' })
+it('skips idle markers and unknown types; refs stay image-addressable', () => {
+  expect(parseOpenCode([
+    { id: 'm1', type: 'idle' },
+    { id: 'm2', type: 'mystery', text: '?' },
+    { id: 'm3', type: 'synthetic', metadata: { source: 'system' }, description: 'note' },
+    { id: 'm4', type: 'assistant', content: [{ type: 'step-start' }] },
+  ]).map(i => i.role)).toEqual(['notice'])
 })
 
-it('answers a screen-parsed permission by matching its action/resources — never a guess', async () => {
-  const { state, reader, tick } = await fixture()
-  state.permissions = [{ id: 'per_abc123', action: 'bash', resources: ['echo hello'] }]
-  expect(await reader.opencodePermissionMatch(pane, { action: 'bash', resources: ['echo hello'], decision: 'once' })).toBe(true)
-  expect(state.permissions).toEqual([])
-  // Two requests with the same action/resource: refuse rather than pick one.
-  state.permissions = [
-    { id: 'per_one', action: 'bash', resources: ['echo hello'] },
-    { id: 'per_two', action: 'bash', resources: ['echo hello'] },
-  ]
-  tick()
-  expect(await reader.opencodePermissionMatch(pane, { action: 'bash', resources: ['echo hello'], decision: 'reject' })).toBe(false)
-  expect(state.permissions).toHaveLength(2)
-  // The dialog shows a basename; the service stores the full path.
-  state.permissions = [{ id: 'per_edit', action: 'edit', resources: ['/projects/demo/notes.txt'] }]
-  tick()
-  expect(await reader.opencodePermissionMatch(pane, { action: 'edit', resources: ['notes.txt'], decision: 'always' })).toBe(true)
-  // A stale screen (no matching action) never replies.
-  state.permissions = [{ id: 'per_other', action: 'webfetch', resources: ['https://example.com'] }]
-  tick()
-  expect(await reader.opencodePermissionMatch(pane, { action: 'bash', resources: ['echo hello'], decision: 'once' })).toBe(false)
-  expect(state.permissions).toHaveLength(1)
+// --- reader (chat) ----------------------------------------------------------
+
+const exec = (() => Promise.reject(new Error('no exec in tests'))) as unknown as ShellExec
+const pane = (id = 'p1'): TranscriptPane => ({ id, agent: 'opencode' } as TranscriptPane)
+const loc: Loc = { file: `oc:${'a'.repeat(32)}:ses_1`, session: 'ses_1' }
+const SERVER = 'a'.repeat(32)
+const fp = (s: string) => s.padEnd(64, '0').slice(0, 64)
+
+// A scripted snapshot reader: `replies[key]` answers each request in order
+// (session or page-by-cursor); records every request it saw.
+function scripted(replies: Record<string, OpencodeSnapshot[]>) {
+  const seen: Record<string, unknown>[] = []
+  const snap = async (_home: string, request: Record<string, unknown>): Promise<OpencodeSnapshot> => {
+    seen.push(request)
+    const key = request.op === 'page' ? `page:${request.cursor ?? ''}` : 'session'
+    const list = replies[key] || []
+    return list.length ? list.shift()! : { ok: false, error: 'unreachable' }
+  }
+  return { snap, seen }
+}
+const ok = (body: Json, fingerprint = fp('x')): OpencodeSnapshot =>
+  ({ ok: true, server: SERVER, fingerprint, size: JSON.stringify(body).length, unchanged: false, body: Buffer.from(JSON.stringify(body)) })
+const session = (over: Json = {}): Json => ({ data: { id: 'ses_1', time: { created: T0, updated: T0 }, model: { id: 'acme-7' }, ...over } })
+const msgs = (list: Json[], next?: string): Json => ({ data: list, cursor: next ? { next } : {} })
+const msg = (id: string, type: string, over: Json = {}): Json => ({ id, type, time: { created: T0 }, ...over })
+
+it('bottom read returns ascending items, a start cursor and a token; unchanged reuses it', async () => {
+  const s = scripted({
+    session: [ok(session()), ok(session(), fp('x'))],
+    'page:': [ok(msgs([msg('m2', 'assistant', { content: [{ type: 'text', text: 'hi' }] }), msg('m1', 'user', { text: 'say hi' })])), ok(msgs([msg('m2', 'assistant', { content: [{ type: 'text', text: 'hi' }] }), msg('m1', 'user', { text: 'say hi' })]))],
+  })
+  const oc = createOpencodeTranscripts({ exec, home: '/home/user', snap: s.snap })
+  const r1 = await oc.chat(pane(), loc, {})
+  expect(r1.available).toBe(true)
+  expect(r1.items!.map(i => i.role)).toEqual(['user', 'assistant'])
+  expect(r1.items![0]!.text).toBe('say hi')
+  expect(typeof r1.start).toBe('number')
+  expect(r1.token).toBeTruthy()
+  // Same token + same tail anchor -> unchanged, no items.
+  const r2 = await oc.chat(pane(), loc, { since: r1.token, from: r1.start })
+  expect(r2.unchanged).toBe(true)
+  expect(r2.items).toBeUndefined()
+})
+
+it('a from join keeps the same start; a revert moves the file and rewrites', async () => {
+  const page = msgs([msg('m2', 'assistant', { content: [{ type: 'text', text: 'hi' }] }), msg('m1', 'user', { text: 'say hi' })])
+  const s = scripted({
+    session: [ok(session()), ok(session(), fp('a')), ok(session({ revert: { messageID: 'm1' } }), fp('b'))],
+    'page:': [ok(page), ok(page, fp('c')), ok(page, fp('d'))],
+  })
+  const oc = createOpencodeTranscripts({ exec, home: '/home/user', snap: s.snap })
+  const r1 = await oc.chat(pane(), loc, {})
+  const r2 = await oc.chat(pane(), loc, { from: r1.start })
+  expect(r2.start).toBe(r1.start)
+  expect(r2.rewritten).toBeUndefined()
+  // A revert changes the file identity: a cursor minted under the old one
+  // can never join — fresh bottom, marked rewritten.
+  const r3 = await oc.chat(pane(), loc, { from: r1.start })
+  expect(r3.rewritten).toBe(true)
+  expect(r3.start).not.toBe(r1.start)
+  expect(r3.file).not.toBe(r1.file)
+})
+
+it('before pages older slices; the end of history has no further start', async () => {
+  const p0 = msgs([msg('m4', 'assistant', { content: [{ type: 'text', text: 'd' }] }), msg('m3', 'user', { text: 'c' })], 'n1')
+  const p1 = msgs([msg('m2', 'assistant', { content: [{ type: 'text', text: 'b' }] }), msg('m1', 'user', { text: 'a' })])
+  const s = scripted({
+    session: [ok(session()), ok(session(), fp('s2')), ok(session(), fp('s3'))],
+    'page:': [ok(p0), ok(p0, fp('p0b')), ok(p0, fp('p0c'))],
+    'page:n1': [ok(p1), ok(p1, fp('p1b'))],
+  })
+  const oc = createOpencodeTranscripts({ exec, home: '/home/user', snap: s.snap })
+  const r1 = await oc.chat(pane(), loc, {})
+  expect(r1.items!.map(i => i.text)).toEqual(['c', 'd'])
+  const r2 = await oc.chat(pane(), loc, { before: r1.start })
+  expect(r2.older).toBe(true)
+  expect(r2.items!.map(i => i.text)).toEqual(['a', 'b'])
+  // p1 exhausted the history: no continuation cursor.
+  expect(r2.start).toBeUndefined()
+})
+
+it('an older slice over the page limit keeps a decreasing start', async () => {
+  const many = Array.from({ length: 121 }, (_, i) => msg(`x${i}`, 'user', { text: `t${i}` }))
+  const p0 = msgs([msg('anchor', 'user', { text: 'c' })], 'n1')
+  const p1 = msgs(many, 'n2')
+  const s = scripted({
+    session: [ok(session()), ok(session(), fp('s2'))],
+    'page:': [ok(p0), ok(p0, fp('p0b'))],
+    'page:n1': [ok(p1)],
+    'page:n2': [ok(msgs([msg('old', 'user', { text: 'oldest' })]))],
+  })
+  const oc = createOpencodeTranscripts({ exec, home: '/home/user', snap: s.snap })
+  const r1 = await oc.chat(pane(), loc, {})
+  const r2 = await oc.chat(pane(), loc, { before: r1.start })
+  expect(r2.items).toHaveLength(120)
+  expect(typeof r2.start).toBe('number')
+  expect(r2.start!).toBeLessThan(r1.start!)
+})
+
+it('a proven absent session reads unavailable; a transport unknown throws', async () => {
+  const s = scripted({ session: [{ ok: false, status: 404, server: SERVER }] })
+  const oc = createOpencodeTranscripts({ exec, home: '/home/user', snap: s.snap })
+  expect(await oc.chat(pane(), loc, {})).toEqual({ available: false, reason: 'not_found' })
+  const s2 = scripted({ session: [{ ok: false, error: 'unreachable' }] })
+  const oc2 = createOpencodeTranscripts({ exec, home: '/home/user', snap: s2.snap })
+  await expect(oc2.chat(pane(), loc, {})).rejects.toThrow()
+})
+
+it('patchModel writes through the whitelisted helper and returns only the re-read data', async () => {
+  const seen: Record<string, unknown>[] = []
+  const write = async (_home: string, request: Record<string, unknown>): Promise<OpencodeSnapshot> => {
+    seen.push(request)
+    return ok({ data: { id: 'ses_1', model: { id: 'm-1', providerID: 'acme', variant: 'high' } } })
+  }
+  const oc = createOpencodeTranscripts({ exec, home: '/home/user', snap: async () => ({ ok: false, error: 'unreachable' }), write })
+  const model = { id: 'm-1', providerID: 'acme', variant: 'high' }
+  expect(await oc.patchModel(loc, model)).toEqual({ id: 'ses_1', model: { id: 'm-1', providerID: 'acme', variant: 'high' } })
+  expect(seen).toEqual([{ op: 'patch', session: 'ses_1', model }])
+})
+
+it('patchModel fails closed on a moved selection, a foreign generation or a failed write', async () => {
+  for (const r of [{ ok: false, error: 'unreachable' } as OpencodeSnapshot,
+    { ...ok({ data: { id: 'ses_1' } }), server: 'b'.repeat(32) } as OpencodeSnapshot, // a generation other than the selection's
+    ok({ data: 'not-an-object' })]) {
+    const write = async (): Promise<OpencodeSnapshot> => r
+    const oc = createOpencodeTranscripts({ exec, home: '/home/user', write })
+    expect(await oc.patchModel(loc, { id: 'm-1', providerID: 'acme' }), JSON.stringify(r)).toBeNull()
+  }
+  // A loc whose file never decoded its selection cannot name a session.
+  const oc = createOpencodeTranscripts({ exec, home: '/home/user', write: async () => ok({ data: { id: 'ses_1' } }) })
+  expect(await oc.patchModel({ file: 'not-an-oc-file', session: 'ses_1' }, { id: 'm-1', providerID: 'acme' })).toBeNull()
 })

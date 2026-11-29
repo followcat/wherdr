@@ -1,42 +1,9 @@
 // Agent models: read from transcripts (Claude: `message.model`
 // of replies and local "Set model to …" output of /model; Codex:
-// `turn_context`), readable labels, and reading of the /model menu on screen.
-//
-// Menus captured (Claude Code v2.1.282, Codex v0.156.1):
-//
-//    Select model                                   Select Model and Effort
-//    ❯ 1.  Default (recommended) ✔  Sonnet 5 · …     1. GPT-6-Astra (default)  Frontier…
-//      2.  Opus 5.5                 Most capable…  › 2. GPT-6-Sol (current)    Workhorse…
-//    ↓ 10. Opus 4.6                 Best for…        enter select · esc back
-//       … +1 model
-//    ◐ Medium effort (default) ←/→ to adjust        Select Reasoning Level for GPT-6-Luna
-//    Enter to set as default · s to use this        › 2. Medium (default)  Balances…
-//    session only · Esc to cancel                   enter default · s session · esc back
-//
-// ↑/↓ before a number: the list scrolls (Claude shows 10 at a time).
-// Enter saves the choice as the global default (~/.claude/settings.json,
-// ~/.codex/config.toml): we always confirm with `s` (this session only).
-//
-// omp (18.4) opens a boxed "Switch Model" selector (alt+p, /switch, /model):
-//
-//   ╭─ Switch Model ────────────────────────────────╮
-//   │  Session-only switch — role models stay unch… │   title line
-//   │  🔍 >                                         │   search field (reverse video)
-//   │ ❯ anthropic/claude-opus-5-5 ●                 │   cursor · "provider/model" · roles
-//   │   anthropic/claude-haiku-4-5 ⦸ context>200k   │   rows (⦸ over-context warning)
-//   │   Claude Haiku 4.5 · 200k ctx · …             │   caption of the model under the cursor
-//   │   ● current · ● default ◕ · ● slow ◒ …        │   roles of that model (● = has it)
-//   │ ↑/↓ models · ⏎ use for this session · … ⎋ cl… │   legend (Enter = session only)
-//   ╰───────────────────────────────────────────────╯
-//
-// Enter always applies for the session ("use for this session", "Task
-// subagents" variant); the picker opened from /model with an argument applies
-// through the same dialog. "omp/provider/model" → readable label
-// "Model" (ompModelLabel), never Claude's.
-import type { ModelInfo, ModelOption } from '../../shared/types'
-import { keysFor, parseChoices } from './choices'
-import { ompSelectorOnScreen } from '../../shared/commandScreen'
-import { OMP_CURRENT, OMP_CURSOR, OMP_SEARCH, ompAlt } from '../../shared/ompSymbols'
+// `turn_context`), readable labels, and the model shown on screen (Claude's
+// header, Codex's status line, omp's status line). "omp/provider/model" →
+// readable label "Model" (ompModelLabel), never Claude's.
+import type { ModelInfo } from '../../shared/types'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any
@@ -78,9 +45,6 @@ export function ompModelLabel(id: string): string {
   const ver = name.slice(at).replace(/[-_]+/g, ' ').trim()
   return ver ? `${family} ${ver}` : family
 }
-
-export const modelLabel = (kind: string | null, id: string) =>
-  kind === 'omp' ? ompModelLabel(id) : kind === 'codex' ? codexModelLabel(id) : claudeModelLabel(id)
 
 // Label from a /model menu or output: "Opus 5 (1M context) (default)" → "Opus 5 (1M)".
 export function cleanModelName(s: string): string {
@@ -168,6 +132,19 @@ export const ompModelResult = (m: ModelInfo | null): ModelInfo | null => (m && m
 export function modelFromLine(line: string, kind: string | null): ModelInfo | null {
   if (!line) return null
   if (kind === 'omp') return ompModelFromLine(line)
+  if (kind === 'cmd') {
+    // Command Code: "model_change" records, else the model stamped on the
+    // latest assistant message. Malformed entries say nothing; the most
+    // recent valid one wins (see lastModel).
+    if (!line.includes('"model"')) return null
+    let cd: Json
+    try { cd = JSON.parse(line) }
+    catch { return null }
+    const cid = cd?.type === 'model_change' ? cd.model
+      : cd?.type === 'message' && cd.message?.role === 'assistant' ? cd.model : null
+    return typeof cid === 'string' && cid.trim()
+      ? { id: cid, label: cleanModelName(cid), at: typeof cd.timestamp === 'string' ? cd.timestamp : null } : null
+  }
   if (kind === 'codex') {
     if (!line.includes('"turn_context"')) return null
     let d: Json
@@ -177,17 +154,6 @@ export function modelFromLine(line: string, kind: string | null): ModelInfo | nu
     const p = d.payload
     const effort = p.effort || (p.collaboration_mode && p.collaboration_mode.settings && p.collaboration_mode.settings.reasoning_effort) || null
     return { id: String(p.model), label: codexModelLabel(String(p.model)), effort, at: d.timestamp || null }
-  }
-  if (kind === 'cmd') {
-    if (!line.includes('"model"')) return null
-    let d: Json
-    try { d = JSON.parse(line) }
-    catch { return null }
-    const id = d.type === 'model_change'
-      ? d.model
-      : d.type === 'message' && d.message && d.message.role === 'assistant' ? d.model : null
-    if (typeof id !== 'string' || !id) return null
-    return { id, label: cleanModelName(id), at: d.timestamp || null }
   }
   const setHit = line.includes('Set model to') || line.includes('Kept model as')
   if (!setHit && !line.includes('"model"')) return null
@@ -221,196 +187,13 @@ export function lastModel(lines: string[], kind: string | null): ModelInfo | nul
   return null
 }
 
-// ---------------------------------------------------------------- menu /model
-export interface ModelMenu {
-  kind: 'model' | 'effort'
-  options: (ModelOption & { n: number })[]
-  cursor: number // number (1…) of the option under the cursor
-  scrollDown: boolean // the list continues further down (↓ or "… +N")
-  sessionKey: boolean // "s" = this session only
-  enterSelects: boolean // Enter = move to the next step (Codex), not save
-  effort: string | null // Claude: "◐ Medium effort"
-}
-
-const HEADER = /^\s*Select (?:model\b|Model and Effort|Reasoning Level)/i
-const OPTION = /^\s*([❯›↑↓])?\s*(\d{1,2})\.\s+(\S.*?)\s*$/
-const FOOTER = /Esc to cancel|esc back/i
-
-export function parseModelMenu(text: string | null | undefined): ModelMenu | null {
-  if (!text) return null
-  const lines = String(text).replace(/\s+$/, '').split('\n').slice(-60)
-  let h = -1
-  for (let i = lines.length - 1; i >= 0; i--) if (HEADER.test(lines[i]!)) { h = i; break }
-  if (h < 0) return null
-  const rest = lines.slice(h + 1)
-  const footer = rest.find(l => FOOTER.test(l))
-  if (!footer) return null // menu closed: the header is just a leftover of history
-  const options: ModelMenu['options'] = []
-  let cursor = -1
-  let scrollDown = false
-  let effort: string | null = null
-  for (const line of rest) {
-    const m = line.match(OPTION)
-    if (m) {
-      const [labelPart, ...hint] = m[3]!.split(/\s{2,}/)
-      const n = Number(m[2])
-      if (m[1] === '❯' || m[1] === '›') cursor = n
-      if (m[1] === '↓') scrollDown = true
-      options.push({
-        n,
-        label: cleanModelName(labelPart!),
-        hint: hint.join(' ').trim() || null,
-        current: /✔|\(current\)/i.test(labelPart!),
-        isDefault: /\(default\)/i.test(labelPart!),
-      })
-      continue
-    }
-    if (options.length && /^\s*…\s*\+\d+/.test(line)) scrollDown = true
-    const e = line.match(/^\s*\S?\s*(\w[\w ]*?) effort\b/i)
-    if (e && options.length) effort = e[1]!.toLowerCase()
-  }
-  if (!options.length || cursor < 0) return null
-  // A real list: consecutive numbers.
-  for (let i = 1; i < options.length; i++) if (options[i]!.n !== options[i - 1]!.n + 1) return null
-  return {
-    kind: /Reasoning Level/i.test(lines[h]!) ? 'effort' : 'model',
-    options,
-    cursor,
-    scrollDown,
-    sessionKey: /s to use this session only|\bs session\b/i.test(rest.join('\n')),
-    enterSelects: /enter select/i.test(footer),
-    effort,
-  }
-}
-
-// ---------------------------------------------------------------- omp selector
-// omp's "Switch Model" selector (alt+p, /switch, /model): a boxed list of
-// provider/model ids with a search field, parsed from the plain screen.
-// Task-model variant ("Switch Task Model"): Enter applies to Task subagents,
-// not to the session. "omp/models" panel (typed `/model`): the providers'
-// picker, its Enter reads "⏎/→ models" — read-only, entries chosen there go
-// through the same session dialog afterwards.
-export interface OmpSelector {
-  options: ModelOption[] // "provider/model" ids; hint carries ⦸ warnings
-  cursor: number // index in options
-  search: string // text typed in the search field
-  separator: number | null // rank of a "────" row (the matched block separator)
-  task: boolean // "Switch Task Model": Enter applies to Task subagents
-  // A narrow pane makes omp cut the ids ("anthropic/cla…"): the options
-  // are then unreliable (and the list may miss rows).
-  truncated: boolean
-  width: number // columns of the box (the whole pane width once truncated)
-}
-
-// Box: rounded with the unicode and nerd presets, "+-" / "|" with ascii.
-const OMP_FRAME_TOP = /^(?:╭─|\+-)\s*Switch (?:Task )?Model\b/
-const OMP_FRAME_BOTTOM = /^(?:╰|\+-)/
-// Row: left border, content, right border; a scrollbar column adds a second
-// one ("…$4/20│ │").
-const OMP_ROW = /^[│|](.*?)[│|](?:\s*[│|])?\s*$/
-const OMP_MODEL = /^(?:[a-z0-9][\w.-]*(?:\/[\w.-]+)+)/
-const OMP_OVERCTX = /⦸\s*(context>[^\s]+|context \d+[kKmM]?[^\s]*|[^\s].{0,60})$/
-const OMP_SEARCH_RE = new RegExp(`^${ompAlt(OMP_SEARCH)}\\s*>\\s*(.*)$`)
-const OMP_CURSOR_RE = new RegExp(`^${ompAlt(OMP_CURSOR)}\\s*`)
-const OMP_CURRENT_RE = new RegExp(`${ompAlt(OMP_CURRENT)}\\s*$`)
-// An id cut by omp: "anthropic/cla…", or the provider itself ("anthr…").
-const OMP_CUT = /^[\w.\-/]+…/
-const OMP_CURRENT_START = new RegExp(`^${ompAlt(OMP_CURRENT)}`)
-const OMP_CURRENT_ALL = new RegExp(ompAlt(OMP_CURRENT), 'g')
-
-export function parseOmpSelector(text: string | null | undefined): OmpSelector | null {
-  if (!ompSelectorOnScreen(text)) return null
-  const lines = String(text).replace(/\s+$/, '').split('\n')
-  let top = -1
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (OMP_FRAME_TOP.test(lines[i]!)) { top = i; break }
-  }
-  if (top < 0) return null
-  const body: string[] = []
-  for (const line of lines.slice(top + 1)) {
-    if (OMP_FRAME_BOTTOM.test(line)) break
-    const m = line.match(OMP_ROW)
-    if (!m) return null // not the bottom of the box: history above it
-    body.push(m[1]!.replace(/\s+$/, ''))
-  }
-  const task = /Switch Task Model/.test(lines[top]!)
-  const options: ModelOption[] = []
-  let cursor = 0
-  let search = ''
-  let separator: number | null = null
-  let truncated = false
-  for (const row of body) {
-    const raw = row.trim()
-    const q = raw.match(OMP_SEARCH_RE)
-    if (q) { search = q[1]!.trim(); continue }
-    // A model row: the dim perf/context/cost columns sit far right, after
-    // 3+ spaces from the id and its marks — everything from there is noise.
-    const cut = raw.search(/\s{3,}/)
-    const t = (cut < 0 ? raw : raw.slice(0, cut)).trim()
-    const cur = OMP_CURSOR_RE.exec(t)
-    const model = (cur ? t.slice(cur[0].length) : t).trim()
-    if (OMP_CUT.test(model)) truncated = true
-    if (cur) {
-      const hit = model.match(OMP_MODEL)
-      if (hit) {
-        cursor = options.length
-        const warn = model.slice(hit[0].length).trim().match(OMP_OVERCTX)
-        options.push({ label: hit[0], hint: warn ? warn[1]!.trim() : null, current: OMP_CURRENT_RE.test(model) })
-        continue
-      }
-    }
-    if (OMP_MODEL.test(t)) {
-      const hit = t.match(OMP_MODEL)!
-      const warn = t.slice(hit[0].length).trim().match(OMP_OVERCTX)
-      options.push({ label: hit[0], hint: warn ? warn[1]!.trim() : null })
-      continue
-    }
-    if (/^─{3,}/.test(t) && options.length) separator = options.length
-  }
-  return { options, cursor, search, separator, task, truncated, width: [...lines[top]!.trimEnd()].length }
-}
-
-// Caption of the model under the cursor: "Claude Opus 5.5 · 200k ctx · …" —
-// the readable name omp itself gives, and the roles line below ("● current ·
-// ● default ◕ …"). The caption is found from the id: the derived label, then
-// the id's last segment (omp sometimes writes it differently, "GLM 5.3
-// Flash"). null: no caption on screen (list scrolled, short box).
-export function ompSelectorCaption(text: string | null | undefined, id: string): { name: string, roles: string[] } | null {
-  if (!text || !id) return null
-  const lines = String(text).replace(/\s+$/, '').split('\n')
-  const name = id.split('/').filter(Boolean).pop()!
-  const candidates = [ompModelLabel(id), name.startsWith('claude-') ? `Claude ${ompModelLabel(id)}` : '', name]
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!
-    if (!/^[│|]\s*\S/.test(line)) continue
-    const body = line.replace(/^[│|]\s*/, '')
-    const hit = candidates.find(c => body.toLowerCase().startsWith(`${c.toLowerCase()} ·`))
-    if (!hit) continue
-    const roles: string[] = []
-    for (let k = i + 1; k < Math.min(i + 3, lines.length); k++) {
-      const r = lines[k]!.replace(/^[│|]\s*/, '').replace(/\s*[│|][\s│|]*$/, '').trim()
-      if (!OMP_CURRENT_START.test(r)) break
-      roles.push(...r.split('·').map(s => s.replace(OMP_CURRENT_ALL, '').replace(/\s*(?:[◕◒◍○]|\[)[\s\S]*$/, '').trim()).filter(Boolean))
-    }
-    return { name: body.split('·')[0]!.trim(), roles }
-  }
-  return null
-}
-
-// Claude, in the middle of a conversation: after "s", it asks for confirmation
-// ("Switch model? … ❯ 1. Yes, switch to Sonnet 4.6 / 2. No, go back") because the
-// conversation cache will be re-read. Keys to answer "yes" to this
-// specific question, for that model; null otherwise. (Enter here confirms the
-// change for the session, without saving it as the default.)
-export function switchConfirmKeys(text: string | null | undefined, label: string): string[] | null {
-  if (!text || !/^\s*Switch model\?\s*$/m.test(text)) return null
-  const c = parseChoices(text, { strict: true })
-  if (!c) return null
-  const i = c.options.findIndex((o) => {
-    const m = o.label.match(/^Yes, switch to (.+)$/)
-    return Boolean(m && sameModel(m[1], label))
-  })
-  return i < 0 ? null : keysFor(c, i)
+// Codex: default model and effort (~/.codex/config.toml, top-level keys).
+export function codexConfigModel(toml: string): ModelInfo | null {
+  const top = String(toml || '').split(/^\s*\[/m)[0]!
+  const m = top.match(/^\s*model\s*=\s*"([^"]+)"/m)
+  if (!m) return null
+  const e = top.match(/^\s*model_reasoning_effort\s*=\s*"([^"]+)"/m)
+  return { id: m[1]!, label: codexModelLabel(m[1]!), effort: e ? e[1]! : null, at: null }
 }
 
 // Codex: current effort ("medium", "xhigh") → menu option ("Medium (default)", "Extra high").
@@ -553,15 +336,6 @@ export function codexFooterModel(text: string | null | undefined): ModelInfo | n
   return null
 }
 
-// Codex: default model and effort (~/.codex/config.toml, top-level keys).
-export function codexConfigModel(toml: string): ModelInfo | null {
-  const top = String(toml || '').split(/^\s*\[/m)[0]!
-  const m = top.match(/^\s*model\s*=\s*"([^"]+)"/m)
-  if (!m) return null
-  const e = top.match(/^\s*model_reasoning_effort\s*=\s*"([^"]+)"/m)
-  return { id: m[1]!, label: codexModelLabel(m[1]!), effort: e ? e[1]! : null, at: null }
-}
-
 // ---------------------------------------------------------------- omp thinking level
 // omp changes its thinking level with ⇧⇥ only (no slash command): one press
 // moves to the next level of the cycle off → auto → the model's own levels
@@ -655,10 +429,24 @@ export function ompScreenModel(text: string | null | undefined): ModelInfo | nul
       const name: string[] = []
       let j = k + 1
       for (; j < tokens.length && /[\p{L}\p{N}]/u.test(tokens[j]!) && !tokens[j]!.includes('─'); j++) name.push(tokens[j]!)
-      const status = k > 0 ? /^(?:[>›〉»]|[\uE0B0-\uE0BF])$/.test(tokens[k - 1]!) : tokens.slice(j).includes('·')
+      const status = k > 0 ? /^(?:[>›〉»]|[-])$/.test(tokens[k - 1]!) : tokens.slice(j).includes('·')
       const label = name.join(' ')
       if (status && /\p{L}/u.test(label)) return { id: null, label, effort, at: null }
     }
+  }
+  return null
+}
+
+// Antigravity CLI's bottom footer prints "<mode> · <Model>" at the right
+// edge (e.g. "auto · Gemini 3 Pro", "auto · Orchestrator (Carbon)").
+const AGY_FOOTER_MODEL = /(?:^|\s{2,})(?:auto|plan|ask|fast|manual)\s+·\s+([A-Z0-9][\w .()+/-]{1,60})\s*$/
+export function agyScreenModel(text: string | null | undefined): ModelInfo | null {
+  const lines = String(text || '').replace(/\s+$/, '').split('\n').slice(-4)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = AGY_FOOTER_MODEL.exec(lines[i]!)
+    if (!m) continue
+    const label = cleanModelName(m[1]!)
+    if (label) return { id: null, label, at: null }
   }
   return null
 }

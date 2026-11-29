@@ -1,20 +1,26 @@
-// Content of the browser demo (wherdr.dev/demo): an invented session with two
-// projects, four agents and a dev server. Everything here is fiction, in
+// Content of the browser demo (wherdr.dev/demo): an invented session with
+// Alfred, two projects and their coordinators, three task agents, another
+// agent and a dev server (the projects' tasks: projects.ts). Everything here is fiction, in
 // English, with no real path, machine, person or conversation.
-import type { ChangesResponse, ChatItem, ModelInfo, OmpToolView, Pane, Quotas, SlashCommand, Tab, Workspace } from '#shared/types'
-import { type TaskRow, type TasksBoard, groupOf } from '../../shared/projectsTasks'
-import type { BoardLinks, LinkedTask, MachineLinks } from '../../shared/boardLinks'
+import type { ChatItem, ModelInfo, OmpToolView, Pane, Quotas, SessionInfo, Tab, Workspace } from '#shared/types'
+import type { BacklotMachineView } from '#shared/backlot'
+import type { TaskAgent } from '#shared/pm/taskAgents'
 
 export const HOME = '/Users/demo'
 const REPO = `${HOME}/code/acme-api`
-const WT = `${HOME}/.herdr/worktrees/acme-api`
+const WT = `${HOME}/.wherdr/worktrees`
 const WEB = `${HOME}/code/acme-web`
 
+export const ALFRED = 'w0:p1'
 export const COORD = 'w1:p1'
+export const WEB_COORD = 'w5:p1'
 export const CODEX = 'w2:p1'
 export const OMP = 'w3:p1'
 export const CLAUDE_WEB = 'w4:p1'
 export const DEV_SERVER = 'w4:p2'
+export const STUDIO_PRODUCER = 'w6:p1'
+export const STUDIO_ACTOR = 'w6:p2'
+export const STUDIO_SESSION = 's0123456789abcdef'
 
 export const MODELS: Record<string, ModelInfo> = {
   claude: { id: 'claude-sonnet-4-5', label: 'Sonnet 4.5', effort: 'high' },
@@ -22,30 +28,37 @@ export const MODELS: Record<string, ModelInfo> = {
   omp: { id: 'claude-opus-4-1', label: 'Opus 4.1', effort: 'medium' },
 }
 
-// Options of the model picker, per agent kind.
-export const MODEL_OPTIONS: Record<string, string[]> = {
-  claude: ['Sonnet 4.5', 'Opus 4.1', 'Haiku 4.5'],
-  codex: ['GPT-5 Codex', 'GPT-5', 'GPT-5 mini'],
-  omp: ['Opus 4.1', 'Sonnet 4.5', 'GPT-5 Codex'],
+// The demo runs two hc sessions: the main one and a studio session holding the
+// Backlot roles, so Home's session switcher shows.
+export function sessions(): SessionInfo[] {
+  return [
+    { key: '', name: 'default', primary: true, status: 'online' },
+    { key: STUDIO_SESSION, name: 'studio', primary: false, status: 'online' },
+  ]
 }
 
 export function workspaces(): Workspace[] {
   return [
+    { id: 'w0', label: 'Alfred', number: 0, status: null, worktree: false },
     { id: 'w1', label: 'acme-api', number: 1, status: null, worktree: false },
     { id: 'w2', label: 'Per-key rate limits', number: 2, status: null, worktree: true, repo: REPO, repoName: 'acme-api', branch: 'hp/acme-api/t-0012-rate-limits' },
     { id: 'w3', label: 'Fix the flaky CSV export test', number: 3, status: null, worktree: true, repo: REPO, repoName: 'acme-api', branch: 'hp/acme-api/t-0013-flaky-export' },
     { id: 'w4', label: 'acme-web', number: 4, status: null, worktree: false, repo: WEB, repoName: 'acme-web', branch: 'main' },
+    { id: 'w5', label: 'acme-web', number: 5, status: null, worktree: false },
+    { id: 'w6', label: 'acme-shop', number: 6, status: null, worktree: false, session: 'studio' },
   ]
 }
 
-const one = (ws: string, pane: string): Tab => ({
-  id: `${ws}:t1`, workspace: ws, label: '1', number: 1,
-  layout: { tab: `${ws}:t1`, workspace: ws, zoomed: false, focused: pane, area: { x: 0, y: 0, width: 160, height: 48 }, panes: [{ pane, rect: { x: 0, y: 0, width: 160, height: 48 } }], splits: [] },
+const oneTab = (ws: string, tab: string, pane: string, label = '1'): Tab => ({
+  id: `${ws}:${tab}`, workspace: ws, label, number: Number(tab.slice(1)) || 1,
+  layout: { tab: `${ws}:${tab}`, workspace: ws, zoomed: false, focused: pane, area: { x: 0, y: 0, width: 160, height: 48 }, panes: [{ pane, rect: { x: 0, y: 0, width: 160, height: 48 } }], splits: [] },
 })
+const one = (ws: string, pane: string): Tab => oneTab(ws, 't1', pane)
 
 export function tabs(): Tab[] {
   return [
-    one('w1', COORD), one('w2', CODEX), one('w3', OMP),
+    one('w0', ALFRED), one('w1', COORD), one('w5', WEB_COORD), one('w2', CODEX), one('w3', OMP),
+    { ...oneTab('w6', 't1', STUDIO_PRODUCER, 'producer'), session: 'studio' }, { ...oneTab('w6', 't2', STUDIO_ACTOR, 'actor-b t2'), session: 'studio' },
     {
       id: 'w4:t1', workspace: 'w4', label: '1', number: 1,
       layout: {
@@ -63,12 +76,65 @@ const pane = (p: Partial<Pane> & Pick<Pane, 'id' | 'workspace' | 'agent' | 'cwd'
 
 export function panes(now: number): Pane[] {
   return [
-    pane({ id: COORD, workspace: 'w1', agent: 'claude', cwd: `${HOME}/.herdr-projects/data/coordinator/default/chat`, status: 'idle', model: MODELS.claude, stateSeq: 4, bornAt: now - 3600_000, preview: 'ACME-API-12 and ACME-API-13 are under way. I will tell you when one is ready to review.' }),
-    pane({ id: CODEX, workspace: 'w2', agent: 'codex', cwd: `${WT}/acme-api-12-rate-limits`, status: 'working', model: MODELS.codex, stateSeq: 7, bornAt: now - 1800_000 }),
-    pane({ id: OMP, workspace: 'w3', agent: 'omp', cwd: `${WT}/acme-api-13-flaky-export`, status: 'blocked', model: MODELS.omp, stateSeq: 9, bornAt: now - 1500_000, prompt: approval('npm test -- export.spec.ts --repeat 20') }),
-    pane({ id: CLAUDE_WEB, workspace: 'w4', agent: 'claude', cwd: WEB, status: 'done', model: MODELS.claude, stateSeq: 8, bornAt: now - 2400_000 }),
+    pane({ id: ALFRED, workspace: 'w0', agent: 'claude', cwd: `${HOME}/.wherdr/alfred`, status: 'idle', model: MODELS.claude, stateSeq: 3, bornAt: now - 5400_000, coreAddress: 'demo/alfred', preview: 'Two things wait for you in Tasks to review.' }),
+    pane({ id: COORD, workspace: 'w1', agent: 'claude', cwd: `${HOME}/.wherdr/coordinators/API`, status: 'idle', model: MODELS.claude, stateSeq: 4, bornAt: now - 3600_000, coreAddress: 'demo/coord-api', preview: 'API-12 and API-13 are under way. I will tell you when one is ready to review.' }),
+    pane({ id: WEB_COORD, workspace: 'w5', agent: 'claude', cwd: `${HOME}/.wherdr/coordinators/WEB`, status: 'idle', model: MODELS.claude, stateSeq: 5, bornAt: now - 3000_000, coreAddress: 'demo/coord-web', preview: 'WEB-7 is reviewed: look at its screenshots, then merge.' }),
+    pane({ id: CODEX, workspace: 'w2', agent: 'codex', cwd: `${WT}/API-12`, status: 'working', model: MODELS.codex, stateSeq: 7, bornAt: now - 1800_000, coreAddress: 'demo/codex', task: 'API-12', role: 'worker', since: now - 8 * 60_000 }),
+    pane({ id: OMP, workspace: 'w3', agent: 'omp', cwd: `${WT}/API-13`, status: 'blocked', model: MODELS.omp, stateSeq: 9, bornAt: now - 1500_000, coreAddress: 'demo/omp', task: 'API-13', role: 'worker', since: now - 2 * 60_000, prompt: approval('npm test -- export.spec.ts --repeat 20') }),
+    pane({ id: CLAUDE_WEB, workspace: 'w4', agent: 'claude', cwd: WEB, status: 'done', model: MODELS.claude, stateSeq: 8, bornAt: now - 2400_000, coreAddress: 'demo/claude-web', task: 'WEB-7', role: 'worker' }),
     pane({ id: DEV_SERVER, workspace: 'w4', agent: null, cwd: WEB, command: 'npm run dev', status: null, agentSession: null }),
+    pane({
+      id: STUDIO_PRODUCER, workspace: 'w6', session: 'studio', agent: 'claude', cwd: `${HOME}/code/acme-shop`, status: 'working', model: MODELS.claude, stateSeq: 6, bornAt: now - 1200_000,
+      coreAddress: 'demo/studio-producer', name: 'bl-acme-shop-producer', backlotRole: 'producer', backlotStudio: 'acme-shop', preview: 'Drafting the launch plan',
+      labels: { 'backlot.studio': 'acme-shop', 'backlot.role': 'producer', 'herdr.tab': 'producer' },
+    }),
+    pane({
+      id: STUDIO_ACTOR, workspace: 'w6', tab: 'w6:t2', session: 'studio', agent: 'claude', cwd: `${HOME}/code/acme-shop`, status: 'blocked', model: MODELS.claude, stateSeq: 9, bornAt: now - 900_000,
+      coreAddress: 'demo/studio-actor', name: 'bl-acme-shop-t2', backlotRole: 'actor-t2-c1', backlotStudio: 'acme-shop', prompt: approval('git status'),
+      labels: { 'backlot.studio': 'acme-shop', 'backlot.role': 'actor-t2-c1', 'herdr.tab': 'actor-b t2' },
+    }),
   ]
+}
+
+// The task agents' rows (GET /api/pm/agents): Codex on its task (by address),
+// omp fixing red CI (by its task and role labels, as after a restart).
+export const taskAgents = (): Record<string, TaskAgent> => ({
+  'demo/codex': { task: 'API-12', shown: 'API-12', title: 'Per-key rate limits on the public API', role: 'dev' },
+  'API-13#worker': { task: 'API-13', shown: 'API-13', title: 'Fix the flaky CSV export test', role: 'dev' },
+  'demo/claude-web': { task: 'WEB-7', shown: 'WEB-7', title: 'Dark mode toggle on the settings page', role: 'dev' },
+})
+
+// The notes the agents wrote (GET /api/notes, NotesPanel.vue).
+export const notes = (now: number) => [
+  { id: 'this-week', title: 'This week', scope: 'all', body: '- [x] Rate limits merged [[API-12]]\n- [ ] Look at the flaky export fix [[API-13]]\n- [ ] Release notes for 1.4', created: '', updated: new Date(now - 600_000).toISOString() },
+  { id: 'billing-page', title: 'Billing page redesign', scope: 'all', body: '[[Waiting|clock|amber]] on the new prices from sales.\nThe [plan](plans/billing.md) has the open questions.', created: '', updated: new Date(now - 3600_000).toISOString() },
+  { id: 'reminders', title: 'Reminders', scope: 'all', body: '[[Friday|calendar|blue]] demo to the team, see [this week](this-week.md)\n[[Idea|lightbulb|violet]] cache the CSV export, [sketch](plans/csv-cache.md)', created: '', updated: new Date(now - 7200_000).toISOString() },
+]
+
+// The files the notes link to (GET /api/notes/file).
+export const noteFiles: Record<string, string> = {
+  'plans/billing.md': `# Billing page redesign
+
+The pricing page moves to three plans and yearly billing. Sales confirms the prices by Friday.
+
+## Open questions
+
+- [x] Keep the free plan? Yes, with one project.
+- [ ] Show prices with or without tax by default?
+- [ ] Discount for yearly billing: 15 % or two months free?
+- [ ] Where does the plan comparison table go on a phone?
+
+## Steps
+
+1. Price table component, with the plans from the API.
+2. Checkout: the yearly switch, then the summary.
+3. Emails: receipt and renewal reminder, see [the email notes](emails.md).
+
+## Out of scope
+
+Invoices in other currencies wait for the next quarter. The current team list stays as it is: see [this week](../this-week.md).
+`,
+  'plans/emails.md': '# Billing emails\n\n- Receipt right after payment.\n- Renewal reminder 7 days before.\n\nBack to [the plan](billing.md).\n',
 }
 
 // omp's tool approval dialog, as wherdr reads it from the screen.
@@ -82,14 +148,28 @@ const omp = (title: string, target: string, extra: Partial<OmpToolView> = {}): O
 export function conversations(now: number): Record<string, ChatItem[]> {
   const at = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString()
   return {
+    [ALFRED]: [
+      { role: 'user', text: 'Morning! What needs me today?', ts: at(8) },
+      { role: 'tool', name: 'Bash', text: 'wherdr pm board --your-turn', ts: at(8) },
+      { role: 'assistant', text: 'Good morning. Two things wait for you in **Tasks to review**:\n\n1. **WEB-7 — Dark mode toggle**: reviewed with no findings. Look at its three screenshots, then merge.\n2. **WEB-8 — Price table**: its agent asks which yearly discount to show.\n\nOn acme-api, Ada has two agents at work (rate limits, the flaky export test) and the webhook retries are in review.', ts: at(7) },
+      { role: 'user', text: 'Remind me to write the 2.3 release notes on Friday.', ts: at(6) },
+      { role: 'tool', name: 'Edit', text: 'notes/reminders.md', ts: at(6) },
+      { role: 'assistant', text: 'Added to your **Reminders** note: release notes for 2.3, Friday.', ts: at(5) },
+    ],
+    [WEB_COORD]: [
+      { role: 'user', text: 'Add a dark mode toggle to the settings page, and start on the price table from the billing plan.', ts: at(96) },
+      { role: 'tool', name: 'Bash', text: 'wherdr pm task add "Dark mode toggle on the settings page" --type visual --start', ts: at(95) },
+      { role: 'tool', name: 'Bash', text: 'wherdr pm task add "Price table on the billing page" --type visual --start', ts: at(36) },
+      { role: 'assistant', text: 'Both are on the board: **WEB-7** (dark mode) is reviewed and waits for your merge; **WEB-8** (price table) has a question for you about the yearly discount.', ts: at(4) },
+    ],
     [COORD]: [
       { role: 'user', text: 'Plan the 2.3 release: per-key rate limits on the public API, and the CSV export test that fails one run in ten.', ts: at(62) },
-      { role: 'tool', name: 'Bash', text: 'herdr-projects list', ts: at(61) },
+      { role: 'tool', name: 'Bash', text: 'wherdr pm board', ts: at(61) },
       { role: 'tool', name: 'Grep', text: 'rateLimit · src/', ts: at(61) },
-      { role: 'assistant', text: 'Two independent pieces of work, touching different files, so they can run in parallel:\n\n1. **ACME-API-12 — Rate limits** (Codex): a token bucket per API key in `src/middleware/rateLimit.ts`, `429` with `Retry-After`, limits read from the plan.\n2. **ACME-API-13 — Flaky export test** (omp): `export.spec.ts` depends on the order of rows coming back from the database.\n\nI added both tasks and put an agent on each.', ts: at(60) },
-      { role: 'tool', name: 'Bash', text: 'herdr-projects add "Per-key rate limits on the public API" --delegate', ts: at(59) },
-      { role: 'tool', name: 'Bash', text: 'herdr-projects add "Fix the flaky CSV export test" --delegate', ts: at(59) },
-      { role: 'assistant', text: 'Both agents are on it. Their work is reviewed when they finish, then waits for your approval on the Board.', ts: at(58) },
+      { role: 'assistant', text: 'Two independent pieces of work, touching different files, so they can run in parallel:\n\n1. **API-12 — Rate limits** (Codex): a token bucket per API key in `src/middleware/rateLimit.ts`, `429` with `Retry-After`, limits read from the plan.\n2. **API-13 — Flaky export test** (omp): `export.spec.ts` depends on the order of rows coming back from the database.\n\nI added both tasks and put an agent on each.', ts: at(60) },
+      { role: 'tool', name: 'Bash', text: 'wherdr pm task add "Per-key rate limits on the public API" --start', ts: at(59) },
+      { role: 'tool', name: 'Bash', text: 'wherdr pm task add "Fix the flaky CSV export test" --start', ts: at(59) },
+      { role: 'assistant', text: 'Both agents are on it. Their work is reviewed when they finish, then waits for your approval in Tasks to review.', ts: at(58) },
     ],
     [CODEX]: [
       { role: 'user', text: 'Add per-key rate limits to the public API: a token bucket per key, 429 with Retry-After, limits from the customer plan. Tests included.', ts: at(30) },
@@ -130,197 +210,10 @@ export const CODEX_FINISH: { after: number, item: ChatItem | null, activity?: st
   { after: 6000, item: { role: 'assistant', text: 'Rate limits are in:\n\n- `src/middleware/rateLimit.ts`: token bucket per API key, refilled continuously; limits from `req.plan.limits` (60/min on Free, 600/min on Team).\n- Over the limit: `429 Too Many Requests` with `Retry-After` and `RateLimit-Remaining` headers.\n- 9 new tests, including the refill and two keys sharing nothing.\n\nAll 162 tests pass. Ready for review.', ts: null } },
 ]
 
-// Diffs of the Changes view.
-const lines = (text: string) => text.split('\n').map((l) => {
-  const kind = l.startsWith('@@') ? 'hunk' as const : l.startsWith('+') ? 'add' as const : l.startsWith('-') ? 'del' as const : 'context' as const
-  return { kind, text: l }
-})
-const file = (path: string, status: string, diff: string) => {
-  const ls = lines(diff)
-  return { path, status, added: ls.filter(l => l.kind === 'add').length, deleted: ls.filter(l => l.kind === 'del').length, lines: ls, binary: false, truncated: false }
-}
-
-export const CHANGES: Record<string, ChangesResponse> = {
-  [CLAUDE_WEB]: {
-    git: true, root: WEB, branch: 'main', committed: null, comparison: null, commits: 0,
-    working: { truncated: false, count: 3, files: [
-      file('src/composables/useColorMode.ts', 'A', `@@ -0,0 +1,18 @@
-+export type ColorMode = 'system' | 'light' | 'dark'
-+
-+const KEY = 'color-mode'
-+const query = matchMedia('(prefers-color-scheme: dark)')
-+
-+export function useColorMode() {
-+  const mode = ref<ColorMode>((localStorage.getItem(KEY) as ColorMode) || 'system')
-+  const dark = computed(() => mode.value === 'dark' || (mode.value === 'system' && query.matches))
-+  watch(mode, (m) => {
-+    localStorage.setItem(KEY, m)
-+    apply()
-+  })
-+  function apply() {
-+    document.documentElement.classList.toggle('dark', dark.value)
-+  }
-+  query.addEventListener('change', apply)
-+  return { mode, dark, apply }
-+}`),
-      file('src/pages/settings.vue', 'M', `@@ -12,6 +12,17 @@ const { user } = useSession()
-   <section class="settings">
-     <h1>Settings</h1>
-+    <div class="row">
-+      <label for="appearance">Appearance</label>
-+      <select id="appearance" v-model="mode">
-+        <option value="system">System</option>
-+        <option value="light">Light</option>
-+        <option value="dark">Dark</option>
-+      </select>
-+    </div>
-     <div class="row">
-       <label for="language">Language</label>
-@@ -40,3 +51,4 @@ const { user } = useSession()
- <script setup lang="ts">
- const { user } = useSession()
-+const { mode } = useColorMode()
- </script>`),
-      file('src/assets/main.css', 'M', `@@ -1,8 +1,14 @@
- :root {
--  --bg: #ffffff;
--  --fg: #1d2129;
-+  --bg: #ffffff;
-+  --fg: #1d2129;
-+  color-scheme: light;
-+}
-+:root.dark {
-+  --bg: #12151b;
-+  --fg: #e6e8ec;
-+  color-scheme: dark;
- }`),
-    ] },
-  },
-  [OMP]: {
-    git: true, root: `${WT}/hp-acme-api-t-0013-flaky-export`, branch: 'hp/acme-api/t-0013-flaky-export', committed: null, comparison: 'main', commits: 0,
-    working: { truncated: false, count: 1, files: [
-      file('src/export/csv.ts', 'M', `@@ -18,7 +18,7 @@ export async function exportInvoices(accountId: string) {
-   const header = ['number', 'issued_at', 'customer', 'total']
--  const rows = await db.invoices.find({ accountId })
-+  const rows = await db.invoices.find({ accountId }, { orderBy: ['issued_at', 'id'] })
-   return toCsv(header, rows.map(r => [r.number, r.issuedAt, r.customer, r.total]))
- }`),
-    ] },
-  },
-  [CODEX]: {
-    git: true, root: `${WT}/hp-acme-api-t-0012-rate-limits`, branch: 'hp/acme-api/t-0012-rate-limits', committed: null, comparison: 'main', commits: 0,
-    working: { truncated: false, count: 2, files: [
-      file('src/middleware/rateLimit.ts', 'A', `@@ -0,0 +1,16 @@
-+import type { Middleware } from '../types'
-+import { MemoryStore, type Store } from './store'
-+
-+export function rateLimit(store: Store = new MemoryStore()): Middleware {
-+  return async (req, res, next) => {
-+    const { perMinute } = req.plan.limits
-+    const bucket = await store.take(req.apiKey, perMinute)
-+    res.setHeader('RateLimit-Remaining', String(bucket.remaining))
-+    if (bucket.allowed) return next()
-+    res.setHeader('Retry-After', String(Math.ceil(bucket.retryInMs / 1000)))
-+    res.status(429).json({ error: 'rate_limited' })
-+  }
-+}`),
-      file('src/app.ts', 'M', `@@ -9,6 +9,7 @@ const app = createApp()
- app.use(requestId())
- app.use(auth())
-+app.use(rateLimit())
- app.use('/v1', routes)`),
-    ] },
-  },
-}
-
 export function quotas(now: number): Quotas {
   return {
     claude: { five: { used: 34, resetsAt: now + 132 * 60_000, minutes: 300 }, week: { used: 21, resetsAt: now + 3.4 * 86400_000, minutes: 10080 }, at: now },
     codex: { five: { used: 12, resetsAt: now + 247 * 60_000, minutes: 300 }, week: { used: 46, resetsAt: now + 1.8 * 86400_000, minutes: 10080 }, at: now },
-  }
-}
-
-export const COMMANDS: Record<string, SlashCommand[]> = {
-  claude: [
-    { name: 'clear', desc: 'Clear the conversation history', source: 'builtin' },
-    { name: 'compact', desc: 'Summarize the conversation to free context', source: 'builtin' },
-    { name: 'model', desc: 'Choose the model', source: 'builtin' },
-    { name: 'review', desc: 'Review the current changes', source: 'command' },
-  ],
-  codex: [
-    { name: 'usage', desc: 'Open the interactive usage screen', source: 'builtin' },
-    { name: 'model', desc: 'Choose the model and reasoning effort', source: 'builtin' },
-    { name: 'diff', desc: 'Show the git diff', source: 'builtin' },
-    { name: 'status', desc: 'Session configuration and usage', source: 'builtin' },
-  ],
-  omp: [
-    { name: 'model', desc: 'Choose the model', source: 'builtin' },
-    { name: 'plan', desc: 'Plan before editing', source: 'builtin' },
-    { name: 'compact', desc: 'Summarize the conversation', source: 'builtin' },
-  ],
-}
-
-// herdr-projects 1.x board of the demo (the Board), as `list --json` gives it
-// once parsed (shared/projectsTasks.ts). The two agents' tasks follow their panes.
-export function tasks(agents: { codex: string, omp: string }): TasksBoard {
-  const row = (r: Omit<TaskRow, 'repo' | 'group' | 'progress' | 'eta' | 'pr' | 'review' | 'reviewRound' | 'research' | 'archived' | 'queue' | 'kind' | 'app'> & Partial<TaskRow>): TaskRow => {
-    const full = { repo: 'acme-api', kind: '', app: '', progress: null, eta: null, pr: '', review: null, reviewRound: 0, research: false, archived: false, queue: null, ...r }
-    return { ...full, group: groupOf(full) }
-  }
-  const of = (s: string, n: number, title: string, app: string, working: string, waiting: string) => s === 'working'
-    ? row({ id: `acme-api/${n}`, n, state: 'working', stage: 'working', title, msg: working, app, progress: 75 })
-    : s === 'blocked'
-      ? row({ id: `acme-api/${n}`, n, state: 'blocked', kind: 'permission', stage: 'asks', title, msg: waiting, app })
-      : row({ id: `acme-api/${n}`, n, state: 'blocked', kind: 'permission', stage: 'approval', title, msg: '', app, pr: `https://github.com/acme/acme-api/pull/${n + 30}`, review: { pass: true, tally: '1 minor', by: 'claude' }, reviewRound: 1 })
-  const list = [
-    of(agents.omp, 13, 'Fix the flaky CSV export test', 'omp', 'Repeating the spec', 'Asks to run npm test -- export.spec.ts'),
-    of(agents.codex, 12, 'Per-key rate limits on the public API', 'codex', 'Writing tests', 'Asks for your OK'),
-    row({ id: 'acme-api/14', n: 14, state: 'idle', stage: 'todo', title: 'OpenAPI spec for the v2 endpoints', msg: '' }),
-    row({ id: 'acme-api/15', n: 15, state: 'idle', stage: 'todo', title: 'Redis store for the rate limiter', msg: '' }),
-    row({ id: 'acme-api/10', n: 10, state: 'done', stage: 'done', title: 'Webhook retries with exponential backoff', msg: 'Merged', pr: 'https://github.com/acme/acme-api/pull/38' }),
-    row({ id: 'acme-api/9', n: 9, state: 'done', stage: 'done', title: 'Paginate the invoices endpoint', msg: 'Merged' }),
-    row({ id: 'acme-web/4', repo: 'acme-web', n: 4, state: 'idle', stage: 'todo', title: 'Show the rate limit headers on the API keys page', msg: '' }),
-    row({ id: 'acme-web/3', repo: 'acme-web', n: 3, state: 'done', stage: 'done', title: 'Dark mode for the dashboard', msg: 'Merged', pr: 'https://github.com/acme/acme-web/pull/21' }),
-  ]
-  return { version: `${agents.codex}-${agents.omp}`, machines: [{ machine: '', status: 'ready', version: '1.2.1', tasks: list }] }
-}
-
-// What the board's files link (GET /api/tasks/links): the Coordinator is the
-// acme-api project coordinator, the two tasks follow their agents' spaces.
-export function boardLinks(now: number, agents: { codex: string, omp: string }): BoardLinks {
-  const task = (n: number, title: string, pane: string, progress: number, minutes: number, msg: string): LinkedTask => ({
-    id: `acme-api/${n}`, repo: 'acme-api', n, key: `ACME-API-${n}`, title, panes: [{ id: pane, role: 'worker' }],
-    workspace: pane.split(':')[0]!, stage: 'working', progress, msg, since: now - minutes * 60_000,
-  })
-  const machines: MachineLinks[] = [{
-    machine: '',
-    coordinators: [{ level: 'project', repo: 'acme-api', pane: COORD, workspace: 'w1' }],
-    tasks: [
-      task(12, 'Per-key rate limits on the public API', CODEX, agents.codex === 'working' ? 75 : 100, 30, agents.codex === 'working' ? 'Writing tests' : 'Ready for review'),
-      task(13, 'Fix the flaky CSV export test', OMP, 40, 25, agents.omp === 'blocked' ? 'Asks to run npm test -- export.spec.ts' : 'Repeating the spec'),
-    ],
-    repos: [{ repo: 'acme-api', root: REPO, branch: 'main', behind: 3 }],
-  }]
-  return { version: `links-${agents.codex}-${agents.omp}`, machines }
-}
-
-// `details --json` of a demo task.
-const DESCRIPTIONS: Record<string, string> = {
-  'acme-api/12': 'A token bucket per API key in src/middleware/rateLimit.ts, 429 with Retry-After, limits read from the customer plan. Tests included.',
-  'acme-api/13': 'export.spec.ts fails one run in ten: the rows of the export come back in no defined order.',
-  'acme-api/10': 'Retry failed webhook deliveries with exponential backoff, then move them to the dead-letter list.',
-}
-// The agent's closing note, once it stopped.
-const SUMMARIES: Record<string, string> = {
-  'acme-api/12': 'Rate limiting is in: a token bucket per API key, limits from the customer plan, 429 with Retry-After. 14 new tests, all green.',
-}
-export function taskDetails(t: TaskRow) {
-  return {
-    id: t.id, title: t.title, stage: t.stage, msg: t.msg, description: DESCRIPTIONS[t.id] || '',
-    agent: t.app, pr: t.pr, branch: t.group === 'todo' ? '' : `acme-api-${t.n}`, worktree: '', failure: '', failureStage: '', failureAuth: false,
-    review: t.review, reviewRounds: t.reviewRound, plan: '', research: false, archived: t.archived,
-    summary: t.group === 'working' ? '' : SUMMARIES[t.id] || '', report: null,
-    pane: t.n === 12 ? CODEX : t.n === 13 ? OMP : null,
   }
 }
 
@@ -407,3 +300,129 @@ export const DEV_SERVER_OUTPUT = [
   '\x1b[2m10:42:07\x1b[0m \x1b[36m[vite]\x1b[0m \x1b[32mhmr update\x1b[0m \x1b[2m/src/pages/settings.vue\x1b[0m',
   '\x1b[2m10:42:09\x1b[0m \x1b[36m[vite]\x1b[0m \x1b[32mhmr update\x1b[0m \x1b[2m/src/assets/main.css\x1b[0m',
 ]
+
+// Backlot studios for the demo's `studio` hc session, including one invented
+// studio waiting on an opening design decision.
+export function backlotMachines(now: number): BacklotMachineView[] {
+  return [{
+    session: STUDIO_SESSION,
+    machine: '',
+    label: 'demo',
+    stageRunning: true,
+    backlotVersion: '0.4.20',
+    summary: {
+      schema: 'backlot/1',
+      updated_ms: now - 5000,
+      backlot_version: '0.4.20',
+      studios: [
+        {
+          id: 'acme-pay',
+          title: 'Acme Pay',
+          state: 'live',
+          requirement_version: 1,
+          open_reviews: 0,
+          waiting: 0,
+          next: 'design sign-off — user',
+          repo: `${HOME}/code/acme-pay`,
+          tasks_done: 0,
+          tasks_total: 0,
+          tasks: [],
+          roles: [
+            { role: 'producer', name: 'producer', state: 'live', work: 'waiting', doing: 'Waiting on opening design sign-off' },
+            { role: 'director', name: 'director', state: 'live', work: 'waiting' },
+            { role: 'writer', name: 'writer', state: 'live', work: 'waiting' },
+          ],
+          needs_upgrade: false,
+          unknown_kinds: [],
+          design: {
+            version: 1,
+            round: 1,
+            phase: 'waiting_user',
+            waiting_user: true,
+            suggest_skip: false,
+            skip_reason: null,
+            doc_file: 'design/v1.md',
+            summary: 'Split-tender checkout with idempotent payment intents and webhook retries.',
+            questions: [
+              { id: 'Q1', prompt: 'Persist partial authorizations in SQLite or Postgres?', recommendation: 'Postgres row locks with an idempotency key', section_ref: '§R1.W' },
+              { id: 'Q2', prompt: 'Auto-refund remaining capture on webhook timeout?', recommendation: 'Enqueue a compensating refund after 30s', section_ref: '§R1.D' },
+            ],
+            waiting_since_ms: now - 300_000,
+          },
+        },
+        {
+          id: 'acme-shop',
+          title: 'Acme shop',
+          state: 'live',
+          requirement_version: 2,
+          open_reviews: 1,
+          waiting: 1,
+          next: 'Review t2 delivery — director',
+          repo: `${HOME}/code/acme-shop`,
+          tasks_done: 1,
+          tasks_total: 2,
+          tasks: [
+            { id: 't1', title: 'Catalog filters', status: 'accepted', priority: 'normal', requirement_version: 2, rework_rounds: 0, rework_cap: 3 },
+            { id: 't2', title: 'Checkout banner', status: 'running', priority: 'high', requirement_version: 2, rework_rounds: 0, rework_cap: 3, actor_role: 'actor-t2-c1', actor_name: 'alice' },
+          ],
+          roles: [
+            { role: 'producer', name: 'producer', terminal: 'demo/studio-producer', state: 'live', work: 'working', doing: 'Drafting the launch plan' },
+            { role: 'actor-t2-c1', name: 'alice', terminal: 'demo/studio-actor', state: 'live', work: 'blocked', task: 't2', attention: 'permission prompt', attention_user: true, attention_seq: 9, attention_detail: 'git status' },
+          ],
+          needs_upgrade: false,
+          unknown_kinds: [],
+          design: {
+            version: 2,
+            round: 1,
+            phase: 'signed',
+            waiting_user: false,
+            suggest_skip: false,
+            doc_file: 'design/v2-final.md',
+            questions: [],
+          },
+        },
+      ],
+      hollywood: null,
+    },
+  }]
+}
+
+export function backlotDesignDocs(): Record<string, string> {
+  return {
+    'acme-pay:design/v1.md': `# Design discussion · req v1: Split-tender checkout
+
+## R1
+
+### §R1.W Proposal · writer (#2)
+
+Introduce an explicit \`payment_intent_splits\` table keyed by \`idempotency_key\` so card and store-credit legs settle atomically.
+
+### §R1.D Buildability · director (#3)
+
+Build fits into two tasks: ledger migration first, then checkout webhook compensator with 30s timeout handling.
+
+### §R1.P Summary · producer (#4)
+
+Split-tender checkout with idempotent payment intents and webhook retries.
+
+#### Questions
+
+- **Q1**: Persist partial authorizations in SQLite or Postgres? *(recommendation: Postgres row locks with an idempotency key, ref: §R1.W)*
+- **Q2**: Auto-refund remaining capture on webhook timeout? *(recommendation: Enqueue a compensating refund after 30s, ref: §R1.D)*
+`,
+    'acme-shop:design/v2-final.md': `# Design discussion · req v2: Seasonal launch banner
+
+## R1
+
+### §R1.W Proposal · writer (#1)
+
+Render the seasonal promo banner above checkout totals.
+
+## Sign-off (#4)
+
+- Signer: user
+- Mode: approved
+- Round: r1
+`,
+  }
+}

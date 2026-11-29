@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { DOWNLOAD_BYTES, READ_SCRIPT, attachmentHeader, isPdf, isVideo, cleanRelative, listFiles, readFileBytes, readFilePreview, readWrittenBytes, readWrittenPreview } from '../server/utils/files'
+import { notesStore } from '../server/utils/notesStore'
+import { DOWNLOAD_BYTES, READ_SCRIPT, attachmentHeader, findWritten, notesAllowed, writtenTarget, isPdf, isVideo, cleanRelative, listFiles, readFileBytes, readFilePreview, readWrittenBytes, readWrittenPreview } from '../server/utils/files'
 import type { Machine } from '../server/utils/machines'
 import { samplePdf } from './e2e/samplePdf.mjs'
 
@@ -144,6 +145,27 @@ describe('read-only file browser', () => {
     await expect(listFiles(after(255), '/srv/repo', '')).rejects.toMatchObject({ code: 'unreachable' })
   })
 
+  it('reads once more when herdr-core fails its first call to a remote machine, never after a timeout', async () => {
+    const calls = (failures: string[]) => {
+      let n = 0
+      const m = { exec: async () => {
+        const stderr = failures[n++]
+        return stderr ? { code: 255, stdout: Buffer.alloc(0), stderr } : { code: 0, stdout: Buffer.from('/srv/repo\n'), stderr: '' }
+      } } as unknown as Machine
+      return { m, count: () => n }
+    }
+    // The first call finds the folder's root; the read is the second.
+    const once = calls(['', 'herdr-core: unavailable'])
+    expect((await readFilePreview(once.m, '/srv/repo', 'a.txt')).kind).toBe('text')
+    expect(once.count()).toBe(3)
+    const twice = calls(['', 'herdr-core: unavailable', 'herdr-core: unavailable'])
+    await expect(readFilePreview(twice.m, '/srv/repo', 'a.txt')).rejects.toMatchObject({ code: 'unreachable' })
+    expect(twice.count()).toBe(3)
+    const slow = calls(['', 'herdr-core: timeout'])
+    await expect(readFilePreview(slow.m, '/srv/repo', 'a.txt')).rejects.toMatchObject({ code: 'unreachable' })
+    expect(slow.count()).toBe(2)
+  })
+
   it('passes paths to a remote machine only as positional arguments', async () => {
     const calls: { script: string, args: string[] }[] = []
     const name = 'a;$(touch x).ts'
@@ -166,6 +188,7 @@ describe('files named in a conversation', () => {
     elsewhere = mkdtempSync(path.join(tmpdir(), 'wherdr-elsewhere-'))
     writeFileSync(path.join(elsewhere, 'other.txt'), 'nope\n')
     symlinkSync(path.join(elsewhere, 'other.txt'), path.join(base, 'leaves-home.txt'))
+    symlinkSync('/etc/hosts', path.join(base, 'to-etc'))
   })
 
   it('previews a path relative to the agent folder, under ~ or absolute, without its :line', async () => {
@@ -185,6 +208,25 @@ describe('files named in a conversation', () => {
     await expect(readWrittenPreview(home(), root, 'src')).rejects.toMatchObject({ code: 'not_file' })
   })
 
+  it('opens what the chosen level allows (Settings › Security)', async () => {
+    const all = { level: 'all', protected: false } as const
+    const temp = { level: 'temp', protected: false } as const
+    // Everything the user can read, outside home too, through a symlink as well.
+    expect(await readWrittenPreview(home(), root, path.join(elsewhere, 'other.txt'), all)).toMatchObject({ kind: 'text', text: 'nope\n' })
+    expect(await readWrittenBytes(home(), root, '~/leaves-home.txt', all)).toMatchObject({ body: Buffer.from('nope\n') })
+    expect(writtenTarget(home(), root, '/etc/hosts', all)).toMatchObject({ root: '/', rel: 'etc/hosts' })
+    // Home and the agents' temporary folders: an agent's scratchpad, not /etc.
+    const remote = { exec: null, home: '/home/user' } as unknown as Machine
+    expect(writtenTarget(remote, '/tmp/claude-1000/x', 'scratchpad/a.md', temp)).toMatchObject({ root: '/tmp', rel: 'claude-1000/x/scratchpad/a.md' })
+    expect(writtenTarget(remote, null, '/var/folders/ab/T/report.pdf', temp)).toMatchObject({ root: '/var/folders', rel: 'ab/T/report.pdf' })
+    expect(writtenTarget(remote, null, '~/a.md', temp)).toMatchObject({ root: '/home/user', rel: 'a.md' })
+    expect(() => writtenTarget(remote, null, '/etc/hosts', temp)).toThrow(expect.objectContaining({ code: 'outside_home' }))
+    // A symlink that leaves the allowed folders, resolved on the machine.
+    await expect(readWrittenPreview(home(), root, '~/to-etc', temp)).rejects.toMatchObject({ code: 'outside' })
+    // Home only: the default of these functions.
+    await expect(readWrittenPreview(home(), root, '~/to-etc')).rejects.toMatchObject({ code: 'outside' })
+  })
+
   it('downloads whole files, binary and past the preview limit', async () => {
     expect(await readWrittenBytes(home(), root, 'blob.bin')).toEqual({ name: 'blob.bin', body: Buffer.from([1, 0, 2, 3]) })
     const min = await readFileBytes(local, root, 'min.js')
@@ -193,7 +235,8 @@ describe('files named in a conversation', () => {
   })
 
   it('refuses a file over the limit without sending its content', async () => {
-    const run = (...args: string[]) => execFileSync('sh', ['-c', READ_SCRIPT, 'sh', root, 'big.txt', ...args]).toString('utf8')
+    // Ends within its limit (macOS's sh once spun forever on the exit after the size).
+    const run = (...args: string[]) => execFileSync('sh', ['-c', READ_SCRIPT, 'sh', root, 'big.txt', ...args], { timeout: 5000 }).toString('utf8')
     expect(run('10', '1')).toBe('300000\n')
     expect(run('10')).toBe('300000\nline\nline\n')
     const calls: string[][] = []
@@ -221,4 +264,74 @@ describe('files named in a conversation', () => {
     expect(attachmentHeader('guide.pdf', 'inline')).toBe(`inline; filename="guide.pdf"; filename*=UTF-8''guide.pdf`)
     expect(attachmentHeader('été "v2".csv')).toBe(`attachment; filename="_t_ _v2_.csv"; filename*=UTF-8''%C3%A9t%C3%A9%20%22v2%22.csv`)
   })
+})
+
+// WHR-455: a written path looked for in the agent's folder, its repository, then the notes.
+describe('where a written path is found', () => {
+  const home = () => ({ exec: null, home: base }) as unknown as Machine
+  let coord = ''
+  beforeAll(() => {
+    coord = path.join(base, 'coord')
+    mkdirSync(path.join(base, '.ssh'), { recursive: true })
+    mkdirSync(coord, { recursive: true })
+    writeFileSync(path.join(base, '.ssh', 'key'), 'k\n')
+    writeFileSync(path.join(coord, 'README.md'), 'mine\n')
+  })
+  const notes = { dir: '/data/notes', read: async (rel: string) => (rel === 'plans/x.md' ? '# x\n' : null) }
+
+  it('offers each folder holding it, the agent folder first; found nowhere: none', async () => {
+    const found = await findWritten(home(), coord, [root], ['README.md', 'src/app.ts:3', 'plans/x.md', 'nope/x.md', 'src/'], undefined, notes)
+    expect(found['README.md']).toEqual([{ where: 'agent', abs: path.join(coord, 'README.md') }, { where: 'repo', abs: path.join(root, 'README.md') }])
+    expect(found['src/app.ts:3']).toEqual([{ where: 'repo', abs: path.join(root, 'src/app.ts') }])
+    expect(found['plans/x.md']).toEqual([{ where: 'notes', abs: '/data/notes/plans/x.md', notes: 'plans/x.md' }])
+    expect(found['nope/x.md']).toEqual([])
+    // A folder written with its closing slash is looked up as a folder.
+    expect(found['src/']).toEqual([{ where: 'repo', abs: path.join(root, 'src'), dir: true }])
+  })
+
+  it('finds a folder written without its closing slash, marked as one, and not one that leaves the policy', async () => {
+    mkdirSync(path.join(coord, 'docs'), { recursive: true })
+    symlinkSync('/etc', path.join(coord, 'out'))
+    const found = await findWritten(home(), coord, [], ['docs', 'out', 'README.md', 'missing'])
+    expect(found.docs).toEqual([{ where: 'agent', abs: path.join(coord, 'docs'), dir: true }])
+    expect(found.out).toEqual([])
+    expect(found['README.md']).toEqual([{ where: 'agent', abs: path.join(coord, 'README.md') }])
+    expect(found.missing).toEqual([])
+  })
+
+  it('finds a folder under the all policy, whose root is /', async () => {
+    const found = await findWritten(home(), coord, [], ['docs', 'docs/', 'missing/'], { level: 'all', protected: false })
+    expect(found.docs).toEqual([{ where: 'agent', abs: path.join(coord, 'docs'), dir: true }])
+    expect(found['docs/']).toEqual([{ where: 'agent', abs: path.join(coord, 'docs'), dir: true }])
+    expect(found['missing/']).toEqual([])
+  })
+
+  it('never offers a protected file, a folder outside the policy or a symlink leaving it', async () => {
+    const found = await findWritten(home(), coord, ['/etc'], ['~/.ssh/key', 'hosts', '~/leaves-home.txt'])
+    expect(found).toEqual({ '~/.ssh/key': [], 'hosts': [], '~/leaves-home.txt': [] })
+  })
+})
+
+// Review of WHR-455: a notes symlink leads nowhere outside the notes; 
+describe('written paths: notes links and long conversations', () => {
+  it('never reads a notes file whose link leaves the notes folder', async () => {
+    const dir = path.join(base, 'notes')
+    mkdirSync(path.join(dir, 'plans'), { recursive: true })
+    writeFileSync(path.join(dir, 'plans', 'ok.md'), '# ok\n')
+    symlinkSync(path.join(base, '.ssh', 'key'), path.join(dir, 'plans', 'key.md'))
+    const store = notesStore(dir)
+    expect(await store.readFile('plans/ok.md')).toBe('# ok\n')
+    expect(await store.readFile('plans/key.md')).toBeNull()
+    const found = await findWritten({ exec: null, home: base } as unknown as Machine, null, [], ['plans/key.md'], undefined, { dir: store.dir, read: store.readFile })
+    expect(found['plans/key.md']).toEqual([])
+  })
+
+})
+
+it('offers the notes only when their folder, symlinks resolved, is in an allowed folder', async () => {
+  mkdirSync(path.join(base, 'notes-ok'), { recursive: true })
+  symlinkSync(elsewhere, path.join(base, 'notes-out'))
+  expect(await notesAllowed(path.join(base, 'notes-ok'), [base])).toBe(true)
+  expect(await notesAllowed(path.join(base, 'notes-out'), [base])).toBe(false)
+  expect(await notesAllowed(path.join(base, 'notes-out'), ['/'])).toBe(true)
 })

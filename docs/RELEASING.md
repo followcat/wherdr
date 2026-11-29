@@ -1,5 +1,78 @@
 # Releasing wherdr
 
+> [!NOTE]
+> Two release channels. **v3** (3.x) is the main line: the `v3` branch is the repository's
+> default branch, and each 3.x is a GitHub release marked **latest**: see
+> [Releasing v3](#releasing-v3). **v2** (2.x) only gets fixes, from the frozen `2.x` branch,
+> published to npm, Homebrew and GitHub releases but never as latest, as described from
+> [Publishing a 2.x version](#publishing-a-2x-version) on.
+
+## Releasing v3
+
+v3 is installed **beside** v2, from git, never over it ([migrate-from-v2](migrate-from-v2.md)).
+v2 installs update from the release archive, npm and Homebrew, so a v3 release must reach none
+of them. On a `v3.*` tag, `release.yml` only publishes the reviewed draft with its notes:
+
+- no `wherdr-X.Y.Z.tgz` asset, no npm dispatch, no Homebrew formula bump;
+- the release is published as **latest** (`latest=true`). 2.6 and later ignore other majors
+  in their update check. Legacy 1.3.x apps, which follow `releases/latest`, may see a 3.x as
+  the latest version: they cannot install it (it has no package archive), which is accepted;
+- `npm.yml` refuses any tag other than 1.x or 2.x. `release-ready.yml`
+  (`scripts/release-ready.mjs`, run from the default branch) keeps latest on the newest 3.x
+  and never moves it back to a 2.x.
+
+Steps:
+
+1. On `v3`, set the version (`X.Y.Z`, without `-dev`) in `package.json`,
+   `package-lock.json` and `herdr-plugin.toml`, and move the Unreleased changelog into a
+   dated entry (built from `git log vPREVIOUS..origin/v3`) under an empty `## [Unreleased]`.
+   Write the release text in `docs/release-notes-X.Y.Z.md`, linked from that entry and
+   listed in `docs/README.md` (`docs/llms.txt` leaves release notes out), and check it with
+   `scripts/check-release-notes.mjs` (see the [checklist](#release-notes-checklist)).
+2. Create the GitHub release as a **draft** from that file
+   (`gh release create vX.Y.Z --draft --title "wherdr X.Y.Z" --notes-file docs/release-notes-X.Y.Z.md`),
+   with notes following the [checklist](#release-notes-checklist) (with its `## Upgrade notes` when an update needs a
+   manual step), then push the `v3.Y.Z` tag. `release.yml` checks that the tag matches
+   `package.json`.
+3. Right after the release, bump `v3` to the next development version
+   (`npm version X.Y.(Z+1)-dev --no-git-tag-version`, e.g. `3.0.1-dev` after `3.0.0`, and the
+   same in `herdr-plugin.toml`) and add
+   an empty `## [Unreleased]` section at the top of `CHANGELOG.md` if it is missing. Installs
+   built from `v3` after the release then read as newer than it, and the next release starts
+   clean.
+
+2.x tags run the `release.yml` of the commit they point to (the `2.x` branch), which still
+publishes to npm and Homebrew, always with `latest=false`: a 2.6.x fix never takes latest
+back from 3.x.
+
+The branch v3 is installed and built from is `config.branch` in `package.json` (`v3`), read by
+`scripts/install-v3-beside-v2.mjs` (and the `update.sh` it writes) and `scripts/v3-builder.sh`.
+
+## Transition from v2 to v3
+
+`v3` stays the main line for good: it is the default branch, v3 installs update from it, and
+it is never deleted. The docs, scripts and installers keep pointing at `-b v3`.
+
+1. Done: **2.6.0** released from `develop` (its update check ignores 3.x releases; its
+   installer and Herdr plugin install from `2.x`).
+2. Done: the frozen **`2.x`** branch, created at the `v2.6.0` tag. Later 2.x fixes are tagged
+   on `2.x`, with the 2.x process below.
+3. Done: **3.0.0** released from `v3` as a GitHub release only, marked latest; `v3` made the
+   default branch.
+4. In about **2 to 3 months**, once v2 installs up to 2.5 (the only ones that update from
+   `main`) have faded (npm downloads per version, Homebrew, issues), delete the branch
+   `main`. Nothing on `v3` reads `main` (`release-ready.yml` runs from the default branch).
+   Before deleting, check:
+   `grep -rnE -- 'ref: main|--ref main|blob/main|origin/main' README.md docs scripts .github website/public/install herdr-plugin.toml`
+   and move what is left to `v3` or `2.x`.
+5. The site: wherdr.dev stays v2's as it is, because v3's `site.yml` deploys only when run by hand (to
+   redeploy v2's site, run `site.yml` on `2.x`). On v3, `website/public/install` and the
+   Herdr plugin (`herdr-plugin.toml`) only print how to install v3 beside v2: a failed
+   plugin build leaves the installed v2 plugin as it was. Update the pages and `agent.md`
+   for v3, point v2 readers to `2.x`, then run `site.yml` on `v3`.
+
+## Publishing a 2.x version
+
 Publishing a version requires the user's explicit approval. Never republish a package held
 for npm review. No new secret is needed: GitHub uses `GITHUB_TOKEN`, npm uses OIDC Trusted
 Publishing (`npm.yml`), and the tap uses the existing optional `HOMEBREW_TAP_TOKEN`.
@@ -43,9 +116,10 @@ Publishing (`npm.yml`), and the tap uses the existing optional `HOMEBREW_TAP_TOK
    retry a successful `npm publish` merely because moderation is pending. The manual trigger
    (`gh workflow run npm.yml --ref main -f version=vX.Y.Z`) stays only for recovery, e.g.
    after merging a workflow fix; a second run of a published version is a no-op.
-7. `release-ready.yml` checks hourly and after npm/release workflow completion. Once npm's
-   tarball and `latest` tag, and the Homebrew formula are ready, it marks the GitHub release
-   `latest`. Existing 1.3.x apps read this marker and can then safely use their npm updater.
+7. Before 3.0.0, `release-ready.yml` checked hourly and after npm/release workflow
+   completion, and once npm's tarball and `latest` tag, and the Homebrew formula were ready,
+   marked the 2.x release `latest` for 1.3.x apps' npm updater. Since 3.0.0, latest stays on
+   the newest 3.x: a 2.x release is never marked latest.
    New apps read published stable releases directly, checking npm or the formula for their
    own installation mode. No update notice is offered while that channel is unavailable.
 
@@ -70,34 +144,15 @@ marker is left alone. GitHub disables scheduled workflows in public repositories
 without repository activity. Check that `release-ready.yml` remains enabled; re-enable it and
 run it manually if needed. After re-enabling, workflow-completion and manual checks work too.
 
-## herdr-projects tested version
-
-wherdr installs one herdr-projects release, and offers an update to it on machines with an older
-one: `PROJECTS_TESTED` in `shared/projectsPlugin.ts`. `PROJECTS_MIN` (1.2.1) is the oldest
-release wherdr still reads; it moves only when wherdr drops one.
-
-To move to a newer herdr-projects release:
-
-1. Download its binary from GitHub (`gh release download vX.Y.Z -R eliasstravik/herdr-projects`)
-   and check it against its `.sha256`. Run it with `HOME` set to an empty temporary folder and
-   Herdr unreachable. Record `version`, `list --json`, `list --json --archived`,
-   `details --json -- <id>`, `show --json -- <id>` and `coordinator --machine --json status`
-   into `tests/recordings/herdr-projects-X.Y.Z/` (no personal paths or machine names).
-   Also check that `tell`, `approve`, `after`, `archive`, `restore` and `coordinator … tell`
-   still take the same arguments.
-2. Set `PROJECTS_TESTED` to `X.Y.Z`, and point the recordings test in
-   `tests/projectsTasks.test.ts` at the new folder.
-3. If the release adds a feature worth naming, add it to `FEATURES` in
-   `app/components/ProjectsPluginSettings.vue` (the update's one-line summary, FR + EN).
-4. Run `npx vitest related --run shared/projectsPlugin.ts`: `tests/projectsPlugin.test.ts`
-   fails until the install commands in `docs/board.md`, `docs/herdr-projects-1x.md` and
-   `website/public/agent.md` name the new release.
-
 ## Release notes checklist
 
 - Summarize the changes in English under `## New`, `## Improved`, `## Fixed` or `## Update`;
   omit categories with no relevant changes. Use complete sentences, at least two in total
   (at least twelve words), describing the user-visible behavior and any required upgrade action.
+- v3 only, optional: a `## Upgrade notes` section for what an update needs beyond `update.sh`
+  (a manual step, a migration, a new setting), as commands and short sentences. The home
+  banner's What's new shows it, and an agent updating wherdr follows it
+  ([update-with-an-agent](update-with-an-agent.md)).
 - Put the full changelog link after the summary, using the release tag rather than `main`.
 - Review the text against that version's changelog. The automated check enforces structure
   and minimum content; the reviewer checks accuracy and clarity.
@@ -138,8 +193,8 @@ missing one.
 
 A manual run (`workflow_dispatch`, on `develop` only) builds the head of `develop` under the
 same gate, so it too needs a green CI run for that commit. Runs never overlap and are never
-cancelled halfway. GitHub reads `workflow_run` triggers from the default branch (`main`): a
-change to this trigger takes effect once it is released to `main`.
+cancelled halfway. GitHub reads `workflow_run` triggers from the default branch (`v3` since 3.0.0): a
+change to this trigger takes effect once it is on `v3`.
 It always publishes the fixed tag **`develop`**, including stable package versions.
 The package version stays unchanged; `COMMIT` identifies the build. Existing
 `vX.Y.Z-dev` prereleases are left alone.
@@ -208,7 +263,7 @@ when the optional tap secret is absent:
 
 ```sh
 sh scripts/bump-homebrew.sh 2.1.0 "$(gh repo view --json owner -q .owner.login)"
-gh workflow run release-ready.yml --ref main
+gh workflow run release-ready.yml
 ```
 
 Do not manually publish the draft or mark it latest. npm publishes the attached archive

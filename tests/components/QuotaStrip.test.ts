@@ -1,7 +1,7 @@
 // Home quota strip: one row per provider. The compact layout (main.css) puts
 // each window's label and percentage together, then a thin bar, then the
 // reset time; every piece must still be there, with the urgency and
-// old-reading states.
+// unknown-value states.
 import { afterEach, describe, expect, it } from 'vitest'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import QuotaStrip from '~/components/QuotaStrip.vue'
@@ -56,16 +56,69 @@ describe('QuotaStrip', () => {
     const [five, week] = codex.findAll('.quota')
     expect(five!.classes()).toContain('hi')
     expect(five!.find('.quota-top b').text()).toBe('10%')
+    expect(five!.classes()).not.toContain('guessed')
+    // Reset since the reading: value unknown, `?` on a dashed bar, how to
+    // refresh in its tooltip; no sentence under the row.
     expect(week!.classes()).toContain('guessed')
-    expect(week!.find('.quota-top b').text()).toBe('100%')
+    expect(week!.find('.quota-top b').text()).toBe('?')
+    expect(week!.attributes('aria-label')).toBe('Last read 2 h ago: send a message to a Codex agent to refresh')
+    await week!.trigger('click')
+    expect(week!.classes()).toContain('open')
+    expect(week!.find('[role="tooltip"]').text()).toBe('Last read 2 h ago: send a message to a Codex agent to refresh')
     expect(week!.find('.quota-reset').text().toLowerCase()).toBe('reset')
+    expect(codex.find('[data-testid="quota-note"]').exists()).toBe(false)
   })
 
-  it('a missing window keeps its empty cell so the columns stay aligned', async () => {
+  it('a window read longer ago than it lasts shows `?`, the other window its value', async () => {
     quotaNow.value = now
-    const w = await mountSuspended(QuotaStrip, { props: { rows: [{ key: 'claude', agent: 'claude', q: { five: win(10, 30, 300), week: null, at: now } }] } })
-    expect(w.findAll('.quota')).toHaveLength(2)
-    expect(w.find('.quota.empty').exists()).toBe(true)
+    const q = { five: { used: 20, resetsAt: null, minutes: 300 }, week: win(30, 3 * 1440, 10080), at: now - 2 * 86400000 }
+    const w = await mountSuspended(QuotaStrip, { props: { rows: [{ key: 'codex', agent: 'codex', q }] } })
+    const [five, week] = w.findAll('.quota')
+    expect([five!.find('.quota-top b').text(), week!.find('.quota-top b').text()]).toEqual(['?', '70%'])
+    expect(five!.attributes('aria-label')).toBe('Last read 2 d ago: send a message to a Codex agent to refresh')
+  })
+
+  it('a row with one window shows a single bar across the row, no empty cell', async () => {
+    quotaNow.value = now
+    const w = await mountSuspended(QuotaStrip, { props: { rows: [{ key: 'claude', agent: 'claude', q: { five: null, week: win(10, 3 * 1440, 10080), at: now } }] } })
+    const cells = w.findAll('.quota')
+    expect(cells).toHaveLength(1)
+    expect(cells[0]!.classes()).toContain('quota-wide')
+    expect(cells[0]!.find('.quota-label').text()).toBe('Week')
+  })
+})
+
+describe('QuotaStrip with a Codex limit', () => {
+  const limited = (q: Partial<QuotaRow['q']>): QuotaRow[] => [{ key: 'codex', agent: 'codex', q: { five: null, week: null, at: now - 60000, limited: { resetsAt: now + 3600000 }, ...q } }]
+
+  it('an expired limit no longer reads as blocked, and an old reading says how to refresh on hover', async () => {
+    quotaNow.value = now
+    const w = await mountSuspended(QuotaStrip, { props: { rows: limited({ at: now - 3 * 86400000, limited: { resetsAt: now - 2 * 86400000 } }) } })
+    const label = w.find('[data-testid="quota-limited"]')
+    expect(label.text()).toMatch(/^Reset since the last reading/)
+    expect(label.classes()).not.toContain('quota-limited')
+    expect(label.attributes('title')).toBe('Last read 3 d ago: send a message to a Codex agent to refresh')
+    expect(w.find('[data-testid="quota-note"]').exists()).toBe(false)
+  })
+
+  it('a limit read over an hour ago is muted and may have reset; a fresh one is red', async () => {
+    quotaNow.value = now
+    const w = await mountSuspended(QuotaStrip, { props: { rows: limited({ at: now - 16 * 3600000 }) } })
+    const label = w.find('[data-testid="quota-limited"]')
+    expect(label.text()).toMatch(/^Limit reached 16 h ago · may have reset \(resets .+\)$/)
+    expect(label.classes()).not.toContain('quota-limited')
+    expect(label.attributes('title')).toBe('Last read 16 h ago: send a message to a Codex agent to refresh')
+    const fresh = await mountSuspended(QuotaStrip, { props: { rows: limited({}) } })
+    expect(fresh.find('.quota-limited').exists()).toBe(true)
+  })
+
+  it('with credits left, says work goes on with them; credits also show beside the gauges', async () => {
+    quotaNow.value = now
+    const w = await mountSuspended(QuotaStrip, { props: { rows: limited({ credits: { unlimited: false, balance: 120 } }) } })
+    expect(w.find('[data-testid="quota-limited"]').text()).toBe('Limit reached · work goes on with 120 credits')
+    expect(w.find('.quota-limited').exists()).toBe(false)
+    const gauges = await mountSuspended(QuotaStrip, { props: { rows: [{ key: 'codex', agent: 'codex', q: { five: win(10, 30, 300), week: null, at: now, credits: { unlimited: true, balance: null } } }] } })
+    expect(gauges.find('[data-testid="quota-note"]').text()).toBe('Credits: unlimited credits')
   })
 })
 

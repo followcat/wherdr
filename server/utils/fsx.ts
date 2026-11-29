@@ -3,17 +3,21 @@
 // multiplexed SSH connection (see machines.ts). Same operations on both sides,
 // in POSIX sh + BSD (macOS) or GNU (Linux) stat.
 import fs from 'node:fs'
-import path from 'node:path'
 import { createHash } from 'node:crypto'
+import { execFile } from 'node:child_process'
 
 const fsp = fs.promises
 
 // `ino`: inode number when known (a file replaced by another, even at the same
 // size and second, gets another one).
 export interface FsStat { size: number, mtimeMs: number, isFile: boolean, isDir: boolean, ino?: number }
+export interface PidLock { name: string, pid: number, stat: FsStat }
 
 export interface MachineFs {
-  stat: (p: string) => Promise<FsStat> // rejette si absent
+  // `fresh` bypasses any stat cache: for the checks that verify a copy
+  // against the file's state *now*, never for plain reads (the cache is
+  // what keeps per-second polls cheap). Rejects when missing.
+  stat: (p: string, opts?: { fresh?: boolean }) => Promise<FsStat>
   statMany: (ps: string[]) => Promise<(FsStat | null)[]>
   readdir: (p: string) => Promise<string[]>
   readFile: (p: string) => Promise<string>
@@ -22,6 +26,14 @@ export interface MachineFs {
   // Checksum of the first `len` bytes, computed where the file is (a remote
   // machine sends back a few bytes, not the file).
   digest?: (p: string, len: number) => Promise<string>
+  // All PID locks in one remote round trip; null means an incomplete scan.
+  readPidLocks?: (dir: string) => Promise<PidLock[] | null>
+  // Paths a process holds open (/proc/<pid>/fd targets, `lsof -Fn` output);
+  // null means the scan could not run, never "no files".
+  readProcessFiles?: (pid: number) => Promise<string[] | null>
+  // Remote machines only: runs `script` (sh) there and returns its output;
+  // rejects like the other operations when it fails.
+  run?: (script: string, args: string[], opts?: { input?: Buffer, timeoutMs?: number, maxBytes?: number }) => Promise<Buffer>
 }
 
 // ---------------------------------------------------------------- disque local
@@ -32,6 +44,22 @@ export const localFs: MachineFs = {
   statMany: ps => Promise.all(ps.map(p => fsp.stat(p).then(toStat, () => null))),
   readdir: p => fsp.readdir(p),
   readFile: p => fsp.readFile(p, 'utf8'),
+  async readPidLocks(dir) {
+    const names = (await fsp.readdir(dir)).filter(n => n.endsWith('.lock'))
+    if (names.length > 4096) return null
+    const out: PidLock[] = []
+    for (let i = 0; i < names.length; i += 32) {
+      const batch = await Promise.all(names.slice(i, i + 32).map(async name => {
+        const p = `${dir}/${name}`
+        const stat = await localFs.stat(p).catch(() => null)
+        const body = stat?.isFile && stat.size <= 32 ? await localFs.read(p, 0, 33).catch(() => null) : null
+        const pid = body && body.length <= 32 ? body.toString('utf8').trim() : ''
+        return stat && /^\d+$/.test(pid) && Number.isSafeInteger(Number(pid)) && Number(pid) > 0 ? { name, pid: Number(pid), stat } : null
+      }))
+      out.push(...batch.filter((v): v is PidLock => v !== null))
+    }
+    return out
+  },
   async read(p, start, len) {
     const fh = await fsp.open(p, 'r')
     try {
@@ -39,6 +67,22 @@ export const localFs: MachineFs = {
       const { bytesRead } = await fh.read(buf, 0, len, start)
       return bytesRead < len ? buf.subarray(0, bytesRead) : buf
     } finally { await fh.close() }
+  },
+  async readProcessFiles(pid) {
+    if (process.platform === 'linux') {
+      const dir = `/proc/${pid}/fd`
+      const names = await fsp.readdir(dir).catch(() => null)
+      if (!names) return null
+      const out = await Promise.all(names.map(n => fsp.readlink(`${dir}/${n}`).catch(() => null)))
+      return out.filter((p): p is string => p !== null)
+    }
+    // macOS and other lsof systems: `n` lines hold the paths.
+    return await new Promise<string[] | null>(resolve => {
+      execFile('lsof', ['-Fn', '-p', String(pid)], { timeout: 10000 }, (e, stdout) => {
+        if (e && !stdout) return resolve(null)
+        resolve(stdout.split('\n').filter(l => l.startsWith('n/')).map(l => l.slice(1)))
+      })
+    })
   },
   async digest(p, len) {
     const h = createHash('sha1')
@@ -83,10 +127,6 @@ export class FsError extends Error {
 // Shell quoting (arguments passed as is, never interpreted).
 export const shq = (s: string) => `'${String(s).replace(/'/g, `'\\''`)}'`
 
-// Command line run by the remote login shell for `script` and its arguments:
-// every part quoted, so a path is never interpreted by either shell.
-export const remoteCommand = (script: string, args: string[] = []) => `sh -c ${shq(script)} sh ${args.map(shq).join(' ')}`.trimEnd()
-
 // BSD (macOS) or GNU `stat`: one "size mtime inode type" line per file, "x" if
 // missing. The mtime has its fraction of a second when `stat` can print it
 // (GNU %.9Y, BSD %Fm): a file rewritten at the same size within one second
@@ -104,6 +144,58 @@ done`
 const MISSING_PATH_EXIT = 44
 const REQUIRE_PATH = `[ -e "$1" ] || exit ${MISSING_PATH_EXIT}\n`
 
+// One stat process for the entire glob. Filename/PID fields are NUL-delimited;
+// each bounded lock is read by the shell, without per-file utility processes.
+const PID_LOCKS_SCRIPT = REQUIRE_PATH + `cd "$1" || exit $?
+set --
+for f in ./*.lock ./.[!.]*.lock ./..?*.lock; do
+  [ -e "$f" ] || continue
+  set -- "$@" "$f"
+  [ "$#" -le 4096 ] || { printf '!'; exit 0; }
+done
+[ "$#" -gt 0 ] || exit 0
+if [ "$(uname -s)" = Darwin ]; then
+  stats=$(stat -f '%z %Fm %i %HT' "$@") || exit $?
+else
+  stats=$(stat -c '%s %.9Y %i %F' -- "$@") || exit $?
+fi
+newline='
+'
+for f; do
+  line=\${stats%%"$newline"*}
+  stats=\${stats#*"$newline"}
+  size=\${line%% *}
+  case "$size" in ''|*[!0-9]*) continue ;; esac
+  [ "$size" -le 32 ] || continue
+  case "$line" in *regular*|*Regular*) ;; *) continue ;; esac
+  exec 3< "$f" || continue
+  pid=; read -r pid <&3
+  extra=; read -r extra <&3; more=$?
+  exec 3<&-
+  [ "$more" -ne 0 ] && [ -z "$extra" ] || continue
+  case "$pid" in ''|*[!0-9]*) continue ;; esac
+  printf '%s\\0%s\\0%s\\0' "\${f#./}" "$line" "$pid"
+done`
+
+// Open files of a process: /proc/<pid>/fd targets on Linux, `lsof -Fn` on
+// macOS (its `n` lines hold the paths). `!` alone when neither can be read: an
+// unavailable scan must never pass for "no files".
+const PROCESS_FILES_SCRIPT = `if [ -d "/proc/$1/fd" ]; then
+  # An unlistable fd folder (another user, hidepid, a process that just exited)
+  # cannot answer "no files": say the scan is unknown.
+  ls -1A "/proc/$1/fd" >/dev/null 2>&1 || { echo '!'; exit 0; }
+  for f in "/proc/$1/fd"/*; do
+    [ -e "$f" ] || continue
+    readlink "$f" 2>/dev/null || true
+  done
+elif command -v lsof >/dev/null 2>&1; then
+  # lsof exits non-zero when it could not inspect the pid.
+  out=$(lsof -Fn -p "$1" 2>/dev/null) || { echo '!'; exit 0; }
+  echo "$out" | sed -n 's/^n//p' | sed -n '/^\\//p'
+else
+  echo '!'
+fi`
+
 export function parseStatLine(line: string): FsStat | null {
   // The inode is optional: "size mtime type" from an older script still parses.
   const m = /^(\d+) (\d+(?:\.\d+)?) (?:(\d+) )?(\D.*)$/.exec(String(line || '').trim())
@@ -116,39 +208,40 @@ export function parseStatLine(line: string): FsStat | null {
   return st
 }
 
-// SSH carries the command line as one argument: keep every batch well under
-// the per-argument limit, whatever the number of session files.
-export const MAX_ARG_BYTES = 32 * 1024
+// The largest read a caller may request: the image budget (60 MiB), above
+// the chat budget (24 MiB). Checked before anything allocates.
+export const READ_LIMIT = 60 * 1024 * 1024
 
-export function chunksByBytes(ps: string[], max = MAX_ARG_BYTES): string[][] {
-  const out: string[][] = []
-  let cur: string[] = []
-  let bytes = 0
-  for (const p of ps) {
-    const n = Buffer.byteLength(p) + 1
-    if (cur.length && bytes + n > max) { out.push(cur); cur = []; bytes = 0 }
-    cur.push(p)
-    bytes += n
-  }
-  if (cur.length) out.push(cur)
-  return out
-}
+// A byte range is read in chunks of at most this much: herdr-core's
+// machine.exec keeps only the first 8 MB a command writes, and a longer
+// transcript slice (screenshots are multi-MB lines) came back cut short.
+export const READ_CHUNK = 4 * 1024 * 1024
 
-export function createShellFs(exec: ShellExec, opts: { statTtlMs?: number } = {}): MachineFs {
+export function createShellFs(exec: ShellExec, opts: { statTtlMs?: number, readChunk?: number } = {}): MachineFs {
   const ttl = opts.statTtlMs ?? 700
+  // A provided chunk must be a safe positive integer: an Infinity or a
+  // fraction would silently defeat the per-reply bounds it exists for.
+  if (opts.readChunk !== undefined && (!Number.isSafeInteger(opts.readChunk) || opts.readChunk <= 0)) {
+    throw new FsError('remote', 'invalid readChunk')
+  }
+  const chunk = opts.readChunk ?? READ_CHUNK
   // Small cache (and grouping of simultaneous requests): the previews, the
   // model and the open conversation each run their `stat` every second.
   const statCache = new Map<string, { at: number, v: Promise<FsStat | null> }>()
 
   // `ENOENT` for a missing file (as on the local disk), `unreachable` when the
   // session itself failed (ssh 255, timeout): the file's state is unknown.
-  async function run(script: string, args: string[], timeoutMs = 15000, input?: Buffer) {
-    const r = await exec(script, args, { timeoutMs, input })
+  // `maxBytes` bounds the exec's own stdout on the wire.
+  async function run(script: string, args: string[], timeoutMs = 15000, input?: Buffer, maxBytes?: number) {
+    const r = await exec(script, args, { timeoutMs, input, ...(maxBytes ? { maxBytes } : {}) })
     if (r.code !== 0) {
       const reason = (r.stderr || `code ${r.code}`).trim().split('\n').pop() || 'failed'
       const code = r.code === 255 || r.code === 124 ? 'unreachable' : r.code === MISSING_PATH_EXIT || /no such file/i.test(r.stderr) ? 'ENOENT' : 'remote'
       throw new FsError(code, reason)
     }
+    // The bound is enforced here too: a ShellExec that ignores maxBytes can
+    // never over-serve a caller.
+    if (maxBytes && r.stdout.length > maxBytes) throw new FsError('remote', 'reply exceeds requested chunk')
     return r.stdout
   }
 
@@ -160,19 +253,12 @@ export function createShellFs(exec: ShellExec, opts: { statTtlMs?: number } = {}
     })
     const missing = ps.filter((_, i) => !out[i])
     if (missing.length) {
-      // A large session history exceeds the SSH command-line limit if sent
-      // as one argument list: stat it in byte-bounded chunks.
-      let at = 0
-      for (const chunk of chunksByBytes(missing)) {
-        const start = at
-        at += chunk.length
-        const batch = run(STAT_SCRIPT, chunk).then(b => b.toString('utf8').split('\n'))
-        missing.slice(start, at).forEach((p, i) => {
-          const v = batch.then(lines => parseStatLine(lines[i] || ''))
-          v.catch(() => statCache.delete(p))
-          statCache.set(p, { at: now, v })
-        })
-      }
+      const batch = run(STAT_SCRIPT, missing).then(b => b.toString('utf8').split('\n'))
+      missing.forEach((p, i) => {
+        const v = batch.then(lines => parseStatLine(lines[i] || ''))
+        v.catch(() => statCache.delete(p))
+        statCache.set(p, { at: now, v })
+      })
       if (statCache.size > 2000) {
         for (const [k, c] of statCache) if (now - c.at >= ttl) statCache.delete(k)
       }
@@ -182,25 +268,71 @@ export function createShellFs(exec: ShellExec, opts: { statTtlMs?: number } = {}
   }
 
   return {
-    async stat(p) {
+    async stat(p, o) {
+      if (o?.fresh) statCache.delete(p)
       const [s] = await statMany([p])
       if (!s) throw new FsError('ENOENT', `not found: ${p}`)
       return s
     },
     statMany,
+    async readPidLocks(dir) {
+      const raw = (await run(PID_LOCKS_SCRIPT, [dir])).toString('utf8')
+      if (raw === '!') return null
+      const fields = raw.split('\0')
+      const out: PidLock[] = []
+      for (let i = 0; i + 2 < fields.length; i += 3) {
+        const name = fields[i]!
+        const pid = fields[i + 2]!
+        const stat = parseStatLine(fields[i + 1]!)
+        if (!name.endsWith('.lock') || /[/\\]/.test(name) || !/^\d+$/.test(pid) || !Number.isSafeInteger(Number(pid)) || Number(pid) <= 0 || !stat?.isFile || stat.size > 32) continue
+        out.push({ name, pid: Number(pid), stat })
+      }
+      return out.length <= 4096 ? out : null
+    },
     async readdir(p) {
       const b = await run(REQUIRE_PATH + 'cd "$1" && ls -1A', [p])
       return b.toString('utf8').split('\n').filter(Boolean)
     },
+    async readProcessFiles(pid) {
+      const raw = (await run(PROCESS_FILES_SCRIPT, [String(pid)], 10000)).toString('utf8')
+      if (raw.trim() === '!') return null
+      return raw.split('\n').filter(l => l.startsWith('/'))
+    },
+    run: (script, args, opts = {}) => run(script, args, opts.timeoutMs, opts.input, opts.maxBytes),
     async readFile(p) {
       return (await run(REQUIRE_PATH + 'cat "$1"', [p])).toString('utf8')
     },
     async read(p, start, len, timeoutMs) {
-      if (len <= 0) return Buffer.alloc(0)
       // tail -c +N jumps straight to byte N (regular file); head cuts.
       // Open before the pipeline so a failed open cannot be hidden by head's
       // successful exit (POSIX sh has no portable pipefail).
-      return run(REQUIRE_PATH + 'exec 3< "$1" || exit $?\ntail -c +"$2" <&3 | head -c "$3"', [p, String(start + 1), String(len)], timeoutMs || 60000)
+      if (len <= 0) {
+        if (!Number.isSafeInteger(len)) throw new FsError('remote', 'invalid read length')
+        return Buffer.alloc(0)
+      }
+      if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(start + len)) {
+        throw new FsError('remote', 'invalid read range')
+      }
+      if (len > READ_LIMIT) throw new FsError('remote', 'read too large')
+      const script = REQUIRE_PATH + 'exec 3< "$1" || exit $?\ntail -c +"$2" <&3 | head -c "$3"'
+      // In chunks (READ_CHUNK), each one refused rather than cut if the exec
+      // keeps less (maxBytes): a short result only ever means the end of the
+      // file, an error means no read at all. One deadline across all chunks,
+      // never a timeout per chunk that grows with the file.
+      const out = Buffer.alloc(len)
+      const deadline = Date.now() + (timeoutMs || 60000)
+      let got = 0
+      while (got < len) {
+        const n = Math.min(chunk, len - got)
+        const left = deadline - Date.now()
+        if (left <= 0) throw new FsError('unreachable', 'read timed out')
+        const b = await run(script, [p, String(start + got + 1), String(n)], left, undefined, n)
+        if (!b.length) break
+        b.copy(out, got)
+        got += b.length
+        if (b.length < n) break
+      }
+      return got < len ? out.subarray(0, got) : out
     },
     async digest(p, len) {
       const out = await run(REQUIRE_PATH + 'exec 3< "$1" || exit $?\nhead -c "$2" <&3 | cksum', [p, String(Math.max(0, len))], 60000)
@@ -233,28 +365,6 @@ done`
 // Exit code of LIST_DIRS_SCRIPT → refusal (null: listed, or not a folder).
 export const dirDeniedFromCode = (code: number | null): DirDenied | null => code === 3 ? 'macos' : code === 2 ? 'permission' : null
 
-// Local `readdir` error → refusal (EPERM is macOS privacy protection there).
-export function dirDeniedFromError(err: unknown, platform: string = process.platform): DirDenied | null {
-  const code = (err as { code?: unknown } | null)?.code
-  if (code === 'EPERM' && platform === 'darwin') return 'macos'
-  return code === 'EACCES' || code === 'EPERM' ? 'permission' : null
-}
-
 export function parseDirList(out: string): DirEntryRaw[] {
   return String(out || '').split('\n').filter(l => /^[gd] ./.test(l)).map(l => ({ name: l.slice(2), git: l[0] === 'g' }))
-}
-
-export async function listDirsLocal(dir: string): Promise<DirEntryRaw[]> {
-  const entries = await fsp.readdir(dir, { withFileTypes: true })
-  const out: DirEntryRaw[] = []
-  for (const e of entries) {
-    if (!e.isDirectory() || e.name.startsWith('.') || e.name === 'node_modules') continue
-    let git = false
-    try {
-      await fsp.access(path.join(dir, e.name, '.git'))
-      git = true
-    } catch { /* not a repository */ }
-    out.push({ name: e.name, git })
-  }
-  return out
 }

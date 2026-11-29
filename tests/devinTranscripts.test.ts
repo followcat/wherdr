@@ -1,12 +1,12 @@
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createTranscripts } from '../server/utils/transcripts'
 import { devinMessage, writeDevinFixture } from './helpers/devin-fixture.mjs'
-import { createDevinTranscripts } from '../server/utils/devinTranscripts'
 import { HerdrError } from '../server/utils/herdr'
+import { createDevinTranscripts } from '../server/utils/devinTranscripts'
 import { type MachineFs, localFs } from '../server/utils/fsx'
 
 const homes: string[] = []
@@ -17,7 +17,8 @@ function fixture() {
 }
 afterEach(() => { vi.unstubAllEnvs(); for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true }) })
 const pane = { id: 'p1', agent: 'devin', cwd: '/projects/demo', agentSession: 'devin-test' }
-const realFixture = fileURLToPath(new URL('./helpers/devin-atif-v1.7.json', import.meta.url))
+const realFixture = fileURLToPath(new URL('./fixtures/devin-atif-v1.7.json', import.meta.url))
+const realShapeFixture = fileURLToPath(new URL('./fixtures/devin-atif-v1.7-real.json', import.meta.url))
 
 function countingFs(base: MachineFs = localFs) {
   const counts = { stat: 0, read: 0 }
@@ -128,21 +129,6 @@ it('invalidates old pages when the active chain rewinds above their anchor', asy
   expect(next.rewritten).toBe(true)
   expect(next.items?.map(i => i.text)).toEqual(['Reply 0', 'Replacement branch'])
   expect(await reader.chat(pane, { before: old.start, anchor: old.token })).toMatchObject({ rewritten: true, items: [] })
-})
-
-it('falls back to a rewritten bottom when a from-cursor page is too large', async () => {
-  const { home } = fixture()
-  writeDevinFixture(home, { rows: Array.from({ length: 130 }, (_, id) => ({
-    id, parent: id ? id - 1 : null, message: devinMessage('assistant', `Blob ${id} ${'x'.repeat(80)}`),
-  })) })
-  const reader = createDevinTranscripts({ home, maxPageBytes: 800 })
-  const tail = await reader.chat(pane)
-  expect(tail.start).toBe(11)
-  const next = await reader.chat(pane, { from: 1 })
-  expect(next.rewritten).toBe(true)
-  expect(next.start).toBe(tail.start)
-  expect(next.items).toHaveLength(120)
-  expect(next.items?.at(-1)?.text).toContain('Blob 129')
 })
 
 it('filters injected user records and never exposes reasoning signatures or system context', async () => {
@@ -281,6 +267,22 @@ it('answers unchanged polls from a cheap file signature without rereading the tr
   expect(counts.stat).toBeGreaterThanOrEqual(2)
 })
 
+it('bounds retained conversation documents across sessions', async () => {
+  const { home } = fixture()
+  const { fs, counts } = countingFs()
+  const reader = createDevinTranscripts({ home, fs })
+  for (let i = 0; i < 5; i++) {
+    const session = `session-${i}`
+    writeDevinFixture(home, { session, rows: [{ id: 0, message: devinMessage('assistant', session) }] })
+    await reader.chat({ ...pane, agentSession: session })
+  }
+  expect(counts.read).toBe(5)
+  expect((await reader.chat({ ...pane, agentSession: 'session-4' })).items?.[0]?.text).toBe('session-4')
+  expect(counts.read).toBe(5)
+  expect((await reader.chat({ ...pane, agentSession: 'session-0' })).items?.[0]?.text).toBe('session-0')
+  expect(counts.read).toBe(6)
+})
+
 it('reports malformed transcripts instead of erasing the conversation', async () => {
   const { home } = fixture()
   const file = writeDevinFixture(home, { rows: [{ id: 0, message: devinMessage('assistant', 'ok') }] })
@@ -310,7 +312,7 @@ it('returns the last good page after a failed poll and does not retry during the
   expect(stats).toBe(statsAfterLoad + 1)
 })
 
-it('logs the first failed poll then returns a quiet HerdrError without restatting', async () => {
+it('logs the first failed poll then returns a quiet Error without restatting', async () => {
   const { home } = fixture()
   let stats = 0
   const fs: MachineFs = {
@@ -331,7 +333,7 @@ it('reads an anonymized ATIF-v1.7 transcript from Devin CLI 3000.11.234', async 
   const { home, reader } = fixture()
   const dest = path.join(home, '.local/share/devin/cli/transcripts')
   mkdirSync(dest, { recursive: true })
-  copyFileSync(realFixture, path.join(dest, 'devin-test.json'))
+  writeFileSync(path.join(dest, 'devin-test.json'), JSON.stringify({ ...raw, session_id: 'devin-test' }))
   const r = await reader.chat(pane)
   expect(r.available).toBe(true)
   expect(r.file).toBe('devin-test.json')
@@ -344,6 +346,27 @@ it('reads an anonymized ATIF-v1.7 transcript from Devin CLI 3000.11.234', async 
   const img = await reader.image(pane, r.file!, shot!.ref!, 0)
   expect(img?.type).toBe('image/png')
   expect(img?.body.length).toBeGreaterThan(0)
+})
+
+it('reads the transcript shape Devin CLI 3000.11.234 really writes', async () => {
+  // steps[].timestamp (nanosecond RFC 3339), extra.telemetry, metrics and
+  // agent.tool_definitions — no metadata object anywhere.
+  const raw = JSON.parse(readFileSync(realShapeFixture, 'utf8'))
+  expect(raw.schema_version).toBe('ATIF-v1.7')
+  expect(raw.agent.version).toBe('3000.11.234')
+  expect(raw.steps.every((s: { metadata?: unknown }) => s.metadata === undefined)).toBe(true)
+  const { home, reader } = fixture()
+  const dest = path.join(home, '.local/share/devin/cli/transcripts')
+  mkdirSync(dest, { recursive: true })
+  writeFileSync(path.join(dest, 'devin-test.json'), JSON.stringify({ ...raw, session_id: 'devin-test' }))
+  const r = await reader.chat(pane)
+  expect(r.items?.map(i => i.role)).toEqual(['user', 'thinking', 'assistant', 'tool', 'tool', 'user', 'thinking', 'assistant'])
+  expect(r.items?.[0]).toMatchObject({ role: 'user', text: 'Review the cart module in /home/user/acme-shop and run its tests on host-a.', ts: '2026-03-12T09:14:05.441000000+00:00' })
+  expect(r.items?.find(i => i.role === 'tool' && i.name === 'exec')).toMatchObject({ text: 'npm test', out: '12 passed, 0 failed' })
+  expect(r.items?.find(i => i.role === 'tool' && i.name === 'read')).toMatchObject({ text: '/home/user/acme-shop/src/cart.ts' })
+  expect(await reader.model(pane)).toEqual({ id: 'claude-sonnet-4-5', label: 'Sonnet 4.5' })
+  const s = await reader.search(pane, 'cart', Date.now() + 5000)
+  expect(s.hits.map(i => i.offset)).toEqual([5, 3, 2])
 })
 
 
@@ -371,18 +394,32 @@ it('preserves image hashes when paging into older history', async () => {
   expect(older.items?.find(i => i.images)).toMatchObject({ hashes: [expect.any(String)] })
 })
 
-it('loads image bytes on demand instead of retaining payloads in the polling cache', async () => {
+it('reuses one recent image document, expiring it and invalidating changed files', async () => {
   const { home } = fixture()
   const image = { type: 'image', data: Buffer.from('on-demand-shot').toString('base64'), mimeType: 'image/png' }
-  writeDevinFixture(home, { rows: [{ id: 0, message: devinMessage('assistant', [image]) }] })
+  const file = writeDevinFixture(home, { rows: [{ id: 0, message: devinMessage('assistant', [image, image]) }] })
   const { fs, counts } = countingFs()
-  const reader = createDevinTranscripts({ home, fs })
+  let clock = 1000
+  const reader = createDevinTranscripts({ home, fs, now: () => clock })
   const page = await reader.chat(pane)
   expect(counts.read).toBe(1)
   expect((await reader.image(pane, page.file!, page.items![0]!.ref!, 0))?.body.toString()).toBe('on-demand-shot')
+  expect((await reader.image(pane, page.file!, page.items![0]!.ref!, 1))?.body.toString()).toBe('on-demand-shot')
   expect(counts.read).toBe(2)
   expect(await reader.chat(pane, { since: page.token })).toMatchObject({ unchanged: true })
   expect(counts.read).toBe(2)
+  clock += 2001
+  await reader.image(pane, page.file!, page.items![0]!.ref!, 0)
+  expect(counts.read).toBe(3)
+  const doc = JSON.parse(readFileSync(file, 'utf8'))
+  doc.steps[0].message[0].data = Buffer.from('updated-shot').toString('base64')
+  writeFileSync(file, JSON.stringify(doc))
+  expect((await reader.image(pane, page.file!, page.items![0]!.ref!, 0))?.body.toString()).toBe('updated-shot')
+  expect(counts.read).toBe(4)
+  writeDevinFixture(home, { session: 'other', rows: [{ id: 0, message: devinMessage('assistant', [image]) }] })
+  await reader.image({ ...pane, agentSession: 'other' }, 'other.json', '1:a', 0)
+  await reader.image(pane, page.file!, page.items![0]!.ref!, 0)
+  expect(counts.read).toBe(6)
 })
 
 it('keeps images from different tool results in the same step separate', async () => {
@@ -426,10 +463,181 @@ it('retries after the original failure deadline even when quiet polls keep arriv
   expect((await reader.chat(pane, { since: first.token })).items?.[0]?.text).toBe('After reconnect with another reply')
 })
 
-it('replaces a cursor page from the former SQLite reader instead of mixing protocols', async () => {
+it('refuses mismatched session identities and unsupported schemas', async () => {
   const { home } = fixture()
-  writeDevinFixture(home, { rows: [{ id: 0, message: devinMessage('assistant', 'ATIF history') }] })
+  const file = writeDevinFixture(home)
+  const doc = JSON.parse(readFileSync(file, 'utf8'))
+  const reader = createDevinTranscripts({ home, failQuietMs: 0 })
+  for (const change of [{ session_id: 'another-session' }, { schema_version: 'ATIF-v99' }, { steps: {} }]) {
+    writeFileSync(file, JSON.stringify({ ...doc, ...change }))
+    await expect(reader.chat(pane)).rejects.toThrow()
+  }
+})
+
+it('rejects oversized transcripts before reading their contents', async () => {
+  const { home } = fixture()
+  let reads = 0
+  const reader = createDevinTranscripts({ home, fs: { ...localFs,
+    stat: async () => ({ size: 25 * 1024 * 1024, mtimeMs: 1, isFile: true, isDir: false }),
+    read: async () => { reads++; return Buffer.alloc(0) },
+  } })
+  await expect(reader.chat(pane)).rejects.toThrow(/size limit/)
+  expect(reads).toBe(0)
+})
+
+it('never answers unchanged to a new viewer or an older-page request during an outage', async () => {
+  const { home } = fixture()
+  const file = writeDevinFixture(home, { rows: [{ id: 0, message: devinMessage('assistant', 'Saved reply') }] })
   const reader = createDevinTranscripts({ home })
-  const previous = 'devin:devin-' + '1'.repeat(24) + ':0:' + 'a'.repeat(24) + ':' + 'b'.repeat(24)
-  expect(await reader.chat(pane, { from: 0, since: previous, anchor: previous })).toMatchObject({ rewritten: true, items: [{ text: 'ATIF history' }] })
+  const first = await reader.chat(pane)
+  writeFileSync(file, '{partial')
+  expect(await reader.chat(pane, { since: first.token })).toMatchObject({ unchanged: true })
+  await expect(reader.chat(pane)).rejects.toThrow()
+  await expect(reader.chat(pane, { before: 1, since: first.token })).rejects.toThrow()
+})
+
+it('invalidates older pages when compaction changes the prefix with retained step IDs', async () => {
+  const { home } = fixture()
+  const file = writeDevinFixture(home, { rows: Array.from({ length: 300 }, (_, id) => ({ id, parent: id ? id - 1 : null, message: devinMessage('assistant', `Reply ${id}`) })) })
+  const reader = createDevinTranscripts({ home })
+  const first = await reader.chat(pane)
+  const doc = JSON.parse(readFileSync(file, 'utf8'))
+  doc.steps[0].message = 'Compacted prefix'
+  writeFileSync(file, JSON.stringify(doc))
+  expect(await reader.chat(pane, { before: first.start, anchor: first.token })).toMatchObject({ rewritten: true, older: true, items: [] })
+})
+
+it('keeps its raw token when the HTTP layer decorates a response token', async () => {
+  const { home } = fixture()
+  const file = writeDevinFixture(home, { rows: [{ id: 0, message: devinMessage('assistant', 'Saved reply') }] })
+  const reader = createDevinTranscripts({ home })
+  const first = await reader.chat(pane)
+  const rawToken = first.token
+  first.token += '#0123456789abcdef'
+  writeFileSync(file, '{partial')
+  expect(await reader.chat(pane, { since: rawToken })).toMatchObject({ unchanged: true, token: rawToken })
+})
+
+it('never opens transcript image paths, including protected files and relative escapes', async () => {
+  const { home } = fixture()
+  const file = writeDevinFixture(home)
+  const secret = path.join(home, '.ssh/id_ed25519')
+  mkdirSync(path.dirname(secret), { recursive: true })
+  writeFileSync(secret, 'invented private bytes')
+  const doc = JSON.parse(readFileSync(file, 'utf8'))
+  doc.steps = [{ step_id: 1, source: 'user', message: [
+    { type: 'image', path: secret },
+    { type: 'image', source: { path: '../../../../.ssh/id_ed25519' } },
+    { type: 'image', source: { path: '/home/user/.ssh/id_ed25519' } },
+  ] }]
+  writeFileSync(file, JSON.stringify(doc))
+  const opened: string[] = []
+  const reader = createDevinTranscripts({ home, fs: { ...localFs, read: async (p, start, len) => {
+    opened.push(p)
+    return localFs.read(p, start, len)
+  } } })
+  for (let index = 0; index < 3; index++) expect(await reader.image(pane, 'devin-test.json', '1:u', index)).toBeNull()
+  expect(opened.every(p => p === file)).toBe(true)
+})
+
+it('invalidates the page holding a tool when its observation arrives in a later step', async () => {
+  const { home } = fixture()
+  const file = writeDevinFixture(home)
+  const doc = JSON.parse(readFileSync(new URL('./fixtures/devin-atif-later-result.json', import.meta.url), 'utf8'))
+  const result = doc.steps.pop()
+  doc.steps.push(...Array.from({ length: 150 }, (_, i) => ({ step_id: i + 2, source: 'agent', message: `Progress ${i}` })))
+  writeFileSync(file, JSON.stringify(doc))
+  const reader = createDevinTranscripts({ home })
+  const tail = await reader.chat(pane)
+  const older = await reader.chat(pane, { before: tail.start, anchor: tail.token })
+  expect(older.items?.find(i => i.role === 'tool')).toMatchObject({ text: 'npm test' })
+  doc.steps.push(result)
+  writeFileSync(file, JSON.stringify(doc))
+  expect(await reader.chat(pane, { from: tail.start, since: tail.token, anchor: tail.token })).toMatchObject({ rewritten: true })
+  expect(await reader.chat(pane, { before: tail.start, anchor: tail.token })).toMatchObject({ rewritten: true, items: [] })
+  expect((await reader.chat(pane, { before: tail.start })).items?.find(i => i.role === 'tool')).toMatchObject({ out: '12 passed' })
+})
+
+it('bounds full-history scans for 40000 hidden steps on initial and cached reads', async () => {
+  const { home, reader } = fixture()
+  const file = writeDevinFixture(home)
+  const doc = JSON.parse(readFileSync(file, 'utf8'))
+  doc.steps = Array.from({ length: 40000 }, (_, i) => ({ step_id: i + 1, source: 'system', message: 'Hidden performance fixture' }))
+  writeFileSync(file, JSON.stringify(doc))
+  const iterate = Array.prototype[Symbol.iterator]
+  let scans = 0
+  Array.prototype[Symbol.iterator] = function (this: any[]) {
+    if (this.length === 40000 && this[0]?.message === 'Hidden performance fixture') {
+      if (++scans > 12) throw new Error('Full-history scan budget exceeded')
+    }
+    return iterate.call(this)
+  }
+  try {
+    expect((await reader.chat(pane)).items).toEqual([])
+    expect(await reader.latestReply(pane)).toBeNull()
+  } finally { Array.prototype[Symbol.iterator] = iterate }
+  expect(scans).toBeLessThanOrEqual(12)
+})
+
+it('paginates by the call step when its image result is in a later step', async () => {
+  const { home } = fixture()
+  const file = writeDevinFixture(home)
+  const doc = JSON.parse(readFileSync(file, 'utf8'))
+  // 121 visible source steps: step 2 is a tool call, while its image is
+  // stored in the separate, otherwise invisible observation step 122.
+  doc.steps = Array.from({ length: 121 }, (_, i) => ({ step_id: i + 1, source: 'agent', message: `Reply ${i + 1}` }))
+  doc.steps[1] = { step_id: 2, source: 'agent', tool_calls: [
+    { tool_call_id: 'diagram-call', function_name: 'read', arguments: { path: 'diagram.png' } },
+  ] }
+  const image = Buffer.from('invented diagram image')
+  doc.steps.push({ step_id: 122, source: 'agent', observation: { results: [
+    { source_call_id: 'diagram-call', content: [{ type: 'image', mimeType: 'image/png', data: image.toString('base64') }] },
+  ] } })
+  writeFileSync(file, JSON.stringify(doc))
+  const reader = createDevinTranscripts({ home })
+  const tail = await reader.chat(pane)
+  expect(tail.items).toHaveLength(120)
+  expect(tail.items?.[0]).toMatchObject({ role: 'tool', ref: '122:r', images: 1 })
+  expect(tail.start).toBe(2)
+  expect(await reader.image(pane, tail.file!, tail.items![0]!.ref!, 0)).toEqual({ type: 'image/png', body: image })
+
+  const older = await reader.chat(pane, { before: tail.start, anchor: tail.token })
+  expect(older.start).toBe(0)
+  expect(older.items?.map(i => i.text)).toEqual(['Reply 1'])
+  const combined = [...older.items!, ...tail.items!]
+  expect(combined).toHaveLength(121)
+  expect(new Set(combined.map(i => i.ref)).size).toBe(121)
+
+  doc.steps.push({ step_id: 123, source: 'agent', message: 'New reply' })
+  writeFileSync(file, JSON.stringify(doc))
+  const next = await reader.chat(pane, { from: tail.start, since: tail.token, anchor: tail.token })
+  expect(next.start).toBe(2)
+  expect(next.rewritten).toBeUndefined()
+  expect(next.items?.slice(0, -1)).toEqual(tail.items)
+  expect(next.items?.at(-1)?.text).toBe('New reply')
+})
+
+it('yields during a large cached search and stops when its deadline expires', async () => {
+  const raw = Buffer.from(JSON.stringify({ schema_version: 'ATIF-v1.7', session_id: pane.agentSession,
+    steps: Array.from({ length: 8000 }, (_, i) => ({ step_id: i + 1, source: 'agent', message: i ? 'Unrelated text '.repeat(60) : 'Oldest needle' })),
+  }))
+  const reader = createDevinTranscripts({ home: '/home/user', fs: { ...localFs,
+    stat: async () => ({ size: raw.length, mtimeMs: 1.5, isFile: true, isDir: false }),
+    read: async (_p, start, len) => raw.subarray(start, start + len),
+  } })
+  await reader.chat(pane) // Exclude filesystem I/O and the initial JSON parse from the yield check.
+  let clock = 0
+  let yielded = false
+  const time = vi.spyOn(Date, 'now').mockImplementation(() => clock)
+  try {
+    const pending = reader.search(pane, 'needle', 1)
+    setImmediate(() => { yielded = true; clock = 1 })
+    const result = await pending
+    expect(yielded).toBe(true)
+    expect(result).toMatchObject({ hits: [], limited: true })
+    clock = 0
+    const capped = await reader.search(pane, 'Unrelated', 1000)
+    expect(capped.hits.map(h => h.offset)).toEqual([8000, 7999, 7998, 7997, 7996, 7995, 7994, 7993])
+    expect(capped.limited).toBe(true)
+  } finally { time.mockRestore() }
 })

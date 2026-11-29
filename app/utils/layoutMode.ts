@@ -52,8 +52,9 @@ export function listMode(o: { desk: boolean, slim: boolean, collapsed: boolean, 
   return o.collapsed ? 'rail' : 'docked'
 }
 
-// Proof of a hardware keyboard: keys an on-screen keyboard (docked or
-// floating) does not send — arrows, Escape, Tab, or a ⌘ / Ctrl / Alt chord.
+// Proof of a hardware keyboard: detector keys — arrows, Escape, Tab, or a
+// ⌘ / Ctrl / Alt chord. Some soft keyboards do send these, so a key only
+// counts while no on-screen keyboard is open (the kbOpen gate, useViewport).
 export function provesHardwareKeyboard(e: { key: string, metaKey: boolean, ctrlKey: boolean, altKey: boolean }): boolean {
   if (e.metaKey || e.ctrlKey || e.altKey) return true
   return ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape', 'Tab'].includes(e.key)
@@ -68,3 +69,7 @@ export function enterSends(o: { desk: boolean, touch: boolean, tablet: boolean, 
   if (!o.touch) return true
   return o.desk && o.tablet && o.hardwareKeyboard && !o.softKeyboard
 }
+
+// Settings as a side panel next to the conversation (computer, wide window).
+// The CSS uses the same width (app/assets/css/main.css, .settings-panel).
+export const SIDE_PANEL_QUERY = '(min-width: 1280px)'

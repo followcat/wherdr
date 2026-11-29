@@ -1,21 +1,35 @@
 // wherdr (herdr-web) — PWA to drive, from your phone, the coding agents running in Herdr.
 // Client-only app (no SSR) served by Nitro, which also hosts the whole
 // Herdr gateway (API, WebSockets, Web Push): see server/.
-import { CSP_BASE } from './server/utils/csp'
+import { CANTO_TTS_WORKER_PATH, CSP_BASE, CSP_CANTO_TTS_WORKER, CSP_DICTATION_WORKER, CSP_TTS_WORKER, CSP_WEBGPU_WORKER, DICTATION_WORKER_PATH, TTS_WORKER_PATH, WEBGPU_WORKER_PATH } from './server/utils/csp'
 import { ICON_SCAN_GLOBS } from './shared/iconScan'
+import { lazyChunks, PRECACHE_GLOBS, RUNTIME_ONLY_GLOBS } from './shared/precache'
+import { execFileSync } from 'node:child_process'
+import { v3Version } from './shared/v3Version'
+import { BOOT_THEME_KEY } from './shared/bootTheme'
 
 // Demo build (`VITE_WHERDR_DEMO=1 nuxt generate`, served at wherdr.dev/demo/):
 // the same app, static, with no server at all — app/demo/ answers the API in
 // the browser — and no service worker. See app/demo/shim.ts.
 const demo = process.env.VITE_WHERDR_DEMO === '1'
+// Chunks left out of the service worker precache (shared/precache.ts).
+const lazy = lazyChunks()
+// The build's version (shared/v3Version.ts): package.json's plus the commit being built.
+const buildCommit = (() => {
+  if (process.env.WHERDR_COMMIT) return process.env.WHERDR_COMMIT
+  try { return execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }) } catch { return process.env.GITHUB_SHA }
+})()
 
 export default defineNuxtConfig({
   ssr: false,
+  // Server and app run on herdr-core only (the demo answers the API itself).
+  runtimeConfig: { public: { core: !demo, version: v3Version(buildCommit) } },
   modules: demo ? ['@nuxt/ui'] : ['@nuxt/ui', '@vite-pwa/nuxt'],
   plugins: demo ? ['~/demo/plugin.client'] : [],
   // No server code in the demo build (nothing to prerender against, nothing that
-  // could run), and none of public/ (the install manifests: the demo is not installable).
-  ...(demo ? { serverDir: 'demo-without-server', dir: { public: 'demo-without-public' } } : {}),
+  // could run), and none of public/ (the install manifests: the demo is not installable):
+  // its own instead (made-up screenshots).
+  ...(demo ? { serverDir: 'demo-without-server', dir: { public: 'app/demo/public' } } : {}),
   css: ['~/assets/css/main.css'],
   typescript: { strict: true },
   devtools: { enabled: false },
@@ -73,6 +87,11 @@ export default defineNuxtConfig({
         { name: 'apple-mobile-web-app-title', content: 'wherdr' },
         { name: 'robots', content: 'noindex, nofollow' },
       ],
+      // Startup background, painted before the styles and the app load (no
+      // white frame on a reload): Titanium, or the theme last shown on this
+      // device (useTheme.ts keeps its colour; the theme's own styles replace it).
+      style: [{ innerHTML: 'html{background:var(--bg,#12151b)}' }],
+      script: [{ innerHTML: `try{var t=JSON.parse(localStorage.getItem('${BOOT_THEME_KEY}')||'null'),d=document.documentElement;if(t&&/^#[0-9a-f]{3,8}$/i.test(t.bg)){d.style.setProperty('--bg',t.bg);d.className=t.light?'light':'dark'}}catch(e){}` }],
       // The manifest (FR or EN depending on the chosen language) is added by app.vue.
       link: demo
         // Demo: the icons of the site that serves it (wherdr.dev).
@@ -89,6 +108,8 @@ export default defineNuxtConfig({
 
   // Custom service worker (app/service-worker/sw.ts), compiled by vite-pwa in
   // injectManifest mode. The FR/EN manifests are files in public/.
+  vite: { plugins: demo ? [] : [lazy.plugin] },
+
   pwa: {
     strategies: 'injectManifest',
     srcDir: 'service-worker',
@@ -99,14 +120,11 @@ export default defineNuxtConfig({
     injectManifest: {
       rollupFormat: 'iife',
       minify: false,
-      // Fonts included (≈ 400 KB): the app keeps its typography offline.
-      globPatterns: ['**/*.{js,css,png,svg,webmanifest,woff2}'],
-      // PDF.js and its worker are URL-imported .mjs assets, fetched only
-      // when a PDF opens; deliberately outside this precache glob.
-      // workers/* are out too: precache is cache-first, and the SW waits for
-      // the user's reload — a stale asr-worker would keep running under a
-      // new app until every tab dies.
-      globIgnores: ['**/node_modules/**', 'workers/**'],
+      // App shell, scripts, styles and interface fonts; terminal icon fonts,
+      // xterm.js and PDF.js are cached on first use (shared/precache.ts).
+      globPatterns: PRECACHE_GLOBS,
+      globIgnores: ['**/node_modules/**', ...RUNTIME_ONLY_GLOBS],
+      manifestTransforms: [lazy.manifestTransform],
     },
     client: { installPrompt: false, periodicSyncForUpdates: 0 },
     devOptions: { enabled: false },
@@ -117,14 +135,25 @@ export default defineNuxtConfig({
     ? { preset: 'static', output: { dir: '.output-demo' } }
     : {
         preset: 'node-server',
+        // An update builds aside (NITRO_OUTPUT_DIR=.output.next) and swaps it
+        // in only once the build succeeded: the running .output stays whole.
+        output: { dir: process.env.NITRO_OUTPUT_DIR || '.output' },
         experimental: { websocket: true },
         // The build's files also kept gzipped and brotli-compressed, served so
         // to a browser that takes it (2.6 MB → about 0.8 MB on a first load).
         compressPublicAssets: { gzip: true, brotli: true },
         // Scripts handed to machines (Claude status line installer):
         // bundled, the repository is not in the image.
-        serverAssets: [{ baseName: 'scripts', dir: '../scripts' }],
+        serverAssets: [{ baseName: 'scripts', dir: '../scripts', pattern: 'install-claude-statusline.sh' }],
       },
+
+  // A /_nuxt file the current build lacks goes on to the previous builds'
+  // copies (server/routes/_nuxt/[...path].get.ts) instead of Nitro's 404.
+  hooks: {
+    'nitro:config'(config) {
+      for (const dir of config.publicAssets || []) if (dir?.baseURL === '/_nuxt/') dir.fallthrough = true
+    },
+  },
 
   // App code always revalidated (otherwise an iPhone keeps the old version
   // after an update); only fingerprinted files (/_nuxt/) and
@@ -136,6 +165,11 @@ export default defineNuxtConfig({
       'referrer-policy': 'no-referrer',
       'x-content-type-options': 'nosniff',
     } },
+    // Only these worker responses allow compiling WebAssembly (server/utils/csp.ts).
+    [DICTATION_WORKER_PATH]: { headers: { 'content-security-policy': CSP_DICTATION_WORKER } },
+    [WEBGPU_WORKER_PATH]: { headers: { 'content-security-policy': CSP_WEBGPU_WORKER } },
+    [TTS_WORKER_PATH]: { headers: { 'content-security-policy': CSP_TTS_WORKER } },
+    [CANTO_TTS_WORKER_PATH]: { headers: { 'content-security-policy': CSP_CANTO_TTS_WORKER } },
     '/icons/**': { headers: { 'cache-control': 'public, max-age=86400' } },
     '/_nuxt/**': { headers: { 'cache-control': 'public, max-age=31536000, immutable' } },
   },

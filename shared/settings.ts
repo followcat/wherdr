@@ -7,21 +7,45 @@
 export const SYNCED_SETTINGS = [
   // Notification policy follows the user across every device.
   'notificationRules',
+  // '1': every push shows one generic line, no user text, title or link (server/utils/push.ts)
+  'privateNotifications',
   // Appearance
-  'theme', 'focusBorder', 'backdrop', 'backdropPackets',
+  'theme', 'themeMode', 'customThemes',
   // Machine bar and groups
   'machineBar', 'machineBarOrder', 'machineBarHidden', 'machineGroups',
-  // Home list (compactListV2: 2.0's key, see app/utils/compactCard.ts; the
-  // 1.x `compactList` is no longer read)
-  'compactListV2', 'homeGrouping', 'collapsedMachines', 'collapsedRepos',
-  'showShells', 'showCounters', 'showQuotas', 'quotaDisplay',
-  'autoReorderReady', 'readySort', 'hiddenAgents',
+  // Which home tab shows each project (see readProjectTabs)
+  'projectTabs',
+  // Home list (the removed compactList, compactListV2 and showShells are
+  // no longer read)
+  'homeGrouping', 'individualAgentList', 'collapsedMachines', 'collapsedRepos',
+  'showCounters', 'showQuotas', 'quotaDisplay',
+  'autoReorderReady', 'readySort', 'hiddenAgents', 'agentOrder',
+  // Named agents: a name for a command per machine (shared/pm/namedAgents.ts), read by the engine
+  'namedAgents',
+  // Coordinators section: their order and Hidden group (shared/pm/coordinatorOrder.ts)
+  'coordinatorOrder', 'coordinatorsHidden',
   // Conversation
-  'typewriterSpeed', 'encryptedText', 'replyStyle', 'defaultViewMode',
+  'typewriterSpeed', 'encryptedText', 'defaultViewMode', 'copyOnSelect',
   // Board
-  'boardGrouping', 'boardDone', 'boardFolds',
+  'boardGrouping', 'boardDone', 'boardFolds', 'boardProject',
+  // Notes panel: its filter (shared/notes.ts)
+  'notesFilter',
+  // Tasks to review: its filter (useReview.ts)
+  'reviewFilter',
+  // Tasks to review: the items the user snoozed or dismissed (shared/pm/reviewHide.ts), read by the server
+  'reviewHidden',
   // Files
   'wherdr.files.hidden', 'wherdr.files.md',
+  // Security: files shown from conversations (shared/chatFiles.ts), read by the server
+  'chatFilesLevel', 'chatFilesProtected',
+  // Keyboard shortcuts changed by the user (app/utils/shortcuts.ts)
+  'shortcutBindings',
+  // Community plugins: '1' lets the wherdr plugins load (shared/clientPlugins.ts)
+  'communityPlugins',
+  // wherdr's own split layout of each tab (shared/splitTree.ts)
+  'tabSplits',
+  // Extra herdr-core (hc) session sockets configured in settings.json (read by server/utils/corePool.ts)
+  'hcSockets',
 ] as const
 
 export type SyncedSetting = typeof SYNCED_SETTINGS[number]
@@ -47,6 +71,12 @@ export function cleanSettingsPatch(raw: unknown): SettingsPatch | null {
     if (value === null || (typeof value === 'string' && value.length <= SETTING_MAX)) {
       out[key] = value
       any = true
+    } else if (key === 'hcSockets' && Array.isArray(value) && value.every(v => typeof v === 'string')) {
+      const encoded = JSON.stringify(value)
+      if (encoded.length <= SETTING_MAX) {
+        out[key] = encoded
+        any = true
+      }
     }
   }
   return any ? out : null
@@ -82,4 +112,38 @@ export function applySettingsPatch(current: SettingsMap, patch: SettingsPatch, o
     }
   }
   return { next, changed }
+}
+
+// Which home tab shows a project: its fixed key → a machine group id
+// ('*group:…') or '*' (every tab). A missing key: automatic, the tabs holding
+// one of its machines. Anything else in the text is dropped.
+export type ProjectTabs = Record<string, string>
+export function readProjectTabs(raw: string | null | undefined): ProjectTabs {
+  let v: unknown
+  try { v = raw ? JSON.parse(raw) : null } catch { return {} }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return {}
+  const out: ProjectTabs = {}
+  for (const [key, tab] of Object.entries(v)) {
+    if (typeof tab === 'string' && (tab === '*' || tab.startsWith('*group:'))) out[key] = tab
+  }
+  return out
+}
+
+// Extra hc session socket paths stored in settings.json (`hcSockets`).
+export function readHcSockets(raw: unknown): string[] {
+  let v: unknown = raw
+  if (typeof raw === 'string') {
+    try { v = raw ? JSON.parse(raw) : [] } catch { return [] }
+  }
+  if (!Array.isArray(v)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of v) {
+    if (typeof item !== 'string') continue
+    const s = item.trim()
+    if (!s || seen.has(s)) continue
+    seen.add(s)
+    out.push(s)
+  }
+  return out
 }

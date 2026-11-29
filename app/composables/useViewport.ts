@@ -1,5 +1,6 @@
 // Dimensions on iPhone: keyboard, home bar, shortened page (iOS 26).
 import { sheetViewport } from '~/utils/sheetViewport'
+import { provesHardwareKeyboard } from '~/utils/layoutMode'
 import { hardwareKeyboard } from '~/composables/useHerdr'
 
 // Clavier ouvert : hauteur et position de la zone visible au-dessus.
@@ -9,7 +10,27 @@ export const vvTop = ref(0)
 // Incremented on each dimension change (the terminal readjusts on it).
 export const layoutTick = ref(0)
 
+// Hardware-keyboard proof: a detector key only counts while no soft keyboard
+// is showing — some soft keyboards do send arrows, Escape and Tab, so kbOpen
+// gates it here where that state lives. While open, a key neither proves nor
+// clears; an existing proof is untouched (forgotten by a touch or a prompt
+// blur — useHerdr owns the proof itself).
+if (import.meta.client) {
+  window.addEventListener('keydown', (e) => { if (!kbOpen.value && provesHardwareKeyboard(e)) hardwareKeyboard.value = true }, true)
+}
+
 const fullH = { orient: '', h: 0 }
+// The sheet geometry of the last layout() actually applied: --vv-bottom also
+// moves with innerHeight, which the keyboard can leave unchanged.
+let applied = { h: 0, top: 0, kb: false, sheetH: 0, sheetTop: 0, sheetBottom: 0 }
+
+// The last layout() ran this recently: while the visual viewport is still
+// moving (the keyboard's animation, a pinch), a pane resize per animation
+// frame is a repaint storm — a fit asked now should wait for quiet instead.
+let movedAt = 0
+export function viewportMoving(withinMs: number) {
+  return Date.now() - movedAt < withinMs
+}
 
 export function layout() {
   const vv = window.visualViewport
@@ -26,17 +47,30 @@ export function layout() {
   fullH.h = Math.max(fullH.h, h, window.innerHeight)
   const kb = fullH.h - h > 120
   kbOpen.value = kb
-  // The on-screen keyboard is showing: no hardware keyboard in use.
-  if (kb) hardwareKeyboard.value = false
+  // A shrink this large only resembles a soft-keyboard open — it cannot be
+  // told apart from one here, so geometry must stay bookkeeping and never
+  // input evidence: hardwareKeyboard is forged and forgotten by input events
+  // alone (a kbOpen-gated key here proves; a touch or a prompt blur in
+  // useHerdr forgets).
+  // Bottom sheets follow the visible area (keyboard, iOS scroll offset).
+  const sheet = sheetViewport(window.innerHeight, top, h)
+  // The same geometry again (the vv scroll iOS fires while nothing moved, a
+  // spurious resize): three inherited custom properties, a body class and a
+  // layoutTick bump per call restyle the whole tree for nothing. Checked
+  // before movedAt: a duplicate must not refresh the fit-suppression window
+  // (viewportMoving), or iOS's idle events would defer the terminal's fit
+  // forever.
+  if (h === applied.h && top === applied.top && kb === applied.kb
+    && sheet.height === applied.sheetH && sheet.top === applied.sheetTop && sheet.bottom === applied.sheetBottom) return
+  movedAt = Date.now()
   vvHeight.value = h
   vvTop.value = top
   document.body.classList.toggle('kb', kb)
-  // Bottom sheets follow the visible area (keyboard, iOS scroll offset).
-  const sheet = sheetViewport(window.innerHeight, top, h)
   const root = document.documentElement.style
   root.setProperty('--vv-h', `${sheet.height}px`)
   root.setProperty('--vv-top', `${sheet.top}px`)
   root.setProperty('--vv-bottom', `${sheet.bottom}px`)
+  applied = { h, top, kb, sheetH: sheet.height, sheetTop: sheet.top, sheetBottom: sheet.bottom }
   layoutTick.value++
 }
 

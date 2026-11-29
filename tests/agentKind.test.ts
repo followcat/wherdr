@@ -41,3 +41,24 @@ describe('transcriptKind', () => {
     expect(transcriptKind('/tmp/x.jsonl')).toBeNull()
   })
 })
+
+it('recognizes Devin transcripts and enables the shared conversation view', async () => {
+  const { hasTranscript } = await import('../shared/agentKind')
+  expect(hasTranscript('devin')).toBe(true)
+  expect(transcriptKind('/home/user/.local/share/devin/cli/transcripts/session-a.json')).toBe('devin')
+})
+
+it('recognizes Antigravity conversation databases and enables the shared conversation view', async () => {
+  const { hasTranscript } = await import('../shared/agentKind')
+  expect(hasTranscript('agy')).toBe(true)
+  expect(transcriptKind('/home/user/.gemini/antigravity-cli/conversations/11111111-2222-4333-8444-555555555555.db')).toBe('agy')
+  expect(transcriptKind('/home/user/.gemini/antigravity-cli/presence/11111111-2222-4333-8444-555555555555.lock')).toBeNull()
+})
+
+it('recognizes Cline sessions and enables the shared conversation view', async () => {
+  const { hasTranscript } = await import('../shared/agentKind')
+  expect(hasTranscript('cline')).toBe(true)
+  expect(transcriptKind('/home/user/.cline/data/sessions/1700000000123_demoa/1700000000123_demoa.messages.json')).toBe('cline')
+  expect(transcriptKind('/home/user/.cline/data/sessions/1700000000123_demoa/1700000000123_demoa.json')).toBe('cline')
+  expect(transcriptKind('/home/user/projects/cline-probe/src/cline.ts')).toBeNull()
+})

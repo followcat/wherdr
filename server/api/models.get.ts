@@ -1,8 +1,9 @@
-// Models offered by the agent's /model menu (read once per agent kind,
-// then cached; `refresh=1` to re-read).
-export default defineApi(async (event) => {
-  const q = getQuery(event)
-  const pane = String(q.pane || '')
-  if (!PANE_RE.test(pane)) throw new HerdrError('bad_pane', 'Invalid pane')
-  return listModels(pane, q.refresh === '1')
+// The model list a pane's picker would show (see utils/coreModelctl.ts):
+// a gated menu read for claude/codex/omp/devin, the service catalog for
+// opencode, `cmd --list-models` for Command Code.
+import { coreModelCtl } from '../utils/state'
+
+export default defineApi((event) => {
+  const pane = getQuery(event).pane
+  return coreModelCtl(pane).listModels(pane)
 })

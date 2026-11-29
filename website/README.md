@@ -7,8 +7,9 @@ makes no request to another site.
 - **Develop**: `npm ci && npm run dev` (http://localhost:3000).
 - **Build**: `npm run generate` → static files in `.output/public/` (`npm run typecheck` checks the types).
 - **Deploy (public)**: Cloudflare Workers static assets, on the custom domain `wherdr.dev`
-  (`wrangler.jsonc`, no Worker script). `.github/workflows/site.yml` generates and deploys on every
-  push to `main` that touches `website/`, or by hand (Actions → site → Run workflow). It needs the
+  (`wrangler.jsonc`, no Worker script). `.github/workflows/site.yml` generates and deploys when run
+  by hand (Actions → site → Run workflow); on v3 pushes and pull requests that touch the site, it
+  only generates it, from the same sparse checkout (`website/` plus the docs it imports). It needs the
   repository secrets `CLOUDFLARE_API_TOKEN` (permissions: Account › Workers Scripts › Edit,
   Zone › Workers Routes › Edit, Zone › DNS › Edit and Zone › Zone › Read on `wherdr.dev`) and
   `CLOUDFLARE_ACCOUNT_ID`; without them the deploy job is skipped. By hand:
@@ -38,7 +39,7 @@ makes no request to another site.
   root test checks they agree). When the app's look changes, update them to match. A demo plays
   only on screen in a visible tab; `prefers-reduced-motion` shows its final step, still. A root
   test checks every script's timing. Data is invented: never use real data.
-- **Installer**: [`public/install`](public/install) (`curl -fsSL https://wherdr.dev/install | sh`);
-  `sh tests/install.test.sh` runs its cases in a bubblewrap sandbox as your user
-  (no network, an empty `/home`, Node.js hidden), with stub `herdr` and download commands.
-  The install section replays its output: if it changes, update `app/utils/installDemo.ts`.
+- **Installer**: [`public/install`](public/install) (`curl -fsSL https://wherdr.dev/install | sh`).
+  On v3 it installs nothing: it prints how to install v3 beside v2 (`tests/herdrPlugin.test.ts`
+  checks it). The site, its install section (`app/utils/installDemo.ts`) and the installer it
+  serves stay v2's until the site moves to v3 (`docs/RELEASING.md`, transition step 8).

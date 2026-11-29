@@ -12,12 +12,23 @@ it('uses the pane name and the app state square in its two-line identity', async
   try {
     expect(wrapper.find('.phone-identity-title').text()).toBe('build review')
     expect(wrapper.find('.phone-identity-meta .pill.idle i').exists()).toBe(true)
-    expect(wrapper.find('.phone-identity-kind').text()).toBe('omp')
+    expect(wrapper.find('.phone-identity-kind').text()).toBe('OMP')
     expect(wrapper.find('[class*=circle]').exists()).toBe(false)
-    expect(wrapper.findComponent({ name: 'AppSheet' }).props('hideClose')).toBe(true)
     await wrapper.setProps({ pane: { ...pane, agent: null } })
     expect(wrapper.find('.phone-identity-meta').text()).toBe('Shell')
     expect(wrapper.find('.phone-identity-kind').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it('reads a herdr-core terminal without a status as the home does: Ready agent, stateless shell', async () => {
+  const shell: Pane = { ...pane, coreAddress: 't5', agent: null, name: null, status: 'unknown' }
+  herdrState.value = { ok: true, panes: [shell], workspaces: [] }
+  const wrapper = await mountSuspended(PhoneIdentity, { props: { pane: shell } })
+  try {
+    expect(wrapper.find('.phone-identity-meta').text()).toBe('')
+    expect(wrapper.find('.phone-identity-meta .pill').exists()).toBe(false)
+    await wrapper.setProps({ pane: { ...shell, agent: 'claude' } })
+    expect(wrapper.find('.phone-identity-meta .pill.idle').text()).toBe('Ready')
   } finally { wrapper.unmount() }
 })
 
@@ -59,9 +70,9 @@ it('keeps creation and renaming in the sheet of a lone pane, without a 1/1 count
     expect(items).not.toContain('Panes in this tab')
     expect(items).not.toContain('Tabs')
     expect(items).not.toContain('Tab overview')
-    expect(items.slice(0, 7)).toEqual(['Current pane', 'Rename pane', 'Split right', 'Split down', 'Move to…', expect.stringMatching(/^Copy pane ID/), 'Close this conversation'])
+    expect(items.slice(0, 4)).toEqual(['Current pane', 'Rename pane', expect.stringMatching(/^Copy pane ID/), 'Close this conversation'])
     // A single close action: closing the lone pane closes its space (said in the confirmation).
-    expect(items.slice(7)).toEqual(['Current tab', 'Rename tab', 'New tab'])
+    expect(items.slice(4)).toEqual(['Current tab', 'New tab'])
     expect(items.filter(x => /close/i.test(x))).toEqual(['Close this conversation'])
   } finally { wrapper.unmount() }
 })
@@ -78,11 +89,10 @@ it('lists the panes and tabs to switch to, then the current pane and tab actions
     expect(items.indexOf('Panes in this tab')).toBe(0)
     expect(items.indexOf('Tabs')).toBeLessThan(items.indexOf('Current pane'))
     expect(items.indexOf('Current pane')).toBeLessThan(items.indexOf('Current tab'))
-    expect(items.slice(items.indexOf('Current tab'))).toEqual(['Current tab', 'Rename tab', 'New tab', expect.stringMatching(/^Tab overview/), 'Space “api”', 'Close entire space…2 tabs · 3 panes'])
-    // Closing the tab lives in its overview; the space close stands apart from the pane's.
-    expect(items).not.toContain('Close tab')
-    expect(items.filter(x => /^Close/.test(x))).toEqual(['Close this conversation', 'Close entire space…2 tabs · 3 panes'])
-    for (const label of ['Rename pane', 'Rename tab', 'New tab', 'Split right', 'Move to…']) expect(items.filter(x => x === label)).toHaveLength(1)
+    expect(items.slice(items.indexOf('Current tab'))).toEqual(['Current tab', 'New tab', expect.stringMatching(/^Tab overview/)])
+    // herdr-core closes panes only: no tab or space close here.
+    expect(items.filter(x => /^Close/.test(x))).toEqual(['Close this conversation'])
+    for (const label of ['Rename pane', 'New tab']) expect(items.filter(x => x === label)).toHaveLength(1)
     expect(items.filter(x => x.startsWith('Copy pane ID'))).toHaveLength(1)
   } finally { wrapper.unmount() }
 })
@@ -94,6 +104,6 @@ it('labels the close of a shell pane as its terminal, the same action in both vi
   const wrapper = await openSheet(sh)
   try {
     const items = sheetText(wrapper)
-    expect(items.filter(x => /^Close/.test(x))).toEqual(['Close this terminal', 'Close entire space…2 tabs · 2 panes'])
+    expect(items.filter(x => /^Close/.test(x))).toEqual(['Close this terminal'])
   } finally { wrapper.unmount() }
 })

@@ -5,10 +5,17 @@
 // (`curPane`; side by side, the active cell) registers its own actions: search,
 // conversation / terminal, Stop (usePaneShortcuts, AgentView).
 import type { Ref } from 'vue'
-import { type ShortcutContext, type ShortcutFocus, type ShortcutId, matchShortcut } from '~/utils/shortcuts'
-import { stepAgent, stepTab } from '~/utils/stepNav'
-import { openFolderOnMachine } from './useHerdr'
+import { type Bindings, type ShortcutContext, type ShortcutFocus, type ShortcutId, applyBindings, matchShortcut, parseBindings, tableKbds } from '~/utils/shortcuts'
 import { describeFocus } from '~/utils/cardKeys'
+import { stepAgent, stepTab } from '~/utils/stepNav'
+import { syncedRef } from './useSyncedSettings'
+
+// The user's keys (Settings › Shortcuts), synced; tooltips and the help read them here.
+export const shortcutBindings = syncedRef<Bindings>('shortcutBindings', parseBindings, b => (Object.keys(b).length ? JSON.stringify(b) : null))
+export const activeShortcuts = computed(() => applyBindings(shortcutBindings.value))
+export const shortcutKbds = (id: ShortcutId) => tableKbds(activeShortcuts.value, id)
+// Settings › Shortcuts is recording keys: no shortcut fires.
+export const shortcutRecording = ref(false)
 
 export interface PaneShortcuts {
   searchChat: () => boolean
@@ -24,9 +31,6 @@ export function usePaneShortcuts(pane: () => string, live: () => boolean, run: P
 
 export const shortcutsOpen = ref(false)
 
-// Alt+arrow navigation steps the card/chip a click would act on, in shown
-// order — see utils/stepNav.ts (shared so the DOM tests can reach it).
-
 function run(id: Exclude<ShortcutId, 'search-all'>, overlay: boolean): boolean {
   // The view registered last wins: the next view of a pane mounts before the previous one leaves.
   let view: PaneShortcuts | undefined
@@ -34,6 +38,8 @@ function run(id: Exclude<ShortcutId, 'search-all'>, overlay: boolean): boolean {
   const p = herdrState.value.panes.find(x => x.id === curPane.value)
   // Same conditions as the buttons: nothing is created or closed offline.
   const writable = eventsOpen.value && !offlineView.value
+  // herdr-core (v3): no tab opening yet; the other shortcuts work as in v2.
+  if (id === 'new-tab') return false
   switch (id) {
     case 'search-chat': return view?.searchChat() ?? false
     case 'toggle-term': return view?.toggleTerm() ?? false
@@ -47,29 +53,24 @@ function run(id: Exclude<ShortcutId, 'search-all'>, overlay: boolean): boolean {
       haptic()
       newAgentOpen.value = true
       return true
-    case 'new-tab':
-      if (!writable || !p || paneStale(p)) return false
-      newTab(p.workspace)
-      return true
     case 'close-pane':
       // Confirmation first (closePane), as from the menu.
       if (!writable || !p || paneStale(p)) return false
       closePane(p)
       return true
-    case 'open-editor': {
-      // The agent's folder in its default editor, on the agent's machine: menu
-      // entry "Open" with the folder path (openFolderOnMachine toasts errors).
+    case 'split-right':
+    case 'split-down':
+      return writable && Boolean(p) && !paneStale(p) && splitPane(p!, id === 'split-right' ? 'right' : 'down')
+    case 'open-editor':
       if (!p || !canOpenOnMachine(p)) return false
       haptic()
       openFolderOnMachine(p)
       return true
-    }
     case 'settings':
       navigateTo('/settings')
       return true
-    // On the Board already, the router ignores the identical navigation.
-    case 'board':
-      navigateTo('/board')
+    case 'notes':
+      toggleNotes()
       return true
     case 'help':
       // Over another window: no (the help only closes itself).
@@ -102,10 +103,10 @@ export function useShortcuts(searchOpen: Ref<boolean>) {
   }
   function onKey(e: KeyboardEvent, phase: 'capture' | 'bubble') {
     // Synthetic keys (HeaderMenu closes its menu with a fake Escape) are not the user's.
-    if (!e.isTrusted) return
+    if (!e.isTrusted || shortcutRecording.value) return
     const focus = phase === 'bubble' && start?.e === e ? start.focus : focusNow()
     if (phase === 'capture') start = { e, focus }
-    const id = matchShortcut(e, focus, { mac, phase, desk: desk.value, layout })
+    const id = matchShortcut(e, focus, { mac, phase, desk: desk.value, layout }, activeShortcuts.value)
     if (!id) return
     if (id === 'search-all') {
       // Taken even while locked, as before.
@@ -118,10 +119,7 @@ export function useShortcuts(searchOpen: Ref<boolean>) {
     e.stopPropagation()
   }
   const onCapture = (e: KeyboardEvent) => onKey(e, 'capture')
-  function onBubble(e: KeyboardEvent) {
-    if (!locked.value && swapShortcut(e)) return
-    onKey(e, 'bubble')
-  }
+  const onBubble = (e: KeyboardEvent) => onKey(e, 'bubble')
   onMounted(() => {
     loadLayout()
     window.addEventListener('focus', loadLayout)

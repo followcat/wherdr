@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { funnelExposes, tailnetPeers, targetPort } from '../bin/lib/tailnet.mjs'
 import {
   checkClient, forwardedClients, gateDecision, isLoopbackIp, isTailnetIp, listenVerdict, netContext,
-  ensureFresh, parseTrustedNetworks, plainIp, refreshTailscale, resetNetworkStateForTests, tailnetKnown, type NetContext, type TailscaleState,
+  ensureFresh, fromThisComputer, ensureRecent, parseTrustedNetworks, plainIp, refreshTailscale, resetNetworkStateForTests, tailnetKnown, type NetContext, type TailscaleState,
 } from '../server/utils/network'
 
 const TS: TailscaleState = { running: true, selfIps: ['100.90.1.2', 'fd7a:115c:a1e0::2'], peerIps: ['100.101.102.103', 'fd7a:115c:a1e0::5'], funnel: false }
@@ -37,8 +37,8 @@ describe('trusted networks', () => {
 
 describe('tailnet: what Tailscale itself reports', () => {
   it('reads running state, own and peer addresses from `tailscale status --json`', () => {
-    const json = JSON.stringify({ BackendState: 'Running', Self: { TailscaleIPs: ['100.90.1.2'] }, Peer: { a: { TailscaleIPs: ['100.101.102.103', 'fd7a:115c:a1e0::5'] } } })
-    expect(tailnetPeers(json)).toEqual({ readable: true, state: 'Running', running: true, selfIps: ['100.90.1.2'], peerIps: ['100.101.102.103', 'fd7a:115c:a1e0::5'] })
+    const json = JSON.stringify({ BackendState: 'Running', Self: { UserID: 7, TailscaleIPs: ['100.90.1.2'] }, Peer: { a: { UserID: 7, TailscaleIPs: ['100.101.102.103', 'fd7a:115c:a1e0::5'] } } })
+    expect(tailnetPeers(json)).toEqual({ readable: true, state: 'Running', running: true, selfIps: ['100.90.1.2'], peerIps: ['100.101.102.103', 'fd7a:115c:a1e0::5'], otherIps: [] })
     expect(tailnetPeers('{"BackendState":"Stopped"}')).toMatchObject({ readable: true, running: false })
     // A failed read is unknown, not "stopped".
     expect(tailnetPeers('')).toMatchObject({ readable: false, running: false })
@@ -147,6 +147,45 @@ describe('tailnet state over time', () => {
     expect(reads).toBe(2)
     expect(checkClient('127.0.0.1', {}, netContext())).toEqual({ ok: false, reason: 'funnel' })
   })
+  it('HTTP: serves on a reading up to 10 s old while a new one runs in the background, waits past that', async () => {
+    let funnel = false
+    let reads = 0
+    let finish: (() => void) | null = null
+    const slow = () => new Promise<typeof up>((r) => { reads++; finish = () => r({ ...up, funnel }) })
+    const t0 = Date.now()
+    await refreshTailscale(async () => up, t0 - 5000)
+    funnel = true // turned on since that reading
+    // 5 s old: answered at once on it, a reading starts for the next requests (shared by them).
+    expect(await Promise.race([ensureRecent(2000, 10_000, slow, t0).then(() => 'now'), new Promise(r => setTimeout(r, 50, 'waited'))])).toBe('now')
+    await ensureRecent(2000, 10_000, slow, t0)
+    expect(reads).toBe(1)
+    // Funnel's own traffic is refused on its header meanwhile, whatever the reading says.
+    expect(checkClient('127.0.0.1', { 'tailscale-funnel-request': '?1' }, netContext())).toEqual({ ok: false, reason: 'funnel' })
+    finish!()
+    await new Promise(r => setTimeout(r, 0))
+    // The background reading saw Funnel: the next requests are refused.
+    expect(checkClient('127.0.0.1', {}, netContext())).toEqual({ ok: false, reason: 'funnel' })
+    // Over 10 s old: the request waits for the new reading.
+    resetNetworkStateForTests()
+    funnel = true
+    await refreshTailscale(async () => ({ ...up, funnel: false }), Date.now() - 11_000)
+    const waiting = ensureRecent(2000, 10_000, slow, Date.now())
+    let done = false
+    void waiting.then(() => { done = true })
+    await new Promise(r => setTimeout(r, 20))
+    expect(done).toBe(false)
+    finish!()
+    await waiting
+    expect(checkClient('127.0.0.1', {}, netContext())).toEqual({ ok: false, reason: 'funnel' })
+  })
+  it('HTTP: with no reading yet, waits for one; a failed one trusts no tailnet peer', async () => {
+    let reads = 0
+    await ensureRecent(2000, 10_000, async () => { reads++; throw new Error('tailscale hangs') })
+    expect(reads).toBe(1)
+    expect(checkClient('100.101.102.103', {}, netContext())).toEqual({ ok: false, reason: 'peer' })
+    expect(checkClient('127.0.0.1', { 'x-forwarded-for': '100.101.102.103' }, netContext())).toEqual({ ok: false, reason: 'forwarded' })
+    expect(checkClient('127.0.0.1', { 'tailscale-funnel-request': '?1' }, netContext())).toEqual({ ok: false, reason: 'funnel' })
+  })
   it('serves this computer without Tailscale: no Funnel when Tailscale is absent', async () => {
     const none = { installed: false, readable: true, running: false, selfIps: [], peerIps: [], funnel: false }
     await refreshTailscale(async () => none, 3_000_000)
@@ -224,9 +263,10 @@ describe('client check', () => {
     }
   })
   it('refuses what a local proxy says comes from elsewhere', () => {
-    expect(checkClient('127.0.0.1', { 'x-forwarded-for': '100.64.0.2' }, ctx())).toEqual({ ok: true, zone: 'tailnet' })
-    expect(checkClient('127.0.0.1', { 'x-forwarded-for': '100.64.0.2, 203.0.113.9' }, ctx())).toEqual({ ok: false, reason: 'forwarded' })
-    expect(checkClient('127.0.0.1', { 'x-forwarded-for': '203.0.113.9, 100.64.0.2' }, ctx())).toEqual({ ok: false, reason: 'forwarded' })
+    expect(checkClient('127.0.0.1', { 'x-forwarded-for': '100.101.102.103' }, ctx())).toEqual({ ok: true, zone: 'tailnet' })
+    expect(checkClient('127.0.0.1', { 'x-forwarded-for': '100.64.0.2' }, ctx())).toEqual({ ok: false, reason: 'forwarded' })
+    expect(checkClient('127.0.0.1', { 'x-forwarded-for': '100.101.102.103, 203.0.113.9' }, ctx())).toEqual({ ok: false, reason: 'forwarded' })
+    expect(checkClient('127.0.0.1', { 'x-forwarded-for': '203.0.113.9, 100.101.102.103' }, ctx())).toEqual({ ok: false, reason: 'forwarded' })
     expect(checkClient('127.0.0.1', { forwarded: 'for="[2001:db8::1]:4711";proto=https' }, ctx())).toEqual({ ok: false, reason: 'forwarded' })
     expect(checkClient('127.0.0.1', { forwarded: 'for=unknown' }, ctx())).toEqual({ ok: false, reason: 'forwarded' })
     expect(checkClient('127.0.0.1', { 'tailscale-funnel-request': '?1' }, ctx())).toEqual({ ok: false, reason: 'funnel' })
@@ -280,12 +320,23 @@ describe('gate matrix', () => {
     expect(decide('lan', '/ws', false, false, true)).toBe('network')
     expect(decide('funnel', '/ws', false, false, true)).toBe('network')
   })
+  it('with a passkey: an agent\'s screenshot upload with its task\'s key skips the lock, nothing else does', () => {
+    const agent = (zone: keyof typeof checks, path: string, ws = false, crossSite = false) =>
+      gateDecision({ check: checks[zone], unlocked: false, hostOk: true, crossSite, path, ws, agentKey: true })
+    expect(agent('tailnet', '/api/pm/shot')).toBe('ok') // the route checks the key
+    expect(agent('tailnet', '/api/config')).toBe('locked')
+    expect(agent('tailnet', '/ws', true)).toBe('locked')
+    expect(agent('lan', '/api/pm/shot')).toBe('network')
+    expect(agent('tailnet', '/api/pm/shot', false, true)).toBe('origin')
+  })
   it('with a passkey: every accepted network needs the unlocked session for the API and WebSockets', () => {
     for (const z of served) {
-      for (const path of ['/api/config', '/api/phone', '/api/update', '/models/x/model.onnx', '/uploads/a.jpg']) {
+      for (const path of ['/api/config', '/api/phone', '/api/update']) {
         expect(decide(z, path, true, false)).toBe('locked')
         expect(decide(z, path, true, true)).toBe('ok')
       }
+      // Photos and dictation files are behind the lock too.
+      for (const path of ['/uploads/a.jpg', '/models/runtime/x.wasm']) expect(decide(z, path, true, false)).toBe('locked')
       // The lock screen's own routes and the app shell stay reachable.
       expect(decide(z, '/api/auth/disable', true, false)).toBe('ok')
       expect(decide(z, '/', true, false)).toBe('ok')
@@ -327,5 +378,17 @@ describe('listening address', () => {
     expect(listenVerdict('0.0.0.0', t('10.147.17.0/24'), up)).toMatchObject({ ok: true, warn: expect.stringContaining('10.147.17.0/24') })
     expect(listenVerdict('192.168.1.2', t('10.0.0.0/8'), up).ok).toBe(false)
     expect(listenVerdict('0.0.0.0', t('any'), up)).toMatchObject({ ok: true, warn: expect.stringContaining('ANY network') })
+  })
+})
+
+describe('fromThisComputer', () => {
+  it('is true for loopback and for this computer behind tailscale serve, false for any other client', () => {
+    const c = ctx({ trusted: parseTrustedNetworks('') }, '')
+    expect(fromThisComputer('127.0.0.1', {}, c)).toBe(true)
+    expect(fromThisComputer('127.0.0.1', { 'x-forwarded-for': '100.90.1.2' }, { ...c, passkey: true })).toBe(true)
+    expect(fromThisComputer('127.0.0.1', { 'x-forwarded-for': 'fd7a:115c:a1e0::2' }, { ...c, passkey: true })).toBe(true)
+    expect(fromThisComputer('127.0.0.1', { 'x-forwarded-for': '100.101.102.103' }, { ...c, passkey: true })).toBe(false)
+    expect(fromThisComputer('100.101.102.103', {}, c)).toBe(false)
+    expect(fromThisComputer('127.0.0.1', { 'x-forwarded-for': '100.90.1.2' }, { ...c, tailscale: null, passkey: true })).toBe(false)
   })
 })

@@ -1,11 +1,12 @@
 {
   "name": "wherdr",
-  "version": "2.5.0",
+  "version": "3.2.3",
+  "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Unofficial mobile web client (PWA) to drive the coding agents running in Herdr",
+  "description": "Unofficial mobile web client (PWA) for the coding agents of herdr-core (hc)",
   "keywords": [
-    "herdr",
+    "herdr-core",
     "pwa",
     "claude-code",
     "codex",
@@ -19,39 +20,33 @@
     "url": "git+https://github.com/afloury/wherdr.git"
   },
   "bugs": "https://github.com/afloury/wherdr/issues",
-  "bin": {
-    "wherdr": "bin/wherdr.mjs"
+  "config": {
+    "branch": "v3"
   },
-  "files": [
-    ".output",
-    "!.output/**/*.map",
-    "bin",
-    "skills/wherdr",
-    "docs/*.md"
-  ],
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "dev": "nuxt dev",
     "build": "nuxt build",
+    "build:aside": "node scripts/build-aside.mjs",
     "build:demo": "VITE_WHERDR_DEMO=1 nuxt generate",
-    "start": "HOST=${HOST:-127.0.0.1} PORT=${PORT:-7683} node .output/server/index.mjs",
+    "start": "node scripts/start.mjs",
     "typecheck": "nuxt typecheck",
     "test": "vitest run",
     "test:e2e": "playwright test",
     "shots:readme": "node tools/readme-shots/capture.mjs",
-    "test:e2e:shots": "SHOTS=${SHOTS:-.shots} playwright test tests/e2e/question-reply.spec.ts --grep screenshot:",
-    "test:e2e:stability": "playwright test menu-responsiveness codex-self-update quote-mode onboarding-tailnet --grep \"MCP arrow paints|a new Codex restarts|the former per-device values|a quoted question keeps|#/setup[?]step=security opens|a direct Security link\"",
-    "prepare": "nuxt prepare",
-    "prepack": "nuxt build && node scripts/pack-output.mjs",
+    "prepare": "node scripts/llms-merge.mjs install && nuxt prepare",
     "check:docs": "node scripts/check-doc-links.mjs",
     "check:leaks": "node scripts/check-leaks.mjs",
     "hooks:install": "git config core.hooksPath .githooks",
-    "test:affected": "node scripts/test-affected.mjs"
+    "test:affected": "node scripts/test-affected.mjs",
+    "build:example-plugin": "esbuild docs/examples/plugins/hello-mic/src/index.ts --bundle --format=esm --target=es2020 --outfile=docs/examples/plugins/hello-mic/index.js && esbuild docs/examples/plugins/hello-header/src/index.ts --bundle --format=esm --target=es2020 --outfile=docs/examples/plugins/hello-header/index.js && esbuild docs/examples/plugins/agents-count/src/index.ts --bundle --format=esm --target=es2020 --outfile=docs/examples/plugins/agents-count/index.js"
   },
   "dependencies": {
-    "qrcode-terminal": "^0.12.0"
+    "qrcode-terminal": "^0.12.0",
+    "unbzip2-stream": "^1.4.3",
+    "ws": "^8.21.3"
   },
   "devDependencies": {
     "@fontsource-variable/archivo": "^5.3.0",
@@ -59,10 +54,11 @@
     "@fontsource-variable/jetbrains-mono": "^5.3.0",
     "@iconify-json/lucide": "^1.2.136",
     "@nuxt/test-utils": "^4.3.3",
-    "@nuxt/ui": "^4.11.2",
+    "@nuxt/ui": "^4.13.0",
     "@playwright/test": "^1.63.0",
     "@simplewebauthn/browser": "^13.3.0",
     "@simplewebauthn/server": "^13.3.3",
+    "@tanstack/charts": "^1.5.0",
     "@types/node": "^22.0.0",
     "@types/web-push": "^3.6.4",
     "@vite-pwa/nuxt": "^1.1.1",
@@ -70,8 +66,10 @@
     "@vue/test-utils": "^2.5.1",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-webgl": "^0.18.0",
+    "@xterm/headless": "^5.5.0",
     "@xterm/xterm": "^5.5.0",
     "dompurify": "^3.4.16",
+    "esbuild": "0.28.2",
     "happy-dom": "^20.14.5",
     "marked": "^15.0.12",
     "nuxt": "^4.5.2",
@@ -80,7 +78,7 @@
     "typescript": "~5.9.3",
     "vitest": "^4.1.11",
     "vue": "^3.5.0",
-    "vue-router": "^4.5.0",
+    "vue-router": "^5.2.0",
     "vue-tsc": "^3.0.0",
     "web-push": "^3.6.7"
   }

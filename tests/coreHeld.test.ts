@@ -1,0 +1,172 @@
+import { describe, expect, it } from 'vitest'
+import { createHeld, type HeldSaved } from '../server/utils/coreHeld'
+import { codexLine } from '../shared/codexLaunch'
+import { addSending, prune, returnHeld, settle } from '../app/utils/outbox'
+import type { Pane } from '../shared/types'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+const pane = (extra: Partial<Pane> = {}) => ({ id: 'p1', coreAddress: 't1', agent: 'codex', status: 'idle', installing: true, title: null, cwd: '/w', agentSession: null, ...extra }) as Pane
+
+describe('a message sent while Codex installs or updates itself', () => {
+  it('waits, listed as held, then is typed once Codex is ready, one at a time', async () => {
+    const sent: string[] = []
+    const held = createHeld(async (_p, q) => { sent.push(q.text) }, () => 5)
+    expect(held.hold(pane(), 'Hi', 'w-abc')).toEqual({ id: 'w-abc', text: 'Hi', at: 5, state: 'held' })
+    held.hold(pane(), 'Next')
+    const installing = [pane()]
+    held.apply(installing)
+    expect(sent).toEqual([])
+    expect(installing[0]!.queued?.map(q => q.text)).toEqual(['Hi', 'Next'])
+    const ready = [pane({ installing: undefined })]
+    held.apply(ready)
+    expect(sent).toEqual(['Hi'])
+    // Listed until it was typed, then the next one goes.
+    expect(ready[0]!.queued?.map(q => q.text)).toEqual(['Hi', 'Next'])
+    await new Promise(r => setTimeout(r, 0))
+    const after = [pane({ installing: undefined })]
+    held.apply(after)
+    expect(sent).toEqual(['Hi', 'Next'])
+    expect(after[0]!.queued?.map(q => q.text)).toEqual(['Next'])
+  })
+  it('is dropped when Codex exits or is stopped by its update, and comes back into the field', () => {
+    const sent: string[] = []
+    const held = createHeld(async (_p, q) => { sent.push(q.text) })
+    const q = held.hold(pane(), 'Hi', 'w-abc')
+    const stopped = [pane({ installing: undefined, stopped: { reason: 'update' }, status: 'blocked' })]
+    held.apply(stopped)
+    expect(stopped[0]!.queued).toBeUndefined()
+    held.apply([pane({ installing: undefined })])
+    expect(sent).toEqual([])
+    // The sending device: its copy stays while the server lists it, then comes back as text.
+    const local = prune(settle(addSending([], 'w-abc', 'Hi', 1), 'w-abc', q, 2), [q], 3)
+    expect(local.map(x => x.state)).toEqual(['held'])
+    expect(returnHeld(local, []).back).toEqual(['Hi'])
+    // Typed while Codex stayed: no longer held, nothing to give back.
+    expect(returnHeld(prune(local, [], 4), []).back).toEqual([])
+  })
+  it('keeps a message whose send failed for the next try, but never types again one that may have reached Codex', async () => {
+    let fail: Error & { code?: string } = Object.assign(new Error('disconnected'), { code: 'unreachable' })
+    let tries = 0
+    const held = createHeld(async () => { tries++; throw fail })
+    held.hold(pane(), 'Hi')
+    const ready = () => [pane({ installing: undefined })]
+    held.apply(ready())
+    await new Promise(r => setTimeout(r, 0))
+    const again = ready()
+    held.apply(again)
+    expect(again[0]!.queued?.map(q => q.text)).toEqual(['Hi'])
+    fail = Object.assign(new Error('timeout'), { code: 'timeout' })
+    await new Promise(r => setTimeout(r, 0))
+    held.apply(ready())
+    await new Promise(r => setTimeout(r, 0))
+    // Timed out: listed as 'unseen' (its device puts it back into the field), never sent again.
+    const before = tries
+    const after = ready()
+    held.apply(after)
+    expect(after[0]!.queued).toMatchObject([{ text: 'Hi', state: 'failed', reason: 'unseen' }])
+    await new Promise(r => setTimeout(r, 0))
+    held.apply(ready())
+    expect(tries).toBe(before)
+  })
+  it('a send whose core connection dropped may have reached Codex: never typed again', async () => {
+    let tries = 0
+    const held = createHeld(async () => { tries++; throw Object.assign(new Error('herdr-core is unreachable'), { code: 'unreachable', unconfirmed: true }) })
+    held.hold(pane(), 'Hi')
+    held.apply([pane({ installing: undefined })])
+    await new Promise(r => setTimeout(r, 0))
+    const after = [pane({ installing: undefined })]
+    held.apply(after)
+    expect(after[0]!.queued).toMatchObject([{ state: 'failed', reason: 'unseen' }])
+    expect(tries).toBe(1)
+  })
+  it('survives a restart: still typed once Codex is ready; one cut while typing is never typed again', async () => {
+    let saved: HeldSaved | null = null
+    const store = { load: () => saved, save: (x: HeldSaved) => { saved = JSON.parse(JSON.stringify(x)) } }
+    const first = createHeld(() => new Promise(() => {}), () => 5, store)
+    first.hold(pane(), 'Hi', 'w-abc')
+    first.hold(pane({ id: 'p2', coreAddress: 't2' }), 'Typing', 'w-def')
+    first.apply([pane(), pane({ id: 'p2', coreAddress: 't2', installing: undefined })])
+    // A first message its holder (coreCreate.ts) may be typing behind a dialog.
+    first.hold(pane({ id: 'p3', coreAddress: 't3' }), 'First', undefined, true)
+    // wherdr restarts.
+    const sent: string[] = []
+    const second = createHeld(async (_p, q) => { sent.push(q.text) }, () => 6, store)
+    const panes = [pane({ installing: undefined }), pane({ id: 'p2', coreAddress: 't2', installing: undefined }), pane({ id: 'p3', coreAddress: 't3', installing: undefined })]
+    second.apply(panes)
+    expect(sent).toEqual(['Hi'])
+    expect(panes[1]!.queued).toMatchObject([{ id: 'w-def', state: 'failed', reason: 'unseen' }])
+    expect(panes[2]!.queued).toMatchObject([{ text: 'First', state: 'failed', reason: 'unseen' }])
+  })
+  it('a message sent again (its answer lost) is held once, and typed once', async () => {
+    const sent: string[] = []
+    const held = createHeld(async (_p, q) => { sent.push(q.text) })
+    const q = held.hold(pane(), 'Hi', 'w-abc')
+    expect(held.hold(pane(), 'Hi', 'w-abc')).toEqual(q)
+    held.apply([pane({ installing: undefined })])
+    await new Promise(r => setTimeout(r, 0))
+    held.apply([pane({ installing: undefined })])
+    expect(sent).toEqual(['Hi'])
+  })
+  it('a first message whose holder may have typed it is never typed again', () => {
+    const sent: string[] = []
+    const held = createHeld(async (_p, q) => { sent.push(q.text) })
+    const q = held.hold(pane(), 'Hi', undefined, true)
+    held.handOver('t1', q.id, 'unseen')
+    const panes = [pane({ installing: undefined })]
+    held.apply(panes)
+    expect(sent).toEqual([])
+    expect(panes[0]!.queued).toMatchObject([{ state: 'failed', reason: 'unseen' }])
+  })
+  it('types a first message held behind a dialog only once its holder hands it over', async () => {
+    const sent: string[] = []
+    const held = createHeld(async (_p, q) => { sent.push(q.text) })
+    const q = held.hold(pane(), 'Hi', undefined, true)
+    const ready = () => [pane({ installing: undefined })]
+    held.apply(ready())
+    expect(sent).toEqual([])
+    held.handOver('t1', q.id, false)
+    held.apply(ready())
+    expect(sent).toEqual(['Hi'])
+    // Typed by its holder: gone.
+    const r = held.hold(pane(), 'Other', undefined, true)
+    held.handOver('t1', r.id, true)
+    await new Promise(x => setTimeout(x, 0))
+    const after = ready()
+    held.apply(after)
+    expect(after[0]!.queued).toBeUndefined()
+  })
+})
+
+describe('the Codex launch line', () => {
+  // A fake codex (its version changes when it "updates"), a fake hc, the shells
+  // the line drops into (sh for the update path, bash back to the user), and a
+  // fake `date` that makes `elapsed` the run time the line measures.
+  const run = ({ update = false, exit = 3, elapsed = 0 }: { update?: boolean, exit?: number, elapsed?: number } = {}) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-line-'))
+    const write = (name: string, body: string) => fs.writeFileSync(path.join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+    write('codex', `if [ "$1" = --version ]; then cat "${dir}/v" 2>/dev/null || echo 0.166.0; exit 0; fi\necho "$@" > "${dir}/args"\n${update ? `echo 0.167.0 > "${dir}/v"` : ''}\nexit ${exit}`)
+    write('hc', `echo "$@" > "${dir}/label"`)
+    write('sh', `echo kept > "${dir}/shell"`)
+    write('bash', `echo returned > "${dir}/returned"`)
+    write('date', `n=$(cat "${dir}/n" 2>/dev/null || echo 0); echo $((n + 1)) > "${dir}/n"; echo $((1000 + n * ${elapsed}))`)
+    let code = 0
+    try { execFileSync('/bin/sh', ['-c', codexLine(['resume', '--last'])], { env: { PATH: `${dir}:/usr/bin:/bin`, HC_TERMINAL_ID: 't7' } }) } catch (e) { code = (e as { status: number }).status }
+    const read = (f: string) => (fs.existsSync(path.join(dir, f)) ? fs.readFileSync(path.join(dir, f), 'utf8').trim() : null)
+    const out = { code, args: read('args'), label: read('label'), shell: read('shell'), returned: read('returned') }
+    fs.rmSync(dir, { recursive: true, force: true })
+    return out
+  }
+  it('starts Codex with its update check off, and a failure in its first seconds still ends the terminal', () => {
+    expect(run()).toEqual({ code: 3, args: '-c check_for_update_on_startup=false resume --last', label: null, shell: null, returned: null })
+  })
+  it('returns to an interactive shell when Codex exits, cleanly or after running a while', () => {
+    expect(run({ exit: 0 })).toMatchObject({ code: 0, label: null, shell: null, returned: 'returned' })
+    expect(run({ exit: 7, elapsed: 10 })).toMatchObject({ code: 0, label: null, shell: null, returned: 'returned' })
+  })
+  it('keeps the terminal as a shell, labelled for the restart card, when Codex exits after updating itself', () => {
+    expect(run({ update: true })).toMatchObject({ code: 0, label: 'label t7 wherdr.codex-updated=1', shell: 'kept', returned: null })
+  })
+})

@@ -6,18 +6,16 @@ export function createTerminalTouch({ vertical, momentum, horizontal, canHorizon
   now = () => performance.now(), frame = fn => requestAnimationFrame(fn), cancelFrame = id => cancelAnimationFrame(id),
 }: {
   vertical: (pixels: number, point: Point) => void
-  // Momentum can use a shorter server queue lifetime than a direct drag.
-  // Returning false ends the glide early (e.g. the terminal stopped
-  // acknowledging movement: the rest is only expiring queue noise).
+  // Momentum ticks take the local scroll path; returning false ends the
+  // glide early (e.g. the viewport reached the end of its scrollback).
   momentum?: (pixels: number, point: Point) => boolean | void
   horizontal: (pixels: number) => void
   canHorizontal: () => boolean
   // Called with the release velocity (px/ms) so a harder flick may
   // be allowed a longer glide.
   maxMomentum: (speed: number) => number
-  // Fired exactly once when the gesture leaves pending for a drag axis:
-  // the caller can cancel anything that was only armed for a stationary
-  // finger (long press), even when the total movement stays small.
+  // Axis lock means a drag exists — however small the total displacement ends
+  // up — so a held finger can no longer become a long press.
   dragStart?: () => void
   now?: () => number
   frame?: (fn: FrameRequestCallback) => number
@@ -81,7 +79,10 @@ export function createTerminalTouch({ vertical, momentum, horizontal, canHorizon
       const limit = Math.max(0, maxMomentum(speed))
       const step: FrameRequestCallback = () => {
         raf = 0
-        const t = now(), dt = Math.min(40, Math.max(0, t - previous))
+        // Integrate the real elapsed interval — a 50ms/20Hz frame covers its
+        // full 50ms of decay. The 750ms lifetime bound below is what keeps a
+        // pathological gap from dumping unbounded distance in one frame.
+        const t = now(), dt = Math.max(0, t - previous)
         previous = t
         // Analytic decay over the whole frame interval: the integrated
         // distance is speed·τ·(1−e^(−dt/τ)), identical at any refresh rate.
@@ -101,7 +102,5 @@ export function createTerminalTouch({ vertical, momentum, horizontal, canHorizon
     },
     stopMomentum,
     cancel,
-    // Trailing drag velocity in px/ms.
-    velocity: () => speed,
   }
 }
