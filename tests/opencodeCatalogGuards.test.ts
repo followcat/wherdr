@@ -5,7 +5,7 @@ import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, expect, it } from 'vitest'
 import { OPENCODE_CATALOG } from '../server/utils/opencodeCatalog'
-import { localShell } from '../server/utils/agentProcesses'
+import { localShell } from './helpers/localShell'
 
 // Remaining helper-level guard matrix on the same owned fixtures: the real
 // helper runs through localShell against an owned loopback peer and fixture

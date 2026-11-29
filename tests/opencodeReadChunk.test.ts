@@ -9,7 +9,7 @@ import { opencodePatchMeta, opencodeReadMeta } from '../server/utils/opencodeRea
 import { opencodeReadChunk } from '../server/utils/opencodeReadChunk'
 import { OPENCODE_CHUNK } from '../server/utils/opencodeChunk'
 import { CHUNK_REPLY_LIMIT, replyObject } from '../server/utils/opencodeTransport'
-import { localShell } from '../server/utils/agentProcesses'
+import { localShell } from './helpers/localShell'
 import type { ExecResult, ShellExec } from '../server/utils/fsx'
 
 // Same owned-fixture contract as the other OpenCode tests: the real helper

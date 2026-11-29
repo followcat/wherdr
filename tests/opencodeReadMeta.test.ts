@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { afterEach, expect, it } from 'vitest'
 import { OPENCODE_META } from '../server/utils/opencodeTransport'
 import { opencodePatchMeta, opencodeReadMeta } from '../server/utils/opencodeReadMeta'
-import { localShell } from '../server/utils/agentProcesses'
+import { localShell } from './helpers/localShell'
 import type { ExecResult, ShellExec } from '../server/utils/fsx'
 
 // Same owned-fixture contract as opencodeTransport.test.ts: the helper runs

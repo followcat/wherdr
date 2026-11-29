@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import { PY_COMMON } from '../server/utils/opencodeTransport'
 import { CATALOG_ROW_RULES } from '../server/utils/opencodeCatalogRows'
-import { localShell } from '../server/utils/agentProcesses'
+import { localShell } from './helpers/localShell'
 
 // Direct parser contract for the shared reduced-row seam: a small fixed
 // driver composed in-test runs the real row rules through localShell. No

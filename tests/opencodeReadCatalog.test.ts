@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { afterEach, expect, it } from 'vitest'
 import { opencodeReadCatalog } from '../server/utils/opencodeReadCatalog'
 import { OPENCODE_CATALOG } from '../server/utils/opencodeCatalog'
-import { localShell } from '../server/utils/agentProcesses'
+import { localShell } from './helpers/localShell'
 import type { ExecResult, ShellExec } from '../server/utils/fsx'
 
 // Same owned-fixture contract as the other OpenCode tests: the real helper

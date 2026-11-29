@@ -7,7 +7,7 @@ import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, expect, it } from 'vitest'
 import { OPENCODE_DISCOVER, opencodeDiscover } from '../server/utils/opencodeTransport'
-import { localShell } from '../server/utils/agentProcesses'
+import { localShell } from './helpers/localShell'
 import type { ExecResult, ShellExec } from '../server/utils/fsx'
 
 // The helper runs for real (owned python3, owned HOME, an owned loopback HTTP

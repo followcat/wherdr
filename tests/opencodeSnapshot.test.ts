@@ -8,7 +8,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { opencodeSnapshots } from '../server/utils/opencodeSnapshot'
 import { OPENCODE_META } from '../server/utils/opencodeTransport'
 import { OPENCODE_CHUNK } from '../server/utils/opencodeChunk'
-import { localShell } from '../server/utils/agentProcesses'
+import { localShell } from './helpers/localShell'
 import type { ExecResult, ShellExec } from '../server/utils/fsx'
 
 // Same owned-fixture contract as the other OpenCode tests: real helpers run
