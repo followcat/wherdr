@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
+
+// The merged composer renders the model picker's tooltips: the provider is an
+// app-level wrapper the test does not mount, so the tooltip is a pass-through here.
+const tooltipPass = { template: '<div><slot /></div>' }
 import { readBody } from 'h3'
 import Composer from '~/components/Composer.vue'
 import { eventsOpen } from '~/composables/useHerdr'
@@ -30,7 +34,7 @@ registerEndpoint('/api/prompt', { method: 'POST', handler: async (event) => { pr
 
 async function mount(agent: string) {
   const p = pane(agent)
-  const w = await mountSuspended(Composer, { props: { pane: p, paneId: p.id, sendKeys: async () => {} } })
+  const w = await mountSuspended(Composer, { props: { pane: p, paneId: p.id, sendKeys: async () => {} }, global: { stubs: { UTooltip: tooltipPass } } })
   const field = w.find('textarea')
   await field.trigger('focus')
   const value = () => (field.element as HTMLTextAreaElement).value
