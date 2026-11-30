@@ -114,7 +114,7 @@ and [Buttons an agent puts in its reply](conversation.md#buttons-an-agent-puts-i
 | A step waits for you (merge, approve screenshots) | `wherdr pm ui action step ABC-12` | "you can merge it now" |
 | You want a stopped task to go on | `wherdr pm ui action resume ABC-12` | resuming it itself |
 | You should look at a task's sheet | `wherdr pm ui action open ABC-12` | a sentence describing where to click |
-| A task's screenshots to look at | `wherdr pm ui show shots ABC-12` | pasting a path or describing the images |
+| A task's screenshots to look at (or the images of its folder's `shots/`) | `wherdr pm ui show shots ABC-12` | pasting a path or describing the images |
 
 The blocks, one example each:
 

@@ -78,6 +78,7 @@ import { readPlanFile } from './pmPlan'
 import { openLines, planCloseRefusal } from '../../shared/pm/planRefs'
 import { afterRefusal, closeRefusal, featureState } from '../../shared/pm/feature'
 import { pmDir } from './pmHome'
+import { taskRanOn } from './taskFiles'
 
 // The running build's version (shared/v3Version.ts: package version plus commit),
 // so the update notice fires between two builds of one version. Outside Nitro
@@ -173,7 +174,7 @@ const summary = (t: Template | null, task: Task, p?: Project) => {
 
 // The machine a task runs on, by its name; before its first start, none yet.
 const machineOf = (task: Task, p: Project | undefined, known: { key: string, label: string }[]) => {
-  const on = task.machine ?? (task.run ? p?.machine : undefined)
+  const on = taskRanOn(task, p)
   return on !== undefined ? known.find(m => m.key === on)?.label ?? on : 'not started: the engine places it at its start (task start --on picks one)'
 }
 

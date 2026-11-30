@@ -20,6 +20,7 @@ import { bindTerminalSelection } from '~/utils/terminalSelection'
 import { copyOnSelect } from './useCopyOnSelect'
 import { bindTerminalLinks, type TerminalLinks } from '~/utils/terminalLinks'
 import { bindTerminalKeys } from '~/utils/terminalKeys'
+import { terminalReplies } from '~/utils/terminalReplies'
 import { bindTerminalImagePaste } from '~/utils/terminalPaste'
 import { fmtBytes } from '~/utils/bytes'
 import { OSC52_MAX_BYTES, bindTerminalOsc52, copyAgentText } from '~/utils/terminalOsc52'
@@ -768,7 +769,9 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
     })
     // Shift+Enter as a named key; Ctrl+V (outside Apple) and F12 left to the browser.
     bindTerminalKeys(term, key => sendVirtualKey(key))
+    const isReply = terminalReplies(term)
     term.onData(d => {
+      const reply = isReply()
       if (opts.input?.() === false) return
       // A programmatic blur is bookkeeping, not input: with focus reporting
       // (DECSET1004) xterm emits ESC[O through onData. Swallow only the
@@ -776,6 +779,9 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
       // dismissal or copy entry must not send bytes or seize a watching
       // lease, while typed input and real focus events keep flowing.
       if (swallowFocusOut && d === '\x1b[O') return
+      // The terminal answering a query: no typing, so no modifier, scroll or control
+      // side effect (server/utils/coreTerm.ts sends it as AUTOMATIC_INPUT).
+      if (reply) { if (tws?.readyState === 1) tws.send(JSON.stringify({ type: 'terminal.input', text: d, auto: true })); return }
       // IME-committed text is data, not a keystroke: a composed ASCII
       // character must not spend an armed modifier as a shortcut.
       if (composition.active || composition.takeEnded()) {

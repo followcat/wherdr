@@ -300,8 +300,9 @@ for everything, full screen on a phone and a square window on a computer:
 
 - **Conversations**: the agents whose name, task or folder match; below the settings, the messages of the Claude
   Code and Codex agents of online machines, grouped by agent, the match highlighted. Choosing a
-  message opens its conversation at that message.
-- **Tasks**: by id or title; opens the task's sheet.
+  message opens its conversation at that message. A coordinator shows its project's key badge and a
+  task's agent its task id, in the project's color, as on the home cards; a plain agent has none.
+- **Tasks**: by id or title, the id in its project's colored badge; opens the task's sheet.
 - **Projects**: opens the project's board.
 - **Settings**: each section and each setting an agent can point at (`ui targets`), a project's settings once per project; a setting opens
   its section with the setting highlighted.

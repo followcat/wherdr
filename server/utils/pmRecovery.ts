@@ -20,6 +20,8 @@ import { exec, startTask, type PmLaunchDeps } from './pmLaunch'
 import { killTerminal } from './pmProcs'
 import { paceOf, placeFor } from './pmPlace'
 import { forgetMemory } from './pmMemory'
+import { resumedByCore } from '../../shared/pm/programResume'
+import { LABEL, type LabelledTerminal } from '../../shared/pm/run'
 import { load } from './pmStop'
 
 // The task's agent gone with this incident: it waits for the engine's resume,
@@ -85,6 +87,11 @@ export async function wakeIncidents(deps: PmLaunchDeps, busy: Set<string>, now =
   return told.map(i => i.id)
 }
 
+// This install's terminals on every machine; none when herdr-core does not answer.
+const liveTerminals = (deps: IncidentDeps) => deps.store.install()
+  .then(install => deps.call<{ terminals: LabelledTerminal[] }>('terminal.list', { all: true, labels: { [LABEL.install]: install } }, 8000))
+  .then(l => l.terminals ?? [], () => [])
+
 export async function resumeInterrupted(deps: IncidentDeps, now = Date.now()) {
   const { store } = deps
   const runs = await store.runs(), projects = await store.projects(), machines = new Set<string>(), resumed: string[] = []
@@ -93,6 +100,7 @@ export async function resumeInterrupted(deps: IncidentDeps, now = Date.now()) {
   let accounts: Awaited<ReturnType<typeof readAccounts>> | undefined
   let incidents: Incident[] | undefined
   const renewals: Record<string, number | undefined> = {}
+  let live: LabelledTerminal[] | undefined, install: string | undefined
   for (const t of resumeOrder(await store.tasks())) {
     const r = t.recovery!
     const worker = runs.filter(x => x.task === t.id && x.role === 'worker').sort((a, b) => b.startedAt - a.startedAt)[0]
@@ -107,6 +115,17 @@ export async function resumeInterrupted(deps: IncidentDeps, now = Date.now()) {
     const login = r.cause === 'login' ? (incidents ??= await store.incidents()).find(i => i.id === r.incident) : undefined
     const renewed = login && online ? (renewals[login.id] ??= await renewedAt(deps, login)) : undefined
     if (!causeGone(r, { online, limited, renewed })) continue
+    // herdr-core resumed the worker itself (a kept terminal, OSC 7577): its terminal
+    // is live again, the engine takes it back and starts no second one. Not a login:
+    // that agent never left its terminal.
+    const back = worker && r.run === worker.id && worker.state === 'ended' && r.cause !== 'login' && resumedByCore(worker, live ??= await liveTerminals(deps), install ??= await store.install())
+    if (back) {
+      await store.saveRun({ ...worker, terminal: back.address, state: 'running', endedBy: undefined })
+      const going = await store.saveTask({ ...t, state: 'working', waiting: undefined, held: undefined, run: worker.id, recovery: { ...r, waits: undefined, resumedAt: now } })
+      await store.logTask(going, 'engine', `herdr-core resumed its worker after incident ${r.incident}: not started again`)
+      resumed.push(t.id)
+      continue
+    }
     // The agent still sits on its login prompt: it ends; a reviewer starts again as a reviewer.
     const stuck = login && runs.find(x => x.id === r.run)
     if (stuck?.role === 'reviewer') {

@@ -3,7 +3,7 @@ import { CoreError } from './core'
 
 // One framed herdr-core connection: `[channel u32 LE][kind u8][len u32 LE][payload]`.
 // Channel 0 carries JSON-RPC; other channels are attach or event streams.
-export const FRAME = { DATA: 0, CREDIT: 1, CLOSE: 2, RESIZE: 3, FOCUS: 4, FACTS: 5 } as const
+export const FRAME = { DATA: 0, CREDIT: 1, CLOSE: 2, RESIZE: 3, FOCUS: 4, FACTS: 5, AUTOMATIC_INPUT: 6 } as const
 const MAX_PAYLOAD = 16 * 1024 * 1024
 
 export type StreamHandler = (kind: number, payload: Buffer) => void
@@ -14,6 +14,8 @@ export interface FramedCore {
   stream: (channel: number, handler: StreamHandler) => void
   onClose: (fn: () => void) => void
   close: () => void
+  // `hello.features` (e.g. `automatic_input`, core 0.1.18+).
+  features: string[]
 }
 
 export function coreFrame(channel: number, kind: number, payload: Buffer = Buffer.alloc(0)) {
@@ -61,6 +63,7 @@ export function openFramed(endpoint: string, timeout = 3000): Promise<FramedCore
     const helloTimer = setTimeout(() => fail(new CoreError('timeout', 'herdr-core did not respond in time')), timeout)
 
     const api: FramedCore = {
+      features: [],
       call<T>(method: string, params = {}, ms = 3000) {
         if (closed) return Promise.reject(new CoreError('disconnected', 'herdr-core connection is closed'))
         const id = nextId++
@@ -127,6 +130,7 @@ export function openFramed(endpoint: string, timeout = 3000): Promise<FramedCore
             return fail(new CoreError('incompatible', 'Incompatible herdr-core. Protocol generation 1 is required.'))
           }
           framed = true
+          if (Array.isArray(hello.result.features)) api.features = hello.result.features.filter((f: unknown) => typeof f === 'string')
           clearTimeout(helloTimer)
           buf = buf.subarray(end + 1)
           resolve(api)

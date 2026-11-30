@@ -87,6 +87,22 @@ describe('text left unsent in Claude’s input', () => {
     } finally { w.unmount() }
   })
 
+  it('its photos show above the bubble as on a sent message, never as text', async () => {
+    const name = '2026-01-01T10-00-00-000Z-a1b2c3.png'
+    // Sent by wherdr: the stored photo, also while the field only shows its tag.
+    const w = await mount({ ...base, inputText: `look at this\n/srv/core/files/t2/${name}`, draft: { text: '[Image #1]look at this', lines: 1 } })
+    try {
+      const box = () => w.find('[data-testid="unsent-input"]')
+      expect(box().find('.msg-atts img').attributes('src')).toBe(`/uploads/${name}`)
+      expect(box().find('.unsent-text').text()).toBe('look at this')
+      // Typed on the computer, photos only: one tile each, no text bubble.
+      await w.setProps({ pane: { ...base, draft: { text: '[Image #1] [Image #2]', lines: 1 } } })
+      await expect.poll(() => box().findAll('.thumb-missing')).toHaveLength(2)
+      expect(box().find('.msg-atts img').exists()).toBe(false)
+      expect(box().find('.msg-no-text').exists()).toBe(true)
+    } finally { w.unmount() }
+  })
+
   it('Send now for Claude’s queue: loading at once, one send, until the queue is taken', async () => {
     let release!: () => void
     answer = () => new Promise(r => { release = () => r({ ok: true }) })

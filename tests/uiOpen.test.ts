@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { EXISTS_SCRIPT } from '../server/utils/files'
+import { localMachine, type Machine } from '../server/utils/machines'
+import { findTaskFiles, taskFileElsewhere } from '../server/utils/taskFiles'
 import { openUi, showUi, type UiOpenDeps } from '../server/utils/uiOpen'
 import { parseAlfredCommand } from '../shared/pm/alfredCli'
 import { parseCommand } from '../shared/pm/coordinator'
@@ -28,6 +31,15 @@ function setup(viewing: App[]) {
   return { deps, got }
 }
 const web = { scope: 'WEB', main: false, by: 'WEB coordinator' }
+// A machine with these files only, its shell answering the existence checks.
+const machine = (key: string, home: string, files: string[]): Machine => ({
+  ...localMachine, key, label: key || 'host', local: !key, home,
+  exec: async (script: string, args: string[]) => {
+    const pairs = script === EXISTS_SCRIPT ? args.slice(1) : args
+    const out = Array.from({ length: pairs.length / 2 }, (_, i) => script === EXISTS_SCRIPT && files.includes(`/${pairs[2 * i + 1]}`) ? '1' : '0')
+    return { code: 0, stdout: Buffer.from(out.join('\n')), stderr: '' }
+  },
+})
 
 describe('ui open', () => {
   it('goes to the device the user is on: a card on the phone, the side panel on a computer', async () => {
@@ -144,8 +156,9 @@ describe('ui show', () => {
     const { deps, got } = setup([{ pane: 'p2', device: 'computer', ago: 1 }])
     const tasks = '/h/.wherdr/pm/tasks'
     deps.panes = () => [{ id: 'p2', coreAddress: 't-web', cwd: '/h/.wherdr/pm/coordinators/WEB' }] as Pane[]
+    deps.machine = async () => machine('', '/h', [`${tasks}/WEB-3/mockups/page.html`])
     // As the coordinator's command checks it: another project's task is refused.
-    const taskOf = async (id: string) => { if (!id.startsWith('WEB-')) throw new Error('refused: project OTHER'); return { id } }
+    const taskOf = async (id: string) => { if (!id.startsWith('WEB-')) throw new Error('refused: project OTHER'); return { id, project: 'WEB' } }
     const show = (path: string) => showUi(deps, { ...web, turn: 'user', what: 'file', path, taskOf })
     for (const path of ['WEB-3/mockups/page.html', `${tasks}/WEB-3/mockups/page.html`]) await show(path)
     expect(got[0]!.msgs.map(m => JSON.parse(m).arg)).toEqual([`${tasks}/WEB-3/mockups/page.html`, `${tasks}/WEB-3/mockups/page.html`])
@@ -157,6 +170,30 @@ describe('ui show', () => {
     expect(parseShowLine(`show file ${tasks}/WEB-3/../../x`)).toBeNull()
   })
 
+  it('reads a task\'s file on the machine the task ran on, and says not_found when it is not there', async () => {
+    const { deps, got } = setup([{ pane: 'p2', device: 'computer', ago: 1 }])
+    deps.panes = () => [{ id: 'p2', coreAddress: 't-web', cwd: '/h/.wherdr/pm/coordinators/WEB' }] as Pane[]
+    const there = '/remote/.wherdr/pm/tasks/WEB-3/report.md'
+    const away = machine('machine-a', '/remote', [there])
+    deps.machine = async key => key === 'machine-a' ? away : machine('', '/h', [])
+    deps.store.projects = async () => [{ key: 'WEB', label: 'WB' }] as never
+    const task = { id: 'WEB-3', project: 'WEB', machine: 'machine-a' }
+    const show = (path: string) => showUi(deps, { ...web, turn: 'user', what: 'file', path, taskOf: async () => task })
+    await expect(show('WEB-3/report.md')).resolves.toMatchObject({ shown: `file ${there}` })
+    await expect(show('WEB-3/missing.md')).rejects.toMatchObject({ code: 'not_found', message: 'No file missing.md in WB-3\'s folder on machine-a' })
+    expect(got[0]!.msgs).toHaveLength(1)
+
+    // In the chat: the coordinator's own path to it, and the one `ui show` gave.
+    const files = { store: { projects: async () => [], task: async () => task } as never, machine: deps.machine }
+    const own = { key: '', home: '/h' }
+    for (const path of ['/h/.wherdr/pm/tasks/WEB-3/report.md', '~/.wherdr/pm/tasks/WEB-3/report.md', there])
+      expect(await taskFileElsewhere(own, path, files)).toEqual({ machine: away, path: there })
+    expect(await taskFileElsewhere(own, '/other/.wherdr/pm/tasks/WEB-3/report.md', files)).toBeNull()
+    expect(await taskFileElsewhere(away, there, files)).toBeNull()
+    const resolved = await findTaskFiles(own, ['/h/.wherdr/pm/tasks/WEB-3/report.md', '/h/.wherdr/pm/tasks/WEB-3/no.md', 'docs/a.md'], { level: 'all', protected: false }, files)
+    expect(resolved).toEqual({ rest: ['docs/a.md'], found: { '/h/.wherdr/pm/tasks/WEB-3/report.md': [{ where: 'agent', abs: there }], '/h/.wherdr/pm/tasks/WEB-3/no.md': [] } })
+  })
+
   it('shows a task\'s screenshots once it has some, and approves nothing', async () => {
     const { deps, got } = setup([{ pane: 'p2', device: 'phone', ago: 1 }])
     deps.store.projects = async () => [{ key: 'WEB', label: 'WB' }] as never
@@ -164,7 +201,12 @@ describe('ui show', () => {
     const out = await showUi(deps, { ...web, turn: 'user', what: 'shots', task })
     expect(JSON.parse(got[0]!.msgs[0]!)).toMatchObject({ what: 'shots', arg: 'WB-3' })
     expect(out.note).toContain('ui action step WB-3')
-    await expect(showUi(deps, { ...web, turn: 'user', what: 'shots', task: { ...task, step: undefined } })).rejects.toThrow(/no screenshots/)
+    // No screenshots of a step: its folder's shots/, else refused.
+    const bare = { ...task, step: undefined }
+    deps.folderShots = async () => ({ files: ['home.png'] })
+    await expect(showUi(deps, { ...web, turn: 'user', what: 'shots', task: bare })).resolves.toMatchObject({ shown: 'shots WB-3' })
+    deps.folderShots = async () => ({ files: [] })
+    await expect(showUi(deps, { ...web, turn: 'user', what: 'shots', task: bare })).rejects.toThrow(/no screenshots/)
   })
 
   it('parses the command and the kept block', () => {

@@ -24,6 +24,7 @@ export const photosOnly = (text: string) => uploadNames(text).length > 0 && !wit
 // "[Image #1]" (Claude Code), "[Image #1, 756x477]" (omp).
 const IMAGE_TAG = /\[Image #\d+(?:, \d+x\d+)?\]/g
 export const imageTagCount = (text: string) => (String(text || '').match(IMAGE_TAG) || []).length
+export const withoutImageTags = (text: string) => String(text || '').replace(IMAGE_TAG, '').trim()
 // Only image tags (a photos-only message in Claude's queue or on its screen).
 export const onlyImageTags = (text: string) => imageTagCount(text) > 0 && !String(text || '').replace(IMAGE_TAG, '').trim()
 

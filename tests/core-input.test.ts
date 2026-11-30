@@ -105,6 +105,46 @@ describe('core input routes', () => {
     expect(t.calls).toEqual([])
   })
 
+  it('Claude not reading (screen unchanged, field empty): the next message waits, never typed behind it (WHR-619)', async () => {
+    let screen = 'idle'
+    const t = deps(() => ({ started: false }))
+    t.d.screen = async () => screen
+    t.d.settleMs = 1
+    t.d.photoWaitMs = 20
+    t.d.startByMs = 200
+    t.d.field = async () => null
+    const send = (text: string) => coreSend(t.d, { pane_id: 't1', text })
+    const typed = () => t.calls.filter(c => c[0] === 'terminal.send').map(c => c[1].text)
+    expect(await send('one')).toEqual({ ok: true, started: null })
+    await expect(send('two')).rejects.toMatchObject({ code: 'input_busy' })
+    expect(typed()).toEqual(['one'])
+    // Claude reads again: its screen is drawn anew, the next message goes.
+    screen = '❯ one'
+    t.d.call = async (method, params, timeout) => {
+      t.calls.push([method, params, timeout])
+      screen += `\n❯ ${(params as { text: string }).text}`
+      return { started: true } as never
+    }
+    expect(await send('two')).toEqual({ ok: true, started: true })
+    expect(typed()).toEqual(['one', 'two'])
+  })
+
+  it('Claude\'s screen not read before the send: nothing typed; a send with no answer still holds the next one (WHR-619)', async () => {
+    let reads = 0
+    const t = deps(m => (m === 'terminal.send' ? new CoreError('timeout', 'no answer') : {}))
+    t.d.settleMs = 1
+    t.d.startByMs = 200
+    t.d.field = async () => null
+    t.d.screen = async () => { if (!reads++) throw new CoreError('timeout', 'no answer'); return 'idle' }
+    const send = (pane_id: string, text: string) => coreSend(t.d, { pane_id, text })
+    // One failed read is read again.
+    await expect(send('t2', 'one')).rejects.toMatchObject({ code: 'timeout' })
+    await expect(send('t2', 'two')).rejects.toMatchObject({ code: 'input_busy' })
+    t.d.screen = async () => { throw new CoreError('timeout', 'no answer') }
+    await expect(send('t1', 'three')).rejects.toMatchObject({ code: 'input_busy' })
+    expect(t.calls.map(c => c[1].text)).toEqual(['one'])
+  })
+
   it('Claude\'s input cannot be read (still pasting, core lost): looked at again, never typed over', async () => {
     const t = deps(() => ({ started: true }))
     t.d.settleMs = 1

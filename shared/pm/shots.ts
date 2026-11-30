@@ -18,6 +18,17 @@ export const SHOT_TOKEN_HEADER = 'x-wherdr-shot-token'
 // Heads the list of screenshots a send-back points at, after the user's own note.
 export const POINTED_SHOTS = 'Screenshots the user points at:'
 
+// A task's `shots/` folder, shown as a plain gallery (server/utils/pmShotsFolder.ts).
+export const FOLDER_SHOT_TYPES: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' }
+export const MAX_FOLDER_SHOTS = 500
+// A path of an image inside that folder: relative, no `..` nor hidden part.
+export function folderShotPath(raw: string): string | null {
+  const parts = raw.split('/')
+  if (raw.length > 512 || /[\0\r\n\\]/.test(raw) || parts.some(p => !p || p.startsWith('.'))) return null
+  return FOLDER_SHOT_TYPES[raw.split('.').pop()!.toLowerCase()] && raw.includes('.') ? raw : null
+}
+export const folderShotUrl = (task: string, file: string) => `/api/pm/shots-folder?task=${encodeURIComponent(task)}&file=${encodeURIComponent(file)}`
+
 // The body is an image of the declared type (its first bytes), not any bytes.
 export function isImage(data: Uint8Array, ext: string) {
   const at = (i: number, bytes: number[]) => bytes.every((b, k) => data[i + k] === b)

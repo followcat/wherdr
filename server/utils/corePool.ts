@@ -207,6 +207,7 @@ export function createCorePool(opts: CorePoolOptions): CorePool {
         if (!connected) reapedSnapshot = false
         opts.onStatus?.(entry, connected)
       },
+      statusTime: address => call<{ status_ms?: number | null }>('terminal.get', { terminal: address }, 3000).then(t => t?.status_ms),
     })
 
     const staleDocs = () => { generation++; cache = null; docsReader.clear(); clearBacklotDocs() }

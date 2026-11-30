@@ -5,6 +5,7 @@
 import { createShellFs, localFs, type ExecResult, type MachineFs, type ShellExec } from './fsx'
 import { createTranscripts, type Loc, type TranscriptPane, type Transcripts } from './transcripts'
 import { CoreError } from './core'
+import { inBackgroundSlot } from './coreSlots'
 import type { ChatResponse, Pane } from '../../shared/types'
 import { DEVIN_PROCESS_SCRIPT, devinProcesses } from './devinProcesses'
 import { createCmdCore } from './commandCodeCore'
@@ -82,10 +83,10 @@ export function coreShell(call: Call, on: string | null): ShellExec {
   return async (script, args = [], opts = {}): Promise<ExecResult> => {
     const seconds = Math.max(1, Math.ceil((opts.timeoutMs ?? 15000) / 1000))
     try {
-      const r = await call<{ code: number | null, stdout?: string, stderr?: string, timed_out?: boolean, truncated?: boolean }>('machine.exec', {
+      const r = await inBackgroundSlot(on, seconds * 1000, () => call<{ code: number | null, stdout?: string, stderr?: string, timed_out?: boolean, truncated?: boolean }>('machine.exec', {
         argv: ['sh', '-c', script, 'sh', ...args], ...(on === null ? {} : { on }), timeout: seconds,
         ...(opts.input ? { input: opts.input.toString('base64') } : {}),
-      }, seconds * 1000 + 5000)
+      }, seconds * 1000 + 5000))
       // A timed-out reply is a failure: its partial stdout is discarded,
       // never decoded into a buffer.
       if (r.timed_out) return { code: 124, stdout: Buffer.alloc(0), stderr: 'timed out' }
@@ -136,9 +137,9 @@ export function createCoreTranscripts(deps: CoreTranscriptDeps) {
     const rec = {
       at: 0,
       busy: true,
-      p: deps.call<{ stdout?: string }>('machine.exec', {
+      p: inBackgroundSlot(machine, 5000, () => deps.call<{ stdout?: string }>('machine.exec', {
         argv: ['ps', '-e', '-o', 'pid=,ppid=,args='], ...(machine ? { on: machine } : {}), timeout: 5,
-      }, 8000)
+      }, 8000))
         .catch(() => null)
         .then(ps => Buffer.from(ps?.stdout || '', 'base64').toString('utf8'))
         .finally(() => { rec.busy = false; rec.at = clock() }),
@@ -182,10 +183,10 @@ export function createCoreTranscripts(deps: CoreTranscriptDeps) {
       // Exact argv and a conservative birth bound for Devin and Antigravity
       // processes, read together on the agent's machine.
       const on = machineOfAddress(address)
-      const r = await deps.call<{ stdout?: string }>('machine.exec', {
+      const r = await inBackgroundSlot(on, 5000, () => deps.call<{ stdout?: string }>('machine.exec', {
         argv: ['sh', '-c', DEVIN_PROCESS_SCRIPT, 'sh', ...snapshotted.map(p => String(p.pid))],
         ...(on ? { on } : {}), timeout: 5,
-      }, 8000).catch(() => null)
+      }, 8000)).catch(() => null)
       const snapshot = devinProcesses(Buffer.from(r?.stdout || '', 'base64').toString('utf8'))
       for (const p of snapshotted) Object.assign(p, snapshot.get(p.pid!))
     }

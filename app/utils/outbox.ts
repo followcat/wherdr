@@ -97,7 +97,7 @@ export function fromSaved(raw: unknown): { boxes: SavedOutbox, back: SavedOutbox
   for (const [paneId, list] of Object.entries(raw as Record<string, unknown>)) {
     const ok = savedItems(list)
     const kept = ok.filter(q => !q.unsure).map(q => ({ id: q.id, text: q.text, at: q.at, state: 'failed' as const, local: true }))
-    const lost = ok.filter(q => q.unsure).map(q => ({ id: q.id, text: q.text, unsure: true }))
+    const lost = ok.filter(q => q.unsure).map(q => ({ id: q.id, text: q.text, at: q.at, unsure: true }))
     if (kept.length) boxes[paneId] = kept
     if (lost.length) back[paneId] = lost
   }
@@ -108,6 +108,21 @@ const savedItems = (list: unknown): OutboxItem[] => (Array.isArray(list) ? list.
 // records it owns (made or loaded there, `owned`), another tab's stay as they are.
 export function mergeSaved(stored: unknown, owned: Set<string>, mine: OutboxItem[]): OutboxItem[] {
   return [...savedItems(stored).filter(q => !owned.has(q.id)), ...mine]
+}
+// Records of `mine` another tab removed from storage (`seen`: the ids this tab
+// last found or wrote there; now missing): settled or found in the
+// conversation over there, so never written back from here.
+export function removedElsewhere(stored: unknown, seen: Set<string>, mine: OutboxItem[]): Set<string> {
+  const now = new Set(savedItems(stored).map(q => q.id))
+  return new Set(mine.filter(q => seen.has(q.id) && !now.has(q.id)).map(q => q.id))
+}
+
+// What the user still has to act on ("Not sent", or "Sending…") is dropped once
+// its message is in the conversation (`landed`, see pendingQueue.ts landedIn):
+// it was delivered, so it never comes back as "Not sent" once the conversation
+// has moved past it.
+export function dropLanded(list: OutboxItem[], landed: (q: OutboxItem) => boolean): OutboxItem[] {
+  return list.filter(q => !((q.local || q.state === 'sending') && landed(q)))
 }
 
 // Messages held on the server for Codex (coreHeld.ts) that come back as texts,

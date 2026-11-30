@@ -10,7 +10,7 @@
 import type { ChatItem, ClaudeQueueEntry, ClaudeScreen } from '../../shared/types'
 import type { OutboxItem } from './outbox'
 import { type QueuedPhase, queuedPhases } from '../../shared/queuedPhase'
-import { fieldHolds, photosLanded, photosOnly, uploadNames, withoutUploads } from '../../shared/queuedMatch'
+import { fieldHolds, photosLanded, photosOnly, uploadNames, withoutImageTags, withoutUploads } from '../../shared/queuedMatch'
 import { sameSent } from '../../shared/reference'
 import { CARD_NOTE } from '../../shared/uiActions'
 import { WAKE_LABEL, type WakeKind, wakeKindOf } from '../../shared/pm/wakes'
@@ -68,6 +68,22 @@ export function rememberSent(paneId: string, list: OutboxItem[]): OutboxItem[] {
   out.push(...list.filter(q => uploadNames(q.text).length))
   memories.set(paneId, out.slice(-MEMORY))
   return memories.get(paneId)!
+}
+
+// The record's message is in the loaded conversation, for sure: a user message
+// written at or after the record's time that is the whole message, the same
+// text (spacing aside, Claude's "[Image #N]" tags left out) and the same photo
+// lines. Stricter than pendingQueue's display match, since the record is then
+// deleted (useOutbox.ts outboxLanded): a false match would lose a message that
+// truly failed.
+const sorted = (l: string[]) => [...l].sort().join('\n')
+const bareText = (text: string) => normText(withoutImageTags(withoutUploads(text)))
+export function landedIn(q: Pick<OutboxItem, 'text' | 'at'>, items: ChatItem[]): boolean {
+  const names = sorted(uploadNames(q.text))
+  const sent = bareText(q.text)
+  if (!q.at || (!names && !sent)) return false
+  return items.some(i => i.role === 'user' && Boolean(i.ts) && Date.parse(i.ts!) >= q.at!
+    && sorted(uploadNames(i.text)) === names && bareText(i.text) === sent)
 }
 
 type Entry = OutboxItem & { missing?: number }

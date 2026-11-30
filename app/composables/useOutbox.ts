@@ -2,13 +2,14 @@
 // utils/outbox.ts). Sends of a conversation go out one after the other, in
 // the order they were typed, whatever each one takes on the server.
 import { reactive, watch } from 'vue'
-import type { Pane, QueuedMessage } from '#shared/types'
-import { type OutboxItem, type RecentSend, SendTimeout, addSending, chainSend, failLocal, fromSaved, isRepeat, mergeSaved, newOutboxId, prune, recentSends, resend, returnHeld, settle, toSave } from '~/utils/outbox'
+import type { ChatItem, Pane, QueuedMessage } from '#shared/types'
+import { type OutboxItem, type RecentSend, SendTimeout, addSending, chainSend, dropLanded, failLocal, fromSaved, isRepeat, mergeSaved, newOutboxId, prune, recentSends, removedElsewhere, resend, returnHeld, settle, toSave } from '~/utils/outbox'
 import { tl } from '~/utils/i18n'
 import { sendMessage } from './useActions'
 import { ApiError, herdrState, toast } from './useHerdr'
 import { useDraft } from './useDraft'
 import { restoreDraft } from '~/utils/queuedCancel'
+import { landedIn } from '~/utils/pendingQueue'
 
 // Plain module state: it outlives the views (switching conversations while sending).
 const boxes = reactive(new Map<string, OutboxItem[]>())
@@ -16,7 +17,8 @@ const boxes = reactive(new Map<string, OutboxItem[]>())
 // stored per conversation, gone once confirmed. Other tabs share that storage:
 // each one writes only its own records (mergeSaved).
 const KEY = 'outbox:'
-// Sending when the page went away: back into its field at the next state (outboxSync).
+// Sending when the page went away: back into its field at the first read of
+// its conversation, unless it is there (outboxLanded).
 const unsure = new Map<string, OutboxItem[]>()
 // The ids of each conversation this tab made or loaded.
 const owned = new Map<string, Set<string>>()
@@ -25,6 +27,9 @@ const own = (paneId: string, list: OutboxItem[]) => {
   for (const q of list) ids.add(q.id)
   owned.set(paneId, ids)
 }
+// The ids of each conversation this tab last found or wrote in storage: one
+// missing there now was removed by another tab (removedElsewhere).
+const seen = new Map<string, Set<string>>()
 const stored = (paneId: string): unknown => {
   try { return JSON.parse(localStorage.getItem(KEY + paneId) || 'null') } catch { return null }
 }
@@ -39,15 +44,28 @@ if (import.meta.client) {
   const saved = fromSaved(raw)
   for (const [id, list] of Object.entries(saved.boxes)) { boxes.set(id, list); own(id, list) }
   for (const [id, list] of Object.entries(saved.back)) { unsure.set(id, list); own(id, list) }
+  for (const id of new Set([...boxes.keys(), ...unsure.keys()])) seen.set(id, new Set([...outboxFor(id), ...(unsure.get(id) || [])].map(q => q.id)))
+}
+const setList = (map: Map<string, OutboxItem[]>, paneId: string, list: OutboxItem[]) => {
+  if (list.length) map.set(paneId, list)
+  else map.delete(paneId)
 }
 function save(paneId: string) {
   if (!import.meta.client) return
-  const mine = [...toSave(boxes.get(paneId) || []), ...(unsure.get(paneId) || [])]
+  const now = stored(paneId)
+  let mine = [...toSave(boxes.get(paneId) || []), ...(unsure.get(paneId) || [])]
+  const gone = removedElsewhere(now, seen.get(paneId) || new Set(), mine)
+  if (gone.size) {
+    setList(boxes, paneId, outboxFor(paneId).filter(q => !gone.has(q.id)))
+    setList(unsure, paneId, (unsure.get(paneId) || []).filter(q => !gone.has(q.id)))
+    mine = mine.filter(q => !gone.has(q.id))
+  }
   own(paneId, [...(boxes.get(paneId) || []), ...mine])
-  const keep = mergeSaved(stored(paneId), owned.get(paneId)!, mine)
+  const keep = mergeSaved(now, owned.get(paneId)!, mine)
   try {
     if (keep.length) localStorage.setItem(KEY + paneId, JSON.stringify(keep))
     else localStorage.removeItem(KEY + paneId)
+    seen.set(paneId, new Set(mine.map(q => q.id)))
   } catch { /* storage full or blocked: kept for this page only */ }
 }
 const chains = new Map<string, Promise<unknown>>()
@@ -78,13 +96,33 @@ export function releaseSend(paneId: string, text: string) {
 }
 
 const update = (paneId: string, f: (l: OutboxItem[]) => OutboxItem[]) => {
-  const next = f(boxes.get(paneId) || [])
-  if (next.length) boxes.set(paneId, next)
-  else boxes.delete(paneId)
+  setList(boxes, paneId, f(boxes.get(paneId) || []))
   save(paneId)
 }
 
-export const outboxFor = (paneId: string): OutboxItem[] => boxes.get(paneId) || []
+export function outboxFor(paneId: string): OutboxItem[] { return boxes.get(paneId) || [] }
+
+// ChatView, after a read of the conversation (`items`: its loaded pages): a
+// "Not sent" or "Sending…" record whose message is there was delivered, so it
+// goes, here and in storage (utils/outbox.ts dropLanded). A message that was
+// still sending when the page reloaded comes back into the field only if it
+// is not there.
+export function outboxLanded(paneId: string, items: ChatItem[]) {
+  const landed = (q: OutboxItem) => landedIn(q, items)
+  const lost = unsure.get(paneId)
+  if (lost) {
+    unsure.delete(paneId)
+    // Another tab may have found it already (and removed it from storage).
+    const elsewhere = removedElsewhere(stored(paneId), seen.get(paneId) || new Set(), lost)
+    const back = lost.filter(q => !elsewhere.has(q.id) && !landed(q))
+    for (const q of back) restoreDraft(useDraft(paneId), q.text, [], true)
+    if (back.length) toast(tl('A message was still sending when the page reloaded: it is back in the field, check the conversation before sending it again'))
+  }
+  const list = outboxFor(paneId)
+  const next = dropLanded(list, landed)
+  if (next.length !== list.length) update(paneId, () => next)
+  else if (lost) save(paneId)
+}
 
 // Send after the earlier sends of this conversation (utils/outbox.ts
 // chainSend); the bubble moves to the server's record, or to "Not sent" if the
@@ -146,13 +184,6 @@ export function outboxPrune(paneId: string, server: QueuedMessage[]) {
 // prune the rest. A failed or partial state (stateOk false) changes nothing.
 export function outboxSync(paneId: string, p: Pane | undefined, stateOk: boolean) {
   if (!stateOk) return
-  const lost = unsure.get(paneId)
-  if (lost) {
-    unsure.delete(paneId)
-    save(paneId)
-    for (const q of lost) restoreDraft(useDraft(paneId), q.text, [], true)
-    toast(tl('A message was still sending when the page reloaded: it is back in the field, check the conversation before sending it again'))
-  }
   const server = p?.queued || []
   const gone = !p || Boolean(p.stopped)
   const { kept, back } = returnHeld(outboxFor(paneId), server, gone)

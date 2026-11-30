@@ -9,7 +9,9 @@ import { projectPlace } from '../../shared/pm/places'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { CoreError } from './core'
 import { HerdrError } from './herdr'
-import { PATH_SETUP, homeOf, kindsOf, launchFailure, machineOn, type CoreAdminDeps } from './coreCreate'
+import { PATH_SETUP, coreCaps, homeOf, kindsOf, launchFailure, machineOn, type CoreAdminDeps } from './coreCreate'
+import { CLAUDE_HOOK, ID, idArg, resumable, withResume } from '../../shared/pm/programResume'
+import { resumeText } from '../../shared/pm/recovery'
 import type { PmStore } from './pmStore'
 import { noteBack } from './pmStall'
 import { actAgain, initialState, onEvent } from '../../shared/pm/steps'
@@ -532,15 +534,28 @@ async function startOnce(deps: PmLaunchDeps, id: unknown, { handover, revive, on
   const session = () => (plan.program === 'claude' ? { session: randomUUID() } : {})
   const { command: _command, ...who } = plan
   let run: Run = { id: randomUUID().replace(/-/g, '').slice(0, 12), task: task.id, role: 'worker', ...who, machine, ...paths, attempt: 1, state: 'starting', startedAt: Date.now(), ...(taken ? { session: taken.session } : session()), ...(ctx.folders.length ? { context: ctx.folders } : {}) }
+  // herdr-core resumes the worker's conversation itself after a reboot or a crash (OSC 7577, programResume.ts):
+  // only a core that says so; older ones get the line as before, and the engine resumes the task.
+  const program = plan.program
+  const coreResumes = resumable(program) && (await coreCaps(deps))?.programResume === true
+  const dirs = ctx.folders.map(f => f.dir)
+  // Claude's SessionStart hook writes down the conversation it is in (/clear, /resume): the reporter reports it.
+  const extra = coreResumes && program === 'claude' ? ['--settings', CLAUDE_HOOK] : []
   for (;;) {
     await store.saveRun(run) // the receipt, before the terminal exists
     await store.saveTask({ ...task, state: 'working', waiting: undefined, waitKind: undefined, stopped: undefined, held: undefined, sameFiles: undefined, machineWait: undefined, run: run.id, step, base, branch: paths.branch, branchStart: task.branchStart ?? paths.branch, ...(shotToken ? { shotToken } : {}) })
+    const start = agentLine(plan, plan.model, paths.instructions, run.session ? { id: run.session, ...(taken && run.attempt === 1 ? { resume: taken.text ?? true } : {}) } : undefined, undefined, dirs, extra)
+    // A fresh Codex's id is found by the reporter once Codex opens its conversation.
+    const kept = coreResumes
+      ? withResume({ program, setup: PATH_SETUP, start, cwd: paths.worktree, sessionFile: `${paths.worktree}/${TMP_DIR}/session-${run.id}`, ...(run.session ? { id: run.session } : {}),
+          resume: idArg(agentLine(plan, plan.model, paths.instructions, { id: ID, resume: resumeText({ cause: 'restart' }, paths.instructions) }, undefined, dirs, extra)) })
+      : undefined
     let address: string
     try {
       address = (await deps.call<{ address: string }>('terminal.run', {
         cwd: paths.worktree, ...(on ? { on } : {}), no_parent: true, wait: false,
-        env: { ...agentEnv(paths.worktree), ...await deps.proxyEnv?.(p.machine) }, labels: runLabels(install, run),
-        line: `${PATH_SETUP}; ${agentLine(plan, plan.model, paths.instructions, run.session ? { id: run.session, ...(taken && run.attempt === 1 ? { resume: taken.text ?? true } : {}) } : undefined, undefined, ctx.folders.map(f => f.dir))}`,
+        env: { ...agentEnv(paths.worktree), ...await deps.proxyEnv?.(p.machine), ...kept?.env }, labels: runLabels(install, run),
+        line: kept?.line ?? `${PATH_SETUP}; ${start}`,
       }, 30000)).address
     } catch (e) {
       // Unconfirmed: it may run anyway. The watchdog finds it by its labels, or ends the run (staleStarts).

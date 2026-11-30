@@ -443,6 +443,27 @@ export async function readWrittenBytes(m: Machine, cwd: string | null | undefine
   return bytesAt(m, t.root, t.rel, t.show)
 }
 
+// The paths (relative to `root/sub`) of the images in that folder and its
+// subfolders (3 levels), hidden files and symlinks left out; none when the
+// folder is missing or, symlinks resolved, leaves `root`.
+export const IMAGES_SCRIPT = `root=$(cd "$1" 2>/dev/null && pwd -P) || exit 0
+dir=$(cd "$root/$2" 2>/dev/null && pwd -P) || exit 0
+case "$dir/" in "\${root%/}/"*) ;; *) exit 0 ;; esac
+cd "$dir" || exit 0
+find . -maxdepth 3 -type f ! -path '*/.*' \\( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' \\) 2>/dev/null | LC_ALL=C sort | head -n "$3"`
+
+export async function listImagesUnder(m: Machine, root: string, sub: string, max: number): Promise<string[]> {
+  refuseProtected(m, path.posix.join(root, sub))
+  const out = await run(m, IMAGES_SCRIPT, [root, sub, String(max)])
+  return out.toString('utf8').split('\n').filter(Boolean).map(l => l.replace(/^\.\//, ''))
+}
+
+// A file under `root`, whole, with the checks of a download.
+export async function readBytesUnder(m: Machine, root: string, rel: string) {
+  refuseProtected(m, path.posix.join(root, rel))
+  return bytesAt(m, root, rel)
+}
+
 // Content-Disposition of a download (or of a PDF shown `inline`): an ASCII
 // fallback, then the real name (RFC 6266 / 5987), so accents and spaces survive.
 export function attachmentHeader(name: string, type: 'attachment' | 'inline' = 'attachment'): string {
