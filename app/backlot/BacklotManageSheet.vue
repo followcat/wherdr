@@ -121,9 +121,9 @@ function stateClass(s: BacklotStudio): string {
                   class="bl-mgr-btn"
                   :disabled="stopped"
                   :data-testid="`backlot-manage-finish-${s.id}`"
-                  @click="openArchive(s.state === 'finished' ? 'prune' : 'finish', s)"
+                  @click="openArchive(s.state === 'finished' || s.state === 'done' ? 'prune' : 'finish', s)"
                 >
-                  {{ s.state === 'finished' ? t('Prune…') : t('Finish…') }}
+                  {{ s.state === 'finished' || s.state === 'done' ? t('Prune…') : t('Finish…') }}
                 </button>
                 <button
                   type="button"

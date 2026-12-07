@@ -400,6 +400,9 @@ export function backlotSummaryDoc(now: number): BacklotSummary {
         ],
         roles: [
           { role: 'producer', name: 'producer', terminal: 'demo/studio-producer', runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high', state: 'live', work: 'working', doing: 'Drafting the launch plan', standby: false, waiting: false },
+          { role: 'director', name: 'director', runner: 'claude', model: 'claude-opus-4-1', effort: 'high', state: 'live', work: 'waiting', queue: { kind: 'account', reason: 'concurrency_cap', detail: '2/2 active slots' }, standby: false, waiting: true },
+          { role: 'writer', name: 'writer', runner: 'codex', model: 'gpt-5-codex', effort: 'medium', state: 'live', work: 'waiting', standby: true, held: true, waiting: false },
+          { role: 'actor-t1-c1', name: 'bob', runner: 'claude', model: 'claude-sonnet-4-5', effort: 'medium', state: 'closed', task: 't1', standby: false, waiting: false },
           { role: 'actor-t2-c1', name: 'alice', terminal: 'demo/studio-actor', runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high', state: 'live', work: 'blocked', task: 't2', attention: 'permission prompt', attention_user: true, attention_seq: 9, attention_detail: 'git status', can_answer_prompt: true, standby: false, waiting: true },
         ],
         needs_upgrade: false,
@@ -415,7 +418,21 @@ export function backlotSummaryDoc(now: number): BacklotSummary {
         },
       },
     ],
-    hollywood: null,
+    hollywood: {
+      state: 'live',
+      runner: 'claude',
+      model: 'claude-sonnet-4-5',
+      effort: 'high',
+      headline: 'Coordinating acme-pay design sign-off and acme-shop launch.',
+      work: 'waiting',
+      pending: 1,
+      cards: [
+        { id: 'c1', studio: 'acme-shop', action: 'pause t2', why: 'Await checkout test verification' },
+      ],
+      exchange: [
+        { seq: 1, kind: 'report', from: 'hollywood', text: 'acme-pay awaits user sign-off; acme-shop t2 waiting on command check.', ts_ms: now - 120_000 },
+      ],
+    },
     accounts: [],
     agent_skill: null,
   }
@@ -479,10 +496,11 @@ export function backlotCatalogDoc(now: number): BacklotCatalog {
     server_id: 'demo',
     ts_ms: now - 5000,
     runners: [
-      { runner: 'claude', status: 'ready', version: '1.0', path: '/usr/local/bin/claude', needs_path: false, models: ['claude-sonnet-4-5', 'claude-opus-4-1'], efforts: ['low', 'medium', 'high'] },
-      { runner: 'codex', status: 'ready', version: '0.1', path: '/usr/local/bin/codex', needs_path: false, models: ['gpt-5-codex'], efforts: ['low', 'medium', 'high'] },
+      { runner: 'claude', status: 'found', version: '1.0', path: '/usr/local/bin/claude', needs_path: false, models: ['claude-sonnet-4-5', 'claude-opus-4-1'], efforts: ['low', 'medium', 'high'] },
+      { runner: 'codex', status: 'found', version: '0.1', path: '/usr/local/bin/codex', needs_path: false, models: ['gpt-5-codex', 'gpt-5', 'gpt-5-mini', 'o3', 'o4-mini'], efforts: ['low', 'medium', 'high'] },
+      { runner: 'custom-cli', status: 'found', version: null, path: null, needs_path: false, models: [], efforts: ['low', 'medium', 'high'] },
     ],
-    hollywood_cfg: null,
+    hollywood_cfg: { runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
     default_cast: DEFAULT_CAST,
     archived: [
       {

@@ -27,12 +27,16 @@ function tomlStr(v: string): string {
   return JSON.stringify(v)
 }
 
+const READY_RUNNER_STATUSES = new Set(['found', 'ready', 'available', 'ok'])
+
 export function pickRoleDefaults(
   raw: Record<string, unknown> | undefined,
   runners: BacklotRunnerInfo[],
   fallback?: CastRolePick,
 ): CastRolePick {
-  const ready = runners.find(r => !r.needs_path) ?? runners[0]
+  const ready = runners.find(r => !r.needs_path && READY_RUNNER_STATUSES.has(r.status))
+    ?? runners.find(r => !r.needs_path)
+    ?? runners[0]
   const runner = asStr(raw?.runner) || fallback?.runner || ready?.runner || 'claude'
   const info = runners.find(r => r.runner === runner) ?? ready
   const rawModel = asStr(raw?.model)
@@ -183,6 +187,5 @@ export function extractArchivedRestoreTarget(
   }
   const beforeNames = new Set(beforeArchived.map(a => a.name))
   const added = afterArchived.find(a => !beforeNames.has(a.name) && a.studio === studioId)
-  if (added) return added.name
-  return afterArchived.find(a => a.studio === studioId)?.name ?? null
+  return added ? added.name : null
 }

@@ -9,9 +9,17 @@
   align-items: stretch;
   max-width: 100vw;
 }
-.hw-sheet:has(.bl-mgr) > :is([data-slot="header"], [data-slot="body"]) {
+.hw-sheet:has(.bl-mgr) > [data-slot="body"] {
   width: 100%;
+  min-width: 0;
   align-self: stretch;
+  box-sizing: border-box;
+}
+.hw-sheet:not(.screen):has(.bl-mgr) > [data-slot="header"] {
+  width: 100%;
+  min-width: 0;
+  align-self: stretch;
+  box-sizing: border-box;
 }
 @media (min-width: 900px) {
   .hw-sheet.wide:has(.bl-mgr) {
@@ -246,6 +254,13 @@
 }
 .bl-mgr-repo-btn.selected {
   border-color: var(--accent);
+}
+.bl-mgr-input:focus-visible,
+.bl-mgr-textarea:focus-visible,
+.bl-mgr-btn:focus-visible,
+.bl-mgr-repo-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .bl-mgr-cast-grid {
   display: grid;

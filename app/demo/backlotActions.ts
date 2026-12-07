@@ -1,7 +1,9 @@
-// Synchronous W5 Backlot management handlers and SHA-256 confirm-token generation for DemoServer.
-import type { BacklotCatalog, BacklotReqAction, BacklotStudio, BacklotSummary } from '../../shared/backlot'
+// Synchronous W5 Backlot management & W5a operational handlers + SHA-256 confirm-token generation for DemoServer.
+import type { BacklotCatalog, BacklotDefaultCast, BacklotReqAction, BacklotStudio, BacklotSummary } from '../../shared/backlot'
 import { canonicalJson } from '../backlot/reqQueue'
 import * as S from './scenario'
+
+const TERMINAL_TASK_STATUSES = new Set(['done', 'accepted', 'partiallyaccepted', 'abandoned', 'closed'])
 
 const K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -81,19 +83,34 @@ function makeDemoStudio(id: string, title: string, next: string, now: number): B
   }
 }
 
+export interface DemoHollywoodSwitchState {
+  active: boolean
+  handoff: Record<string, unknown> | null
+}
+
 export function applyDemoBacklotManagementAction(ctx: {
   action: BacklotReqAction
   confirmToken: string | null
   summary: BacklotSummary
   catalog: BacklotCatalog
   dirtyStudios: Set<string>
+  hollywoodSwitch: DemoHollywoodSwitchState
+  nextExchangeSeq: () => number
   now: number
 }): DemoActionOutcome | null {
-  const { action, confirmToken, summary, catalog, dirtyStudios, now } = ctx
+  const { action, confirmToken, summary, catalog, dirtyStudios, hollywoodSwitch, nextExchangeSeq, now } = ctx
 
   if (action.kind === 'repos') {
     const listed = S.backlotRepoEntries(action.from, Boolean(action.all))
     return { ok: true, mutated: false, result: { ok: true, ...listed } }
+  }
+
+  if (action.kind === 'runners') {
+    return { ok: true, mutated: false, result: { ok: true, runners: JSON.parse(JSON.stringify(catalog.runners)) as unknown[] } }
+  }
+
+  if (action.kind === 'version') {
+    return { ok: true, mutated: false, result: { ok: true, version: summary.backlot_version ?? S.BACKLOT_WIRE_VERSION } }
   }
 
   if (action.kind === 'studio-new') {
@@ -111,7 +128,7 @@ export function applyDemoBacklotManagementAction(ctx: {
   if (action.kind === 'studio-finish') {
     const s = summary.studios.find(x => x.id === action.studio)
     if (!s) return { ok: false, mutated: false, code: 'not_found', error: 'Studio not found' }
-    const unfinished = (s.tasks ?? []).some(t => t.status !== 'done')
+    const unfinished = (s.tasks ?? []).some(t => !TERMINAL_TASK_STATUSES.has(t.status))
     if (unfinished && !action.force) {
       return { ok: false, mutated: false, code: 'unfinished', error: 'Unfinished tasks require force' }
     }
@@ -128,8 +145,18 @@ export function applyDemoBacklotManagementAction(ctx: {
     if (!action.force && targets.some(s => s.state !== 'finished' && s.state !== 'done')) {
       return { ok: false, mutated: false, code: 'not_finished', error: 'Studio is not finished; pass force to prune anyway' }
     }
-    const report = { action: 'prune', studios: targets.map(s => s.id), force: Boolean(action.force) }
-    const token = sha256Hex(canonicalJson(report))
+    const studioRows = targets.map(s => ({
+      studio: s.id,
+      finished: s.state === 'finished' || s.state === 'done',
+      dry_run: Boolean(action.dry_run),
+      steps: [
+        `archive ledger and logs for ${s.id}`,
+        `remove ${s.tasks?.length ?? 0} task worktree(s)`,
+        ...(action.force ? ['force-prune active studio state'] : []),
+      ],
+    }))
+    const report = { studios: studioRows }
+    const token = sha256Hex(canonicalJson({ action: 'prune', studios: targets.map(s => s.id), force: Boolean(action.force) }))
     if (action.dry_run) {
       return { ok: true, mutated: false, result: { ok: true, dry_run: true, report, confirm_token: token } }
     }
@@ -143,7 +170,20 @@ export function applyDemoBacklotManagementAction(ctx: {
     const s = action.studio ? summary.studios.find(x => x.id === action.studio) : undefined
     if (!s) return { ok: false, mutated: false, code: 'not_found', error: 'Studio not found' }
     const dirty = dirtyStudios.has(s.id)
-    const report = { action: 'delete', studio: s.id, dirty, force: Boolean(action.force) }
+    const dirtyWorktrees = dirty ? [`${S.HOME}/.wherdr/worktrees/${s.id}/t2`] : []
+    const report = {
+      action: 'delete',
+      studio: s.id,
+      dirty,
+      force: Boolean(action.force),
+      dirty_worktrees: dirtyWorktrees,
+      steps: [
+        `archive studio ${s.id} ledger to catalog`,
+        dirty
+          ? (action.force ? `force-remove dirty worktree (${dirtyWorktrees[0]})` : `blocked: dirty worktree (${dirtyWorktrees[0]}) requires Force`)
+          : 'remove clean studio worktrees',
+      ],
+    }
     const token = sha256Hex(canonicalJson(report))
     if (action.dry_run) {
       return { ok: true, mutated: false, result: { ok: true, dry_run: true, report, confirm_token: token } }
@@ -189,6 +229,127 @@ export function applyDemoBacklotManagementAction(ctx: {
     catalog.archived = catalog.archived.filter(a => a.name !== entry.name)
     summary.studios.push(makeDemoStudio(targetId, targetId, entry.requirement ?? 'restored studio', now))
     return { ok: true, mutated: true, catalogMutated: true, result: { ok: true, archived: entry.name, studio: targetId, renamed } }
+  }
+
+  if (action.kind === 'card-apply' || action.kind === 'card-cancel') {
+    const cards = summary.hollywood?.cards ?? []
+    const idx = cards.findIndex(c => String(c.id) === String(action.id))
+    if (idx < 0 || !summary.hollywood) return { ok: false, mutated: false, code: 'not_found', error: 'Hollywood card not found' }
+    const [card] = cards.splice(idx, 1)
+    summary.hollywood.pending = cards.length
+    const text = action.kind === 'card-apply'
+      ? `Applied card ${card!.id}: ${card!.action} (${card!.studio})`
+      : `Cancelled card ${card!.id}: ${card!.action}${action.reason ? ` (${action.reason})` : ''}`
+    summary.hollywood.exchange = [
+      ...(summary.hollywood.exchange ?? []),
+      { seq: nextExchangeSeq(), kind: 'card', from: 'user', card_id: card!.id, text, ts_ms: now },
+    ]
+    return { ok: true, mutated: true, result: { ok: true, id: card!.id, status: action.kind === 'card-apply' ? 'applied' : 'cancelled' } }
+  }
+
+  if (action.kind === 'hollywood-setup') {
+    summary.hollywood = {
+      ...(summary.hollywood ?? { cards: [], exchange: [] }),
+      state: 'live',
+      runner: action.runner,
+      model: action.model,
+      effort: action.effort ?? null,
+      work: 'waiting',
+    }
+    catalog.hollywood_cfg = { runner: action.runner, model: action.model, ...(action.effort ? { effort: action.effort } : {}) }
+    if (action.default_cast) catalog.default_cast = action.default_cast as BacklotDefaultCast
+    return { ok: true, mutated: true, catalogMutated: true, result: { ok: true, runner: action.runner, model: action.model, effort: action.effort ?? null } }
+  }
+
+  if (action.kind === 'hollywood-switch') {
+    const handoff = { runner: action.runner, model: action.model, ...(action.effort ? { effort: action.effort } : {}), state: 'queued', requested_ms: now }
+    hollywoodSwitch.active = true
+    hollywoodSwitch.handoff = handoff
+    return { ok: true, mutated: false, result: { ok: true, action: 'queued', handoff } }
+  }
+
+  if (action.kind === 'hollywood-switch-status') {
+    return { ok: true, mutated: false, result: { ok: true, active: hollywoodSwitch.active, handoff: hollywoodSwitch.handoff } }
+  }
+
+  if (action.kind === 'hollywood-switch-cancel') {
+    const handoff = hollywoodSwitch.handoff ? { ...hollywoodSwitch.handoff, state: 'cancelled' } : null
+    hollywoodSwitch.active = false
+    hollywoodSwitch.handoff = handoff
+    return { ok: true, mutated: false, result: { ok: true, action: 'cancel-requested', handoff } }
+  }
+
+  if (action.kind === 'restart') {
+    if (action.person === 'hollywood' && !action.studio) {
+      if (!summary.hollywood) return { ok: false, mutated: false, code: 'not_found', error: 'Hollywood not active' }
+      summary.hollywood.state = 'live'
+      summary.hollywood.work = 'working'
+      summary.hollywood.doing = action.reason ? `restarted: ${action.reason}` : 'restarted'
+      return { ok: true, mutated: true, result: { ok: true, person: 'hollywood', fresh: Boolean(action.fresh) } }
+    }
+    const s = summary.studios.find(x => x.id === action.studio)
+    const r = s?.roles.find(x => x.role === action.person)
+    if (!s || !r) return { ok: false, mutated: false, code: 'not_found', error: 'Role not found' }
+    r.state = 'live'
+    r.work = 'waiting'
+    r.failed = null
+    r.standby = false
+    r.held = false
+    return { ok: true, mutated: true, result: { ok: true, studio: s.id, person: r.role, fresh: Boolean(action.fresh) } }
+  }
+
+  if (action.kind === 'recast') {
+    const s = summary.studios.find(x => x.id === action.studio)
+    const r = s?.roles.find(x => x.role === action.person)
+    if (!s || !r) return { ok: false, mutated: false, code: 'not_found', error: 'Role not found' }
+    r.runner = action.runner
+    r.model = action.model
+    if (action.effort) r.effort = action.effort
+    r.state = 'live'
+    r.standby = false
+    return { ok: true, mutated: true, result: { ok: true, studio: s.id, person: r.role, runner: r.runner, model: r.model } }
+  }
+
+  if (action.kind === 'close' || action.kind === 'reopen') {
+    const s = summary.studios.find(x => x.id === action.studio)
+    const r = s?.roles.find(x => x.role === action.person)
+    if (!s || !r) return { ok: false, mutated: false, code: 'not_found', error: 'Role not found' }
+    if (action.kind === 'close') {
+      r.state = 'closed'
+      r.work = null
+      r.doing = null
+    } else {
+      r.state = 'live'
+      r.work = 'waiting'
+      r.standby = false
+    }
+    return { ok: true, mutated: true, result: { ok: true, studio: s.id, person: r.role, state: r.state } }
+  }
+
+  if (action.kind === 'task-priority') {
+    const s = summary.studios.find(x => x.id === action.studio)
+    const t = s?.tasks?.find(x => x.id === action.task)
+    if (!s || !t) return { ok: false, mutated: false, code: 'not_found', error: 'Task not found' }
+    t.priority = action.level
+    return { ok: true, mutated: true, result: { ok: true, studio: s.id, task: t.id, level: t.priority } }
+  }
+
+  if (action.kind === 'task-pause' || action.kind === 'task-resume' || action.kind === 'task-abandon') {
+    const s = summary.studios.find(x => x.id === action.studio)
+    const t = s?.tasks?.find(x => x.id === action.task)
+    if (!s || !t) return { ok: false, mutated: false, code: 'not_found', error: 'Task not found' }
+    const owner = t.actor_role ? s.roles.find(r => r.role === t.actor_role) : undefined
+    if (action.kind === 'task-pause') {
+      t.status = 'paused'
+      if (owner) owner.held = true
+    } else if (action.kind === 'task-resume') {
+      t.status = 'running'
+      if (owner) owner.held = false
+    } else {
+      t.status = 'abandoned'
+      if (owner) owner.state = 'closed'
+    }
+    return { ok: true, mutated: true, result: { ok: true, studio: s.id, task: t.id, status: t.status } }
   }
 
   return null

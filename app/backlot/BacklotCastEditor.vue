@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // Interactive Cast Editor reusing BacklotIdentityPicker for fixed roles and candidates, synced with raw TOML.
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import type { BacklotDefaultCast, BacklotRunnerInfo } from '#shared/backlot'
 import BacklotIdentityPicker from '~/backlot/BacklotIdentityPicker.vue'
 import SettingsChoice, { type SettingsChoiceItem } from '~/components/SettingsChoice.vue'
@@ -22,6 +22,8 @@ const modelValue = defineModel<string>({ default: '' })
 
 const draft = ref<CastDraft>(createCastDraft(props.defaultCast, props.runners))
 const rawEdited = ref(false)
+const pickerEdited = ref(false)
+let resettingDraft = false
 
 const permissionItems = computed<SettingsChoiceItem<CandidatePermissionProfile>[]>(() => [
   { label: t('Worktree'), value: 'worktree', description: t('Auto-accept edits inside task worktree.') },
@@ -35,14 +37,17 @@ function syncTomlFromDraft() {
 }
 
 function resetFromDefault() {
+  resettingDraft = true
   draft.value = createCastDraft(props.defaultCast, props.runners)
+  pickerEdited.value = false
   syncTomlFromDraft()
+  void nextTick(() => { resettingDraft = false })
 }
 
 watch(
   () => [props.defaultCast, props.runners] as const,
   () => {
-    if (!modelValue.value.trim() || !rawEdited.value) {
+    if (!modelValue.value.trim() || (!rawEdited.value && !pickerEdited.value)) {
       resetFromDefault()
     }
   },
@@ -52,6 +57,7 @@ watch(
 watch(
   draft,
   () => {
+    if (!resettingDraft) pickerEdited.value = true
     syncTomlFromDraft()
   },
   { deep: true },

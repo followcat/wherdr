@@ -280,7 +280,7 @@ onBeforeUnmount(() => {
           </p>
           <p v-if="studio.next" class="bl-meta">{{ studio.next }}</p>
         </div>
-        <button type="button" class="bl-btn" data-testid="backlot-studio-archive" @click="archiveOpen = true">{{ studioFinished ? t('Archive…') : t('Finish…') }}</button>
+        <button type="button" class="bl-btn" :disabled="studioLocked" data-testid="backlot-studio-archive" @click="archiveOpen = true">{{ studioFinished ? t('Archive…') : t('Finish…') }}</button>
       </div>
 
       <p v-if="feedback" :class="feedback.ok ? 'bl-note' : 'bl-error'" :role="feedback.ok ? 'status' : 'alert'" data-testid="backlot-feedback">{{ feedback.text }}</p>
@@ -361,6 +361,7 @@ onBeforeUnmount(() => {
       v-model:open="archiveOpen" :mode="studioFinished ? 'prune' : 'finish'" :studio="studio"
       :studios="summary?.studios ?? store.summary.value?.studios ?? []"
       :archived="hit?.catalog?.archived ?? store.catalog.value?.archived ?? []"
+      :stopped="studioLocked"
       :target="docTarget" :queue="queue"
       :refresh-catalog="() => store.refresh(docTarget, { includeCatalog: true })" top
     />

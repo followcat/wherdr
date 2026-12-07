@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { DEMO_REFUSAL, DemoServer } from '../app/demo/server'
 import { CLAUDE_WEB, COORD, CODEX, OMP, scriptFor } from '../app/demo/scenario'
+import { BACKLOT_WIRE_VERSION } from '../shared/backlot'
 import type { ChatResponse } from '../shared/types'
 import type { Board, ToHandle } from '../shared/pm/board'
 
@@ -260,7 +261,11 @@ describe('demo server', () => {
     expect(post.body).toEqual({ version: 2, etag: '"2"' })
 
     c.advance(100)
-    expect(events).toEqual(['plugin.backlot.req@2', 'backlot@2', 'plugin.backlot.res@2'])
+    expect(events).toEqual(['plugin.backlot.req@2', 'plugin.backlot.req@3', 'backlot@2', 'plugin.backlot.res@2'])
+    const drained = s.handle('GET', `/api/backlot/docs/plugin.backlot.req?session=${sess}`).body as {
+      value: { queue: unknown[] }
+    }
+    expect(drained.value.queue).toEqual([])
 
     const resDoc = s.handle('GET', `/api/backlot/docs/plugin.backlot.res?session=${sess}`)
     expect((resDoc.body as { value: { acks: Array<{ req_id: string, ok: boolean }> } }).value.acks).toMatchObject([
@@ -294,16 +299,23 @@ describe('demo server', () => {
     expect(cat.value.default_cast?.producer?.runner).toBe('claude')
     expect(cat.value.archived.map(a => a.studio)).toContain('acme-api')
 
-    const enqueue = (version: number, reqId: string, action: Record<string, unknown>, confirmToken: string | null = null) => {
+    const enqueue = (reqId: string, action: Record<string, unknown>, confirmToken: string | null = null) => {
+      const cur = s.handle('GET', `/api/backlot/docs/plugin.backlot.req?session=${sess}`)
+      const curVersion = Number(String(cur.headers?.etag ?? '"0"').replace(/"/g, ''))
+      const curQueue = ((cur.body as { value: { queue: Array<Record<string, unknown>> } }).value.queue) ?? []
       const r = s.handle('POST', `/api/backlot/docs/plugin.backlot.req?session=${sess}`, {
-        version,
+        version: curVersion,
         value: {
           schema: 'backlot-req/1',
-          queue: [{ req_id: reqId, ts_ms: c.now(), confirm_token: confirmToken, as: 'user', action }],
+          queue: [...curQueue, { req_id: reqId, ts_ms: c.now(), confirm_token: confirmToken, as: 'user', action }],
         },
       })
       expect(r.status).toBe(200)
       c.advance(100)
+      const after = s.handle('GET', `/api/backlot/docs/plugin.backlot.req?session=${sess}`).body as {
+        value: { queue: unknown[] }
+      }
+      expect(after.value.queue).toEqual([])
       const res = s.handle('GET', `/api/backlot/docs/plugin.backlot.res?session=${sess}`).body as {
         value: { acks: Array<{ req_id: string, ok: boolean, error?: string, result?: Record<string, unknown> }> }
       }
@@ -311,62 +323,169 @@ describe('demo server', () => {
     }
 
     // 1. repos browse
-    const reposAck = enqueue(1, 'r-repos', { kind: 'repos' })
+    const reposAck = enqueue('r-repos', { kind: 'repos' })
     expect(reposAck.ok).toBe(true)
     expect((reposAck.result as { entries: Array<{ name: string, kind: string }> }).entries.some(e => e.kind === 'repo')).toBe(true)
 
     // 2. studio-new dry_run then commit
     const cast = '[producer]\nrunner = "claude"\nmodel = "claude-sonnet-4-5"\neffort = "high"\n[director]\nrunner = "claude"\nmodel = "claude-opus-4-1"\neffort = "high"\n[writer]\nrunner = "codex"\nmodel = "gpt-5-codex"\neffort = "medium"\n[[candidates]]\nname = "actor-a"\nrunner = "claude"\nmodel = "claude-sonnet-4-5"\neffort = "high"\n'
-    const newDry = enqueue(2, 'r-new-dry', { kind: 'studio-new', id: 'acme-docs', title: 'Acme Docs', repo: '/home/user/code/acme-docs', cast, dry_run: true })
+    const newDry = enqueue('r-new-dry', { kind: 'studio-new', id: 'acme-docs', title: 'Acme Docs', repo: '/home/user/code/acme-docs', cast, dry_run: true })
     expect(newDry.ok).toBe(true)
     expect(newDry.result).toMatchObject({ studio: 'acme-docs', dry_run: true })
 
-    const newCommit = enqueue(3, 'r-new-ok', { kind: 'studio-new', id: 'acme-docs', title: 'Acme Docs', repo: '/home/user/code/acme-docs', cast })
+    const newCommit = enqueue('r-new-ok', { kind: 'studio-new', id: 'acme-docs', title: 'Acme Docs', repo: '/home/user/code/acme-docs', cast })
     expect(newCommit.ok).toBe(true)
 
-    // 3. studio-finish then studio-prune (with confirm_token)
-    const finAck = enqueue(4, 'r-fin', { kind: 'studio-finish', studio: 'acme-docs', force: true })
+    // 3. studio-finish then studio-prune (with confirm_token & PruneReport shape)
+    const finAck = enqueue('r-fin', { kind: 'studio-finish', studio: 'acme-docs', force: true })
     expect(finAck.ok).toBe(true)
 
-    const pruneDry = enqueue(5, 'r-prune-dry', { kind: 'studio-prune', studio: 'acme-docs', dry_run: true })
+    const pruneDry = enqueue('r-prune-dry', { kind: 'studio-prune', studio: 'acme-docs', dry_run: true })
     expect(pruneDry.ok).toBe(true)
+    expect(pruneDry.result).toMatchObject({
+      dry_run: true,
+      report: {
+        studios: [
+          expect.objectContaining({
+            studio: 'acme-docs',
+            finished: true,
+            dry_run: true,
+            steps: expect.arrayContaining([expect.any(String)]),
+          }),
+        ],
+      },
+    })
     const pruneToken = (pruneDry.result as { confirm_token: string }).confirm_token
     expect(pruneToken).toMatch(/^[a-f0-9]{64}$/)
 
-    const pruneBad = enqueue(6, 'r-prune-bad', { kind: 'studio-prune', studio: 'acme-docs' }, 'wrong-token')
+    const pruneBad = enqueue('r-prune-bad', { kind: 'studio-prune', studio: 'acme-docs' }, 'wrong-token')
     expect(pruneBad.ok).toBe(false)
 
-    const pruneOk = enqueue(7, 'r-prune-ok', { kind: 'studio-prune', studio: 'acme-docs' }, pruneToken)
+    const pruneOk = enqueue('r-prune-ok', { kind: 'studio-prune', studio: 'acme-docs' }, pruneToken)
     expect(pruneOk.ok).toBe(true)
 
     // 4. studio-delete dirty-worktree gate on acme-shop + archive creation
-    const delDryDirty = enqueue(8, 'r-del-dirty', { kind: 'studio-delete', studio: 'acme-shop', dry_run: true })
+    const delDryDirty = enqueue('r-del-dirty', { kind: 'studio-delete', studio: 'acme-shop', dry_run: true })
     expect(delDryDirty.ok).toBe(true)
-    expect((delDryDirty.result as { report: { dirty: boolean } }).report.dirty).toBe(true)
+    expect(delDryDirty.result).toMatchObject({
+      report: {
+        dirty: true,
+        dirty_worktrees: expect.arrayContaining([expect.stringContaining('acme-shop')]),
+        steps: expect.arrayContaining([expect.any(String)]),
+      },
+    })
     const delDirtyToken = (delDryDirty.result as { confirm_token: string }).confirm_token
 
-    const delRefused = enqueue(9, 'r-del-refused', { kind: 'studio-delete', studio: 'acme-shop' }, delDirtyToken)
+    const delRefused = enqueue('r-del-refused', { kind: 'studio-delete', studio: 'acme-shop' }, delDirtyToken)
     expect(delRefused.ok).toBe(false)
 
-    const delDryForce = enqueue(10, 'r-del-force-dry', { kind: 'studio-delete', studio: 'acme-shop', dry_run: true, force: true })
+    const delDryForce = enqueue('r-del-force-dry', { kind: 'studio-delete', studio: 'acme-shop', dry_run: true, force: true })
     const delForceToken = (delDryForce.result as { confirm_token: string }).confirm_token
-    const delForceOk = enqueue(11, 'r-del-force-ok', { kind: 'studio-delete', studio: 'acme-shop', force: true }, delForceToken)
+    const delForceOk = enqueue('r-del-force-ok', { kind: 'studio-delete', studio: 'acme-shop', force: true }, delForceToken)
     expect(delForceOk.ok).toBe(true)
     const archivedName = (delForceOk.result as { archived: string }).archived
 
     // 5. studio-restore non-renamed then renamed (confirm_token)
-    const restDry = enqueue(12, 'r-rest-dry', { kind: 'studio-restore', archived: archivedName, dry_run: true })
+    const restDry = enqueue('r-rest-dry', { kind: 'studio-restore', archived: archivedName, dry_run: true })
     expect(restDry.ok).toBe(true)
-    const restOk = enqueue(13, 'r-rest-ok', { kind: 'studio-restore', archived: archivedName })
+    const restOk = enqueue('r-rest-ok', { kind: 'studio-restore', archived: archivedName })
     expect(restOk.ok).toBe(true)
 
-    const renDry = enqueue(14, 'r-ren-dry', { kind: 'studio-restore', archived: 'acme-api-20261201', name: 'acme-api-copy', dry_run: true })
+    const renDry = enqueue('r-ren-dry', { kind: 'studio-restore', archived: 'acme-api-20261201', name: 'acme-api-copy', dry_run: true })
     expect(renDry.ok).toBe(true)
     const renToken = (renDry.result as { confirm_token: string }).confirm_token
     expect(renToken).toMatch(/^[a-f0-9]{64}$/)
-    const renBad = enqueue(15, 'r-ren-bad', { kind: 'studio-restore', archived: 'acme-api-20261201', name: 'acme-api-copy' }, null)
+    const renBad = enqueue('r-ren-bad', { kind: 'studio-restore', archived: 'acme-api-20261201', name: 'acme-api-copy' }, null)
     expect(renBad.ok).toBe(false)
-    const renOk = enqueue(16, 'r-ren-ok', { kind: 'studio-restore', archived: 'acme-api-20261201', name: 'acme-api-copy' }, renToken)
+    const renOk = enqueue('r-ren-ok', { kind: 'studio-restore', archived: 'acme-api-20261201', name: 'acme-api-copy' }, renToken)
     expect(renOk.ok).toBe(true)
+  })
+
+  it('drains handled reqs past 32 sequential actions and supports W5a, card, runners, version, and terminal task statuses', () => {
+    const c = clock()
+    const s = new DemoServer(c)
+    const sess = 's0123456789abcdef'
+
+    const enqueue = (reqId: string, action: Record<string, unknown>) => {
+      const cur = s.handle('GET', `/api/backlot/docs/plugin.backlot.req?session=${sess}`)
+      const curVersion = Number(String(cur.headers?.etag ?? '"0"').replace(/"/g, ''))
+      const curQueue = ((cur.body as { value: { queue: Array<Record<string, unknown>> } }).value.queue) ?? []
+      const post = s.handle('POST', `/api/backlot/docs/plugin.backlot.req?session=${sess}`, {
+        version: curVersion,
+        value: {
+          schema: 'backlot-req/1',
+          queue: [...curQueue, { req_id: reqId, ts_ms: c.now(), confirm_token: null, as: 'user', action }],
+        },
+      })
+      expect(post.status).toBe(200)
+      c.advance(100)
+      const after = s.handle('GET', `/api/backlot/docs/plugin.backlot.req?session=${sess}`).body as { value: { queue: unknown[] } }
+      expect(after.value.queue).toEqual([])
+      const res = s.handle('GET', `/api/backlot/docs/plugin.backlot.res?session=${sess}`).body as {
+        value: { acks: Array<{ req_id: string, ok: boolean, error?: string, result?: Record<string, unknown> }> }
+      }
+      return res.value.acks.find(a => a.req_id === reqId)!
+    }
+
+    // More than BACKLOT_REQ_QUEUE_MAX (32) sequential actions succeed because flush drains handled items
+    for (let i = 0; i < 35; i++) {
+      const ack = enqueue(`seq-${i}`, { kind: 'version' })
+      expect(ack.ok).toBe(true)
+      expect((ack.result as { version: string }).version).toBe(BACKLOT_WIRE_VERSION)
+    }
+
+    // Runners list has 'found' status, >4 codex models, and custom-cli w/ empty models
+    const runnersAck = enqueue('r-runners', { kind: 'runners' })
+    expect(runnersAck.ok).toBe(true)
+    const runners = (runnersAck.result as { runners: Array<{ runner: string, status: string, models: string[] }> }).runners
+    expect(runners.every(r => r.status === 'found')).toBe(true)
+    expect(runners.find(r => r.runner === 'codex')?.models.length).toBeGreaterThan(4)
+    expect(runners.find(r => r.runner === 'custom-cli')?.models).toEqual([])
+
+    // Card apply + missing card
+    expect(enqueue('c-missing', { kind: 'card-apply', id: 'c999' }).ok).toBe(false)
+    const cardApply = enqueue('c-apply', { kind: 'card-apply', id: 'c1' })
+    expect(cardApply.ok).toBe(true)
+    const summaryAfterCard = s.handle('GET', `/api/backlot/docs/backlot?session=${sess}`).body as {
+      value: { hollywood: { cards: unknown[], pending: number, exchange: Array<{ card_id?: string }> } }
+    }
+    expect(summaryAfterCard.value.hollywood.cards).toEqual([])
+    expect(summaryAfterCard.value.hollywood.pending).toBe(0)
+    expect(summaryAfterCard.value.hollywood.exchange.some(e => e.card_id === 'c1')).toBe(true)
+
+    // W5a Hollywood & role/task actions
+    expect(enqueue('h-setup', { kind: 'hollywood-setup', runner: 'codex', model: 'gpt-5-codex', effort: 'high' }).ok).toBe(true)
+    expect(enqueue('h-sw', { kind: 'hollywood-switch', runner: 'claude', model: 'claude-opus-4-1', effort: 'high' }).ok).toBe(true)
+    expect((enqueue('h-sw-st', { kind: 'hollywood-switch-status' }).result as { active: boolean }).active).toBe(true)
+    expect((enqueue('h-sw-ca', { kind: 'hollywood-switch-cancel' }).result as { handoff: { state: string } }).handoff.state).toBe('cancelled')
+    expect(enqueue('h-restart', { kind: 'restart', person: 'hollywood', fresh: false }).ok).toBe(true)
+    expect(enqueue('r-recast', { kind: 'recast', studio: 'acme-shop', person: 'writer', runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high' }).ok).toBe(true)
+    expect((enqueue('r-reopen', { kind: 'reopen', studio: 'acme-shop', person: 'actor-t1-c1' }).result as { state: string }).state).toBe('live')
+    expect((enqueue('r-close', { kind: 'close', studio: 'acme-shop', person: 'actor-t1-c1' }).result as { state: string }).state).toBe('closed')
+    expect(enqueue('r-restart', { kind: 'restart', studio: 'acme-shop', person: 'writer', fresh: true }).ok).toBe(true)
+    expect(enqueue('t-prio', { kind: 'task-priority', studio: 'acme-shop', task: 't2', level: 'low' }).ok).toBe(true)
+    expect((enqueue('t-pause', { kind: 'task-pause', studio: 'acme-shop', task: 't2' }).result as { status: string }).status).toBe('paused')
+    expect((enqueue('t-resume', { kind: 'task-resume', studio: 'acme-shop', task: 't2' }).result as { status: string }).status).toBe('running')
+
+    // Unfinished task blocks studio-finish without force, while abandoned (terminal) allows finish without force
+    expect(enqueue('f-blocked', { kind: 'studio-finish', studio: 'acme-shop' }).ok).toBe(false)
+    expect((enqueue('t-abandon', { kind: 'task-abandon', studio: 'acme-shop', task: 't2', reason: 'done elsewhere' }).result as { status: string }).status).toBe('abandoned')
+    expect(enqueue('f-ok', { kind: 'studio-finish', studio: 'acme-shop' }).ok).toBe(true)
+
+    // card-cancel mutates stateful cards + exchange on a fresh server instance
+    const s2 = new DemoServer(c)
+    const cur2 = s2.handle('GET', `/api/backlot/docs/plugin.backlot.req?session=${sess}`)
+    const v2 = Number(String(cur2.headers?.etag ?? '"0"').replace(/"/g, ''))
+    expect(s2.handle('POST', `/api/backlot/docs/plugin.backlot.req?session=${sess}`, {
+      version: v2,
+      value: { schema: 'backlot-req/1', queue: [{ req_id: 'c-cancel', ts_ms: c.now(), confirm_token: null, as: 'user', action: { kind: 'card-cancel', id: 'c1', reason: 'defer' } }] },
+    }).status).toBe(200)
+    c.advance(100)
+    const sum2 = s2.handle('GET', `/api/backlot/docs/backlot?session=${sess}`).body as {
+      value: { hollywood: { cards: unknown[], pending: number, exchange: Array<{ card_id?: string, text?: string }> } }
+    }
+    expect(sum2.value.hollywood.cards).toEqual([])
+    expect(sum2.value.hollywood.pending).toBe(0)
+    expect(sum2.value.hollywood.exchange.some(e => e.card_id === 'c1' && e.text?.includes('Cancelled card c1'))).toBe(true)
   })
 })

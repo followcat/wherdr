@@ -5,8 +5,7 @@ import type { BacklotArchivedStudio, BacklotStudio } from '#shared/backlot'
 import AppSheet from '~/components/AppSheet.vue'
 import SettingsChoice, { type SettingsChoiceItem } from '~/components/SettingsChoice.vue'
 import { extractDryRunConfirmToken } from '~/backlot/reqQueue'
-import type { BacklotQueueLike } from '~/backlot/BacklotReposBrowser.vue'
-import { buildArchiveAction, runToastRestoreFlow, type ArchiveSheetMode } from '~/backlot/archiveHelpers'
+import { buildArchiveAction, runToastRestoreFlow, type ArchiveSheetMode, type BacklotQueueLike } from '~/backlot/archiveHelpers'
 import { useInjectedBacklot } from '~/backlot/studioSheetContext'
 import {
   extractArchivedRestoreTarget,
@@ -14,7 +13,7 @@ import {
   extractRestoreRenamedFlag,
   hasDirtyWorktreeSignal,
 } from '~/backlot/castToml'
-import { toast } from '~/composables/useHerdr'
+import { toast } from '~/backlot/boot'
 import './manageSheet.css'
 
 const open = defineModel<boolean>('open', { default: false })
@@ -208,16 +207,19 @@ async function commitAction() {
     emit('mutated')
     if (activeMode.value === 'finish') toast(t('Studio finished'), false, targetStudio?.title || targetStudio?.id)
     else if (activeMode.value === 'restore') toast(t('Studio restored'), false, selectedArchived.value?.studio || selectedArchived.value?.name)
-    else {
+    else if (activeMode.value === 'delete') {
       const restoreTarget = targetStudio
         ? extractArchivedRestoreTarget(res.result as Record<string, unknown> | undefined, targetStudio.id, beforeArchived, effArchived.value)
         : null
       toast(
-        activeMode.value === 'delete' ? t('Studio archived') : t('Studio pruned'),
+        t('Studio archived'),
         false,
         targetStudio?.title || targetStudio?.id,
         restoreTarget ? { label: t('Restore'), icon: 'i-lucide-rotate-ccw', run: () => triggerToastRestore(restoreTarget) } : undefined,
       )
+    }
+    else {
+      toast(t('Studio pruned'), false, allFinished.value ? t('Finished studios') : (targetStudio?.title || targetStudio?.id))
     }
     open.value = false
   }
@@ -226,32 +228,48 @@ async function commitAction() {
   }
 }
 
+let syncingReset = false
+
 watch(() => props.mode, (m) => { if (m) activeMode.value = m })
 watch(() => props.studio?.id, (id) => { if (id) selectedStudioId.value = id })
 watch(() => props.allFinished, (v) => { if (v !== undefined) allFinished.value = v })
 
-watch(open, (v) => {
+watch(open, async (v) => {
   if (!v || preservePrefill) return
-  if (props.mode) activeMode.value = props.mode
-  if (props.studio?.id) selectedStudioId.value = props.studio.id
-  else if (!selectedStudioId.value && effStudios.value.length) selectedStudioId.value = effStudios.value[0]!.id
-  if (props.initialArchived) selectedArchivedName.value = props.initialArchived
-  else if (!selectedArchivedName.value && effArchived.value.length) selectedArchivedName.value = effArchived.value[0]!.name
-  force.value = false
-  resetDryRunState()
-  if (activeMode.value !== 'finish') void runDryRun()
+  syncingReset = true
+  try {
+    if (props.mode) activeMode.value = props.mode
+    if (props.studio?.id) selectedStudioId.value = props.studio.id
+    else if (!selectedStudioId.value && effStudios.value.length) selectedStudioId.value = effStudios.value[0]!.id
+    if (props.initialArchived) selectedArchivedName.value = props.initialArchived
+    else if (!selectedArchivedName.value && effArchived.value.length) selectedArchivedName.value = effArchived.value[0]!.name
+    force.value = false
+    resetDryRunState()
+    await nextTick()
+  }
+  finally {
+    syncingReset = false
+  }
+  if (open.value && activeMode.value !== 'finish') void runDryRun()
 }, { immediate: true })
 
-watch(activeMode, (next) => {
-  if (preservePrefill) return
-  force.value = false
-  resetDryRunState()
-  if (open.value && next !== 'finish') void runDryRun()
+watch(activeMode, async (next) => {
+  if (preservePrefill || syncingReset) return
+  syncingReset = true
+  try {
+    force.value = false
+    resetDryRunState()
+    await nextTick()
+  }
+  finally {
+    syncingReset = false
+  }
+  if (open.value && activeMode.value === next && next !== 'finish') void runDryRun()
 })
 
-watch([selectedStudioId, selectedArchivedName, allFinished, restoreName], () => { if (open.value && !preservePrefill) resetDryRunState() })
+watch([selectedStudioId, selectedArchivedName, allFinished, restoreName], () => { if (open.value && !preservePrefill && !syncingReset) resetDryRunState() })
 watch(force, () => {
-  if (!open.value || activeMode.value === 'finish') return
+  if (!open.value || syncingReset || activeMode.value === 'finish') return
   resetDryRunState()
   if (activeMode.value === 'prune' || activeMode.value === 'delete') void runDryRun()
 })

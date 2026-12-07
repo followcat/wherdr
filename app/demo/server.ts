@@ -19,7 +19,7 @@ import { applySettingsPatch, cleanSettingsPatch, type SettingsMap } from '../../
 import { applySent, applyToggle, sanitizeChecklist, type ChecklistItem, type ChecklistMark, type ChecklistState } from '../../shared/checklist'
 import * as S from './scenario'
 import { DemoPm } from './pm'
-import { applyDemoBacklotManagementAction, type DemoActionOutcome } from './backlotActions'
+import { applyDemoBacklotManagementAction, type DemoActionOutcome, type DemoHollywoodSwitchState } from './backlotActions'
 
 export const DEMO_REFUSAL = 'Demo — nothing runs here. Install wherdr to drive your own agents.'
 
@@ -98,6 +98,7 @@ export class DemoServer {
   private reqFlushScheduled = false
   private exchangeSeq = 1
   private dirtyStudios = new Set<string>(['acme-shop'])
+  private hollywoodSwitch: DemoHollywoodSwitchState = { active: false, handoff: null }
 
   interactiveScreen(id: string): string | null {
     const menu = this.interactive.get(id)
@@ -576,6 +577,13 @@ export class DemoServer {
     const batch = this.pendingReqs.splice(0, this.pendingReqs.length)
     if (!batch.length) return
     const now = this.clock.now()
+    const handledIds = new Set(batch.map(entry => entry.req_id))
+    const remaining = this.backlotReq.value.queue.filter(item => !handledIds.has(item.req_id))
+    if (remaining.length !== this.backlotReq.value.queue.length) {
+      this.backlotReq.value = { schema: 'backlot-req/1', queue: remaining }
+      this.backlotReq.version += 1
+      this.emitDoc('plugin.backlot.req', this.backlotReq.version)
+    }
     let summaryChanged = false
     let catalogChanged = false
     const acks: BacklotResAck[] = [...this.backlotRes.value.acks]
@@ -622,6 +630,8 @@ export class DemoServer {
       summary,
       catalog: this.backlotCat.value,
       dirtyStudios: this.dirtyStudios,
+      hollywoodSwitch: this.hollywoodSwitch,
+      nextExchangeSeq: () => this.exchangeSeq++,
       now,
     })
     if (managed) return managed

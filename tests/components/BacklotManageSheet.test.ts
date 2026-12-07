@@ -6,7 +6,9 @@ import BacklotCallSheet from '~/backlot/BacklotCallSheet.vue'
 import BacklotStudioSheet from '~/backlot/BacklotStudioSheet.vue'
 import BacklotManageSheet from '~/backlot/BacklotManageSheet.vue'
 import BacklotNewStudioSheet from '~/backlot/BacklotNewStudioSheet.vue'
+import BacklotCastEditor from '~/backlot/BacklotCastEditor.vue'
 import BacklotArchiveSheet from '~/backlot/BacklotArchiveSheet.vue'
+import { extractArchivedRestoreTarget, pickRoleDefaults } from '~/backlot/castToml'
 import { computeConfirmToken } from '~/backlot/reqQueue'
 import { setBacklotRuntime, createBacklotRuntime } from '~/backlot/boot'
 import { setToaster } from '~/composables/useHerdr'
@@ -377,7 +379,7 @@ it('enforces dry_run + exact confirm_token, dirty-worktree Force gate, and toast
         const report = {
           studios: [{ studio: action.studio ?? 'acme-pay', finished: true, dry_run: Boolean(action.dry_run), steps: ['remove worktree'] }],
         }
-        const expected = await computeConfirmToken(report)
+        const expected = await computeConfirmToken({ action: 'prune', studio: action.studio ?? 'acme-pay', force: Boolean(action.force) })
         if (action.dry_run) return { ok: true, result: { report, confirm_token: expected } }
         if (confirmToken !== expected) return { ok: false, error: 'Confirm token mismatch' }
         return { ok: true, result: report }
@@ -464,6 +466,207 @@ it('enforces dry_run + exact confirm_token, dirty-worktree Force gate, and toast
   }
   finally {
     w.unmount()
+    h.runtime.stop()
+  }
+})
+
+it('fires dry_run once on open with changed props.mode and suppresses Restore toast on prune', async () => {
+  const toasts: ToastCall[] = []
+  setToaster({
+    clear: () => {},
+    add: (t: ToastCall) => { toasts.push(t) },
+  } as unknown as Parameters<typeof setToaster>[0])
+
+  const preExistingCatalog: BacklotCatalog = {
+    ...baseCatalog,
+    archived: [
+      { name: 'acme-pay-20261201', stamp: '20261201', studio: 'acme-pay', repo: '/home/user/code/acme-pay', requirement: 'Pay v1', last_ms: 1_700_000_000_000 },
+    ],
+  }
+  // Old heuristic would have matched preExistingCatalog entry; strict extraction must return null unless result carries archive name
+  expect(extractArchivedRestoreTarget({ ok: true }, 'acme-pay', preExistingCatalog.archived, preExistingCatalog.archived)).toBeNull()
+  expect(extractArchivedRestoreTarget({ report: { archived: 'acme-pay-20261208' } }, 'acme-pay', [], [])).toBe('acme-pay-20261208')
+
+  const h = makeHarness({
+    summary: baseSummary,
+    catalog: preExistingCatalog,
+    handleAction: async (action) => {
+      if (action.kind === 'studio-prune') {
+        const report = { studios: [{ studio: 'acme-pay', finished: true, dry_run: Boolean(action.dry_run), steps: ['remove worktree'] }] }
+        const token = await computeConfirmToken({ action: 'prune', studio: action.studio ?? null })
+        if (action.dry_run) return { ok: true, result: { report, confirm_token: token } }
+        return { ok: true, result: report }
+      }
+      return { ok: true, result: { report: { studio: 'acme-shop', dirty: false, steps: ['preview'] }, confirm_token: 'a'.repeat(64) } }
+    },
+  })
+  await h.runtime.start()
+
+  const w = await mountSuspended(BacklotArchiveSheet, {
+    props: {
+      open: false,
+      mode: 'delete',
+      'onUpdate:open': (v: boolean) => { void w.setProps({ open: v }) },
+      studio: baseSummary.studios[1],
+      studios: baseSummary.studios,
+      archived: preExistingCatalog.archived,
+      queue: h.runtime.queue,
+    },
+    global,
+    attachTo: document.body,
+  })
+
+  try {
+    // Open simultaneously switching mode from 'delete' -> 'prune'
+    await w.setProps({ open: true, mode: 'prune' })
+    await vi.waitFor(() => expect(h.reqHistory.some(r => r.action.kind === 'studio-prune' && r.action.dry_run === true)).toBe(true))
+    await nextTick()
+    await nextTick()
+    const dryRuns = h.reqHistory.filter(r => r.action.dry_run === true)
+    expect(dryRuns).toHaveLength(1)
+    expect(dryRuns[0]!.action.kind).toBe('studio-prune')
+
+    const commitBtn = document.querySelector('[data-testid="backlot-archive-commit"]') as HTMLButtonElement
+    await vi.waitFor(() => expect(commitBtn.disabled).toBe(false))
+    commitBtn.click()
+    await vi.waitFor(() => expect(toasts.some(t => t.title === 'Studio pruned')).toBe(true))
+    const pruneToast = toasts.find(t => t.title === 'Studio pruned')!
+    expect(pruneToast.actions).toBeUndefined()
+  }
+  finally {
+    w.unmount()
+    h.runtime.stop()
+  }
+})
+
+it('disables studioLocked archive actions, renders Prune… for done studios, invalidates preview on mode/cast change, and preserves picker edits', async () => {
+  // 1. pickRoleDefaults prefers ready statuses ('found', 'ready', etc.) over 'missing'
+  const picked = pickRoleDefaults(undefined, [
+    { runner: 'missing-cli', status: 'missing', needs_path: false, models: ['m0'], efforts: ['high'] },
+    { runner: 'needs-path-cli', status: 'found', needs_path: true, models: ['m1'], efforts: ['medium'] },
+    { runner: 'codex', status: 'found', needs_path: false, models: ['gpt-5'], efforts: ['medium'] },
+  ])
+  expect(picked).toEqual({ runner: 'codex', model: 'gpt-5', effort: 'medium' })
+
+  // 2. BacklotStudioSheet locks archive trigger when needs_upgrade: true
+  const lockedSummary: BacklotSummary = {
+    ...baseSummary,
+    studios: [
+      { ...baseSummary.studios[0]!, id: 'locked-studio', state: 'done', needs_upgrade: true },
+    ],
+  }
+  const h = makeHarness({
+    summary: lockedSummary,
+    catalog: baseCatalog,
+    handleAction: async (action) => {
+      if (action.kind === 'repos') {
+        return { ok: true, result: { cwd: '/home/user/code', entries: [{ name: 'demo', path: '/home/user/code/demo', kind: 'repo', branch: 'main' }] } }
+      }
+      if (action.kind === 'studio-new') {
+        return { ok: true, result: { studio: action.id, ...(action.dry_run ? { dry_run: true, steps: ['preview ok'] } : {}) } }
+      }
+      return { ok: true, result: {} }
+    },
+  })
+  await h.runtime.start()
+  h.runtime.openStudioSheet('locked-studio')
+  const studioSheet = await mountSuspended(BacklotStudioSheet, {
+    props: { adapter: h.runtime.adapter, store: h.runtime.store, queue: h.runtime.queue },
+    global,
+    attachTo: document.body,
+  })
+  try {
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-studio-archive"]')).not.toBeNull())
+    expect((document.querySelector('[data-testid="backlot-studio-archive"]') as HTMLButtonElement).disabled).toBe(true)
+  }
+  finally {
+    studioSheet.unmount()
+  }
+
+  // 3. BacklotManageSheet renders Prune… for state === 'done'
+  const manage = await mountSuspended(BacklotManageSheet, {
+    props: {
+      open: true,
+      studios: lockedSummary.studios,
+      archived: [],
+      runners: baseCatalog.runners,
+      defaultCast: baseCatalog.default_cast,
+      home: baseCatalog.home,
+      queue: h.runtime.queue,
+    },
+    global,
+    attachTo: document.body,
+  })
+  try {
+    const doneBtn = document.querySelector('[data-testid="backlot-manage-finish-locked-studio"]') as HTMLButtonElement
+    expect(doneBtn.textContent?.trim()).toBe('Prune…')
+  }
+  finally {
+    manage.unmount()
+  }
+
+  // 4. BacklotCastEditor preserves BacklotIdentityPicker edits when runners/defaultCast update
+  const tomlModel = ref('')
+  const editor = await mountSuspended(BacklotCastEditor, {
+    props: {
+      modelValue: tomlModel.value,
+      runners: baseCatalog.runners,
+      defaultCast: baseCatalog.default_cast,
+      'onUpdate:modelValue': (v: string) => { tomlModel.value = v },
+    },
+    global,
+    attachTo: document.body,
+  })
+  try {
+    await pickDomChoice('cast-producer-runner', 'codex')
+    await nextTick()
+    expect(tomlModel.value).toContain('runner = "codex"')
+    await editor.setProps({ runners: [...baseCatalog.runners], defaultCast: { ...baseCatalog.default_cast!, limits: { max_actors: 6 } } })
+    await nextTick()
+    expect(tomlModel.value).toContain('runner = "codex"')
+    ;(document.querySelector('[data-testid="backlot-cast-reset"]') as HTMLButtonElement).click()
+    await nextTick()
+    expect(tomlModel.value).toContain('runner = "claude"')
+  }
+  finally {
+    editor.unmount()
+  }
+
+  // 5. BacklotNewStudioSheet invalidates preview on mode change and castToml edit
+  const ns = await mountSuspended(BacklotNewStudioSheet, {
+    props: {
+      open: true,
+      runners: baseCatalog.runners,
+      defaultCast: baseCatalog.default_cast,
+      home: baseCatalog.home,
+      queue: h.runtime.queue,
+    },
+    global,
+    attachTo: document.body,
+  })
+  try {
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-repo-entry-demo"]')).not.toBeNull())
+    ;(document.querySelector('[data-testid="backlot-repo-entry-demo"]') as HTMLButtonElement).click()
+    await nextTick()
+    ;(document.querySelector('[data-testid="backlot-new-studio-dry-run"]') as HTMLButtonElement).click()
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-new-studio-preview"]')).not.toBeNull())
+    expect((document.querySelector('[data-testid="backlot-new-studio-submit"]') as HTMLButtonElement).textContent?.trim()).toBe('Confirm create')
+
+    await pickDomChoice('backlot-new-studio-mode', 'Experimental')
+    await nextTick()
+    expect(document.querySelector('[data-testid="backlot-new-studio-preview"]')).toBeNull()
+    expect((document.querySelector('[data-testid="backlot-new-studio-submit"]') as HTMLButtonElement).textContent?.trim()).toBe('Create studio')
+
+    ;(document.querySelector('[data-testid="backlot-new-studio-dry-run"]') as HTMLButtonElement).click()
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-new-studio-preview"]')).not.toBeNull())
+    const tomlEl = document.querySelector('[data-testid="backlot-cast-toml"]') as HTMLTextAreaElement
+    tomlEl.value += '\n# comment'
+    tomlEl.dispatchEvent(new Event('input'))
+    await nextTick()
+    expect(document.querySelector('[data-testid="backlot-new-studio-preview"]')).toBeNull()
+  }
+  finally {
+    ns.unmount()
     h.runtime.stop()
   }
 })

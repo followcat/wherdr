@@ -1,14 +1,9 @@
 <script setup lang="ts">
 // Repository and directory browser driven by backlot's `{ kind: 'repos', from?, all? }` queue request.
 import { computed, ref, watch } from 'vue'
-import type { BacklotReqAction } from '#shared/backlot'
-import type { BacklotEnqueueOptions, BacklotReqOutcome } from '~/backlot/reqQueue'
+import type { BacklotQueueLike } from '~/backlot/archiveHelpers'
 import { parentDirPath } from '~/backlot/castToml'
 import './manageSheet.css'
-
-export interface BacklotQueueLike {
-  enqueue: (action: BacklotReqAction, options?: BacklotEnqueueOptions) => Promise<BacklotReqOutcome>
-}
 
 export interface RepoEntry {
   name: string

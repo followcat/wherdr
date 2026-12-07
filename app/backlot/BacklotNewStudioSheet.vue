@@ -5,11 +5,12 @@ import type { BacklotDefaultCast, BacklotReqAction, BacklotRunnerInfo } from '#s
 import AppSheet from '~/components/AppSheet.vue'
 import SettingsChoice, { type SettingsChoiceItem } from '~/components/SettingsChoice.vue'
 import BacklotCastEditor from '~/backlot/BacklotCastEditor.vue'
-import BacklotReposBrowser, { type BacklotQueueLike, type RepoEntry } from '~/backlot/BacklotReposBrowser.vue'
+import BacklotReposBrowser, { type RepoEntry } from '~/backlot/BacklotReposBrowser.vue'
+import type { BacklotQueueLike } from '~/backlot/archiveHelpers'
 import type { BacklotReqOutcome } from '~/backlot/reqQueue'
 import { useInjectedBacklot } from '~/backlot/studioSheetContext'
 import { extractDryRunReportLines, slugifyStudioId, titleFromSlug } from '~/backlot/castToml'
-import { toast } from '~/composables/useHerdr'
+import { toast } from '~/backlot/boot'
 import './manageSheet.css'
 
 const open = defineModel<boolean>('open', { default: false })
@@ -143,6 +144,7 @@ async function createStudio() {
 
 watch(noGit, (v) => { if (v) initGit.value = false; invalidatePreview() })
 watch(initGit, (v) => { if (v) noGit.value = false; invalidatePreview() })
+watch([mode, castToml], () => { if (open.value) invalidatePreview() })
 watch(open, (v) => { if (v) invalidatePreview() }, { immediate: true })
 </script>
 
