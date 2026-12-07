@@ -14,6 +14,7 @@ import { APP_START_DEFAULT, readAppStart, writeAppStart, type AppStart } from '#
 import { chatFilesLevel, type ChatFilesLevel } from '#shared/chatFiles'
 import { projectTarget, uiTarget, uiTargetName, type UiTargetId } from '#shared/uiTargets'
 import { followElement, showHalo, waitForElement } from '~/utils/uiHalo'
+import BacklotSettings from '~/backlot/BacklotSettings.vue'
 
 // panel: beside the conversation on a wide computer (utils/settingsPanel.ts);
 // the section lives in the conversation's URL, the full page stays one click away.
@@ -652,6 +653,10 @@ onMounted(() => {
 
         <div v-show="activeSection === 'plugins'" class="settings-section">
           <ClientPlugins data-wherdr="settings-plugins" />
+        </div>
+
+        <div v-show="activeSection === 'backlot'" class="settings-section">
+          <BacklotSettings data-wherdr="settings-backlot" />
         </div>
 
         <div v-show="activeSection === 'phone'" class="settings-section">

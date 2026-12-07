@@ -97,8 +97,8 @@ from the pane's: they count only when the wherdr service has them too.
   - `#/` is Home; `#/review` is Tasks to review (the former `#/decisions` opens it too).
   - `#/board`, with `?project=KEY`, `?tag=TAG` or `?task=ID` (a task's sheet over the page).
   - `#/settings?section=<section>`, one of `appearance`, `conversation`, `terminal`, `agents`,
-    `machines`, `projects`, `plugins`, `phone`, `notifications`, `security`, `shortcuts` or
-    `about`; `section=pacing` opens Agents at its Pace group.
+    `machines`, `projects`, `backlot`, `plugins`, `phone`, `notifications`, `security`,
+    `shortcuts` or `about`; `section=pacing` opens Agents at its Pace group.
   - A tab of Settings › Conversation: `#/settings?section=conversation&tab=<tab>`, with `display`,
     `dictation` or `read-aloud`.
   - A project's sheet: `#/settings?section=projects&project=KEY&tab=<tab>`, with `general`,

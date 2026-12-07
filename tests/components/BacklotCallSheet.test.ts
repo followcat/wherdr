@@ -1,0 +1,352 @@
+// Component tests for Header LOT pill, BacklotCallSheet, ordered Waiting on you,
+// stopped-server command banner, setup card, Round-8 Exchange states, and Tell Hollywood.
+import { afterEach, expect, it, vi } from 'vitest'
+import { mountSuspended } from '@nuxt/test-utils/runtime'
+import { nextTick, ref } from 'vue'
+import BacklotCallSheet from '~/backlot/BacklotCallSheet.vue'
+import BacklotHeaderPill from '~/backlot/BacklotHeaderPill.vue'
+import { createBacklotRuntime, setBacklotRuntime } from '~/backlot/boot'
+import type { BacklotHostAdapter } from '~/backlot/adapter'
+import type { BacklotCatalog, BacklotReqDoc, BacklotResDoc, BacklotSummary } from '#shared/backlot'
+import type { PublicAgent, PublicMachine } from '#shared/clientPlugins'
+import type { SessionTab } from '~/utils/sessionTabs'
+
+const global = { stubs: { UTooltip: { template: '<span><slot /></span>' } } }
+
+function makeHarness(opts: {
+  enabled?: boolean
+  summary?: BacklotSummary | null
+  catalog?: BacklotCatalog | null
+  agents?: PublicAgent[]
+} = {}) {
+  const enabled = ref(opts.enabled ?? true)
+  const sessionPref = ref('')
+  const sessionTabs = ref<SessionTab[]>([
+    { key: '', name: 'default', primary: true },
+    { key: 'work', name: 'work', primary: false },
+  ])
+  let currentSummary = opts.summary ?? null
+  let currentCatalog = opts.catalog ?? null
+  let currentReqDoc: BacklotReqDoc | null = null
+  let currentResDoc: BacklotResDoc | null = null
+  let reqVersion = 0
+  let resVersion = 0
+  let currentAgents: PublicAgent[] = opts.agents ?? []
+  const machines: PublicMachine[] = [{ id: 'host-a', groupKey: 'host-a', label: 'host-a', local: true, status: 'up' }]
+  const openedPanes: string[] = []
+  const writes: Array<{ name: string, value: BacklotReqDoc }> = []
+  const docListeners = new Set<(ev: { name: string, session?: string, machine?: string, version?: number | string }) => void>()
+  const agentListeners = new Set<(agents: PublicAgent[], machines: PublicMachine[]) => void>()
+
+  const adapter: BacklotHostAdapter = {
+    apiVersion: 1,
+    agents: () => currentAgents,
+    machines: () => machines,
+    onAgents: (cb) => {
+      agentListeners.add(cb)
+      return () => agentListeners.delete(cb)
+    },
+    resolveRoleAgent: (studio, role) => {
+      if (role.role === 'hollywood') {
+        return currentAgents.find(a => a.labels['backlot.role'] === 'hollywood') ?? null
+      }
+      return currentAgents.find(a => a.labels['backlot.studio'] === studio && a.labels['backlot.role'] === role.role) ?? null
+    },
+    open: async (agentId) => {
+      openedPanes.push(agentId)
+      return true
+    },
+    sheet: { open: () => {}, close: () => {} },
+    draft: { get: () => '', set: () => {}, insert: () => {} },
+    readDoc: async (name) => {
+      if (name === 'backlot' && currentSummary) {
+        return { status: 200, value: currentSummary, etag: '"s1"' }
+      }
+      if (name === 'backlot-cat' && currentCatalog) {
+        return { status: 200, value: currentCatalog, etag: '"c1"' }
+      }
+      if (name === 'plugin.backlot.req' && currentReqDoc) {
+        return { status: 200, value: currentReqDoc, etag: `"${reqVersion}"` }
+      }
+      if (name === 'plugin.backlot.res' && currentResDoc) {
+        return { status: 200, value: currentResDoc, etag: `"${resVersion}"` }
+      }
+      return { status: 404, etag: null }
+    },
+    onDoc: (cb) => {
+      docListeners.add(cb)
+      return () => docListeners.delete(cb)
+    },
+    writeDoc: async (name, value) => {
+      writes.push({ name, value })
+      reqVersion += 1
+      currentReqDoc = value
+      const existingAcks = currentResDoc?.acks ?? []
+      const newAcks = value.queue.map(item => ({
+        req_id: item.req_id,
+        ts_ms: Date.now(),
+        ok: true,
+        result: {},
+      }))
+      resVersion += 1
+      currentResDoc = { schema: 'backlot-res/1', acks: [...existingAcks, ...newAcks] }
+      queueMicrotask(() => docListeners.forEach(cb => cb({ name: 'plugin.backlot.res' })))
+      return { ok: true, status: 200, version: reqVersion, etag: `"${reqVersion}"` }
+    },
+    storage: { get: () => null, set: () => {}, remove: () => {} },
+  }
+
+  const runtime = createBacklotRuntime({ enabled, sessionPref, sessionTabs, adapter })
+  setBacklotRuntime(runtime)
+  return {
+    runtime,
+    enabled,
+    sessionPref,
+    openedPanes,
+    writes,
+    setSummary(next: BacklotSummary | null) {
+      currentSummary = next
+      docListeners.forEach(cb => cb({ name: 'backlot' }))
+    },
+    setAgents(next: PublicAgent[]) {
+      currentAgents = next
+      agentListeners.forEach(cb => cb(currentAgents, machines))
+    },
+  }
+}
+
+const daemonAgent: PublicAgent = {
+  id: 'w0:p1',
+  machine: null,
+  name: 'backlot-server',
+  title: 'backlot-server',
+  agent: null,
+  status: null,
+  labels: { 'backlot.role': 'server' },
+}
+
+const hollywoodAgent: PublicAgent = {
+  id: 'w0:p2',
+  machine: null,
+  name: 'hollywood',
+  title: 'hollywood',
+  agent: null,
+  status: 'working',
+  labels: { 'backlot.role': 'hollywood' },
+}
+
+const actorAgent: PublicAgent = {
+  id: 'w1:p1',
+  machine: null,
+  name: 'alice',
+  title: 'alice',
+  agent: 'claude',
+  status: 'waiting',
+  labels: { 'backlot.studio': 'acme-shop', 'backlot.role': 'actor' },
+}
+
+const sampleCatalog: BacklotCatalog = {
+  schema: 'backlot-catalog/1',
+  updated_ms: 1_700_000_000_000,
+  backlot_version: '0.4.20',
+  runners: [{ runner: 'claude', status: 'available', models: ['sonnet', 'opus'], efforts: ['high', 'medium'] }],
+  hollywood_cfg: { configured: true, runner: 'claude', model: 'sonnet', effort: 'high' },
+}
+
+afterEach(() => {
+  setBacklotRuntime(null)
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+it('renders nothing for Header LOT pill when disabled or no data, and only applies .blocked when blockingCount > 0', async () => {
+  const nonBlockingSummary: BacklotSummary = {
+    schema: 'backlot/1',
+    updated_ms: 1_700_000_000_000,
+    backlot_version: '0.4.20',
+    hollywood: {
+      state: 'working',
+      work: 'working',
+      doing: 'Checking suite',
+      cards: [{ id: 'c1', studio: 'acme-shop', action: 'deliver', why: 'Ship changes' }],
+      exchange: [],
+    },
+    studios: [{
+      id: 'acme-shop',
+      title: 'Acme Shop',
+      state: 'ready',
+      attention: null,
+      ready_to_finish: true,
+      tasks_done: 2,
+      tasks_total: 2,
+      next: 'Finish',
+      error: null,
+      roles: [{ role: 'actor', name: 'alice', status: 'working', working: true, attention: null, asks: 'Port?', failed: null, terminal: 'w1:p1' }],
+    }],
+  }
+
+  const h = makeHarness({ enabled: false, summary: nonBlockingSummary, catalog: sampleCatalog, agents: [daemonAgent] })
+  await h.runtime.start()
+
+  const pill = await mountSuspended(BacklotHeaderPill, { global })
+  try {
+    expect(pill.find('[data-testid="backlot-header-pill"]').exists()).toBe(false)
+
+    h.enabled.value = true
+    await vi.waitFor(() => expect(pill.find('[data-testid="backlot-header-pill"]').exists()).toBe(true))
+    expect(pill.get('[data-testid="backlot-header-pill"]').classes()).not.toContain('blocked')
+    expect(pill.get('[data-testid="backlot-lot-studios"]').text()).toBe('1')
+    expect(pill.find('[data-testid="backlot-lot-bucket-asks"]').exists()).toBe(true)
+    expect(pill.find('[data-testid="backlot-lot-bucket-cards"]').exists()).toBe(true)
+    expect(pill.find('[data-testid="backlot-lot-bucket-ready"]').exists()).toBe(true)
+
+    await pill.get('[data-testid="backlot-lot-bucket-cards"]').trigger('click')
+    expect(h.runtime.callSheetOpen.value).toBe(true)
+    expect(h.runtime.callSheetBucket.value).toBe('cards')
+
+    h.setSummary({
+      ...nonBlockingSummary,
+      hollywood: { ...nonBlockingSummary.hollywood, state: 'blocked', work: 'blocked', attention_user: true },
+    })
+    await vi.waitFor(() => expect(pill.get('[data-testid="backlot-header-pill"]').classes()).toContain('blocked'))
+  }
+  finally {
+    pill.unmount()
+    h.runtime.stop()
+  }
+})
+
+it('shows ordered Waiting on you with zero Allow/Deny buttons, Studio navigation, and Tell Hollywood over reqQueue', async () => {
+  const summary: BacklotSummary = {
+    schema: 'backlot/1',
+    updated_ms: 1_700_000_000_000,
+    backlot_version: '0.4.20',
+    hollywood: {
+      state: 'blocked',
+      work: 'blocked',
+      attention_user: true,
+      runner: 'claude',
+      model: 'sonnet',
+      effort: 'high',
+      headline: 'Review acme-shop delivery',
+      cards: [{ id: 'c1', studio: 'acme-shop', action: 'deliver', why: 'Tests pass on host-a' }],
+      exchange: [
+        ...Array.from({ length: 9 }, (_, i) => ({ seq: i + 1, kind: 'report' as const, from: 'hollywood', text: `Report ${i + 1}` })),
+        { seq: 10, kind: 'ask' as const, from: 'hollywood', text: 'Should we deliver acme-shop?' },
+      ],
+    },
+    studios: [{
+      id: 'acme-shop',
+      title: 'Acme Shop',
+      state: 'ready',
+      attention: null,
+      ready_to_finish: true,
+      tasks_done: 3,
+      tasks_total: 3,
+      next: 'Deliver branch',
+      error: null,
+      roles: [
+        { role: 'actor', name: 'alice', status: 'blocked', working: false, attention: 'Confirm overwrite?', attention_user: true, attention_seq: 1, asks: 'Use port 4000?', failed: null, terminal: 'w1:p1' },
+      ],
+    }],
+  }
+
+  const h = makeHarness({ summary, catalog: sampleCatalog, agents: [daemonAgent, hollywoodAgent, actorAgent] })
+  await h.runtime.start()
+  h.runtime.openCallSheet('urgent')
+
+  const sheet = await mountSuspended(BacklotCallSheet, { global, attachTo: document.body })
+  try {
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-call-sheet"]')).not.toBeNull())
+    const kinds = Array.from(document.querySelectorAll('[data-waiting-kind]')).map(el => el.getAttribute('data-waiting-kind'))
+    expect(kinds).toEqual(['role-prompt', 'hollywood-blocked', 'role-ask', 'card', 'studio-ready'])
+
+    // Principle 1: zero Allow / Deny buttons anywhere in BacklotCallSheet.
+    const sheetButtons = Array.from(document.querySelector('[data-testid="backlot-call-sheet"]')!.querySelectorAll('button'))
+    const buttonTexts = sheetButtons.map(b => b.textContent?.trim().toLowerCase() ?? '')
+    expect(buttonTexts).not.toContain('allow')
+    expect(buttonTexts).not.toContain('deny')
+    expect(buttonTexts).toContain('open terminal')
+    expect(buttonTexts).toContain('apply')
+
+    // Round-8 Exchange shows asks state + 8-line focus + Show earlier toggle.
+    expect(document.querySelector('[data-testid="backlot-exchange-status"]')?.getAttribute('data-exchange-state')).toBe('asks')
+    expect(document.querySelectorAll('[data-testid="backlot-exchange-feed"] .bl-ex-turn')).toHaveLength(8)
+    document.querySelector<HTMLButtonElement>('[data-testid="backlot-exchange-toggle"]')!.click()
+    await nextTick()
+    expect(document.querySelectorAll('[data-testid="backlot-exchange-feed"] .bl-ex-turn')).toHaveLength(10)
+
+    // Tell Hollywood sends request via reqQueue.
+    const input = document.querySelector<HTMLInputElement>('[data-testid="backlot-tell-hollywood-input"] input, input[data-testid="backlot-tell-hollywood-input"]')!
+    input.value = 'Deliver acme-shop now'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    document.querySelector<HTMLFormElement>('[data-testid="backlot-tell-hollywood-form"]')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await vi.waitFor(() => expect(h.writes.some(w => w.value.queue.some(item => item.action.kind === 'tell-hollywood'))).toBe(true))
+
+    // Card Apply uses exact { kind: 'card-apply', id: 'c1' } payload.
+    document.querySelector<HTMLButtonElement>('[data-testid="backlot-card-apply"]')!.click()
+    await vi.waitFor(() => expect(h.writes.some(w => w.value.queue.some(item => {
+      const a = item.action
+      return a.kind === 'card-apply' && a.id === 'c1'
+    }))).toBe(true))
+
+    // Open terminal on blocking prompt resolves actor pane and closes Call Sheet.
+    const openBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="backlot-waiting-open"]'))
+    openBtns[0]!.click()
+    await vi.waitFor(() => expect(h.openedPanes).toContain('w1:p1'))
+    expect(h.runtime.callSheetOpen.value).toBe(false)
+
+    // Clicking Studio row switches to BacklotStudioSheet.
+    h.runtime.openCallSheet()
+    await nextTick()
+    document.querySelector<HTMLButtonElement>('[data-testid="backlot-call-studio-acme-shop"]')!.click()
+    await nextTick()
+    expect(h.runtime.callSheetOpen.value).toBe(false)
+    expect(h.runtime.studioSheetTarget.value?.studioId).toBe('acme-shop')
+  }
+  finally {
+    sheet.unmount()
+    h.runtime.stop()
+  }
+})
+
+it('shows stopped-server banner with Copy button when no daemon pane is live, and renders Setup card when unconfigured', async () => {
+  const writeText = vi.fn(async () => {})
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+
+  const unconfiguredCatalog: BacklotCatalog = {
+    ...sampleCatalog,
+    hollywood_cfg: { configured: false, runner: '', model: '', effort: '' },
+  }
+  const h = makeHarness({
+    summary: { schema: 'backlot/1', updated_ms: 1_700_000_000_000, backlot_version: '0.4.20', studios: [] },
+    catalog: unconfiguredCatalog,
+    agents: [],
+  })
+  await h.runtime.start()
+  h.runtime.openCallSheet()
+
+  const sheet = await mountSuspended(BacklotCallSheet, { global, attachTo: document.body })
+  try {
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-stopped-banner"]')).not.toBeNull())
+    expect(document.querySelector('[data-testid="backlot-stopped-cmd"]')?.textContent).toBe('systemctl --user start backlot-server.service')
+    h.sessionPref.value = 'work'
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="backlot-stopped-cmd"]')?.textContent).toBe('backlot server start --session work')
+    })
+    document.querySelector<HTMLButtonElement>('[data-testid="backlot-copy-start-cmd"]')!.click()
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
+
+    // Once daemon starts, Setup card form submits hollywood-setup over reqQueue.
+    h.setAgents([daemonAgent])
+    await nextTick()
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-setup-submit"]')).not.toBeNull())
+    document.querySelector<HTMLButtonElement>('[data-testid="backlot-setup-submit"]')!.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await vi.waitFor(() => expect(h.writes.some(w => w.value.queue.some(item => item.action.kind === 'hollywood-setup'))).toBe(true))
+  }
+  finally {
+    sheet.unmount()
+    h.runtime.stop()
+  }
+})

@@ -7,6 +7,9 @@ import { useRouter } from '#app'
 import SettingsView from '~/components/SettingsView.vue'
 import ShortcutsSheet from '~/components/ShortcutsSheet.vue'
 import ShortcutsReference from '~/components/ShortcutsReference.vue'
+import { createBacklotRuntime, setBacklotRuntime } from '~/backlot/boot'
+import type { BacklotHostAdapter } from '~/backlot/adapter'
+import type { SessionTab } from '~/utils/sessionTabs'
 import { shortcutBindings, shortcutKbds } from '~/composables/useShortcuts'
 import { customThemes } from '~/composables/useTheme'
 import { themeById } from '~/utils/themes'
@@ -18,6 +21,7 @@ const original = {
   encrypted: encryptedText.value, motion: reducedMotion.value, speed: typewriterSpeed.value, scale: uiScale.value,
 }
 afterEach(async () => {
+  setBacklotRuntime(null)
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   desk.value = original.desk
@@ -376,4 +380,90 @@ it('Appearance: a long custom theme name sits beside its Edit button, ellipsized
     expect(w.findAll('.theme-grid > .theme-opt .theme-label')).toHaveLength(0)
   }
   finally { w.unmount(); customThemes.value = [] }
+})
+
+it('Backlot: toggle off produces zero reads/listeners, session picker auto-detects backlot-cat and switches to USelect past 4 options', async () => {
+  desk.value = true
+  coarse.value = false
+  const readDoc = vi.fn(async (_name: string, target?: { session?: string }) => {
+    if (_name === 'backlot-cat' && target?.session === 'work') {
+      return {
+        status: 200 as const,
+        value: {
+          schema: 'backlot-catalog/1',
+          updated_ms: 1_700_000_000_000,
+          backlot_version: '0.4.20',
+          runners: [],
+          hollywood_cfg: { configured: true, runner: 'claude', model: 'sonnet', effort: 'high' },
+        },
+        version: 'v1',
+        etag: '"v1"',
+      }
+    }
+    return { status: 404 as const }
+  })
+  const onDoc = vi.fn(() => () => {})
+  const subscribeAgents = vi.fn(() => () => {})
+  const adapter: BacklotHostAdapter = {
+    agents: () => [],
+    machines: () => [{ id: 'host-a', groupKey: 'host-a', label: 'host-a', local: true, status: 'up' }],
+    onAgents: subscribeAgents,
+    resolveRoleAgent: () => null,
+    open: async () => true,
+    sheet: { open: () => {}, close: () => {} },
+    draft: { get: () => '', set: () => {}, clear: () => {} },
+    readDoc,
+    onDoc,
+    writeDoc: async () => ({ status: 200, version: 'w1', etag: '"w1"' }),
+    storage: { get: () => null, set: () => {}, remove: () => {} },
+  }
+  const { ref } = await import('vue')
+  const enabledRef = ref(false)
+  const sessionPref = ref('')
+  const sessionTabs = ref<SessionTab[]>([
+    { key: '', name: 'default', primary: true },
+    { key: 'work', name: 'work', primary: false },
+  ])
+  const rt = createBacklotRuntime({
+    enabled: enabledRef,
+    sessionPref,
+    sessionTabs,
+    adapter,
+  })
+  setBacklotRuntime(rt)
+  await rt.start()
+
+  expect(readDoc).not.toHaveBeenCalled()
+  expect(onDoc).not.toHaveBeenCalled()
+  expect(subscribeAgents).not.toHaveBeenCalled()
+
+  const w = await mountSuspended(SettingsView, { route: '/settings?section=backlot', global })
+  try {
+    expect(w.find('[data-testid="backlot-settings-session"]').exists()).toBe(false)
+    await w.get('[data-testid="backlot-settings-switch"]').trigger('click')
+    await vi.waitFor(() => expect(enabledRef.value).toBe(true))
+    await vi.waitFor(() => expect(rt.detectedSession.value).toBe('work'))
+    expect(onDoc).toHaveBeenCalled()
+    expect(subscribeAgents).toHaveBeenCalled()
+
+    // With 3 total options (Auto, default, work), SettingsChoice renders segmented toggle buttons.
+    const pickerGroup = w.get('[data-testid="backlot-settings-session"]')
+    expect(pickerGroup.find('.hw-seg').exists()).toBe(true)
+
+    // Past 4 options, SettingsChoice swaps to USelect.
+    sessionTabs.value = [
+      { key: '', name: 'default', primary: true },
+      { key: 'work', name: 'work', primary: false },
+      { key: 's2', name: 's2', primary: false },
+      { key: 's3', name: 's3', primary: false },
+      { key: 's4', name: 's4', primary: false },
+    ]
+    await nextTick()
+    expect(pickerGroup.find('.hw-seg').exists()).toBe(false)
+    expect(pickerGroup.find('button').exists()).toBe(true)
+  }
+  finally {
+    w.unmount()
+    rt.stop()
+  }
 })
