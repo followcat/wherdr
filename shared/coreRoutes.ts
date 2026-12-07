@@ -41,7 +41,7 @@ const BASE = [
   'client-plugins/:id/docs/:name',
   'client-plugins/preview', 'client-plugins/install', 'client-plugins/check', 'client-plugins/remove',
   'state', 'config', 'settings', 'health', 'search',
-  'GET backlot', 'GET backlot/doc', 'backlot/action',
+  'GET backlot', 'GET backlot/doc', 'backlot/action', 'backlot/docs/:name',
   'chat', 'chat/image', 'chat/out', 'prompt', 'input', 'interrupt', 'close', 'agents', 'codex-restart',
   'dirs', 'isgit', 'quotas', 'claude-statusline', 'claude-setup', 'proxies',
   'machine/add', 'machine/connect', 'machine/core', 'machine/core-rename', 'machine/core-forget',

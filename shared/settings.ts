@@ -42,6 +42,8 @@ export const SYNCED_SETTINGS = [
   'shortcutBindings',
   // Community plugins: '1' lets the wherdr plugins load (shared/clientPlugins.ts)
   'communityPlugins',
+  // Backlot: explicit off/on and the server hc session selected for its documents
+  'backlotEnabled', 'backlotSession',
   // wherdr's own split layout of each tab (shared/splitTree.ts)
   'tabSplits',
   // Extra herdr-core (hc) session sockets configured in settings.json (read by server/utils/corePool.ts)
