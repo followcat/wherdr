@@ -12,6 +12,7 @@ export default defineNuxtPlugin((nuxtApp) => {
   }
   const runtime = useBacklotRuntime()
   runtime.setMountPill(mountPill)
+  runtime.setRouter(useRouter())
   nuxtApp.vueApp.provide(BACKLOT_RUNTIME_KEY, runtime)
   nuxtApp.hook('app:mounted', () => {
     void runtime.start()

@@ -28,21 +28,26 @@ export interface BacklotSessionOption {
   description?: string
 }
 
+export interface BacklotRouter {
+  push: (to: string) => Promise<unknown>
+}
+
 export interface BacklotRuntimeDeps {
   enabled?: Ref<boolean>
-  sessionPref?: Ref<string>
+  sessionPref?: Ref<string | undefined>
   machine?: Ref<string>
   sessionTabs?: ComputedRef<readonly SessionTab[]> | Ref<readonly SessionTab[]>
   adapter?: BacklotHostAdapter
   hostDeps?: Partial<BacklotHostDeps>
   mountHeaderAction?: ReturnType<typeof createHeaderActionsMount>
   mountPill?: (el: HTMLElement) => (() => void) | void
+  router?: BacklotRouter
   openPane?: (agentId: string) => Promise<boolean>
 }
 
 export interface BacklotRuntime {
   enabled: Ref<boolean>
-  sessionPref: Ref<string>
+  sessionPref: Ref<string | undefined>
   sessionChoice: Ref<string>
   sessionOptions: ComputedRef<BacklotSessionOption[]>
   resolvedSession: ComputedRef<string | undefined>
@@ -75,7 +80,7 @@ export interface BacklotRuntime {
   callSheetOpen: ComputedRef<boolean>
   callSheetBucket: ComputedRef<LotBucketKey | null>
   studioSheetTarget: ComputedRef<BacklotStudioSheetTarget | null>
-  openCallSheet: (bucket?: LotBucketKey | null) => void
+  openCallSheet: (bucket?: LotBucketKey | string | null) => void
   closeCallSheet: () => void
   openStudioSheet: (studioId: string, design?: boolean) => void
   closeStudioSheet: () => void
@@ -88,4 +93,5 @@ export interface BacklotRuntime {
   start: () => Promise<void>
   stop: () => void
   setMountPill: (mountPill: (el: HTMLElement) => (() => void) | void) => void
+  setRouter: (router: BacklotRouter) => void
 }

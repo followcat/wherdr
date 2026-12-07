@@ -21,7 +21,7 @@ const effort = ref('')
 watch(() => props.runners, (list) => {
   if (!list.length) return
   if (!list.some(r => r.runner === runner.value)) {
-    const first = list.find(r => r.status === 'available' || r.status === 'ok') ?? list[0]!
+    const first = list.find(r => r.status === 'available' || r.status === 'ok' || r.status === 'ready') ?? list[0]!
     runner.value = first.runner
     model.value = first.models[0] ?? ''
     effort.value = first.efforts[0] ?? ''

@@ -1,10 +1,10 @@
 // Action handlers for Backlot Call Sheet: role/Hollywood pane opens, studio navigation,
 // Tell Hollywood over plugin.backlot.req queue, card Apply/Cancel, and Hollywood setup.
 import { ref, type ComputedRef, type Ref } from 'vue'
-import type { BacklotCardRef, BacklotRole } from '#shared/backlot'
+import type { BacklotCardRef, BacklotRole } from '../../shared/backlot'
 import type { BacklotHostAdapter } from './adapter'
 import type { createBacklotReqQueue } from './reqQueue'
-import type { LotBucketKey } from './selectors'
+import { normalizeLotBucket, type LotBucketKey } from './selectors'
 import type { createBacklotStore } from './state'
 
 export type BacklotStore = ReturnType<typeof createBacklotStore>
@@ -33,8 +33,8 @@ export function createBacklotActions(deps: BacklotActionDeps) {
     ...(machine.value ? { machine: machine.value } : {}),
   })
 
-  const openCallSheet = (bucket: LotBucketKey | null = null) => {
-    store.openCallSheet(bucket ?? null)
+  const openCallSheet = (bucket: LotBucketKey | string | null = null) => {
+    store.openCallSheet(normalizeLotBucket(bucket))
   }
 
   const closeCallSheet = () => {

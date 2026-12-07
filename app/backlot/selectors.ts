@@ -21,27 +21,30 @@ import { isBacklotDaemonTerminal } from '../../shared/backlotDaemon'
 import type { PublicAgent } from '../../shared/clientPlugins'
 
 export const AUTO_SESSION_CHOICE = 'session:__auto__'
-export const PRIMARY_SESSION_STORED = '__primary__'
 
-export function sessionChoiceFromPref(pref: string, validKeys: ReadonlySet<string>): string {
-  if (!pref) return AUTO_SESSION_CHOICE
-  if (pref === PRIMARY_SESSION_STORED) return validKeys.has('') ? 'session:' : AUTO_SESSION_CHOICE
+export function sessionChoiceFromPref(pref: string | undefined, validKeys: ReadonlySet<string>): string {
+  if (pref === undefined) return AUTO_SESSION_CHOICE
   return validKeys.has(pref) ? `session:${pref}` : AUTO_SESSION_CHOICE
 }
 
-export function sessionPrefFromChoice(choice: string): string {
-  if (choice === AUTO_SESSION_CHOICE || !choice.startsWith('session:')) return ''
-  const key = choice.slice(8)
-  return key === '' ? PRIMARY_SESSION_STORED : key
+export function sessionPrefFromChoice(choice: string): string | undefined {
+  if (choice === AUTO_SESSION_CHOICE || !choice.startsWith('session:')) return undefined
+  return choice.slice(8)
 }
 
-export function effectiveSessionFromPref(pref: string, detected: string | undefined): string | undefined {
-  if (pref === PRIMARY_SESSION_STORED) return ''
-  if (pref) return pref
-  return detected
+export function effectiveSessionFromPref(pref: string | undefined, detected: string | undefined): string | undefined {
+  return pref !== undefined ? pref : detected
 }
 
 export type LotBucketKey = 'urgent' | 'asks' | 'cards' | 'ready'
+
+const LOT_BUCKETS: ReadonlySet<string> = new Set<LotBucketKey>(['urgent', 'asks', 'cards', 'ready'])
+
+export function normalizeLotBucket(raw: string | null | undefined): LotBucketKey | null {
+  if (!raw) return null
+  const normalized = raw.trim().toLowerCase()
+  return LOT_BUCKETS.has(normalized) ? (normalized as LotBucketKey) : null
+}
 
 export interface LotBuckets {
   studiosCount: number
@@ -171,9 +174,10 @@ export function detectStoppedServer(
   if (daemonLive) return null
   const cleanSession = (sessionName || '').trim() || 'default'
   const isCustomSession = cleanSession !== 'default'
+  const safeArg = /^[A-Za-z0-9._:/-]+$/.test(cleanSession) ? cleanSession : `'${cleanSession.replace(/'/g, "'\\''")}'`
   return {
-    command: isCustomSession ? `backlot server start --session ${cleanSession}` : 'systemctl --user start backlot-server.service',
-    secondaryCommand: isCustomSession ? 'systemctl --user start backlot-server.service' : 'backlot server start',
+    command: isCustomSession ? `backlot server start --session ${safeArg}` : 'backlot server start',
+    secondaryCommand: 'systemctl --user start backlot-server.service',
     sessionName: cleanSession,
   }
 }

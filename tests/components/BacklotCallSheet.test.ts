@@ -7,6 +7,7 @@ import BacklotCallSheet from '~/backlot/BacklotCallSheet.vue'
 import BacklotHeaderPill from '~/backlot/BacklotHeaderPill.vue'
 import { BACKLOT_RUNTIME_KEY, createBacklotRuntime, setBacklotRuntime } from '~/backlot/boot'
 import { socketWake } from '~/composables/useHerdr'
+import { panePath } from '~/composables/useWorkspaces'
 import type { BacklotHostAdapter } from '~/backlot/adapter'
 import type { BacklotCatalog, BacklotReqDoc, BacklotResDoc, BacklotSummary } from '#shared/backlot'
 import type { PublicAgent, PublicMachine } from '#shared/clientPlugins'
@@ -21,7 +22,7 @@ function makeHarness(opts: {
   agents?: PublicAgent[]
 } = {}) {
   const enabled = ref(opts.enabled ?? true)
-  const sessionPref = ref('')
+  const sessionPref = ref<string | undefined>(undefined)
   const sessionTabs = ref<SessionTab[]>([
     { key: '', name: 'default', primary: true },
     { key: 'work', name: 'work', primary: false },
@@ -334,7 +335,7 @@ it('shows stopped-server banner with Copy button when no daemon pane is live, an
   const sheet = await mountSuspended(BacklotCallSheet, { global, attachTo: document.body })
   try {
     await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-stopped-banner"]')).not.toBeNull())
-    expect(document.querySelector('[data-testid="backlot-stopped-cmd"]')?.textContent).toBe('systemctl --user start backlot-server.service')
+    expect(document.querySelector('[data-testid="backlot-stopped-cmd"]')?.textContent).toBe('backlot server start')
     h.sessionPref.value = 'work'
     await vi.waitFor(() => {
       expect(document.querySelector('[data-testid="backlot-stopped-cmd"]')?.textContent).toBe('backlot server start --session work')
@@ -423,5 +424,104 @@ it('provides shared runtime via BACKLOT_RUNTIME_KEY and wakes store on socketWak
   finally {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => false })
     h.runtime.stop()
+  }
+})
+
+it('navigates via captured router outside setup(), closes both sheets, and normalizes bucket casing', async () => {
+  const pushStates: Array<{ to: string, callSheetOpen: boolean, studioSheetTarget: unknown }> = []
+  let runtimeRef: ReturnType<typeof createBacklotRuntime> | null = null
+  const push = vi.fn(async (to: string) => {
+    pushStates.push({
+      to,
+      callSheetOpen: runtimeRef ? runtimeRef.callSheetOpen.value : true,
+      studioSheetTarget: runtimeRef ? runtimeRef.studioSheetTarget.value : 'unset',
+    })
+    return undefined
+  })
+  const runtime = createBacklotRuntime({
+    enabled: ref(true),
+    sessionPref: ref<string | undefined>(undefined),
+    sessionTabs: ref<SessionTab[]>([{ key: '', name: 'default', primary: true }]),
+    hostDeps: {
+      getState: () => ({
+        allSessions: null,
+        active: {
+          ok: true,
+          workspaces: [],
+          panes: [{
+            id: 'pane-director',
+            workspace: 'w1',
+            tab: 't1',
+            index: 0,
+            title: 'dir',
+            labels: { 'backlot.studio': 'alpha', 'backlot.role': 'director' },
+          } as never],
+        },
+      }),
+      subscribeAgents: () => () => {},
+      readDoc: async () => ({ status: 404, etag: null }),
+      writeDoc: async () => ({ ok: true, status: 200, version: 1, etag: 'e1' }),
+      onDoc: () => () => {},
+    },
+  })
+  runtimeRef = runtime
+  runtime.setRouter({ push })
+  await runtime.start()
+  try {
+    runtime.openCallSheet('Cards')
+    expect(runtime.callSheetOpen.value).toBe(true)
+    expect(runtime.callSheetBucket.value).toBe('cards')
+    runtime.openStudioSheet('alpha')
+    expect(runtime.studioSheetTarget.value).toEqual({ machine: '', studioId: 'alpha' })
+
+    const opened = await runtime.openRole('alpha', { role: 'director', terminal: null })
+    expect(opened).toBe(true)
+    expect(push).toHaveBeenCalledTimes(1)
+    expect(push).toHaveBeenCalledWith(panePath('pane-director'))
+    expect(pushStates).toEqual([{
+      to: panePath('pane-director'),
+      callSheetOpen: false,
+      studioSheetTarget: null,
+    }])
+  }
+  finally {
+    runtime.stop()
+  }
+})
+
+it('attaches zero visibilitychange listeners while disabled and removes them when disabled later', async () => {
+  const addSpy = vi.spyOn(document, 'addEventListener')
+  const removeSpy = vi.spyOn(document, 'removeEventListener')
+  const countVis = (spy: typeof addSpy) => spy.mock.calls.filter(args => args[0] === 'visibilitychange').length
+
+  const enabled = ref(false)
+  const runtime = createBacklotRuntime({
+    enabled,
+    sessionPref: ref<string | undefined>(undefined),
+    sessionTabs: ref<SessionTab[]>([{ key: '', name: 'default', primary: true }]),
+    hostDeps: {
+      getState: () => ({ allSessions: null, active: null }),
+      subscribeAgents: () => () => {},
+      readDoc: async () => ({ status: 404, etag: null }),
+      writeDoc: async () => ({ ok: true, status: 200, version: 1, etag: 'e1' }),
+      onDoc: () => () => {},
+    },
+  })
+  try {
+    await runtime.start()
+    expect(countVis(addSpy)).toBe(0)
+
+    enabled.value = true
+    await nextTick()
+    expect(countVis(addSpy)).toBe(1)
+
+    enabled.value = false
+    await nextTick()
+    expect(countVis(removeSpy)).toBe(1)
+  }
+  finally {
+    runtime.stop()
+    addSpy.mockRestore()
+    removeSpy.mockRestore()
   }
 })

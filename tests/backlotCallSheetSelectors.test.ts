@@ -5,7 +5,6 @@ import type { BacklotCatalog, BacklotSummary } from '../shared/backlot'
 import type { PublicAgent } from '../shared/clientPlugins'
 import {
   AUTO_SESSION_CHOICE,
-  PRIMARY_SESSION_STORED,
   buildWaitingItems,
   computeExchangeView,
   computeLotBuckets,
@@ -13,6 +12,7 @@ import {
   effectiveSessionFromPref,
   isHollywoodUnconfigured,
   lotPillVisualState,
+  normalizeLotBucket,
   sessionChoiceFromPref,
   sessionPrefFromChoice,
 } from '../app/backlot/selectors'
@@ -48,19 +48,25 @@ function makeCatalog(overrides: Partial<BacklotCatalog> = {}): BacklotCatalog {
 describe('Backlot session selector helpers', () => {
   it('maps auto, primary, and named sessions round-trip without ambiguity', () => {
     const valid = new Set(['', 'studio-b', 'ops'])
-    expect(sessionChoiceFromPref('', valid)).toBe(AUTO_SESSION_CHOICE)
-    expect(sessionChoiceFromPref(PRIMARY_SESSION_STORED, valid)).toBe('session:')
+    expect(sessionChoiceFromPref(undefined, valid)).toBe(AUTO_SESSION_CHOICE)
+    expect(sessionChoiceFromPref('', valid)).toBe('session:')
     expect(sessionChoiceFromPref('studio-b', valid)).toBe('session:studio-b')
     expect(sessionChoiceFromPref('missing', valid)).toBe(AUTO_SESSION_CHOICE)
+    expect(sessionChoiceFromPref('__primary__', valid)).toBe(AUTO_SESSION_CHOICE)
 
-    expect(sessionPrefFromChoice(AUTO_SESSION_CHOICE)).toBe('')
-    expect(sessionPrefFromChoice('session:')).toBe(PRIMARY_SESSION_STORED)
+    expect(sessionPrefFromChoice(AUTO_SESSION_CHOICE)).toBeUndefined()
+    expect(sessionPrefFromChoice('session:')).toBe('')
     expect(sessionPrefFromChoice('session:studio-b')).toBe('studio-b')
 
-    expect(effectiveSessionFromPref('', 'detected-1')).toBe('detected-1')
-    expect(effectiveSessionFromPref('', undefined)).toBeUndefined()
-    expect(effectiveSessionFromPref(PRIMARY_SESSION_STORED, 'detected-1')).toBe('')
+    expect(effectiveSessionFromPref(undefined, 'detected-1')).toBe('detected-1')
+    expect(effectiveSessionFromPref(undefined, undefined)).toBeUndefined()
+    expect(effectiveSessionFromPref('', 'detected-1')).toBe('')
     expect(effectiveSessionFromPref('studio-b', 'detected-1')).toBe('studio-b')
+
+    expect(normalizeLotBucket('Cards')).toBe('cards')
+    expect(normalizeLotBucket(' URGENT ')).toBe('urgent')
+    expect(normalizeLotBucket('bad')).toBeNull()
+    expect(normalizeLotBucket(null)).toBeNull()
   })
 })
 
@@ -139,7 +145,14 @@ describe('detectStoppedServer and Hollywood unconfigured checks', () => {
     })
 
     const stoppedDefault = detectStoppedServer([plainAgent], cat, 'default')
-    expect(stoppedDefault?.command).toBe('systemctl --user start backlot-server.service')
+    expect(stoppedDefault).toEqual({
+      command: 'backlot server start',
+      secondaryCommand: 'systemctl --user start backlot-server.service',
+      sessionName: 'default',
+    })
+
+    const stoppedQuoted = detectStoppedServer([plainAgent], cat, 'my session')
+    expect(stoppedQuoted?.command).toBe("backlot server start --session 'my session'")
 
     const daemonAgent: PublicAgent = {
       ...plainAgent,

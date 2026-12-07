@@ -419,7 +419,7 @@ it('Backlot: toggle off produces zero reads/listeners, session picker auto-detec
   }
   const { ref } = await import('vue')
   const enabledRef = ref(false)
-  const sessionPref = ref('')
+  const sessionPref = ref<string | undefined>(undefined)
   const sessionTabs = ref<SessionTab[]>([
     { key: '', name: 'default', primary: true },
     { key: 'work', name: 'work', primary: false },
