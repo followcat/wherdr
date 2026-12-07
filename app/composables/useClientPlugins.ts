@@ -4,8 +4,9 @@ import { isNavigationFailure, NavigationFailureType } from 'vue-router'
 import { PLUGIN_RUNNING, PLUGIN_STATE_HEADER, projectAgents, projectMachines, readPrefs } from '#shared/clientPlugins'
 import type { ClientPluginInfo, PluginPrefs, PluginSource, PublicAgent } from '#shared/clientPlugins'
 import { createHeaderActionsMount } from '~/utils/headerActions'
-import { createPluginHost, type HostDeps, type PluginRow, type ReadDocResult } from '~/utils/pluginHost'
+import { createPluginHost, type HostDeps, type PluginRow, type ReadDocOptions, type ReadDocResult, type WriteDocOptions, type WriteDocResult } from '~/utils/pluginHost'
 import { pluginSheets } from '~/utils/pluginSheets'
+import { subscribeDocEvents } from './useHerdr'
 import { settingsSync, syncedRef } from './useSyncedSettings'
 
 const PREFS_KEY = 'wherdr:plugins'
@@ -64,18 +65,45 @@ function createHerdrAgentsSubscription() {
   }
 }
 
+function pluginDocUrl(id: string, name: string, session?: string): string {
+  const base = `/api/client-plugins/${encodeURIComponent(id)}/docs/${encodeURIComponent(name)}`
+  return session ? `${base}?session=${encodeURIComponent(session)}` : base
+}
+
 // A declared core document through the host route (server/api/client-plugins/
 // [id]/docs/[name].get.ts). A refusal, a missing document or an unavailable
 // core reads as null; a matching ETag reads as `notModified`.
-async function readPluginDoc(id: string, name: string, opts?: { etag?: string }): Promise<ReadDocResult> {
+async function readPluginDoc(id: string, name: string, opts?: ReadDocOptions): Promise<ReadDocResult> {
   try {
     const headers: Record<string, string> = { [PLUGIN_STATE_HEADER]: PLUGIN_RUNNING }
     if (opts?.etag) headers['if-none-match'] = opts.etag
-    const r = await fetch(`/api/client-plugins/${encodeURIComponent(id)}/docs/${encodeURIComponent(name)}`, { headers, cache: 'no-store' })
+    const r = await fetch(pluginDocUrl(id, name, opts?.session), { headers, cache: 'no-store' })
     if (r.status === 304) return { notModified: true }
     if (!r.ok) return null
     const body = await r.json().catch(() => ({})) as { value?: unknown }
     return { value: body.value ?? null, etag: r.headers.get('etag') ?? '' }
+  } catch { return null }
+}
+
+// Compares-and-sets an owned `plugin.<id>.*` document through the host route.
+async function writePluginDoc(id: string, name: string, value: unknown, version: number, opts?: WriteDocOptions): Promise<WriteDocResult> {
+  try {
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      [PLUGIN_STATE_HEADER]: PLUGIN_RUNNING,
+    }
+    const r = await fetch(pluginDocUrl(id, name, opts?.session), {
+      method: 'POST',
+      headers,
+      cache: 'no-store',
+      body: JSON.stringify({ value, version }),
+    })
+    if (r.status === 409) return { conflict: true }
+    if (!r.ok) return null
+    const body = await r.json().catch(() => ({})) as { version?: unknown, etag?: unknown }
+    if (typeof body.version !== 'number') return null
+    const etag = typeof body.etag === 'string' ? body.etag : (r.headers.get('etag') ?? '')
+    return { ok: true, version: body.version, etag }
   } catch { return null }
 }
 
@@ -133,6 +161,8 @@ export function createAppPluginDeps(changed: () => void, overrides: Partial<Host
       }
     },
     readDoc: readPluginDoc,
+    subscribeDoc: subscribeDocEvents,
+    writeDoc: writePluginDoc,
     prefs: loadPrefs,
     savePrefs,
     changed,

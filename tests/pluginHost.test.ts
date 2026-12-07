@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createPluginHost, type HostDeps, type PublicAgent, type PublicMachine, type WherdrApi } from '../app/utils/pluginHost'
+import { createDocEventHub, createPluginHost, type DocEvent, type HostDeps, type PublicAgent, type PublicMachine, type WherdrApi } from '../app/utils/pluginHost'
 import { readPrefs, type ClientPluginInfo, type PluginPrefs } from '../shared/clientPlugins'
 
 const info = (id: string): ClientPluginInfo => ({ id, name: id, version: '1', description: '', main: 'index.js' })
@@ -732,5 +732,241 @@ describe('plugin sheets and open', () => {
     const beforeStopCount = openCalls.length
     expect(await api.open('pane-1', { mode: 'chat' })).toBe(false)
     expect(openCalls).toHaveLength(beforeStopCount)
+  })
+})
+
+describe('plugin onDoc, writeDoc, and doc event hub', () => {
+  function makeDocSetup(plugins: ClientPluginInfo[], modules: Record<string, unknown>, extra: Partial<HostDeps> = {}) {
+    const hub = createDocEventHub()
+    const docSubWrappers = new Set<(ev: DocEvent) => void>()
+    let prefs: PluginPrefs = { off: [], failed: {} }
+    const deps: HostDeps = {
+      list: async () => ({ plugins, enabled: true }),
+      load: async i => ({ default: modules[i.id] }),
+      getDraft: () => null,
+      setDraft: () => {},
+      insertDraft: () => {},
+      focusDraft: () => {},
+      currentAgent: () => null,
+      agents: () => [],
+      machines: () => [],
+      subscribeNavigate: () => () => {},
+      subscribeAgents: () => () => {},
+      mountHeaderAction: () => () => {},
+      subscribeDoc: (cb) => {
+        docSubWrappers.add(cb)
+        const off = hub.subscribe(cb)
+        return () => { docSubWrappers.delete(cb); off() }
+      },
+      prefs: () => prefs,
+      savePrefs: (p) => { prefs = p },
+      changed: () => {},
+      ...extra,
+    }
+    const host = createPluginHost(deps)
+    return {
+      host,
+      hub,
+      subCount: () => docSubWrappers.size,
+      saved: () => prefs,
+      status: (id: string) => host.rows().find(r => r.id === id)?.status,
+    }
+  }
+
+  it('filters onDoc to declared manifest.docs and longest-prefix owned plugin.<id>.* with copy isolation', async () => {
+    const readerSeen: DocEvent[] = []
+    const acmeSeen: DocEvent[] = []
+    const acmeToolsSeen: DocEvent[] = []
+    const otherSeen: DocEvent[] = []
+
+    const s = makeDocSetup(
+      [
+        { id: 'reader', name: 'Reader', version: '1', description: '', main: 'index.js', docs: ['alpha-doc', 'herdr-app', 'plugin.other.secret', 'bad doc!'] },
+        { id: 'acme', name: 'Acme', version: '1', description: '', main: 'index.js', docs: ['shared'] },
+        { id: 'acme.tools', name: 'Acme Tools', version: '1', description: '', main: 'index.js', docs: [] },
+        { id: 'other', name: 'Other', version: '1', description: '', main: 'index.js' },
+      ],
+      {
+        reader: (w: WherdrApi) => w.onDoc((ev) => {
+          readerSeen.push({ ...ev })
+          ev.name = 'tampered'
+        }),
+        acme: (w: WherdrApi) => w.onDoc(ev => acmeSeen.push(ev)),
+        'acme.tools': (w: WherdrApi) => w.onDoc(ev => acmeToolsSeen.push(ev)),
+        other: (w: WherdrApi) => w.onDoc(ev => otherSeen.push(ev)),
+      },
+    )
+    await s.host.init()
+
+    expect(s.hub.receive({ type: 'doc', session: 's1', machine: '', name: 'alpha-doc', version: 1 })).toBe(true)
+    expect(s.hub.receive({ type: 'doc', session: 's1', machine: 'm1', name: 'shared', version: 2 })).toBe(true)
+    expect(s.hub.receive({ type: 'doc', session: 's1', machine: '', name: 'herdr-app', version: 3 })).toBe(true)
+    expect(s.hub.receive({ type: 'doc', session: 's1', machine: '', name: 'plugin.other.secret', version: 4 })).toBe(true)
+    expect(s.hub.receive({ type: 'doc', session: 's1', machine: '', name: 'plugin.acme.tools.cfg', version: 5 })).toBe(true)
+    expect(s.hub.receive({ type: 'doc', session: 's1', machine: '', name: 'plugin.acme.cfg', version: 6 })).toBe(true)
+
+    expect(readerSeen).toEqual([{ session: 's1', machine: '', name: 'alpha-doc', version: 1 }])
+    expect(acmeSeen).toEqual([
+      { session: 's1', machine: 'm1', name: 'shared', version: 2 },
+      { session: 's1', machine: '', name: 'plugin.acme.cfg', version: 6 },
+    ])
+    expect(acmeToolsSeen).toEqual([{ session: 's1', machine: '', name: 'plugin.acme.tools.cfg', version: 5 }])
+    expect(otherSeen).toEqual([{ session: 's1', machine: '', name: 'plugin.other.secret', version: 4 }])
+
+    // Tampering with reader's event does not corrupt other listeners on shared docs.
+    const bothShared: DocEvent[] = []
+    const s2 = makeDocSetup(
+      [
+        { id: 'first', name: 'First', version: '1', description: '', main: 'index.js', docs: ['shared'] },
+        { id: 'second', name: 'Second', version: '1', description: '', main: 'index.js', docs: ['shared'] },
+      ],
+      {
+        first: (w: WherdrApi) => w.onDoc((ev) => { ev.name = 'mutated' }),
+        second: (w: WherdrApi) => w.onDoc(ev => bothShared.push(ev)),
+      },
+    )
+    await s2.host.init()
+    s2.hub.emit({ session: 's1', machine: '', name: 'shared', version: 9 })
+    expect(bothShared).toEqual([{ session: 's1', machine: '', name: 'shared', version: 9 }])
+  })
+
+  it('tears down onDoc on stop, idempotent disposer, throw, and async rejection without harming siblings', async () => {
+    let offGood!: () => void
+    const goodSeen: DocEvent[] = []
+    const throwerCalls: number[] = []
+    const rejectorCalls: number[] = []
+    const s = makeDocSetup(
+      [
+        { id: 'good', name: 'Good', version: '1', description: '', main: 'index.js', docs: ['shared'] },
+        { id: 'thrower', name: 'Thrower', version: '1', description: '', main: 'index.js', docs: ['shared'] },
+        { id: 'rejector', name: 'Rejector', version: '1', description: '', main: 'index.js', docs: ['shared'] },
+      ],
+      {
+        good: (w: WherdrApi) => { offGood = w.onDoc(ev => goodSeen.push(ev)) },
+        thrower: (w: WherdrApi) => {
+          w.onDoc(() => {
+            throwerCalls.push(1)
+            throw new Error('sync doc fail')
+          })
+        },
+        rejector: (w: WherdrApi) => {
+          w.onDoc(async () => {
+            rejectorCalls.push(1)
+            throw new Error('async doc fail')
+          })
+        },
+      },
+    )
+    await s.host.init()
+    expect(s.subCount()).toBe(3)
+
+    s.hub.emit({ session: 's1', machine: '', name: 'shared', version: 1 })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(s.status('thrower')).toBe('failed')
+    expect(s.status('rejector')).toBe('failed')
+    expect(s.status('good')).toBe('running')
+    expect(throwerCalls).toHaveLength(1)
+    expect(rejectorCalls).toHaveLength(1)
+    expect(s.subCount()).toBe(1)
+
+    // Further events only reach good, and disposer is idempotent.
+    s.hub.emit({ session: 's1', machine: '', name: 'shared', version: 2 })
+    expect(goodSeen.map(e => e.version)).toEqual([1, 2])
+    offGood()
+    offGood()
+    expect(s.subCount()).toBe(0)
+    s.hub.emit({ session: 's1', machine: '', name: 'shared', version: 3 })
+    expect(goodSeen.map(e => e.version)).toEqual([1, 2])
+
+    // Community disable disposes surviving subscriptions too.
+    await s.host.setEnabled('good', true)
+    expect(s.subCount()).toBe(1)
+    await s.host.setCommunity(false)
+    expect(s.subCount()).toBe(0)
+  })
+
+  it('handles writeDoc 200/409/error results and enforces ownership and version checks', async () => {
+    let api!: WherdrApi
+    const writeCalls: Array<{ id: string, name: string, value: unknown, version: number, opts?: { session?: string } }> = []
+    const s = makeDocSetup(
+      [
+        { id: 'writer', name: 'Writer', version: '1', description: '', main: 'index.js', docs: ['plugin.writer.state'] },
+        { id: 'writer.tools', name: 'Writer Tools', version: '1', description: '', main: 'index.js', docs: [] },
+      ],
+      {
+        writer: (w: WherdrApi) => { api = w },
+        'writer.tools': () => {},
+      },
+      {
+        writeDoc: async (id, name, value, version, opts) => {
+          writeCalls.push({ id, name, value, version, opts })
+          if (name.endsWith('.conflict')) return { conflict: true }
+          if (name.endsWith('.boom')) throw new Error('network error')
+          return { ok: true, version: version + 1, etag: `"${version + 1}"` }
+        },
+      },
+    )
+    await s.host.init()
+
+    expect(await api.writeDoc('plugin.writer.state', { count: 1 }, 0)).toEqual({ ok: true, version: 1, etag: '"1"' })
+    expect(await api.writeDoc('plugin.writer.state', null, 1, { session: 's2' })).toEqual({ ok: true, version: 2, etag: '"2"' })
+    expect(await api.writeDoc('plugin.writer.conflict', { count: 1 }, 0)).toEqual({ conflict: true })
+    expect(await api.writeDoc('plugin.writer.boom', { count: 1 }, 0)).toBeNull()
+    expect(s.status('writer')).toBe('running')
+    expect(writeCalls).toHaveLength(4)
+    expect(writeCalls[0]).toEqual({ id: 'writer', name: 'plugin.writer.state', value: { count: 1 }, version: 0, opts: undefined })
+    expect(writeCalls[1]).toEqual({ id: 'writer', name: 'plugin.writer.state', value: null, version: 1, opts: { session: 's2' } })
+
+    // Invalid names, foreign/nested namespaces, invalid version, and undefined value never reach host writeDoc.
+    const invalidCalls: Array<[string, unknown, number]> = [
+      ['shared', { a: 1 }, 0],
+      ['herdr-app', { a: 1 }, 0],
+      ['plugin.other.state', { a: 1 }, 0],
+      ['plugin.writer.tools.cfg', { a: 1 }, 0],
+      ['bad doc!', { a: 1 }, 0],
+      ['', { a: 1 }, 0],
+      ['plugin.writer.state', { a: 1 }, -1],
+      ['plugin.writer.state', { a: 1 }, 1.5],
+      ['plugin.writer.state', { a: 1 }, Number.NaN],
+      ['plugin.writer.state', undefined, 0],
+    ]
+    for (const [name, value, version] of invalidCalls) {
+      expect(await api.writeDoc(name, value, version)).toBeNull()
+    }
+    expect(writeCalls).toHaveLength(4)
+
+    // Stopped plugin and missing writeDoc handler return null.
+    await s.host.setEnabled('writer', false)
+    expect(await api.writeDoc('plugin.writer.state', { count: 2 }, 1)).toBeNull()
+    expect(writeCalls).toHaveLength(4)
+
+    let noHostApi!: WherdrApi
+    const noHost = makeDocSetup(
+      [{ id: 'plain', name: 'Plain', version: '1', description: '', main: 'index.js' }],
+      { plain: (w: WherdrApi) => { noHostApi = w } },
+    )
+    await noHost.host.init()
+    expect(await noHostApi.writeDoc('plugin.plain.state', { a: 1 }, 0)).toBeNull()
+  })
+
+  it('doc event hub intercepts type === doc frames without passing them to state normalization', () => {
+    const hub = createDocEventHub()
+    const received: DocEvent[] = []
+    hub.subscribe(ev => received.push(ev))
+
+    const stateFrames: unknown[] = []
+    const handleFrame = (data: unknown) => {
+      if (hub.receive(data)) return
+      stateFrames.push(data)
+    }
+
+    handleFrame({ type: 'doc', session: 's1', name: 'backlot', version: 4 })
+    handleFrame({ type: 'doc', name: 123, version: 'bad' })
+    handleFrame({ ok: true, workspaces: [], panes: [] })
+
+    expect(received).toEqual([{ session: 's1', machine: '', name: 'backlot', version: 4 }])
+    expect(stateFrames).toEqual([{ ok: true, workspaces: [], panes: [] }])
   })
 })

@@ -1,7 +1,7 @@
 // wherdr plugin host: loads prebuilt ESM plugins, hands each one a `wherdr`
 // object and isolates their failures (a plugin that throws is disabled, the
 // app keeps working). Framework-free: the page supplies what it touches.
-import { clonePublicAgents, clonePublicMachines, type ClientPluginInfo, type PluginPrefs, type PublicAgent, type PublicMachine } from '../../shared/clientPlugins'
+import { clonePublicAgents, clonePublicMachines, isPluginDocName, type ClientPluginInfo, type PluginPrefs, type PublicAgent, type PublicMachine } from '../../shared/clientPlugins'
 import type { HeaderActionCleanup, HeaderActionRender } from './headerActions'
 import type { HostSheetMountRequest, PluginSheetControl } from './pluginSheets'
 
@@ -10,10 +10,68 @@ export type { HeaderActionCleanup, HeaderActionRender }
 export type { PublicAgent, PublicMachine }
 
 export interface CurrentAgent { id: string, agent: string | null, name: string | null, machine: string | null }
-export interface ReadDocOptions { etag?: string }
+export interface ReadDocOptions { etag?: string, session?: string }
 // A declared core document: its value and version tag, `notModified` for a
 // matching ETag (304), or null (refused, missing, or core unavailable).
 export type ReadDocResult = { value: unknown, etag: string } | { notModified: true } | null
+export interface DocEvent { session: string, machine: string, name: string, version: number }
+export interface WriteDocOptions { session?: string }
+// Compare-and-set write outcome: updated version/ETag on 200, conflict on 409,
+// or null when refused, invalid, stopped, or unavailable.
+export type WriteDocResult = { ok: true, version: number, etag: string } | { conflict: true } | null
+
+/** Extracts a valid `type === 'doc'` notification frame, or null when unrelated or malformed. */
+export function parseDocEvent(raw: unknown): DocEvent | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  if (r.type !== 'doc') return null
+  if (typeof r.name !== 'string' || !r.name) return null
+  if (typeof r.version !== 'number' || !Number.isFinite(r.version)) return null
+  return {
+    session: typeof r.session === 'string' ? r.session : '',
+    machine: typeof r.machine === 'string' ? r.machine : '',
+    name: r.name,
+    version: r.version,
+  }
+}
+
+/** Broadcasts `/ws/events` document invalidations with per-listener isolation. */
+export function createDocEventHub() {
+  const subs = new Set<(event: DocEvent) => void>()
+  const subscribe = (cb: (event: DocEvent) => void): () => void => {
+    subs.add(cb)
+    return () => { subs.delete(cb) }
+  }
+  const emit = (event: DocEvent) => {
+    for (const sub of [...subs]) {
+      if (!subs.has(sub)) continue
+      try { sub({ ...event }) } catch { /* a listener failure stays isolated */ }
+    }
+  }
+  // Claims any `type === 'doc'` frame (even malformed) so callers skip HerdrState normalization.
+  const receive = (raw: unknown): boolean => {
+    if (!raw || typeof raw !== 'object' || (raw as { type?: unknown }).type !== 'doc') return false
+    const ev = parseDocEvent(raw)
+    if (ev) emit(ev)
+    return true
+  }
+  return { subscribe, emit, receive }
+}
+
+function ownsPluginDoc(id: string, name: string, knownIds: Iterable<string>): boolean {
+  if (!name.startsWith(`plugin.${id}.`)) return false
+  let winner = id
+  for (const pid of knownIds) {
+    if (pid.length > winner.length && name.startsWith(`plugin.${pid}.`)) winner = pid
+  }
+  return winner === id
+}
+
+function canReceiveDoc(info: ClientPluginInfo, name: string, knownIds: Iterable<string>): boolean {
+  if (name === 'herdr-app' || !isPluginDocName(name)) return false
+  if (name.startsWith('plugin.')) return ownsPluginDoc(info.id, name, knownIds)
+  return Boolean(info.docs?.includes(name))
+}
 export type PluginSheetCleanup = () => void
 export type PluginSheetRender = (
   el: HTMLElement,
@@ -54,6 +112,10 @@ export interface WherdrApi {
   open: (agentId: string, opts?: OpenAgentOptions) => Promise<boolean>
   // Reads a name the plugin's manifest declares, through the host route.
   readDoc: (name: string, opts?: ReadDocOptions) => Promise<ReadDocResult>
+  // Subscribes to live invalidations for manifest-declared or owned `plugin.<id>.*` docs; returns the disposer.
+  onDoc: (cb: (event: DocEvent) => unknown) => () => void
+  // Writes an owned `plugin.<id>.*` document with optimistic compare-and-set.
+  writeDoc: (name: string, value: unknown, version: number, opts?: WriteDocOptions) => Promise<WriteDocResult>
 }
 type Plugin = ((w: WherdrApi) => unknown) | { activate: (w: WherdrApi) => unknown, deactivate?: () => unknown }
 
@@ -81,6 +143,10 @@ export interface HostDeps {
   openAgent?: (agentId: string, opts?: OpenAgentOptions) => Promise<boolean>
   // Reads a declared document of a plugin; absent in tests that do not use it.
   readDoc?: (id: string, name: string, opts?: ReadDocOptions) => Promise<ReadDocResult>
+  // Subscribes to live core document invalidations; absent in tests that do not use it.
+  subscribeDoc?: (cb: (event: DocEvent) => void) => () => void
+  // Writes an owned `plugin.<id>.*` document with CAS; absent in tests that do not use it.
+  writeDoc?: (id: string, name: string, value: unknown, version: number, opts?: WriteDocOptions) => Promise<WriteDocResult>
   prefs: () => PluginPrefs
   savePrefs: (p: PluginPrefs) => void
   // Called when anything about a plugin's state changed (the Settings list).
@@ -128,7 +194,8 @@ export function createPluginHost(deps: HostDeps) {
   // undo everything the plugin registered when it stops for any reason,
   // whether deactivate() exists or not, and a throw or a rejected promise in
   // a host-invoked callback disables that plugin only.
-  function apiFor(id: string, run: number): WherdrApi {
+  function apiFor(info: ClientPluginInfo, run: number): WherdrApi {
+    const id = info.id
     const own = new Set<() => void>()
     subs.set(id, own)
     const isCurrent = () => subs.get(id) === own && runs.get(id) === run
@@ -312,6 +379,23 @@ export function createPluginHost(deps: HostDeps) {
           return isCurrent() ? result : null
         } catch { return null }
       },
+      onDoc: cb => subscribeGuarded<DocEvent>('onDoc', (dispatch) => {
+        if (!deps.subscribeDoc) return () => {}
+        return deps.subscribeDoc((ev) => {
+          if (ev && canReceiveDoc(info, ev.name, infos.map(i => i.id))) dispatch(ev)
+        })
+      }, cb, ev => ({ ...ev })),
+      writeDoc: async (name, value, version, opts) => {
+        if (!isCurrent() || !deps.writeDoc) return null
+        if (typeof name !== 'string' || !name || !isPluginDocName(name)) return null
+        if (!ownsPluginDoc(id, name, infos.map(i => i.id))) return null
+        if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0) return null
+        if (value === undefined) return null
+        try {
+          const result = await deps.writeDoc(id, name, value, version, opts)
+          return isCurrent() ? result : null
+        } catch { return null }
+      },
     }
   }
 
@@ -344,7 +428,7 @@ export function createPluginHost(deps: HostDeps) {
       const fn = typeof plugin === 'function' ? plugin : plugin && typeof plugin.activate === 'function' ? plugin.activate.bind(plugin) : null
       if (!fn) throw new Error('The bundle has no default export (a function or { activate })')
       if (typeof plugin === 'object') instances.set(info.id, plugin)
-      await withTimeout(Promise.resolve(fn(apiFor(info.id, run))), deps.timeoutMs ?? 8000, 'Activation timed out')
+      await withTimeout(Promise.resolve(fn(apiFor(info, run))), deps.timeoutMs ?? 8000, 'Activation timed out')
       // Stale (turned off, failed or started again while it activated): stop()
       // already undid its registrations, and any late one disposes itself.
       if (!live()) return
