@@ -32,7 +32,7 @@ const effTarget = computed(() => {
   return tgt ? { machine: tgt.machine, ...(tgt.session !== undefined ? { session: tgt.session } : {}) } : {}
 })
 const effQueue = computed<BacklotQueueLike | undefined>(() => props.queue ?? injected?.queue ?? undefined)
-const finishedCount = computed(() => effStudios.value.filter(s => s.state === 'finished' || s.state === 'done').length)
+const finishedCount = computed(() => effStudios.value.filter(s => (s.state === 'finished' || s.state === 'done') && !s.needs_upgrade).length)
 
 const newStudioOpen = ref(false)
 const archiveOpen = ref(false)
@@ -42,6 +42,7 @@ const archiveAllFinished = ref(false)
 const archiveInitialName = ref<string | null>(null)
 
 function openArchive(mode: ArchiveSheetMode, studio: BacklotStudio | null = null, allFinished = false, initialArchived: string | null = null) {
+  if (studio?.needs_upgrade) return
   archiveMode.value = mode
   archiveStudio.value = studio
   archiveAllFinished.value = allFinished
@@ -50,6 +51,7 @@ function openArchive(mode: ArchiveSheetMode, studio: BacklotStudio | null = null
 }
 
 function stateClass(s: BacklotStudio): string {
+  if (s.needs_upgrade) return 'blocked'
   if (s.state === 'finished' || s.state === 'done') return 'done'
   if ((s.waiting ?? 0) > 0 || (s.open_reviews ?? 0) > 0) return 'blocked'
   return 'working'
@@ -114,12 +116,13 @@ function stateClass(s: BacklotStudio): string {
                 <span class="card-state" :class="stateClass(s)" aria-hidden="true"><i /></span>
                 <span class="bl-mgr-row-title">{{ s.title || s.id }}</span>
                 <span class="bl-mgr-badge">{{ s.state }}</span>
+                <span v-if="s.needs_upgrade" class="bl-mgr-badge" :data-testid="`backlot-manage-upgrade-${s.id}`">{{ t('Upgrade backlot') }}</span>
               </div>
               <div class="bl-mgr-actions">
                 <button
                   type="button"
                   class="bl-mgr-btn"
-                  :disabled="stopped"
+                  :disabled="stopped || Boolean(s.needs_upgrade)"
                   :data-testid="`backlot-manage-finish-${s.id}`"
                   @click="openArchive(s.state === 'finished' || s.state === 'done' ? 'prune' : 'finish', s)"
                 >
@@ -128,7 +131,7 @@ function stateClass(s: BacklotStudio): string {
                 <button
                   type="button"
                   class="bl-mgr-btn bl-mgr-btn-danger"
-                  :disabled="stopped"
+                  :disabled="stopped || Boolean(s.needs_upgrade)"
                   :data-testid="`backlot-manage-delete-${s.id}`"
                   @click="openArchive('delete', s)"
                 >
@@ -190,7 +193,7 @@ function stateClass(s: BacklotStudio): string {
       :archived="effArchived"
       :initial-archived="archiveInitialName"
       :all-finished="archiveAllFinished"
-      :stopped="stopped"
+      :stopped="stopped || Boolean(archiveStudio?.needs_upgrade)"
       :target="effTarget"
       :queue="effQueue"
       :refresh-catalog="refreshCatalog"

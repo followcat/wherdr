@@ -47,6 +47,7 @@ const effTarget = computed(() => {
 const activeMode = ref<ArchiveSheetMode>(props.mode ?? 'finish')
 const selectedStudioId = ref(props.studio?.id ?? '')
 const selectedArchivedName = ref('')
+const prefilledArchived = ref<BacklotArchivedStudio | null>(null)
 const allFinished = ref(Boolean(props.allFinished))
 const finishReason = ref('')
 const restoreName = ref('')
@@ -66,14 +67,18 @@ const modeItems = computed<SettingsChoiceItem<ArchiveSheetMode>[]>(() => [
   { label: t('Restore'), value: 'restore' },
 ])
 
-const selectedStudio = computed(() => effStudios.value.find(s => s.id === selectedStudioId.value) ?? props.studio ?? effStudios.value[0] ?? null)
+const selectedStudio = computed(() => effStudios.value.find(s => s.id === selectedStudioId.value) ?? props.studio ?? effStudios.value.find(s => !s.needs_upgrade) ?? effStudios.value[0] ?? null)
 const selectedArchived = computed(() => {
-  if (selectedArchivedName.value) {
-    return effArchived.value.find(a => a.name === selectedArchivedName.value)
-      ?? { name: selectedArchivedName.value, stamp: '', studio: selectedArchivedName.value, last_ms: 0 }
-  }
-  return effArchived.value[0] ?? null
+  if (!selectedArchivedName.value) return effArchived.value[0] ?? null
+  return effArchived.value.find(a => a.name === selectedArchivedName.value)
+    ?? (prefilledArchived.value?.name === selectedArchivedName.value ? prefilledArchived.value : null)
 })
+const selectedStudioLocked = computed(() => activeMode.value !== 'restore' && !(activeMode.value === 'prune' && allFinished.value) && Boolean(selectedStudio.value?.needs_upgrade))
+const pruneAllBlocked = computed(() => activeMode.value === 'prune' && allFinished.value && (() => {
+  const done = effStudios.value.filter(s => s.state === 'finished' || s.state === 'done')
+  return done.length > 0 && done.every(s => Boolean(s.needs_upgrade))
+})())
+const mutationLocked = computed(() => Boolean(props.stopped) || selectedStudioLocked.value || pruneAllBlocked.value)
 
 const sheetTitle = computed(() => (
   activeMode.value === 'finish' ? t('Finish studio')
@@ -90,14 +95,19 @@ const hasTarget = computed(() => activeMode.value === 'restore'
     : Boolean(selectedStudio.value))
 
 const canCommit = computed(() => {
-  if (props.stopped || busy.value || !effQueue.value || !hasTarget.value) return false
+  if (mutationLocked.value || busy.value || !effQueue.value || !hasTarget.value) return false
   if (activeMode.value === 'finish') return true
   if (!dryRunResult.value) return false
   if (needsToken.value && !confirmToken.value) return false
   return !(dirtyGateActive.value && !force.value)
 })
 
+let dryRunSeq = 0
+
 function resetDryRunState() {
+  dryRunSeq += 1
+  busy.value = false
+  prefilledArchived.value = null
   dryRunResult.value = null
   dryRunLines.value = []
   confirmToken.value = null
@@ -125,13 +135,15 @@ function currentAction(dryRun: boolean) {
 }
 
 async function runDryRun() {
-  if (activeMode.value === 'finish' || !effQueue.value || props.stopped) return
+  if (activeMode.value === 'finish' || !effQueue.value || mutationLocked.value) return
   const action = currentAction(true)
   if (!action) return
-  busy.value = true
   resetDryRunState()
+  const seq = dryRunSeq
+  busy.value = true
   try {
     const res = await effQueue.value.enqueue(action, { machine: effTarget.value.machine, session: effTarget.value.session, as: 'user' })
+    if (seq !== dryRunSeq || !open.value) return
     const payload = (res.result ?? null) as Record<string, unknown> | null
     if (!res.ok) {
       error.value = res.error || t('Dry run failed.')
@@ -145,7 +157,7 @@ async function runDryRun() {
     dirtyGateActive.value = hasDirtyWorktreeSignal(payload, null) && !force.value
   }
   finally {
-    busy.value = false
+    if (seq === dryRunSeq) busy.value = false
   }
 }
 
@@ -168,6 +180,7 @@ function triggerToastRestore(archivedName: string) {
       preservePrefill = true
       activeMode.value = 'restore'
       selectedArchivedName.value = s.archivedName
+      prefilledArchived.value = { name: s.archivedName, stamp: '', studio: s.archivedName, last_ms: 0 }
       restoreName.value = ''
       dryRunResult.value = s.payload
       dryRunLines.value = s.lines
@@ -234,22 +247,30 @@ watch(() => props.mode, (m) => { if (m) activeMode.value = m })
 watch(() => props.studio?.id, (id) => { if (id) selectedStudioId.value = id })
 watch(() => props.allFinished, (v) => { if (v !== undefined) allFinished.value = v })
 
+watch(effArchived, (list) => {
+  if (preservePrefill || prefilledArchived.value?.name === selectedArchivedName.value) return
+  if (selectedArchivedName.value && !list.some(a => a.name === selectedArchivedName.value)) selectedArchivedName.value = list[0]?.name ?? ''
+})
+
 watch(open, async (v) => {
-  if (!v || preservePrefill) return
+  if (!v) { resetDryRunState(); return }
+  if (preservePrefill) return
   syncingReset = true
   try {
     if (props.mode) activeMode.value = props.mode
+    allFinished.value = Boolean(props.allFinished)
+    finishReason.value = ''
+    restoreName.value = ''
     if (props.studio?.id) selectedStudioId.value = props.studio.id
-    else if (!selectedStudioId.value && effStudios.value.length) selectedStudioId.value = effStudios.value[0]!.id
-    if (props.initialArchived) selectedArchivedName.value = props.initialArchived
-    else if (!selectedArchivedName.value && effArchived.value.length) selectedArchivedName.value = effArchived.value[0]!.name
+    else if (!selectedStudioId.value || !effStudios.value.some(s => s.id === selectedStudioId.value)) {
+      selectedStudioId.value = effStudios.value.find(s => !s.needs_upgrade)?.id ?? effStudios.value[0]?.id ?? ''
+    }
+    selectedArchivedName.value = props.initialArchived || effArchived.value[0]?.name || ''
     force.value = false
     resetDryRunState()
     await nextTick()
   }
-  finally {
-    syncingReset = false
-  }
+  finally { syncingReset = false }
   if (open.value && activeMode.value !== 'finish') void runDryRun()
 }, { immediate: true })
 
@@ -274,38 +295,37 @@ watch(force, () => {
   if (activeMode.value === 'prune' || activeMode.value === 'delete') void runDryRun()
 })
 </script>
-
 <template>
   <AppSheet v-model:open="open" :title="sheetTitle" wide screen :top="top">
     <div class="bl-mgr" data-testid="backlot-archive-sheet">
       <SettingsChoice v-model="activeMode" :items="modeItems" :label="t('Lifecycle action')" :disabled="busy" data-testid="backlot-archive-mode" />
-
       <div v-if="activeMode !== 'restore' && effStudios.length > 1 && !(activeMode === 'prune' && allFinished)" class="bl-mgr-sec">
         <span class="bl-mgr-label">{{ t('Studio') }}</span>
         <div class="bl-mgr-list">
-          <button v-for="s in effStudios" :key="s.id" type="button" class="bl-mgr-repo-btn" :class="{ selected: selectedStudio?.id === s.id }" :data-testid="`backlot-archive-studio-${s.id}`" @click="selectedStudioId = s.id">
+          <button v-for="s in effStudios" :key="s.id" type="button" class="bl-mgr-repo-btn" :class="{ selected: selectedStudio?.id === s.id }" :disabled="busy || Boolean(s.needs_upgrade)" :data-testid="`backlot-archive-studio-${s.id}`" @click="selectedStudioId = s.id">
             <span class="bl-mgr-row-main">
               <span class="bl-mgr-row-title">{{ s.title || s.id }}</span>
               <span class="bl-mgr-badge">{{ s.state }}</span>
+              <span v-if="s.needs_upgrade" class="bl-mgr-badge">{{ t('Upgrade backlot') }}</span>
             </span>
           </button>
         </div>
       </div>
-
+      <div v-if="selectedStudioLocked || pruneAllBlocked" class="bl-mgr-warn" role="status" data-testid="backlot-archive-upgrade-banner">{{ t('Upgrade backlot') }}</div>
       <template v-if="activeMode === 'finish'">
         <p v-if="!selectedStudio" class="bl-mgr-meta">{{ t('No studio selected.') }}</p>
         <template v-else>
           <div class="bl-mgr-ctx">{{ selectedStudio.title || selectedStudio.id }} · {{ selectedStudio.state }}</div>
           <div class="bl-mgr-field">
             <label class="bl-mgr-label" for="bl-finish-reason">{{ t('Reason') }}</label>
-            <input id="bl-finish-reason" v-model="finishReason" type="text" class="bl-mgr-input" :placeholder="t('Optional 1-line finish note')" maxlength="240" :disabled="busy" data-testid="backlot-finish-reason">
+            <input id="bl-finish-reason" v-model="finishReason" type="text" class="bl-mgr-input" :placeholder="t('Optional 1-line finish note')" maxlength="240" :disabled="busy || mutationLocked" data-testid="backlot-finish-reason">
           </div>
           <label class="bl-mgr-switch-row">
             <span class="bl-mgr-switch-copy">
               <span class="bl-mgr-switch-title">{{ t('Force finish') }}</span>
               <span class="bl-mgr-meta">{{ t('Finish even if tasks remain active.') }}</span>
             </span>
-            <USwitch v-model="force" size="lg" :disabled="busy" data-testid="backlot-archive-force" />
+            <USwitch v-model="force" size="lg" :disabled="busy || mutationLocked" data-testid="backlot-archive-force" />
           </label>
         </template>
       </template>
@@ -328,7 +348,7 @@ watch(force, () => {
             <span class="bl-mgr-switch-title">{{ t('Force despite dirty or unmerged worktrees') }}</span>
             <span class="bl-mgr-meta">{{ t('Refreshes dry run and confirmation token with --force.') }}</span>
           </span>
-          <USwitch v-model="force" size="lg" :disabled="busy" data-testid="backlot-archive-force" />
+          <USwitch v-model="force" size="lg" :disabled="busy || mutationLocked" data-testid="backlot-archive-force" />
         </label>
       </template>
 
@@ -336,7 +356,7 @@ watch(force, () => {
         <p v-if="!effArchived.length" class="bl-mgr-meta" data-testid="backlot-archive-empty">{{ t('No archived studios.') }}</p>
         <template v-else>
           <div class="bl-mgr-list">
-            <button v-for="a in effArchived" :key="a.name" type="button" class="bl-mgr-repo-btn" :class="{ selected: selectedArchived?.name === a.name }" :data-testid="`backlot-restore-entry-${a.name}`" @click="selectedArchivedName = a.name">
+            <button v-for="a in effArchived" :key="a.name" type="button" class="bl-mgr-repo-btn" :class="{ selected: selectedArchived?.name === a.name }" :disabled="busy" :data-testid="`backlot-restore-entry-${a.name}`" @click="selectedArchivedName = a.name">
               <span class="bl-mgr-row-main">
                 <span class="bl-mgr-row-title">{{ a.studio }}</span>
                 <span class="bl-mgr-badge">{{ a.stamp }}</span>
@@ -358,7 +378,7 @@ watch(force, () => {
 
       <div class="bl-mgr-footer">
         <button type="button" class="bl-mgr-btn" :disabled="busy" @click="open = false">{{ t('Cancel') }}</button>
-        <button v-if="activeMode !== 'finish'" type="button" class="bl-mgr-btn" :disabled="busy || !hasTarget || stopped" data-testid="backlot-archive-dry-run" @click="runDryRun">
+        <button v-if="activeMode !== 'finish'" type="button" class="bl-mgr-btn" :disabled="busy || !hasTarget || mutationLocked" data-testid="backlot-archive-dry-run" @click="runDryRun">
           {{ busy ? t('Checking…') : t('Dry run') }}
         </button>
         <button type="button" class="bl-mgr-btn" :class="activeMode === 'delete' ? 'bl-mgr-btn-danger' : 'bl-mgr-btn-primary'" :disabled="!canCommit" data-testid="backlot-archive-commit" @click="commitAction">

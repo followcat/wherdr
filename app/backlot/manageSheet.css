@@ -231,7 +231,8 @@
   border-color: var(--danger);
   color: var(--danger);
 }
-.bl-mgr-btn:disabled {
+.bl-mgr-btn:disabled,
+.bl-mgr-repo-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }

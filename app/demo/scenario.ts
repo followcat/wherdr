@@ -439,11 +439,11 @@ export function backlotSummaryDoc(now: number): BacklotSummary {
 }
 
 export const DEFAULT_CAST: BacklotDefaultCast = {
-  producer: { runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
-  director: { runner: 'claude', model: 'claude-opus-4-1', effort: 'high' },
-  writer: { runner: 'codex', model: 'gpt-5-codex', effort: 'medium' },
+  max_actors: 4,
+  producer: { runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high', permission_profile: 'standard' },
+  director: { runner: 'claude', model: 'claude-opus-4-1', effort: 'high', permission_profile: 'standard' },
+  writer: { runner: 'codex', model: 'gpt-5-codex', effort: 'medium', permission_profile: 'standard' },
   candidates: [{ name: 'actor-a', runner: 'claude', model: 'claude-sonnet-4-5', effort: 'medium', permission_profile: 'worktree' }],
-  limits: { max_actors: 4 },
 }
 
 export interface DemoRepoEntry {

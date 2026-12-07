@@ -724,6 +724,7 @@ export interface BacklotHollywoodCfg {
 }
 
 export interface BacklotDefaultCast {
+  max_actors?: number
   producer?: Record<string, unknown>
   director?: Record<string, unknown>
   writer?: Record<string, unknown>
@@ -1318,6 +1319,7 @@ export function parseBacklotCatDoc(raw: unknown): BacklotCatalog | null {
   const dcRaw = isObject(raw.default_cast) ? raw.default_cast : null
   const defaultCast: BacklotDefaultCast | null = dcRaw
     ? {
+      ...(typeof dcRaw.max_actors === 'number' && Number.isFinite(dcRaw.max_actors) ? { max_actors: dcRaw.max_actors } : {}),
       ...(isObject(dcRaw.producer) ? { producer: dcRaw.producer } : {}),
       ...(isObject(dcRaw.director) ? { director: dcRaw.director } : {}),
       ...(isObject(dcRaw.writer) ? { writer: dcRaw.writer } : {}),

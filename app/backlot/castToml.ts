@@ -16,11 +16,21 @@ export interface CastDraft {
   candidateName: string
   candidate: CastRolePick
   permissionProfile: CandidatePermissionProfile
+  rolePermissions?: {
+    producer: CandidatePermissionProfile
+    director: CandidatePermissionProfile
+    writer: CandidatePermissionProfile
+  }
   maxActors: number
 }
 
 function asStr(v: unknown): string {
   return typeof v === 'string' ? v.trim() : ''
+}
+
+function normalizePermissionProfile(v: unknown, fallback: CandidatePermissionProfile): CandidatePermissionProfile {
+  const s = asStr(v)
+  return s === 'standard' || s === 'readonly' || s === 'worktree' ? s : fallback
 }
 
 function tomlStr(v: string): string {
@@ -53,27 +63,35 @@ export function createCastDraft(defaultCast: BacklotDefaultCast | null | undefin
   const firstCandidate = Array.isArray(defaultCast?.candidates) ? defaultCast.candidates[0] : undefined
   const candidateName = asStr(firstCandidate?.name) || 'actor-a'
   const candidate = pickRoleDefaults(firstCandidate, runners, producer)
-  const rawPerm = asStr(firstCandidate?.permission_profile)
-  const permissionProfile: CandidatePermissionProfile = rawPerm === 'standard' || rawPerm === 'readonly' || rawPerm === 'worktree'
-    ? rawPerm
-    : 'worktree'
-  const rawMax = defaultCast?.limits?.max_actors
+  const permissionProfile = normalizePermissionProfile(firstCandidate?.permission_profile, 'worktree')
+  const rolePermissions = {
+    producer: normalizePermissionProfile(defaultCast?.producer?.permission_profile, 'standard'),
+    director: normalizePermissionProfile(defaultCast?.director?.permission_profile, 'standard'),
+    writer: normalizePermissionProfile(defaultCast?.writer?.permission_profile, 'standard'),
+  }
+  const rawMax = defaultCast?.max_actors ?? defaultCast?.limits?.max_actors
   const maxActors = typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax >= 1 ? Math.floor(rawMax) : 4
-  return { producer, director, writer, candidateName, candidate, permissionProfile, maxActors }
+  return { producer, director, writer, candidateName, candidate, permissionProfile, rolePermissions, maxActors }
 }
 
-function renderRoleSection(header: string, pick: CastRolePick, extraLines: string[] = []): string {
+function renderRoleSection(header: string, pick: CastRolePick, permissionProfile: CandidatePermissionProfile = 'standard'): string {
   const lines = [`[${header}]`, `runner = ${tomlStr(pick.runner)}`]
   if (pick.model.trim()) lines.push(`model = ${tomlStr(pick.model.trim())}`)
   if (pick.effort.trim()) lines.push(`effort = ${tomlStr(pick.effort.trim())}`)
-  return [...lines, ...extraLines].join('\n')
+  lines.push(`permission_profile = ${tomlStr(permissionProfile)}`)
+  return lines.join('\n')
 }
 
 export function renderCastToml(draft: CastDraft, defaultCast?: BacklotDefaultCast | null): string {
+  const rolePerms = draft.rolePermissions
+  const producerPerm = rolePerms?.producer ?? normalizePermissionProfile(defaultCast?.producer?.permission_profile, 'standard')
+  const directorPerm = rolePerms?.director ?? normalizePermissionProfile(defaultCast?.director?.permission_profile, 'standard')
+  const writerPerm = rolePerms?.writer ?? normalizePermissionProfile(defaultCast?.writer?.permission_profile, 'standard')
+  const maxActors = Math.max(1, Math.floor(draft.maxActors || 4))
   const sections = [
-    renderRoleSection('producer', draft.producer),
-    renderRoleSection('director', draft.director),
-    renderRoleSection('writer', draft.writer),
+    renderRoleSection('producer', draft.producer, producerPerm),
+    renderRoleSection('director', draft.director, directorPerm),
+    renderRoleSection('writer', draft.writer, writerPerm),
     [
       '[[candidates]]',
       `name = ${tomlStr(draft.candidateName.trim() || 'actor-a')}`,
@@ -84,15 +102,15 @@ export function renderCastToml(draft: CastDraft, defaultCast?: BacklotDefaultCas
     ].join('\n'),
   ]
 
-  const extraLimits: string[] = [`max_actors = ${Math.max(1, Math.floor(draft.maxActors || 4))}`]
+  const extraLimits: string[] = []
   if (defaultCast?.limits) {
     for (const [key, val] of Object.entries(defaultCast.limits)) {
       if (key === 'max_actors' || typeof val !== 'number' || !Number.isFinite(val)) continue
       extraLimits.push(`${key} = ${Math.floor(val)}`)
     }
   }
-  sections.push(['[limits]', ...extraLimits].join('\n'))
-  return `${sections.join('\n\n')}\n`
+  if (extraLimits.length) sections.push(['[limits]', ...extraLimits].join('\n'))
+  return `max_actors = ${maxActors}\n\n${sections.join('\n\n')}\n`
 }
 
 export function slugifyStudioId(name: string): string {

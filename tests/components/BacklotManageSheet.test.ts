@@ -8,7 +8,7 @@ import BacklotManageSheet from '~/backlot/BacklotManageSheet.vue'
 import BacklotNewStudioSheet from '~/backlot/BacklotNewStudioSheet.vue'
 import BacklotCastEditor from '~/backlot/BacklotCastEditor.vue'
 import BacklotArchiveSheet from '~/backlot/BacklotArchiveSheet.vue'
-import { extractArchivedRestoreTarget, pickRoleDefaults } from '~/backlot/castToml'
+import { createCastDraft, extractArchivedRestoreTarget, pickRoleDefaults, renderCastToml } from '~/backlot/castToml'
 import { computeConfirmToken } from '~/backlot/reqQueue'
 import { setBacklotRuntime, createBacklotRuntime } from '~/backlot/boot'
 import { setToaster } from '~/composables/useHerdr'
@@ -132,11 +132,11 @@ const baseCatalog: BacklotCatalog = {
   ],
   hollywood_cfg: { configured: true, runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
   default_cast: {
-    producer: { runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
-    director: { runner: 'claude', model: 'claude-opus-4-1', effort: 'high' },
-    writer: { runner: 'codex', model: 'gpt-5-codex', effort: 'medium' },
+    max_actors: 4,
+    producer: { runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high', permission_profile: 'standard' },
+    director: { runner: 'claude', model: 'claude-opus-4-1', effort: 'high', permission_profile: 'standard' },
+    writer: { runner: 'codex', model: 'gpt-5-codex', effort: 'medium', permission_profile: 'standard' },
     candidates: [{ name: 'actor-a', runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high', permission_profile: 'worktree' }],
-    limits: { max_actors: 4 },
   },
   archived: [
     { name: 'acme-api-20261201', stamp: '20261201', studio: 'acme-api', repo: '/home/user/code/acme-api', requirement: 'API v1', last_ms: 1_700_000_000_000 },
@@ -583,23 +583,41 @@ it('disables studioLocked archive actions, renders Prune… for done studios, in
     studioSheet.unmount()
   }
 
-  // 3. BacklotManageSheet renders Prune… for state === 'done'
+  // 3. BacklotManageSheet locks needs_upgrade studios as Upgrade backlot while showing Prune… for state === 'done'
+  const mixedSummary: BacklotSummary = {
+    ...lockedSummary,
+    studios: [
+      lockedSummary.studios[0]!,
+      { ...baseSummary.studios[0]!, id: 'acme-done', title: 'Acme Done', state: 'done', needs_upgrade: false },
+    ],
+  }
   const manage = await mountSuspended(BacklotManageSheet, {
     props: {
       open: true,
       studios: lockedSummary.studios,
-      archived: [],
-      runners: baseCatalog.runners,
-      defaultCast: baseCatalog.default_cast,
-      home: baseCatalog.home,
+      catalog: { ...baseCatalog, archived: [] },
       queue: h.runtime.queue,
     },
     global,
     attachTo: document.body,
   })
   try {
+    const lockedCard = document.querySelector('[data-testid="backlot-manage-studio-locked-studio"]') as HTMLElement
+    expect(lockedCard.textContent?.toLowerCase()).toContain('upgrade backlot')
     const doneBtn = document.querySelector('[data-testid="backlot-manage-finish-locked-studio"]') as HTMLButtonElement
+    const delBtn = document.querySelector('[data-testid="backlot-manage-delete-locked-studio"]') as HTMLButtonElement
     expect(doneBtn.textContent?.trim()).toBe('Prune…')
+    expect(doneBtn.disabled).toBe(true)
+    expect(delBtn.disabled).toBe(true)
+    expect(document.querySelector('[data-testid="backlot-manage-prune-all"]')).toBeNull()
+
+    await manage.setProps({ studios: mixedSummary.studios })
+    await nextTick()
+    const pruneAllBtn = document.querySelector('[data-testid="backlot-manage-prune-all"]') as HTMLButtonElement
+    expect(pruneAllBtn).not.toBeNull()
+    expect(pruneAllBtn.textContent).toContain('1')
+    expect((document.querySelector('[data-testid="backlot-manage-finish-acme-done"]') as HTMLButtonElement).disabled).toBe(false)
+    expect((document.querySelector('[data-testid="backlot-manage-finish-locked-studio"]') as HTMLButtonElement).disabled).toBe(true)
   }
   finally {
     manage.unmount()
@@ -668,5 +686,210 @@ it('disables studioLocked archive actions, renders Prune… for done studios, in
   finally {
     ns.unmount()
     h.runtime.stop()
+  }
+})
+
+it('renders top-level max_actors, omits empty [limits], and writes fixed-role permission_profile in cast.toml', () => {
+  const draft = createCastDraft(
+    {
+      max_actors: 4,
+      producer: { runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
+      director: { runner: 'claude', model: 'claude-opus-4-1', effort: 'high', permission_profile: 'worktree' },
+      writer: { runner: 'codex', model: 'gpt-5-codex', effort: 'medium', permission_profile: 'readonly' },
+      candidates: [{ name: 'actor-a', runner: 'claude', model: 'claude-sonnet-4-5', effort: 'medium', permission_profile: 'worktree' }],
+    },
+    baseCatalog.runners,
+  )
+  const toml = renderCastToml(draft)
+  expect(toml.indexOf('max_actors = 4')).toBeGreaterThanOrEqual(0)
+  expect(toml.indexOf('max_actors = 4')).toBeLessThan(toml.indexOf('[producer]'))
+  expect(toml).not.toContain('[limits]')
+  expect(toml).toMatch(/\[producer\][\s\S]*?permission_profile = "standard"/)
+  expect(toml).toMatch(/\[director\][\s\S]*?permission_profile = "worktree"/)
+  expect(toml).toMatch(/\[writer\][\s\S]*?permission_profile = "readonly"/)
+
+  // Legacy limits.max_actors is lifted to top-level and [limits] only emits per-runner caps when present
+  const legacyWithCaps = {
+    producer: { runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
+    director: { runner: 'claude', model: 'claude-opus-4-1', effort: 'high' },
+    writer: { runner: 'codex', model: 'gpt-5-codex', effort: 'medium' },
+    candidates: [{ name: 'actor-a', runner: 'claude', model: 'claude-sonnet-4-5', effort: 'medium', permission_profile: 'worktree' }],
+    limits: { max_actors: 5, claude: 3 },
+  }
+  const capsToml = renderCastToml(createCastDraft(legacyWithCaps, baseCatalog.runners), legacyWithCaps)
+  expect(capsToml.indexOf('max_actors = 5')).toBeLessThan(capsToml.indexOf('[producer]'))
+  expect(capsToml).toMatch(/\[limits\]\nclaude = 3\b/)
+  expect(capsToml).not.toMatch(/\[limits\][\s\S]*max_actors/)
+})
+
+it('disables archive pickers while busy and drops stale out-of-order dry_run responses', async () => {
+  const deferred: Array<{ studio?: string, resolve: (val: { ok: boolean, error?: string, result?: unknown }) => void }> = []
+  const submittedCommits: Array<{ action: BacklotReqAction, token?: string | null }> = []
+  const raceQueue = {
+    enqueue(action: BacklotReqAction, options?: { confirm_token?: string | null }) {
+      if ('dry_run' in action && action.dry_run) {
+        return new Promise<{ ok: boolean, error?: string, result?: unknown }>((resolve) => {
+          deferred.push({ studio: 'studio' in action ? action.studio : undefined, resolve })
+        })
+      }
+      submittedCommits.push({ action, token: options?.confirm_token })
+      return Promise.resolve({ ok: true, result: { ok: true } })
+    },
+  }
+  const studios = [
+    baseSummary.studios[0]!,
+    { ...baseSummary.studios[0]!, id: 'acme-api', title: 'Acme API' },
+  ]
+  const wrapper = await mountSuspended(BacklotArchiveSheet, {
+    props: {
+      open: true,
+      mode: 'delete',
+      studio: studios[0]!,
+      studios,
+      archived: baseCatalog.archived,
+      queue: raceQueue,
+    },
+    global,
+    attachTo: document.body,
+  })
+  try {
+    await vi.waitFor(() => expect(deferred.length).toBe(1))
+    expect(deferred[0]!.studio).toBe('acme-shop')
+    expect((document.querySelector('[data-testid="backlot-archive-studio-acme-api"]') as HTMLButtonElement).disabled).toBe(true)
+
+    // Switch mode via close+reopen while first dry_run is still in flight
+    await wrapper.setProps({ open: false })
+    await wrapper.setProps({ open: true, studio: studios[1]! })
+    await vi.waitFor(() => expect(deferred.length).toBe(2))
+    expect(deferred[1]!.studio).toBe('acme-api')
+
+    // Newer request (#2) resolves first
+    deferred[1]!.resolve({ ok: true, result: { confirm_token: 'tok-api', steps: ['delete acme-api'] } })
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-archive-preview"]')?.textContent).toContain('delete acme-api'))
+    const submitBtn = document.querySelector('[data-testid="backlot-archive-commit"]') as HTMLButtonElement
+    expect(submitBtn.disabled).toBe(false)
+
+    // Stale request (#1) arrives late with an error/different studio and must be ignored
+    deferred[0]!.resolve({ ok: false, error: 'stale acme-shop error', result: { dirty_worktree: true } })
+    await nextTick()
+    await nextTick()
+    expect(document.querySelector('[data-testid="backlot-archive-preview"]')?.textContent).toContain('delete acme-api')
+    expect(document.body.textContent).not.toContain('stale acme-shop error')
+    expect(submitBtn.disabled).toBe(false)
+    submitBtn.click()
+    await vi.waitFor(() => expect(submittedCommits.length).toBe(1))
+    expect(submittedCommits[0]!.token).toBe('tok-api')
+  }
+  finally {
+    wrapper.unmount()
+  }
+})
+
+it('resets removed archived selection and form fields on reopen, and locks needs_upgrade studios in BacklotArchiveSheet', async () => {
+  const dryRuns: BacklotReqAction[] = []
+  const queue = {
+    enqueue(action: BacklotReqAction) {
+      dryRuns.push(action)
+      return Promise.resolve({ ok: true, result: { confirm_token: 'tok-ok', steps: ['preview ok'] } })
+    },
+  }
+  const archAlpha = { name: 'arch-alpha', stamp: '20261201', studio: 'alpha', last_ms: 1_700_000_000_000 }
+  const archBeta = { name: 'arch-beta', stamp: '20261202', studio: 'beta', last_ms: 1_700_000_001_000 }
+  const unlocked = baseSummary.studios[0]!
+  const locked = { ...unlocked, id: 'locked-studio', title: 'Locked Studio', state: 'done', needs_upgrade: true }
+
+  const wrapper = await mountSuspended(BacklotArchiveSheet, {
+    props: {
+      open: true,
+      mode: 'restore',
+      studio: unlocked,
+      studios: [unlocked, locked],
+      archived: [archAlpha, archBeta],
+      initialArchived: 'arch-alpha',
+      allFinished: true,
+      queue,
+    },
+    global,
+    attachTo: document.body,
+  })
+  try {
+    await vi.waitFor(() => expect(dryRuns.length).toBe(1))
+    expect((document.querySelector('[data-testid="backlot-restore-entry-arch-alpha"]') as HTMLButtonElement).disabled).toBe(false)
+
+    const restoreInput = document.querySelector('[data-testid="backlot-restore-name"]') as HTMLInputElement
+    restoreInput.value = 'custom-restore'
+    restoreInput.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    // Reopen after arch-alpha was removed and archived is empty
+    await wrapper.setProps({ open: false })
+    dryRuns.length = 0
+    await wrapper.setProps({
+      open: true,
+      mode: 'restore',
+      archived: [],
+      initialArchived: null,
+      allFinished: false,
+    })
+    await nextTick()
+    await nextTick()
+    expect(dryRuns.length).toBe(0)
+    expect((document.querySelector('[data-testid="backlot-archive-commit"]') as HTMLButtonElement).disabled).toBe(true)
+
+    // Reopen with remaining archive arch-beta when initialArchived is null: restores selection cleanly and clears restoreName
+    await wrapper.setProps({ open: false })
+    dryRuns.length = 0
+    await wrapper.setProps({
+      open: true,
+      mode: 'restore',
+      archived: [archBeta],
+      initialArchived: null,
+    })
+    await vi.waitFor(() => expect(dryRuns.length).toBe(1))
+    expect((dryRuns[0] as { archived?: string }).archived).toBe('arch-beta')
+    expect((document.querySelector('[data-testid="backlot-restore-name"]') as HTMLInputElement).value).toBe('')
+
+    // Dirty finishReason resets on reopen in finish mode
+    await wrapper.setProps({ open: false })
+    await wrapper.setProps({ open: true, mode: 'finish', studio: unlocked, initialArchived: null })
+    await nextTick()
+    const reasonInput = document.querySelector('[data-testid="backlot-finish-reason"]') as HTMLInputElement
+    reasonInput.value = 'stale finish reason'
+    reasonInput.dispatchEvent(new Event('input'))
+    await nextTick()
+    await wrapper.setProps({ open: false })
+    await wrapper.setProps({ open: true, mode: 'finish', studio: unlocked, initialArchived: null })
+    await nextTick()
+    expect((document.querySelector('[data-testid="backlot-finish-reason"]') as HTMLInputElement).value).toBe('')
+
+    // Reopen in delete mode for needs_upgrade studio: locked, displays Upgrade backlot, skips dry_run until switching
+    await wrapper.setProps({ open: false })
+    dryRuns.length = 0
+    await wrapper.setProps({
+      open: true,
+      mode: 'delete',
+      studio: locked,
+      studios: [unlocked, locked],
+      stopped: false,
+    })
+    await nextTick()
+    await nextTick()
+    expect(document.body.textContent?.toLowerCase()).toContain('upgrade backlot')
+    expect(dryRuns.length).toBe(0)
+    expect((document.querySelector('[data-testid="backlot-archive-dry-run"]') as HTMLButtonElement).disabled).toBe(true)
+    expect((document.querySelector('[data-testid="backlot-archive-commit"]') as HTMLButtonElement).disabled).toBe(true)
+    expect((document.querySelector('[data-testid="backlot-archive-studio-locked-studio"]') as HTMLButtonElement).disabled).toBe(true)
+
+    const unlockedPicker = document.querySelector('[data-testid="backlot-archive-studio-acme-shop"]') as HTMLButtonElement
+    expect(unlockedPicker.disabled).toBe(false)
+    unlockedPicker.click()
+    await nextTick()
+    expect((document.querySelector('[data-testid="backlot-archive-dry-run"]') as HTMLButtonElement).disabled).toBe(false)
+    ;(document.querySelector('[data-testid="backlot-archive-dry-run"]') as HTMLButtonElement).click()
+    await vi.waitFor(() => expect(dryRuns.length).toBe(1))
+    expect((dryRuns[0] as { studio?: string }).studio).toBe('acme-shop')
+  }
+  finally {
+    wrapper.unmount()
   }
 })
