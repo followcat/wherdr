@@ -226,6 +226,17 @@ describe('demo server', () => {
     expect((doc.body as { text: string }).text).toContain('### §R1.W')
     expect(s.handle('GET', '/api/backlot/doc?studio=acme-pay&file=../secret.md').status).toBe(400)
 
+    const missingValue = s.handle('POST', `/api/backlot/docs/plugin.backlot.req?session=${sess}`, {
+      version: 1,
+    })
+    expect(missingValue).toEqual({ status: 400, body: { error: 'invalid_body' } })
+
+    const unsafeVersion = s.handle('POST', `/api/backlot/docs/plugin.backlot.req?session=${sess}`, {
+      version: Number.MAX_SAFE_INTEGER + 1,
+      value: { schema: 'backlot-req/1', queue: [] },
+    })
+    expect(unsafeVersion).toEqual({ status: 400, body: { error: 'invalid_version' } })
+
     const conflict = s.handle('POST', `/api/backlot/docs/plugin.backlot.req?session=${sess}`, {
       version: 99,
       value: { schema: 'backlot-req/1', queue: [] },

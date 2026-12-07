@@ -370,3 +370,73 @@ it('closes via built-in hw-sheet-close and disables actions when needs_upgrade i
   $<HTMLButtonElement>('.hw-sheet-close')!.click()
   await vi.waitFor(() => expect(rt.store.studioSheetTarget.value).toBeNull())
 })
+
+it('subscribes to adapter.onDoc only while enabled and open, and unsubscribes on disable, close, and unmount', async () => {
+  const s = studio({ id: 'acme-shop' })
+  const harness = createFakeDocHarness(summaryOf([s]))
+  let activeListeners = 0
+  let unsubCount = 0
+  const onDocSpy = vi.fn((cb: (ev: BacklotDocEvent) => void) => {
+    activeListeners++
+    const off = harness.onDoc(cb)
+    return () => {
+      unsubCount++
+      activeListeners--
+      off()
+    }
+  })
+  const adapter = createBacklotHostAdapter({
+    getState: () => ({ allSessions: allSessionsState.value, active: herdrState.value }),
+    readDoc: harness.readDoc,
+    writeDoc: harness.writeDoc,
+    onDoc: onDocSpy,
+    openPane: openPaneSpy,
+  })
+  const enabled = ref(false)
+  const store = createBacklotStore(adapter, { enabled })
+  const queue = createBacklotReqQueue(adapter, { ackTimeoutMs: 500, pollIntervalMs: 10 })
+  activeRuntime = { adapter, store, queue }
+
+  w = await mountSuspended(BacklotStudioSheet, {
+    props: { adapter, store, queue },
+    attachTo: document.body,
+  })
+  await nextTick()
+  expect(onDocSpy).toHaveBeenCalledTimes(0)
+  expect(activeListeners).toBe(0)
+
+  store.openStudioSheet({ machine: '', studioId: 'acme-shop' })
+  await nextTick()
+  expect(onDocSpy).toHaveBeenCalledTimes(0)
+  expect(activeListeners).toBe(0)
+
+  enabled.value = true
+  await nextTick()
+  expect(onDocSpy).toHaveBeenCalledTimes(1)
+  expect(activeListeners).toBe(1)
+
+  enabled.value = false
+  await nextTick()
+  expect(unsubCount).toBe(1)
+  expect(activeListeners).toBe(0)
+
+  enabled.value = true
+  await nextTick()
+  expect(onDocSpy).toHaveBeenCalledTimes(2)
+  expect(activeListeners).toBe(1)
+
+  store.closeStudioSheet()
+  await nextTick()
+  expect(unsubCount).toBe(2)
+  expect(activeListeners).toBe(0)
+
+  store.openStudioSheet({ machine: '', studioId: 'acme-shop' })
+  await nextTick()
+  expect(onDocSpy).toHaveBeenCalledTimes(3)
+  expect(activeListeners).toBe(1)
+
+  w.unmount()
+  w = null
+  expect(unsubCount).toBe(3)
+  expect(activeListeners).toBe(0)
+})

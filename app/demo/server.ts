@@ -543,9 +543,10 @@ export class DemoServer {
     if (name !== 'plugin.backlot.req') return { status: 404, body: { error: 'Not found' } }
     const slot = this.resolveBacklotSlot(name, q)
     if (!slot) return { status: 404, body: { error: 'Not found' } }
+    if (!Object.hasOwn(body, 'value')) return { status: 400, body: { error: 'invalid_body' } }
     const version = body.version
-    if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) {
-      return { status: 400, body: { error: 'Invalid version' } }
+    if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0) {
+      return { status: 400, body: { error: 'invalid_version' } }
     }
     if (version !== this.backlotReq.version) {
       return { status: 409, body: { error: 'version_conflict' } }

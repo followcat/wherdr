@@ -208,16 +208,22 @@ function clearStudioLink() {
   else void homeRouter.replace(target)
 }
 
-watch([linkedStudio, () => homeRoute.path, desk], ([linked]) => {
-  if (!linked.studio) {
-    if (backlot.store.studioSheetTarget.value) backlot.store.closeStudioSheet()
-    return
-  }
-  if (homeRoute.path !== '/' && !desk.value) return
-  const current = backlot.store.studioSheetTarget.value
-  if (current && current.studioId === linked.studio && current.machine === linked.machine && (current.session ?? '') === linked.session) return
-  backlot.store.openStudioSheet({ studioId: linked.studio, machine: linked.machine, session: linked.session })
-}, { immediate: true })
+watch(
+  () => [linkedStudio.value.studio, linkedStudio.value.machine, linkedStudio.value.session, homeRoute.path, desk.value] as const,
+  ([studio, machine, session, path, isDesk], prev) => {
+    if (!studio) {
+      if (prev !== undefined && (Boolean(prev[0]) || prev[3] !== path) && backlot.store.studioSheetTarget.value) {
+        backlot.store.closeStudioSheet()
+      }
+      return
+    }
+    if (path !== '/' && !isDesk) return
+    const current = backlot.store.studioSheetTarget.value
+    if (current && current.studioId === studio && current.machine === machine && (current.session ?? '') === session) return
+    backlot.store.openStudioSheet({ studioId: studio, machine, session })
+  },
+  { immediate: true },
+)
 const rowCountInSection = (row: StudioHomeRow) => isStudioGroup(row) ? row.panes.length : 1
 // Sort menu of the Ready group; sorted other than in the default order, the
 // list can no longer be reordered manually.

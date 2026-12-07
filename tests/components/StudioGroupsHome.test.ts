@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ref } from 'vue'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
+import { useRouter } from '#app'
 import { setResponseStatus } from 'h3'
 import HomeView from '~/components/HomeView.vue'
 import { createBacklotHostAdapter } from '~/backlot/adapter'
@@ -200,5 +201,31 @@ describe('studio groups on Home', () => {
     expect(stats.find(s => s.cls.includes('blocked'))?.n).toBe('2')
     expect(stats.find(s => s.cls.includes('working'))?.n).toBe('1')
     expect(stats.find(s => s.cls.includes('done'))?.n).toBe('1')
+  })
+
+  it('preserves a CallSheet-opened studio sheet across unrelated query changes and closes when ?studio= clears or path changes', async () => {
+    const router = useRouter()
+    await router.replace('/')
+    stateWith([producer(), actor(), plain()])
+    try {
+      w = await mountHome()
+
+      runtime.store.openStudioSheet({ machine: 'm1', session: '', studioId: 'acme-shop' })
+      await w.vm.$nextTick()
+
+      await router.push('/?foo=bar')
+      await w.vm.$nextTick()
+      expect(runtime.store.studioSheetTarget.value).toEqual({ machine: 'm1', session: '', studioId: 'acme-shop' })
+
+      await router.push('/settings')
+      await vi.waitFor(() => expect(runtime.store.studioSheetTarget.value).toBeNull())
+
+      await router.push('/?studio=acme-shop&studioMachine=m1')
+      await vi.waitFor(() => expect(runtime.store.studioSheetTarget.value).toEqual({ machine: 'm1', session: '', studioId: 'acme-shop' }))
+      await router.push('/')
+      await vi.waitFor(() => expect(runtime.store.studioSheetTarget.value).toBeNull())
+    } finally {
+      await router.replace('/')
+    }
   })
 })

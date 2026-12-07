@@ -199,8 +199,10 @@ watch(() => [target.value?.machine, target.value?.session, store.value.enabled.v
 }, { immediate: true })
 
 let offDoc: (() => void) | null = null
-watch(adapter, (nextAdapter) => {
+watch(() => [adapter.value, store.value.enabled.value, Boolean(target.value)] as const, ([nextAdapter, isOn, isOpen]) => {
   offDoc?.()
+  offDoc = null
+  if (!isOn || !isOpen) return
   offDoc = nextAdapter.onDoc((ev) => {
     const tVal = target.value
     if (!tVal || !store.value.enabled.value) return
