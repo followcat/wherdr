@@ -872,9 +872,11 @@ describe('BacklotHostAdapter and cross-session resolveRoleAgent (#43)', () => {
     const r304 = await adapter.readDoc('backlot', { session: 'cafe', machine: 'host-b', etag: '"5"' })
     expect(r304).toEqual({ status: 304, etag: '"5"' })
     expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/backlot/docs/backlot?session=cafe&on=host-b')
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: 'GET', cache: 'no-store', credentials: 'same-origin' })
 
     const w200 = await adapter.writeDoc('plugin.backlot.req', { schema: 'backlot-req/1', queue: [] }, { session: 'cafe', machine: 'host-b', version: 5 })
     expect(w200).toEqual({ ok: true, status: 200, version: 6, etag: '"6"' })
+    expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({ method: 'POST', cache: 'no-store', credentials: 'same-origin' })
     expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({ value: { schema: 'backlot-req/1', queue: [] }, version: 5 })
 
     const w409 = await adapter.writeDoc('plugin.backlot.req', { schema: 'backlot-req/1', queue: [] }, { version: 5 })
@@ -886,7 +888,7 @@ describe('BacklotHostAdapter and cross-session resolveRoleAgent (#43)', () => {
 
     const events: BacklotDocEvent[] = []
     const off = adapter.onDoc(ev => events.push(ev))
-    emitBacklotDocEvent({ type: 'doc', session: 'cafe', machine: '', name: 'backlot', version: 7 })
+    emitBacklotDocEvent({ session: 'cafe', machine: '', name: 'backlot', version: 7 })
     expect(events).toHaveLength(1)
     off()
     emitBacklotDocEvent({ type: 'doc', session: 'cafe', machine: '', name: 'backlot', version: 8 })
@@ -1023,6 +1025,83 @@ describe('event-driven backlot store', () => {
 
     emitBacklotDocEvent({ type: 'doc', session: secKey, machine: '', name: 'backlot', version: 3 })
     await vi.waitFor(() => expect(readDoc).toHaveBeenCalledTimes(2))
+    store.stop()
+  })
+
+  it('coalesces multiple mid-flight doc events into one trailing read with the updated ETag and cancels pending reads on disable', async () => {
+    const enabled = ref(true)
+    let resolveFirst!: (res: BacklotDocReadResult) => void
+    let call = 0
+    const seenEtags: Array<string | null | undefined> = []
+    const readDoc = vi.fn(async (_name: string, target?: { etag?: string | null }): Promise<BacklotDocReadResult> => {
+      call++
+      seenEtags.push(target?.etag)
+      if (call === 1) {
+        return new Promise<BacklotDocReadResult>((resolve) => { resolveFirst = resolve })
+      }
+      return {
+        status: 200,
+        etag: '"2"',
+        value: { schema: 'backlot/1', updated_ms: 200, studios: [], hollywood: null },
+      }
+    })
+
+    const adapter = createBacklotHostAdapter({ readDoc })
+    const store = createBacklotStore(adapter, { enabled })
+    const startPromise = store.start()
+    await vi.waitFor(() => expect(readDoc).toHaveBeenCalledTimes(1))
+
+    // Burst of mid-flight events collapses to a single trailing fetch after pass 1 settles.
+    emitBacklotDocEvent({ session: '', machine: '', name: 'backlot', version: 2 })
+    emitBacklotDocEvent({ session: '', machine: '', name: 'backlot', version: 3 })
+    resolveFirst({
+      status: 200,
+      etag: '"1"',
+      value: { schema: 'backlot/1', updated_ms: 100, studios: [], hollywood: null },
+    })
+
+    await startPromise
+    expect(readDoc).toHaveBeenCalledTimes(2)
+    expect(seenEtags).toEqual([undefined, '"1"'])
+    expect(store.summary.value?.updated_ms).toBe(200)
+
+    // Disabling while a pass is in flight clears pending trailing refreshes cleanly.
+    let resolveDisabled!: (res: BacklotDocReadResult) => void
+    call = 0
+    readDoc.mockReset()
+    readDoc.mockImplementationOnce(async () => new Promise<BacklotDocReadResult>((resolve) => { resolveDisabled = resolve }))
+    const refreshPromise = store.refresh()
+    await vi.waitFor(() => expect(readDoc).toHaveBeenCalledTimes(1))
+    emitBacklotDocEvent({ session: '', machine: '', name: 'backlot', version: 4 })
+    enabled.value = false
+    resolveDisabled({ status: 200, etag: '"3"', value: { schema: 'backlot/1', updated_ms: 300, studios: [], hollywood: null } })
+    await refreshPromise
+    expect(readDoc).toHaveBeenCalledTimes(1)
+
+    store.stop()
+  })
+
+  it('refreshes the local empty-string machine entry when machine.value is a remote host', async () => {
+    const enabled = ref(true)
+    const session = ref<string | undefined>('')
+    const machine = ref('host-b')
+    const calls: Array<{ machine?: string, session?: string }> = []
+    const readDoc = vi.fn(async (_name: string, target?: { machine?: string, session?: string }): Promise<BacklotDocReadResult> => {
+      calls.push({ machine: target?.machine, session: target?.session })
+      return { status: 200, etag: '"1"', value: { schema: 'backlot/1', updated_ms: 100, studios: [], hollywood: null } }
+    })
+
+    const adapter = createBacklotHostAdapter({ readDoc })
+    const store = createBacklotStore(adapter, { enabled, session, machine })
+    await store.start()
+    expect(calls).toEqual([{ machine: 'host-b', session: '' }])
+
+    emitBacklotDocEvent({ session: '', machine: '', name: 'backlot', version: 2 })
+    await vi.waitFor(() => expect(calls).toHaveLength(2))
+    expect(calls[1]).toEqual({ machine: undefined, session: '' })
+    expect(store.docsByTarget.value['\0']).toBeDefined()
+    expect(store.docsByTarget.value['host-b\0']).toBeDefined()
+
     store.stop()
   })
 })

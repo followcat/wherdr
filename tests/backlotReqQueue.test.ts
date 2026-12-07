@@ -262,4 +262,46 @@ describe('reqQueue', () => {
     expect(res).toMatchObject({ ok: true, result: { ok: 1 } })
     expect(readResCount).toBe(2)
   })
+
+  it('isolates empty-string local machine events from remote targets in both directions', async () => {
+    const runTargetCheck = async (targetMachine: string | undefined, ignoredMachine: string, matchingMachine: string) => {
+      let ackReady = false
+      let readResCount = 0
+      let ackReqId = ''
+      const writeDoc = vi.fn(async (): Promise<BacklotDocWriteResult> => ({ ok: true, status: 200, version: 1, etag: '"1"' }))
+      const readDoc = vi.fn(async (name: string): Promise<BacklotDocReadResult> => {
+        if (name === 'plugin.backlot.req') return { status: 404, etag: null }
+        readResCount++
+        if (ackReady && ackReqId) {
+          return {
+            status: 200,
+            etag: '"1"',
+            value: { schema: 'backlot-res/1', acks: [{ req_id: ackReqId, ts_ms: 1732500000010, ok: true, result: { ok: 1 } }] },
+          }
+        }
+        return { status: 404, etag: null }
+      })
+
+      const adapter = createBacklotHostAdapter({ readDoc, writeDoc })
+      const queue = createBacklotReqQueue(adapter, { machine: targetMachine, now: () => 1732500000000, ackTimeoutMs: 500 })
+      const pending = queue.enqueue({ kind: 'version' })
+      await vi.waitFor(() => expect(writeDoc).toHaveBeenCalledTimes(1))
+      ackReqId = (writeDoc.mock.calls[0]![1] as BacklotReqDoc).queue[0]!.req_id
+      await vi.waitFor(() => expect(readResCount).toBe(1))
+      ackReady = true
+
+      emitBacklotDocEvent({ session: '', machine: ignoredMachine, name: 'plugin.backlot.res', version: 1 })
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(readResCount).toBe(1)
+
+      emitBacklotDocEvent({ session: '', machine: matchingMachine, name: 'plugin.backlot.res', version: 1 })
+      const res = await pending
+      expect(res).toMatchObject({ ok: true, result: { ok: 1 } })
+      expect(readResCount).toBe(2)
+    }
+
+    await runTargetCheck('host-b', '', 'host-b')
+    await runTargetCheck(undefined, 'host-b', '')
+  })
 })

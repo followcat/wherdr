@@ -9,7 +9,7 @@ import { paneSessionName } from '../utils/sessionTabs'
 export type BacklotDocName = 'backlot' | 'backlot-cat' | 'plugin.backlot.req' | 'plugin.backlot.res'
 
 export interface BacklotDocEvent {
-  type: 'doc'
+  type?: 'doc'
   session: string
   machine: string
   name: BacklotDocName | string
@@ -239,6 +239,7 @@ async function defaultReadDoc(
     method: 'GET',
     headers,
     credentials: 'same-origin',
+    cache: 'no-store',
   })
   if (res.status === 304) {
     return { status: 304, etag: res.headers.get('etag') ?? target?.etag ?? null }
@@ -269,6 +270,7 @@ async function defaultWriteDoc(
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     credentials: 'same-origin',
+    cache: 'no-store',
     body: JSON.stringify({ value, version: target.version }),
   })
   const body = await res.json().catch(() => null) as { version?: unknown, etag?: unknown, error?: string, message?: string } | null

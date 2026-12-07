@@ -78,6 +78,7 @@ export function createBacklotStore(adapter: BacklotHostAdapter, options: Backlot
   let offDoc: (() => void) | null = null
   const watchStops: WatchStopHandle[] = []
   const inFlight = new Map<string, Promise<void>>()
+  const pendingRefresh = new Set<string>()
 
   const defaultTarget = (): BacklotStoreTarget => ({
     machine: machine.value,
@@ -101,55 +102,64 @@ export function createBacklotStore(adapter: BacklotHostAdapter, options: Backlot
     const key = targetKey(target)
     const flightKey = `${name}\0${key}`
     const running = inFlight.get(flightKey)
-    if (running) return running
+    if (running) {
+      pendingRefresh.add(flightKey)
+      return running
+    }
 
     const task = (async () => {
-      if (!enabled.value) return
-      const prev = docsByTarget.value[key] ?? emptyEntry(target.machine ?? '', target.session)
-      const prevEtag = name === 'backlot' ? prev.summaryEtag : prev.catalogEtag
-      const res = await adapter.readDoc(name, {
-        ...(target.machine ? { machine: target.machine } : {}),
-        ...(target.session !== undefined ? { session: target.session } : {}),
-        ...(prevEtag ? { etag: prevEtag } : {}),
-      })
-      if (!enabled.value) return
-      if (res.status === 304) return
+      do {
+        pendingRefresh.delete(flightKey)
+        if (!enabled.value) return
+        const prev = docsByTarget.value[key] ?? emptyEntry(target.machine ?? '', target.session)
+        const prevEtag = name === 'backlot' ? prev.summaryEtag : prev.catalogEtag
+        const res = await adapter.readDoc(name, {
+          ...(target.machine ? { machine: target.machine } : {}),
+          ...(target.session !== undefined ? { session: target.session } : {}),
+          ...(prevEtag ? { etag: prevEtag } : {}),
+        })
+        if (!enabled.value) return
+        if (res.status === 304) continue
 
-      const latest = docsByTarget.value[key] ?? prev
-      if (res.status === 404) {
-        patchEntry(key, {
-          ...latest,
-          ...(name === 'backlot'
-            ? { summary: null, summaryEtag: null, unavailable: true }
-            : { catalog: null, catalogEtag: null }),
-        })
-        return
-      }
+        const latest = docsByTarget.value[key] ?? prev
+        if (res.status === 404) {
+          patchEntry(key, {
+            ...latest,
+            ...(name === 'backlot'
+              ? { summary: null, summaryEtag: null, unavailable: true }
+              : { catalog: null, catalogEtag: null }),
+          })
+          continue
+        }
 
-      if (name === 'backlot') {
-        const parsed = parseBacklotDoc(res.value)
-        patchEntry(key, {
-          ...latest,
-          summary: parsed,
-          summaryEtag: res.etag,
-          unavailable: parsed === null,
-          updatedAt: Date.now(),
-        })
-      }
-      else {
-        const parsed = parseBacklotCatDoc(res.value)
-        patchEntry(key, {
-          ...latest,
-          catalog: parsed,
-          catalogEtag: res.etag,
-          updatedAt: Date.now(),
-        })
-      }
+        if (name === 'backlot') {
+          const parsed = parseBacklotDoc(res.value)
+          patchEntry(key, {
+            ...latest,
+            summary: parsed,
+            summaryEtag: res.etag,
+            unavailable: parsed === null,
+            updatedAt: Date.now(),
+          })
+        }
+        else {
+          const parsed = parseBacklotCatDoc(res.value)
+          patchEntry(key, {
+            ...latest,
+            catalog: parsed,
+            catalogEtag: res.etag,
+            updatedAt: Date.now(),
+          })
+        }
+      } while (pendingRefresh.has(flightKey) && enabled.value)
     })()
 
     inFlight.set(flightKey, task)
     try { await task }
-    finally { inFlight.delete(flightKey) }
+    finally {
+      pendingRefresh.delete(flightKey)
+      inFlight.delete(flightKey)
+    }
   }
 
   async function refresh(
@@ -183,7 +193,7 @@ export function createBacklotStore(adapter: BacklotHostAdapter, options: Backlot
     if (ev.name !== 'backlot' && ev.name !== 'backlot-cat') return
     if (session.value !== undefined && ev.session !== undefined && ev.session !== session.value) return
     const target: BacklotStoreTarget = {
-      machine: ev.machine || machine.value,
+      machine: ev.machine ?? machine.value,
       ...(session.value !== undefined ? { session: session.value } : {}),
     }
     void refreshDoc(ev.name, target).catch((err) => {
@@ -214,6 +224,7 @@ export function createBacklotStore(adapter: BacklotHostAdapter, options: Backlot
       }
       else {
         detachDocListener()
+        pendingRefresh.clear()
       }
     }))
 
@@ -230,6 +241,7 @@ export function createBacklotStore(adapter: BacklotHostAdapter, options: Backlot
   function stop(): void {
     started = false
     detachDocListener()
+    pendingRefresh.clear()
     while (watchStops.length) watchStops.pop()?.()
   }
 

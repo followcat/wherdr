@@ -136,7 +136,7 @@ export function withConfirmToken<T extends BacklotReqAction>(action: T, dryRunRe
 
 function eventMatchesTarget(ev: BacklotDocEvent, machine?: string, session?: string): boolean {
   if (ev.name !== 'plugin.backlot.res') return false
-  if (machine && ev.machine && ev.machine !== machine) return false
+  if (ev.machine !== undefined && ev.machine !== (machine ?? '')) return false
   if (session !== undefined && ev.session !== undefined && ev.session !== session) return false
   return true
 }
