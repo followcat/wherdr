@@ -11,7 +11,7 @@ export type BacklotStudioOpsState =
   | { kind: 'task-pause' | 'task-abandon', task: BacklotTask }
 
 const FIXED_SEATS = new Set(['producer', 'director', 'writer'])
-const TERMINAL_TASK_STATUSES = new Set(['accepted', 'abandoned', 'done', 'closed'])
+const TERMINAL_TASK_STATUSES = new Set(['accepted', 'partiallyaccepted', 'abandoned', 'done', 'closed'])
 
 export function isStandbyRole(role: BacklotRole): boolean {
   return Boolean(role.standby) || role.state === 'standby'

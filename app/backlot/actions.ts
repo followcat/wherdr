@@ -191,8 +191,10 @@ export function createBacklotActions(deps: BacklotActionDeps) {
   }
 
   const cancelHollywoodSwitch = (): Promise<boolean> =>
-    runHollywoodOp({ kind: 'hollywood-switch-cancel' }, () => {
-      hollywoodSwitchStatus.value = null
+    runHollywoodOp({ kind: 'hollywood-switch-cancel' }, (result) => {
+      hollywoodSwitchStatus.value = result && typeof result === 'object'
+        ? (result as Record<string, unknown>)
+        : null
     })
 
   const checkHollywoodSwitchStatus = async (): Promise<boolean> => {

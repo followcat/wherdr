@@ -3,13 +3,14 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import { defineComponent, inject, nextTick, ref } from 'vue'
+import BacklotHollywoodOpsSheet from '~/backlot/BacklotHollywoodOpsSheet.vue'
 import BacklotCallSheet from '~/backlot/BacklotCallSheet.vue'
 import BacklotHeaderPill from '~/backlot/BacklotHeaderPill.vue'
 import { BACKLOT_RUNTIME_KEY, createBacklotRuntime, setBacklotRuntime } from '~/backlot/boot'
 import { socketWake } from '~/composables/useHerdr'
 import { panePath } from '~/composables/useWorkspaces'
 import type { BacklotHostAdapter } from '~/backlot/adapter'
-import type { BacklotCatalog, BacklotReqDoc, BacklotResDoc, BacklotSummary } from '#shared/backlot'
+import type { BacklotCatalog, BacklotReqAction, BacklotReqDoc, BacklotResDoc, BacklotSummary } from '#shared/backlot'
 import type { PublicAgent, PublicMachine } from '#shared/clientPlugins'
 import type { SessionTab } from '~/utils/sessionTabs'
 
@@ -20,6 +21,7 @@ function makeHarness(opts: {
   summary?: BacklotSummary | null
   catalog?: BacklotCatalog | null
   agents?: PublicAgent[]
+  ackResult?: (action: BacklotReqAction) => Record<string, unknown>
 } = {}) {
   const enabled = ref(opts.enabled ?? true)
   const sessionPref = ref<string | undefined>(undefined)
@@ -90,7 +92,7 @@ function makeHarness(opts: {
         req_id: item.req_id,
         ts_ms: Date.now(),
         ok: true,
-        result: {},
+        result: opts.ackResult ? opts.ackResult(item.action) : {},
       }))
       resVersion += 1
       currentResDoc = { schema: 'backlot-res/1', acks: [...existingAcks, ...newAcks] }
@@ -556,7 +558,29 @@ it('uses BacklotIdentityPicker for Hollywood setup and supports Agent… switch/
     studios: [],
   }
 
-  const h = makeHarness({ enabled: true, summary: summaryUnconfigured, catalog: multiRunnerCatalog, agents: [daemonAgent] })
+  let switchStatusReply: Record<string, unknown> = { active: false }
+  const h = makeHarness({
+    enabled: true,
+    summary: summaryUnconfigured,
+    catalog: multiRunnerCatalog,
+    agents: [daemonAgent],
+    ackResult: (action) => {
+      if (action.kind === 'hollywood-switch-status') return switchStatusReply
+      if (action.kind === 'hollywood-switch') {
+        return {
+          action: 'queued',
+          handoff: { phase: 'draining', runner: action.runner, model: action.model, ...(action.effort ? { effort: action.effort } : {}) },
+        }
+      }
+      if (action.kind === 'hollywood-switch-cancel') {
+        return {
+          action: 'cancel-requested',
+          handoff: { status: 'cancelling', runner: 'codex', message: 'Cancel queued' },
+        }
+      }
+      return {}
+    },
+  })
   await h.runtime.start()
   h.runtime.openCallSheet('all')
 
@@ -601,13 +625,18 @@ it('uses BacklotIdentityPicker for Hollywood setup and supports Agent… switch/
     h.setAgents([daemonAgent, hollywoodAgent])
     await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-hollywood-strip"]')).not.toBeNull())
 
-    // Agent… opens modal, checks hollywood-switch-status, switches runner -> codex, and can cancel switch.
+    // Agent… opens modal: idle status disables Cancel switch and shows "No active agent switch".
     document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-agent"]')!.click()
     await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-hollywood-agent-sheet"]')).not.toBeNull())
     await vi.waitFor(() => {
       expect(h.writes.some(w => w.value.queue.some(q => q.action.kind === 'hollywood-switch-status'))).toBe(true)
     })
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="backlot-hollywood-switch-status"]')?.textContent).toContain('No active agent switch')
+      expect(document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-switch-cancel"]')?.disabled).toBe(true)
+    })
 
+    // Queued switch stores action=queued + nested handoff on hollywoodSwitchStatus.
     document.querySelector('[data-testid="backlot-hollywood-picker-runner"] [data-value="codex"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     await nextTick()
     document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-switch-submit"]')!.click()
@@ -615,14 +644,52 @@ it('uses BacklotIdentityPicker for Hollywood setup and supports Agent… switch/
       const sw = h.writes.at(-1)?.value.queue.at(-1)?.action
       expect(sw).toEqual({ kind: 'hollywood-switch', runner: 'codex', model: 'gpt-5.4', effort: 'high' })
     })
+    await vi.waitFor(() => {
+      expect(h.runtime.hollywoodSwitchStatus.value).toEqual({
+        action: 'queued',
+        handoff: { phase: 'draining', runner: 'codex', model: 'gpt-5.4', effort: 'high' },
+      })
+    })
 
+    // Reopen Agent… with active: true handoff, verify summary + enabled Cancel switch, then Cancel switch retains res.result.
+    switchStatusReply = {
+      active: true,
+      handoff: { status: 'switching', phase: 'handoff', state: 'draining', runner: 'codex', model: 'gpt-5.4', effort: 'high', detail: 'Turn finishing' },
+    }
     document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-agent"]')!.click()
-    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-hollywood-switch-cancel"]')).not.toBeNull())
+    await vi.waitFor(() => {
+      const statusText = document.querySelector('[data-testid="backlot-hollywood-switch-status"]')?.textContent ?? ''
+      expect(statusText).toContain('switching · handoff · draining · codex · gpt-5.4 · high · Turn finishing')
+      expect(document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-switch-cancel"]')?.disabled).toBe(false)
+    })
+
     document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-switch-cancel"]')!.click()
     await vi.waitFor(() => {
       const cancelAct = h.writes.at(-1)?.value.queue.at(-1)?.action
       expect(cancelAct).toEqual({ kind: 'hollywood-switch-cancel' })
     })
+    await vi.waitFor(() => {
+      expect(h.runtime.hollywoodSwitchStatus.value).toEqual({
+        action: 'cancel-requested',
+        handoff: { status: 'cancelling', runner: 'codex', message: 'Cancel queued' },
+      })
+    })
+
+    // Reopening Agent… with cancel-requested keeps summary visible (not "No active agent switch") and disables Cancel switch.
+    switchStatusReply = {
+      active: false,
+      action: 'cancel-requested',
+      handoff: { status: 'cancelling', runner: 'codex', message: 'Cancel queued' },
+    }
+    document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-agent"]')!.click()
+    await vi.waitFor(() => {
+      const statusText = document.querySelector('[data-testid="backlot-hollywood-switch-status"]')?.textContent ?? ''
+      expect(statusText).toContain('cancel-requested · cancelling · codex · Cancel queued')
+      expect(statusText).not.toContain('No active agent switch')
+      expect(document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-switch-cancel"]')?.disabled).toBe(true)
+    })
+    document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-agent-sheet"] button:not([data-testid])')?.click()
+    await nextTick()
 
     // Restart… sends restart with person: 'hollywood', fresh, reason.
     document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-restart"]')!.click()
@@ -647,6 +714,66 @@ it('uses BacklotIdentityPicker for Hollywood setup and supports Agent… switch/
   finally {
     sheet.unmount()
     h.runtime.stop()
+    document.body.innerHTML = ''
+  }
+})
+
+it('formats BacklotHollywoodOpsSheet switchSummary across flat fallback, queued, cancel-requested, and idle disabled edge cases', async () => {
+  const switchStatus = ref<Record<string, unknown> | null>(null)
+  const Host = defineComponent({
+    components: { BacklotHollywoodOpsSheet },
+    setup: () => ({
+      switchStatus,
+      runners: [],
+    }),
+    template: `
+      <BacklotHollywoodOpsSheet
+        mode="agent"
+        :hollywood="null"
+        :hollywood-cfg="{ configured: true, runner: 'claude', model: 'sonnet', effort: 'high' }"
+        :runners="runners"
+        :busy="false"
+        error=""
+        :switch-status="switchStatus"
+        :stopped="false"
+      />
+    `,
+  })
+
+  const sheet = await mountSuspended(Host, { attachTo: document.body })
+  try {
+    const cancelBtn = () => document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-switch-cancel"]')!
+    const summaryText = () => document.querySelector('.bl-ops-status-text')?.textContent?.trim()
+
+    // Null / empty / active: false without queued or cancel-requested => inactive + disabled.
+    expect(summaryText()).toBe('No active agent switch')
+    expect(cancelBtn().disabled).toBe(true)
+
+    switchStatus.value = { active: false, handoff: { runner: 'codex', model: 'gpt-5.4' } }
+    await nextTick()
+    expect(summaryText()).toBe('No active agent switch')
+    expect(cancelBtn().disabled).toBe(true)
+
+    // Flat fallback without nested handoff keeps Cancel switch enabled when active status is switching.
+    switchStatus.value = { status: 'switching', phase: 'handoff', runner: 'codex', model: 'gpt-5.4', effort: 'high', message: 'Applying switch' }
+    await nextTick()
+    expect(summaryText()).toBe('switching · handoff · codex · gpt-5.4 · high · Applying switch')
+    expect(cancelBtn().disabled).toBe(false)
+
+    // active: false with action=queued remains cancellable and displays queued + nested handoff.
+    switchStatus.value = { active: false, action: 'queued', handoff: { runner: 'codex', model: 'gpt-5.4', effort: 'xhigh' } }
+    await nextTick()
+    expect(summaryText()).toBe('queued · codex · gpt-5.4 · xhigh')
+    expect(cancelBtn().disabled).toBe(false)
+
+    // active: false with action=cancel-requested displays summary instead of No active agent switch, with Cancel switch disabled.
+    switchStatus.value = { active: false, action: 'cancel-requested', handoff: { detail: 'Cancellation pending' } }
+    await nextTick()
+    expect(summaryText()).toBe('cancel-requested · Cancellation pending')
+    expect(cancelBtn().disabled).toBe(true)
+  }
+  finally {
+    sheet.unmount()
     document.body.innerHTML = ''
   }
 })

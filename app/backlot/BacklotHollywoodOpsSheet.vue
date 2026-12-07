@@ -60,13 +60,41 @@ watch(
 
 const sheetTitle = computed(() => (props.mode === 'restart' ? t('Restart Hollywood') : t('Hollywood agent')))
 
+const HANDOFF_FIELDS = ['status', 'phase', 'state', 'runner', 'model', 'effort', 'detail', 'message'] as const
+
+const switchAction = computed(() => {
+  const action = props.switchStatus?.action
+  return typeof action === 'string' ? action.trim() : ''
+})
+
+const canCancelSwitch = computed(() => {
+  const s = props.switchStatus
+  if (!s || !Object.keys(s).length) return false
+  if (switchAction.value === 'queued') return true
+  if (s.active === false || switchAction.value === 'cancel-requested') return false
+  if (s.active === true) return true
+  if (s.handoff && typeof s.handoff === 'object') return true
+  const flatStatus = typeof s.status === 'string' ? s.status.trim().toLowerCase() : ''
+  return Boolean(flatStatus && flatStatus !== 'idle')
+})
+
 const switchSummary = computed(() => {
   const s = props.switchStatus
-  if (!s || !Object.keys(s).length || s.active === false) return t('No active agent switch')
+  const action = switchAction.value
+  if (!s || !Object.keys(s).length || (s.active === false && action !== 'queued' && action !== 'cancel-requested')) {
+    return t('No active agent switch')
+  }
   const parts: string[] = []
-  for (const key of ['status', 'phase', 'state', 'runner', 'model', 'detail', 'message'] as const) {
-    const val = s[key]
-    if (typeof val === 'string' && val.trim()) parts.push(val.trim())
+  if (action) parts.push(action)
+  const handoff = s.handoff && typeof s.handoff === 'object' && !Array.isArray(s.handoff)
+    ? (s.handoff as Record<string, unknown>)
+    : null
+  for (const key of HANDOFF_FIELDS) {
+    const raw = handoff?.[key] !== undefined ? handoff[key] : s[key]
+    if (typeof raw === 'string' && raw.trim()) {
+      const val = raw.trim()
+      if (!parts.includes(val)) parts.push(val)
+    }
   }
   return parts.length ? parts.join(' · ') : t('Agent switch active')
 })
@@ -110,7 +138,7 @@ function submitRestart() {
               type="button"
               class="bl-ops-btn"
               data-testid="backlot-hollywood-switch-cancel"
-              :disabled="busy || stopped"
+              :disabled="busy || stopped || !canCancelSwitch"
               @click="emit('cancelSwitch')"
             >
               {{ t('Cancel switch') }}

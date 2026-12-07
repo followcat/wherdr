@@ -589,12 +589,14 @@ it('handles Task MenuSheet Priority, Pause (required 1-line reason), Resume, and
     { id: 'T1', title: 'Checkout', status: 'running', priority: 'normal', requirement_version: 2, rework_rounds: 0, rework_cap: 2 },
     { id: 'T2', title: 'Webhook', status: 'paused', priority: 'high', requirement_version: 2, rework_rounds: 0, rework_cap: 2 },
     { id: 'T3', title: 'Setup', status: 'accepted', priority: 'normal', requirement_version: 1, rework_rounds: 0, rework_cap: 2 },
+    { id: 'T4', title: 'Legacy', status: 'partiallyaccepted', priority: 'normal', requirement_version: 1, rework_rounds: 0, rework_cap: 2 },
   ]
   const s = studio({ id: 'acme-shop', tasks })
   const { harness } = await mountSheet(s, { catalog: testCatalog, withMenu: true })
 
-  // Accepted terminal task offers no mutating task menu trigger.
+  // Accepted / partiallyaccepted terminal tasks offer no mutating task menu trigger.
   expect($('[data-testid="backlot-task-T3"] [data-testid="backlot-task-menu"]')).toBeNull()
+  expect($('[data-testid="backlot-task-T4"] [data-testid="backlot-task-menu"]')).toBeNull()
 
   // Priority… -> high.
   await press('[data-testid="backlot-task-T1"] [data-testid="backlot-task-menu"]')
@@ -666,4 +668,45 @@ it('binds AppSheet routed prop to Boolean(route.query.studio) for phone Back vs 
   finally {
     await router.replace('/')
   }
+})
+
+it('refreshes when target.studioId changes to an uncached studio on the same machine/session and refreshes catalog on backlot-cat events', async () => {
+  const studioA = studio({
+    id: 'studio-a',
+    title: 'Alpha Shop',
+    roles: [role({ role: 'actor-t1-c1', runner: 'claude', model: 'sonnet', effort: 'high' })],
+  })
+  const studioB = studio({
+    id: 'studio-b',
+    title: 'Beta Shop',
+    roles: [role({ role: 'actor-t2-c1', name: 'bob', runner: 'claude', model: 'sonnet', effort: 'high' })],
+  })
+  const initialCatalog: BacklotCatalog = {
+    schema: 'backlot-catalog/1',
+    runners: [{ runner: 'claude', status: 'found', needs_path: false, models: ['sonnet'], efforts: ['high'] }],
+  }
+  const { harness } = await mountSheet(studioA, { catalog: initialCatalog, withMenu: true })
+  await wait('[data-testid="backlot-studio-sheet"]')
+  expect(document.body.textContent).toContain('Alpha Shop')
+
+  // Switching to an uncached studioId on the same machine/session triggers refresh automatically.
+  harness.state.summary = summaryOf([studioA, studioB])
+  activeRuntime!.store.openStudioSheet({ machine: '', studioId: 'studio-b' })
+  await vi.waitFor(() => expect(document.body.textContent).toContain('Beta Shop'))
+
+  // Live backlot-cat event refreshes catalog (includeCatalog: true) while Recast… modal is open.
+  await press('[data-testid="backlot-role-actor-t2-c1"] [data-testid="backlot-role-menu"]')
+  await clickMenuAction('Recast…')
+  await wait('[data-testid="backlot-recast-sheet"]')
+  expect($('[data-testid="backlot-recast-runner"] [data-value="codex"]')).toBeNull()
+
+  harness.state.catalog = {
+    schema: 'backlot-catalog/1',
+    runners: [
+      { runner: 'claude', status: 'found', needs_path: false, models: ['sonnet'], efforts: ['high'] },
+      { runner: 'codex', status: 'found', needs_path: false, models: ['gpt-5.4'], efforts: ['high'] },
+    ],
+  }
+  harness.emitDoc('backlot-cat', 2)
+  await vi.waitFor(() => expect($('[data-testid="backlot-recast-runner"] [data-value="codex"]')).not.toBeNull())
 })

@@ -232,7 +232,7 @@ watch(() => [target.value?.machine, target.value?.session, target.value?.studioI
   opsError.value = ''
 })
 
-watch(() => [target.value?.machine, target.value?.session, store.value.enabled.value] as const, ([m, s, isOn]) => {
+watch(() => [target.value?.machine, target.value?.session, target.value?.studioId, store.value.enabled.value] as const, ([m, s, _studioId, isOn]) => {
   if (!isOn || !target.value) return
   if (!hit.value) {
     void store.value.refresh({
@@ -253,10 +253,10 @@ watch(() => [adapter.value, store.value.enabled.value, Boolean(target.value)] as
     if (ev.name !== 'backlot' && ev.name !== 'backlot-cat') return
     if ((ev.machine ?? '') !== (tVal.machine ?? '')) return
     if (tVal.session !== undefined && ev.session !== undefined && ev.session !== tVal.session) return
-    void store.value.refresh({
-      machine: tVal.machine ?? '',
-      ...(tVal.session !== undefined ? { session: tVal.session } : {}),
-    })
+    void store.value.refresh(
+      { machine: tVal.machine ?? '', ...(tVal.session !== undefined ? { session: tVal.session } : {}) },
+      ev.name === 'backlot-cat' ? { includeCatalog: true } : undefined,
+    )
   })
 }, { immediate: true })
 onBeforeUnmount(() => {
