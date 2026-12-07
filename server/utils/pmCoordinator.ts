@@ -1022,7 +1022,7 @@ export async function startCoordinator(deps: Deps, key: unknown, agent: { progra
   // typed. Devin's go on the resume line too, after `--` (PROMPT_ARG_FLAG).
   const asArg = promptAsArg(program, key) && (!resume || promptArgOnResume(program))
   // Codex takes one [PROMPT] argument: its messages go as one.
-const argv = asArg && prompt.length ? withFirstMessage(program, c.argv, prompt.join('\n\n')) : c.argv
+  const argv = asArg && prompt.length ? withFirstMessage(program, c.argv, prompt.join('\n\n')) : c.argv
   const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
   // A resumed Devin or Antigravity refuses to start while its old session
   // lives ("already open in another process" / "Conversation already open"):

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { CoreError } from '../server/utils/core'
-import { coreQuotaMachines } from '../server/utils/coreQuotaMachines'
+import { coreQuotaMachineKeys, coreQuotaMachines } from '../server/utils/coreQuotaMachines'
 import type { CoreAdminDeps } from '../server/utils/coreCreate'
 import type { MachineInfo } from '../shared/types'
 
@@ -25,6 +25,14 @@ function deps(reply: (params: any) => unknown) {
 }
 
 describe('coreQuotaMachines', () => {
+  it('keys a machine known only through a secondary hc session by its physical base key', () => {
+    const secondary: MachineInfo[] = [
+      { key: '', label: 'Local', local: true, status: 'online', error: null },
+      { key: 'vps/review', baseKey: 'vps', label: 'vps', local: false, status: 'online', error: null },
+    ]
+    expect(coreQuotaMachineKeys({ machines: () => secondary })).toEqual(['', 'vps'])
+  })
+
   it('lists the local disk, online core machines with their home, and offline ones with none', async () => {
     const { d, calls } = deps(() => ({ code: 0, stdout: b64('/home/u') }))
     const [local, vps, off] = await coreQuotaMachines(d)

@@ -12,7 +12,7 @@ const homes = new Map<string, string>()
 
 // Keys of the quota machines, from core's state alone: no machine is reached.
 export function coreQuotaMachineKeys(deps: Pick<CoreAdminDeps, 'machines'>): string[] {
-  return deps.machines().map(m => m.key)
+  return uniqueBaseMachines(deps.machines()).map(m => m.baseKey ?? m.key)
 }
 
 // This machine, then the core's remote machines (offline ones are listed with no home: skipped by the reader).

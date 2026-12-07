@@ -554,7 +554,9 @@ function notifyScreenQuestions(coreStatus: Map<string, string | null | undefined
     if (seen?.asked !== asked) screenAsked.set(p.id, seen = { asked, at: now })
     if (seen.sent || now - seen.at < SCREEN_ASK_MS) continue
     seen.sent = true
-    notifyCorePane(p.machine ?? '', p.coreAddress!, 'needs-you').catch(e => log('notification:', e.message))
+    const entry = coreForPane(p.id)
+    if (entry) notifyCorePane(entry, p.machine ?? '', p.coreAddress!, 'needs-you').catch(e => log('notification:', e.message))
+    else notifyCorePane(p.machine ?? '', p.coreAddress!, 'needs-you').catch(e => log('notification:', e.message))
   }
   for (const id of screenAsked.keys()) if (!state.panes.some(p => p.id === id)) screenAsked.delete(id)
 }

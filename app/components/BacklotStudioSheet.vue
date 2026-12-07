@@ -124,7 +124,7 @@ watch(() => [props.machine?.session, props.machine?.machine, props.studio?.id], 
 </script>
 
 <template>
-  <AppSheet v-model:open="open" :title="studio?.title || ''" hide-close>
+  <AppSheet v-model:open="open" :title="studio?.title || ''" hide-close routed>
     <div v-if="machine && studio" class="bls" data-testid="backlot-studio-sheet">
       <div class="bls-head">
         <span class="card-state" :class="studioVisualState(studio)" :title="t(STATE_LABEL[studioVisualState(studio)])" aria-hidden="true"><i /></span>
