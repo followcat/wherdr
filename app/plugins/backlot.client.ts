@@ -1,7 +1,7 @@
-// Boots the built-in Backlot client runtime once the Nuxt app mounts.
+// Boots and provides the built-in Backlot client runtime to the Vue app.
 import { createVNode, render } from 'vue'
 import BacklotHeaderPill from '~/backlot/BacklotHeaderPill.vue'
-import { initAppBacklotRuntime } from '~/backlot/boot'
+import { BACKLOT_RUNTIME_KEY, useBacklotRuntime } from '~/backlot/boot'
 
 export default defineNuxtPlugin((nuxtApp) => {
   const mountPill = (el: HTMLElement) => {
@@ -10,7 +10,10 @@ export default defineNuxtPlugin((nuxtApp) => {
     render(vnode, el)
     return () => { render(null, el) }
   }
+  const runtime = useBacklotRuntime()
+  runtime.setMountPill(mountPill)
+  nuxtApp.vueApp.provide(BACKLOT_RUNTIME_KEY, runtime)
   nuxtApp.hook('app:mounted', () => {
-    initAppBacklotRuntime({ mountPill })
+    void runtime.start()
   })
 })

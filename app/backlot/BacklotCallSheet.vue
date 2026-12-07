@@ -3,8 +3,6 @@
 // stopped-server command banner, overseer strip / setup card, Waiting on you,
 // Studios switcher, Round-8 Exchange, and sticky Tell Hollywood footer.
 import { computed, ref } from 'vue'
-import type { BacklotMachineView, BacklotStudio } from '#shared/backlot'
-import BacklotStudioSheet from '~/components/BacklotStudioSheet.vue'
 import './callSheet.css'
 import BacklotCallSheetExchange from './BacklotCallSheetExchange.vue'
 import BacklotCallSheetSetup from './BacklotCallSheetSetup.vue'
@@ -33,13 +31,9 @@ const {
   cardErrors,
   setupBusy,
   setupError,
-  studioSheetTarget,
-  activeSessionName,
-  resolvedSession,
   openRole,
   openHollywood,
   openStudioSheet,
-  closeStudioSheet,
   closeCallSheet,
   applyCard,
   cancelCard,
@@ -50,29 +44,6 @@ const {
 const openModel = computed({
   get: () => enabled.value && callSheetOpen.value,
   set: (v: boolean) => { if (!v) closeCallSheet() },
-})
-
-const studioMachineView = computed<BacklotMachineView | null>(() => {
-  const target = studioSheetTarget.value
-  const s = summary.value
-  if (!target || !s) return null
-  return {
-    session: resolvedSession.value,
-    machine: target.machine,
-    label: activeSessionName.value || target.machine || 'local',
-    stageRunning: !stoppedServer.value,
-    backlotVersion: s.backlot_version ?? null,
-    summary: s,
-  }
-})
-const selectedStudio = computed<BacklotStudio | null>(() => {
-  const target = studioSheetTarget.value
-  if (!target || !summary.value) return null
-  return summary.value.studios.find(s => s.id === target.studioId) ?? null
-})
-const studioSheetOpen = computed({
-  get: () => Boolean(enabled.value && studioMachineView.value && selectedStudio.value),
-  set: (v: boolean) => { if (!v) closeStudioSheet() },
 })
 
 const hollywood = computed(() => summary.value?.hollywood ?? null)
@@ -243,7 +214,6 @@ async function submitTell() {
       </form>
     </template>
   </AppSheet>
-  <BacklotStudioSheet v-model:open="studioSheetOpen" :machine="studioMachineView" :studio="selectedStudio" />
 </template>
 
 <style scoped>

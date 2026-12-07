@@ -50,6 +50,7 @@ export interface BacklotRuntime {
   activeSessionName: ComputedRef<string>
   adapter: BacklotHostAdapter
   store: ReturnType<typeof createBacklotStore>
+  queue: ReturnType<typeof createBacklotReqQueue>
   reqQueue: ReturnType<typeof createBacklotReqQueue>
   agents: ShallowRef<PublicAgent[]>
   summary: ComputedRef<BacklotSummary | null>

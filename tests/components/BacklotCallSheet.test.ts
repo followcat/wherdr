@@ -2,10 +2,11 @@
 // stopped-server command banner, setup card, Round-8 Exchange states, and Tell Hollywood.
 import { afterEach, expect, it, vi } from 'vitest'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
-import { nextTick, ref } from 'vue'
+import { defineComponent, inject, nextTick, ref } from 'vue'
 import BacklotCallSheet from '~/backlot/BacklotCallSheet.vue'
 import BacklotHeaderPill from '~/backlot/BacklotHeaderPill.vue'
-import { createBacklotRuntime, setBacklotRuntime } from '~/backlot/boot'
+import { BACKLOT_RUNTIME_KEY, createBacklotRuntime, setBacklotRuntime } from '~/backlot/boot'
+import { socketWake } from '~/composables/useHerdr'
 import type { BacklotHostAdapter } from '~/backlot/adapter'
 import type { BacklotCatalog, BacklotReqDoc, BacklotResDoc, BacklotSummary } from '#shared/backlot'
 import type { PublicAgent, PublicMachine } from '#shared/clientPlugins'
@@ -31,6 +32,7 @@ function makeHarness(opts: {
   let currentResDoc: BacklotResDoc | null = null
   let reqVersion = 0
   let resVersion = 0
+  const reads: string[] = []
   let currentAgents: PublicAgent[] = opts.agents ?? []
   const machines: PublicMachine[] = [{ id: 'host-a', groupKey: 'host-a', label: 'host-a', local: true, status: 'up' }]
   const openedPanes: string[] = []
@@ -59,6 +61,7 @@ function makeHarness(opts: {
     sheet: { open: () => {}, close: () => {} },
     draft: { get: () => '', set: () => {}, insert: () => {} },
     readDoc: async (name) => {
+      reads.push(name)
       if (name === 'backlot' && currentSummary) {
         return { status: 200, value: currentSummary, etag: '"s1"' }
       }
@@ -104,6 +107,7 @@ function makeHarness(opts: {
     sessionPref,
     openedPanes,
     writes,
+    reads,
     setSummary(next: BacklotSummary | null) {
       currentSummary = next
       docListeners.forEach(cb => cb({ name: 'backlot' }))
@@ -347,6 +351,77 @@ it('shows stopped-server banner with Copy button when no daemon pane is live, an
   }
   finally {
     sheet.unmount()
+    h.runtime.stop()
+  }
+})
+
+it('provides shared runtime via BACKLOT_RUNTIME_KEY and wakes store on socketWake and visibilitychange when enabled', async () => {
+  expect(BACKLOT_RUNTIME_KEY).toBe(Symbol.for('wherdr.backlot.runtime'))
+
+  const Probe = defineComponent({
+    setup() {
+      return { provided: inject(Symbol.for('wherdr.backlot.runtime')) as Record<string, unknown> | undefined }
+    },
+    template: '<span data-testid="probe" />',
+  })
+  const probeMount = await mountSuspended(Probe)
+  try {
+    const provided = (probeMount.vm as unknown as { provided?: Record<string, unknown> }).provided
+    expect(provided).toBeTruthy()
+    expect(provided?.adapter).toBeTruthy()
+    expect(provided?.store).toBeTruthy()
+    expect(provided?.queue).toBeTruthy()
+    expect(provided?.queue).toBe(provided?.reqQueue)
+  }
+  finally {
+    probeMount.unmount()
+  }
+
+  const h = makeHarness({
+    enabled: true,
+    summary: {
+      schema: 'backlot/1',
+      updated_ms: 1_700_000_000_000,
+      backlot_version: '0.4.20',
+      studios: [],
+    },
+  })
+  expect(h.runtime.queue).toBe(h.runtime.reqQueue)
+
+  let hiddenFlag = false
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hiddenFlag })
+  try {
+    await h.runtime.start()
+    const baseReads = h.reads.filter(r => r === 'backlot').length
+    expect(baseReads).toBeGreaterThanOrEqual(1)
+
+    socketWake.value += 1
+    await vi.waitFor(() => {
+      expect(h.reads.filter(r => r === 'backlot').length).toBeGreaterThan(baseReads)
+    })
+
+    const afterSocketReads = h.reads.filter(r => r === 'backlot').length
+    hiddenFlag = true
+    document.dispatchEvent(new Event('visibilitychange'))
+    await nextTick()
+    expect(h.reads.filter(r => r === 'backlot').length).toBe(afterSocketReads)
+
+    hiddenFlag = false
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.waitFor(() => {
+      expect(h.reads.filter(r => r === 'backlot').length).toBeGreaterThan(afterSocketReads)
+    })
+
+    const beforeDisableReads = h.reads.filter(r => r === 'backlot').length
+    h.enabled.value = false
+    await nextTick()
+    socketWake.value += 1
+    document.dispatchEvent(new Event('visibilitychange'))
+    await nextTick()
+    expect(h.reads.filter(r => r === 'backlot').length).toBe(beforeDisableReads)
+  }
+  finally {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false })
     h.runtime.stop()
   }
 })

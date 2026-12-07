@@ -1,11 +1,11 @@
 // Client runtime bridging host composables/adapter with the Backlot doc store,
 // req queue, Settings > Backlot state, header LOT mount lifecycle, and sheets.
-import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import { computed, getCurrentInstance, inject, nextTick, ref, shallowRef, watch, type InjectionKey } from 'vue'
 import { NavigationFailureType, isNavigationFailure, useRouter } from 'vue-router'
 import { parseBacklotCatDoc } from '../../shared/backlot'
 import { projectAgents, projectMachines, type PublicAgent, type PublicMachine } from '../../shared/clientPlugins'
 import type { HerdrState } from '../../shared/types'
-import { allSessionsState, herdrState, sessionTabs, subscribeDocEvents } from '../composables/useHerdr'
+import { allSessionsState, herdrState, sessionTabs, socketWake, subscribeDocEvents } from '../composables/useHerdr'
 import { flag, syncedRef } from '../composables/useSyncedSettings'
 import { panePath } from '../composables/useWorkspaces'
 import { createHeaderActionsMount } from '../utils/headerActions'
@@ -37,6 +37,8 @@ import { createBacklotStore } from './state'
 import type { BacklotRuntime, BacklotRuntimeDeps, BacklotSessionOption } from './types'
 
 export type { BacklotRuntime, BacklotRuntimeDeps, BacklotSessionOption } from './types'
+
+export const BACKLOT_RUNTIME_KEY: InjectionKey<BacklotRuntime> = Symbol.for('wherdr.backlot.runtime')
 
 function normalizeHerdrState(s: HerdrState | null | undefined): HerdrState | null {
   if (!s) return null
@@ -271,6 +273,18 @@ export function createBacklotRuntime(deps: BacklotRuntimeDeps = {}): BacklotRunt
   function ensureSubscriptions(): void {
     if (watchStops.length) return
     watchStops.push(watch(showHeaderPill, () => syncHeaderMount(), { immediate: true }))
+    watchStops.push(watch(socketWake, () => {
+      if (started.value && enabled.value) void store.wake()
+    }))
+    if (typeof document !== 'undefined') {
+      const onVisibilityChange = () => {
+        if (!document.hidden && started.value && enabled.value) {
+          void store.wake()
+        }
+      }
+      document.addEventListener('visibilitychange', onVisibilityChange)
+      watchStops.push(() => document.removeEventListener('visibilitychange', onVisibilityChange))
+    }
     watchStops.push(watch([tabsSource, enabled, sessionPref], () => {
       if (!enabled.value) {
         detachRuntimeListeners()
@@ -330,6 +344,7 @@ export function createBacklotRuntime(deps: BacklotRuntimeDeps = {}): BacklotRunt
     activeSessionName,
     adapter,
     store,
+    queue: reqQueue,
     reqQueue,
     agents,
     summary,
@@ -357,7 +372,12 @@ export function createBacklotRuntime(deps: BacklotRuntimeDeps = {}): BacklotRunt
 let activeRuntime: BacklotRuntime | null = null
 
 export function useBacklotRuntime(): BacklotRuntime {
-  if (!activeRuntime) activeRuntime = createBacklotRuntime()
+  if (activeRuntime) return activeRuntime
+  if (getCurrentInstance()) {
+    const provided = inject(BACKLOT_RUNTIME_KEY, null)
+    if (provided) return provided
+  }
+  activeRuntime = createBacklotRuntime()
   return activeRuntime
 }
 
