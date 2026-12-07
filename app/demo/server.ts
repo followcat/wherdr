@@ -93,7 +93,7 @@ export class DemoServer {
 
   // ---------------------------------------------------------------- live state
   state(): HerdrState {
-return { ok: true, ready: true, session: 'default', sessions: S.sessions(), workspaces: this.workspaces, tabs: this.tabs, panes: this.panes.map(p => ({ ...p })), machines: S.machines() }
+    return { ok: true, ready: true, session: 'default', sessions: S.sessions(), workspaces: this.workspaces, tabs: this.tabs, panes: this.panes.map(p => ({ ...p })), machines: S.machines() }
   }
 
   onState(fn: Listener) {
@@ -371,7 +371,7 @@ return { ok: true, ready: true, session: 'default', sessions: S.sessions(), work
         case '/api/settings': return ok({ settings: this.settings })
         case '/api/push/quiet': return ok({})
         case '/api/push/devices': return ok({ devices: [] })
-case '/api/backlot': return ok({ ok: true, machines: this.backlot })
+        case '/api/backlot': return ok({ ok: true, machines: this.backlot })
         case '/api/backlot/doc': {
           const parsed = validateBacklotDocQuery({
             ...(q.get('session') !== null ? { session: q.get('session')! } : {}),

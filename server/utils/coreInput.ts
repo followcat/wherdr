@@ -256,7 +256,7 @@ type Turn = { check: () => void, paste: () => void, none: () => void, done: () =
 async function sendOnce(deps: CoreInputDeps, p: Pane, text: string, pastes: unknown, beforeSend?: () => Promise<void>, turn?: Turn) {
   if (beforeSend) await beforeSend()
   const waited = typingInto(p.coreAddress!)
-const send = () => {
+  const send = () => {
     const queuedAt = Date.now()
     // Bounded under the app's SEND_DEADLINE_MS (app/utils/outbox.ts, 120 s).
     // Not typed within START_BY_MS (its turn behind another writer, the looks at
