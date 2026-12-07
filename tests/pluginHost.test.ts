@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createPluginHost, type HostDeps, type PublicAgent, type PublicMachine } from '../app/utils/pluginHost'
+import { createPluginHost, type HostDeps, type PublicAgent, type PublicMachine, type WherdrApi } from '../app/utils/pluginHost'
 import { readPrefs, type ClientPluginInfo, type PluginPrefs } from '../shared/clientPlugins'
 
 const info = (id: string): ClientPluginInfo => ({ id, name: id, version: '1', description: '', main: 'index.js' })
@@ -413,5 +413,324 @@ describe('plugin prefs', () => {
     expect(readPrefs(null)).toEqual({ off: [], failed: {} })
     expect(readPrefs('{oops')).toEqual({ off: [], failed: {} })
     expect(readPrefs('{"off":["a",1],"failed":{"b":"x","c":2}}')).toEqual({ off: ['a'], failed: { b: 'x' } })
+  })
+})
+
+describe('plugin sheets and open', () => {
+  function makeSheetDeps(extra: Partial<HostDeps> = {}) {
+    const plugins: Awaited<ReturnType<HostDeps['list']>>['plugins'] = [
+      { id: 'alpha', dirName: 'alpha', source: 'user', name: 'Alpha', version: '1.0.0', description: 'Alpha plugin', docs: [] },
+      { id: 'beta', dirName: 'beta', source: 'user', name: 'Beta', version: '1.0.0', description: 'Beta plugin', docs: [] },
+    ]
+    const mods = new Map<string, { default?: unknown }>()
+    let prefs: Parameters<HostDeps['savePrefs']>[0] = { off: [], failed: {} }
+    const deps: HostDeps = {
+      list: async () => ({ plugins, enabled: true }),
+      load: async info => mods.get(info.id) ?? {},
+      getDraft: () => null,
+      setDraft: () => {},
+      insertDraft: () => {},
+      focusDraft: () => {},
+      currentAgent: () => null,
+      agents: () => [],
+      machines: () => [],
+      subscribeNavigate: () => () => {},
+      subscribeAgents: () => () => {},
+      mountHeaderAction: () => () => {},
+      prefs: () => prefs,
+      savePrefs: (next) => { prefs = next },
+      changed: () => {},
+      ...extra,
+    }
+    return { mods, deps }
+  }
+
+  function createFakeSheetHost() {
+    let active: {
+      title: string
+      wide?: boolean
+      screen?: boolean
+      mount: (el: HTMLElement, ctl: { close: () => void }) => () => void
+      onClose?: () => void
+      unmount?: () => void
+      closed: boolean
+    } | null = null
+    const closedTitles: string[] = []
+
+    const closeActive = () => {
+      if (!active || active.closed) return
+      const cur = active
+      cur.closed = true
+      active = null
+      closedTitles.push(cur.title)
+      cur.unmount?.()
+      cur.unmount = undefined
+      cur.onClose?.()
+      cur.onClose = undefined
+    }
+
+    const openSheet: HostDeps['openSheet'] = (req) => {
+      closeActive()
+      const entry = {
+        ...req,
+        unmount: undefined as (() => void) | undefined,
+        closed: false,
+      }
+      active = entry
+      return () => {
+        if (entry.closed) return
+        entry.closed = true
+        if (active === entry) active = null
+        closedTitles.push(entry.title)
+        entry.unmount?.()
+        entry.unmount = undefined
+        entry.onClose?.()
+        entry.onClose = undefined
+      }
+    }
+
+    const mountCurrent = (el: HTMLElement) => {
+      if (!active || active.closed) return
+      const cur = active
+      cur.unmount = cur.mount(el, {
+        close: () => {
+          if (active === cur) closeActive()
+        },
+      })
+    }
+
+    return {
+      openSheet,
+      mountCurrent,
+      closeActive,
+      current: () => active,
+      closedTitles,
+    }
+  }
+
+  it('mounts a sheet, passes ctl.close and forwards wide/screen, and cleans up once on handle.close()', async () => {
+    const fake = createFakeSheetHost()
+    const cleanups: number[] = []
+    const onCloses: number[] = []
+    let ctlClose: (() => void) | undefined
+
+    const { mods, deps } = makeSheetDeps({ openSheet: fake.openSheet })
+    mods.set('alpha', {
+      default: (w: WherdrApi) => {
+        expect(w.apiVersion).toBe(1)
+        const handle = w.sheet({
+          title: 'Panel A',
+          wide: true,
+          screen: true,
+          render(el, ctl) {
+            ctlClose = ctl.close
+            el.textContent = 'rendered'
+            return () => { cleanups.push(1) }
+          },
+          onClose: () => { onCloses.push(1) },
+        })
+        const container = {} as unknown as HTMLElement
+        fake.mountCurrent(container)
+        expect((container as unknown as { textContent?: string }).textContent).toBe('rendered')
+        expect(fake.current()?.wide).toBe(true)
+        expect(fake.current()?.screen).toBe(true)
+        expect(typeof ctlClose).toBe('function')
+        handle.close()
+        handle.close()
+      },
+    })
+
+    const host = createPluginHost(deps)
+    await host.init()
+    expect(fake.current()).toBeNull()
+    expect(cleanups).toHaveLength(1)
+    expect(onCloses).toHaveLength(1)
+  })
+
+  it('validates sheet options and gracefully no-ops when host sheet support is absent', async () => {
+    let api!: WherdrApi
+    const { mods, deps } = makeSheetDeps()
+    mods.set('alpha', {
+      default: (w: WherdrApi) => { api = w },
+    })
+    const host = createPluginHost(deps)
+    await host.init()
+
+    expect(() => api.sheet({ title: '', render: () => {} })).toThrow(TypeError)
+    expect(() => api.sheet({ title: '   ', render: () => {} })).toThrow(TypeError)
+    expect(() => api.sheet({ title: 'Ok', render: null as unknown as () => void })).toThrow(TypeError)
+    const noopHandle = api.sheet({ title: 'No host', render: () => {} })
+    expect(() => noopHandle.close()).not.toThrow()
+    expect(await api.open('p1')).toBe(false)
+  })
+
+  it('auto-disposes open sheet on stop(id) without affecting another plugin sheet', async () => {
+    const fake = createFakeSheetHost()
+    let alphaCleaned = 0
+    let alphaClosed = 0
+    let betaCleaned = 0
+    let alphaHandle!: { close: () => void }
+
+    const { mods, deps } = makeSheetDeps({ openSheet: fake.openSheet })
+    mods.set('alpha', {
+      default: (w: WherdrApi) => {
+        alphaHandle = w.sheet({
+          title: 'Alpha Sheet',
+          render: () => () => { alphaCleaned++ },
+          onClose: () => { alphaClosed++ },
+        })
+        fake.mountCurrent({} as unknown as HTMLElement)
+      },
+    })
+    mods.set('beta', {
+      default: () => {},
+    })
+
+    const host = createPluginHost(deps)
+    await host.init()
+    expect(fake.current()?.title).toBe('Alpha Sheet')
+
+    await host.setEnabled('alpha', false)
+    expect(fake.current()).toBeNull()
+    expect(alphaCleaned).toBe(1)
+    expect(alphaClosed).toBe(1)
+
+    // Stopping alpha already disposed its handle; later handle.close() is a no-op even if beta opens a sheet.
+    let betaApi!: WherdrApi
+    mods.set('beta', {
+      default: (w: WherdrApi) => {
+        betaApi = w
+        w.sheet({ title: 'Beta Sheet', render: () => () => { betaCleaned++ } })
+        fake.mountCurrent({} as unknown as HTMLElement)
+      },
+    })
+    await host.setEnabled('beta', false)
+    await host.setEnabled('beta', true)
+    expect(fake.current()?.title).toBe('Beta Sheet')
+    alphaHandle.close()
+    expect(fake.current()?.title).toBe('Beta Sheet')
+    expect(betaCleaned).toBe(0)
+
+    // Community off stops remaining active plugin sheets too
+    await host.setCommunity(false)
+    expect(fake.current()).toBeNull()
+    expect(betaCleaned).toBe(1)
+    expect(await Promise.resolve(betaApi.open('missing'))).toBe(false)
+  })
+
+  it('isolates synchronous throw and async rejection in render and runs late cleanup safely', async () => {
+    const fake = createFakeSheetHost()
+    const { mods, deps } = makeSheetDeps({ openSheet: fake.openSheet })
+    let betaOpened = false
+
+    mods.set('alpha', {
+      default: (w: WherdrApi) => {
+        w.sheet({
+          title: 'Exploding Sync',
+          render() { throw new Error('render boom') },
+        })
+        fake.mountCurrent({} as unknown as HTMLElement)
+      },
+    })
+    mods.set('beta', {
+      default: (w: WherdrApi) => {
+        w.sheet({
+          title: 'Healthy',
+          render() { betaOpened = true },
+        })
+      },
+    })
+
+    const host = createPluginHost(deps)
+    await host.init()
+    const alphaRow = host.rows().find(r => r.id === 'alpha')
+    expect(alphaRow?.status).toBe('failed')
+    expect(fake.current()?.title).toBe('Healthy')
+    fake.mountCurrent({} as unknown as HTMLElement)
+    expect(betaOpened).toBe(true)
+
+    // Async rejection in render marks plugin failed and disposes its open sheet.
+    fake.closeActive()
+    mods.set('beta', {
+      default: (w: WherdrApi) => {
+        w.sheet({
+          title: 'Rejecting Async',
+          async render() { throw new Error('async boom') },
+        })
+        fake.mountCurrent({} as unknown as HTMLElement)
+      },
+    })
+    await host.setEnabled('beta', false)
+    await host.setEnabled('beta', true)
+    await vi.waitFor(() => {
+      expect(host.rows().find(r => r.id === 'beta')?.status).toBe('failed')
+    })
+    expect(fake.current()).toBeNull()
+
+    // Late-resolving render cleanup after ctl.close() still executes immediately instead of leaking.
+    let resolveRender!: (fn: () => void) => void
+    let lateCleanupRan = 0
+    mods.set('alpha', {
+      default: (w: WherdrApi) => {
+        const h = w.sheet({
+          title: 'Slow Render',
+          render: () => new Promise<() => void>((resolve) => { resolveRender = resolve }),
+        })
+        fake.mountCurrent({} as unknown as HTMLElement)
+        h.close()
+      },
+    })
+    await host.setEnabled('alpha', true)
+    resolveRender(() => { lateCleanupRan++ })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(lateCleanupRan).toBe(1)
+  })
+
+  it('isolates throw and rejection in onClose and handles open(agentId, { mode }) checks', async () => {
+    const fake = createFakeSheetHost()
+    const openCalls: Array<{ id: string, opts?: { mode?: 'chat' | 'term' } }> = []
+    let api!: WherdrApi
+
+    const { mods, deps } = makeSheetDeps({
+      openSheet: fake.openSheet,
+      openAgent: async (agentId, opts) => {
+        openCalls.push({ id: agentId, opts })
+        return agentId === 'pane-1'
+      },
+    })
+
+    mods.set('alpha', {
+      default: (w: WherdrApi) => {
+        api = w
+        w.sheet({
+          title: 'Bad OnClose',
+          render: () => {},
+          onClose: () => { throw new Error('onClose boom') },
+        })
+        fake.mountCurrent({} as unknown as HTMLElement)
+      },
+    })
+
+    const host = createPluginHost(deps)
+    await host.init()
+
+    // Valid & invalid open() calls while alpha is running
+    expect(await api.open('')).toBe(false)
+    expect(await api.open('unknown')).toBe(false)
+    expect(await api.open('pane-1', { mode: 'term' })).toBe(true)
+    expect(openCalls).toEqual([
+      { id: 'unknown', opts: undefined },
+      { id: 'pane-1', opts: { mode: 'term' } },
+    ])
+
+    // Trigger throwing onClose during normal user close -> only alpha fails
+    expect(() => fake.closeActive()).not.toThrow()
+    expect(host.rows().find(r => r.id === 'alpha')?.status).toBe('failed')
+
+    // Stopped plugin open() returns false without calling host openAgent
+    const beforeStopCount = openCalls.length
+    expect(await api.open('pane-1', { mode: 'chat' })).toBe(false)
+    expect(openCalls).toHaveLength(beforeStopCount)
   })
 })

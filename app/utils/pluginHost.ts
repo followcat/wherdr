@@ -3,6 +3,9 @@
 // app keeps working). Framework-free: the page supplies what it touches.
 import { clonePublicAgents, clonePublicMachines, type ClientPluginInfo, type PluginPrefs, type PublicAgent, type PublicMachine } from '../../shared/clientPlugins'
 import type { HeaderActionCleanup, HeaderActionRender } from './headerActions'
+import type { HostSheetMountRequest, PluginSheetControl } from './pluginSheets'
+
+export type { HeaderActionCleanup, HeaderActionRender }
 
 export type { PublicAgent, PublicMachine }
 
@@ -11,6 +14,23 @@ export interface ReadDocOptions { etag?: string }
 // A declared core document: its value and version tag, `notModified` for a
 // matching ETag (304), or null (refused, missing, or core unavailable).
 export type ReadDocResult = { value: unknown, etag: string } | { notModified: true } | null
+export type PluginSheetCleanup = () => void
+export type PluginSheetRender = (
+  el: HTMLElement,
+  ctl: PluginSheetControl,
+) => PluginSheetCleanup | void | Promise<PluginSheetCleanup | void>
+export interface PluginSheetOptions {
+  title: string
+  wide?: boolean
+  screen?: boolean
+  render: PluginSheetRender
+  onClose?: () => unknown
+}
+export type OpenAgentMode = 'chat' | 'term'
+export interface OpenAgentOptions {
+  mode?: OpenAgentMode
+}
+
 export interface WherdrApi {
   apiVersion: 1
   draft: {
@@ -28,6 +48,10 @@ export interface WherdrApi {
   onAgents: (cb: (agents: PublicAgent[]) => unknown) => () => void
   // Mounts a widget into every [data-wherdr="header-actions"] slot; returns the disposer.
   mountHeaderAction: (render: HeaderActionRender) => () => void
+  // Opens a modal/drawer sheet hosted by AppSheet.vue; returns its close handle.
+  sheet: (opts: PluginSheetOptions) => PluginSheetControl
+  // Closes any open plugin sheet, sets an optional view mode, and opens an agent pane.
+  open: (agentId: string, opts?: OpenAgentOptions) => Promise<boolean>
   // Reads a name the plugin's manifest declares, through the host route.
   readDoc: (name: string, opts?: ReadDocOptions) => Promise<ReadDocResult>
 }
@@ -51,6 +75,10 @@ export interface HostDeps {
   subscribeAgents: (cb: (agents: PublicAgent[]) => void) => () => void
   // Mounts a renderer into the [data-wherdr="header-actions"] slots; returns the disposer.
   mountHeaderAction: (render: HeaderActionRender) => () => void
+  // Opens a host sheet backed by AppSheet.vue; returns its dismiss callback.
+  openSheet?: (req: HostSheetMountRequest) => () => void
+  // Navigates to an agent pane after closing plugin sheets and applying view mode.
+  openAgent?: (agentId: string, opts?: OpenAgentOptions) => Promise<boolean>
   // Reads a declared document of a plugin; absent in tests that do not use it.
   readDoc?: (id: string, name: string, opts?: ReadDocOptions) => Promise<ReadDocResult>
   prefs: () => PluginPrefs
@@ -181,6 +209,98 @@ export function createPluginHost(deps: HostDeps) {
           }) as HeaderActionCleanup | Promise<HeaderActionCleanup | void> | void
         })
         return track(off)
+      },
+      sheet: (opts) => {
+        if (!opts || typeof opts !== 'object' || typeof opts.render !== 'function') {
+          throw new TypeError('sheet expects options with a render function')
+        }
+        const title = typeof opts.title === 'string' ? opts.title.trim() : ''
+        if (!title) throw new TypeError('sheet expects a non-empty title')
+        if (!isCurrent() || !deps.openSheet) return { close: () => {} }
+
+        let disposed = false
+        let renderCleanup: (() => void) | undefined
+        let dismissHost: (() => void) | undefined
+
+        const safeCleanup = () => {
+          const fn = renderCleanup
+          renderCleanup = undefined
+          if (fn) try { fn() } catch { /* a failing teardown changes nothing */ }
+        }
+
+        const runOnClose = () => {
+          if (!opts.onClose) return
+          if (!isCurrent()) {
+            try {
+              const res = opts.onClose()
+              if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
+                void Promise.resolve(res).catch(() => {})
+              }
+            } catch { /* stopping ignores teardown errors */ }
+            return
+          }
+          guard(() => opts.onClose!(), () => undefined)
+        }
+
+        const dispose = () => {
+          if (disposed) return
+          disposed = true
+          safeCleanup()
+          const dismiss = dismissHost
+          dismissHost = undefined
+          dismiss?.()
+          runOnClose()
+        }
+
+        const trackedDispose = track(dispose)
+
+        dismissHost = deps.openSheet({
+          title,
+          wide: Boolean(opts.wide),
+          screen: Boolean(opts.screen),
+          mount: (el, ctl) => {
+            if (disposed || !isCurrent()) return () => {}
+            const sheetCtl: PluginSheetControl = {
+              close: () => {
+                trackedDispose()
+                ctl.close()
+              },
+            }
+            guard(() => opts.render(el, sheetCtl), (cleanup, current) => {
+              if (typeof cleanup !== 'function') return undefined
+              const safe = () => { try { cleanup() } catch { /* a failing teardown changes nothing */ } }
+              if (!current || disposed) {
+                safe()
+                return undefined
+              }
+              renderCleanup = safe
+              return undefined
+            })
+            return () => {
+              trackedDispose()
+            }
+          },
+          onClose: () => {
+            trackedDispose()
+          },
+        })
+
+        if (disposed) {
+          const dismiss = dismissHost
+          dismissHost = undefined
+          dismiss?.()
+        }
+
+        return { close: trackedDispose }
+      },
+      open: async (agentId, opts) => {
+        if (typeof agentId !== 'string' || !agentId || !isCurrent()) return false
+        if (!deps.openAgent) return false
+        const mode = opts?.mode === 'chat' || opts?.mode === 'term' ? opts.mode : undefined
+        try {
+          const opened = await deps.openAgent(agentId, mode ? { mode } : undefined)
+          return isCurrent() ? Boolean(opened) : false
+        } catch { return false }
       },
       // A refused, missing or failed read is null: one plugin's read never
       // fails it, and a result arriving after it stopped is dropped.

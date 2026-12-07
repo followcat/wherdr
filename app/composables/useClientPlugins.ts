@@ -1,9 +1,11 @@
 // wherdr plugins: the page-side host (utils/pluginHost.ts) wired to the app.
-import { effectScope, onBeforeUnmount, watch } from 'vue'
+import { effectScope, nextTick, onBeforeUnmount, watch } from 'vue'
+import { isNavigationFailure, NavigationFailureType } from 'vue-router'
 import { PLUGIN_RUNNING, PLUGIN_STATE_HEADER, projectAgents, projectMachines, readPrefs } from '#shared/clientPlugins'
 import type { ClientPluginInfo, PluginPrefs, PluginSource, PublicAgent } from '#shared/clientPlugins'
 import { createHeaderActionsMount } from '~/utils/headerActions'
 import { createPluginHost, type HostDeps, type PluginRow, type ReadDocResult } from '~/utils/pluginHost'
+import { pluginSheets } from '~/utils/pluginSheets'
 import { settingsSync, syncedRef } from './useSyncedSettings'
 
 const PREFS_KEY = 'wherdr:plugins'
@@ -115,6 +117,21 @@ export function createAppPluginDeps(changed: () => void, overrides: Partial<Host
     subscribeNavigate: cb => router.afterEach(to => cb(to.fullPath)),
     subscribeAgents,
     mountHeaderAction,
+    openSheet: pluginSheets.open,
+    openAgent: async (agentId, opts) => {
+      if (!herdrState.value.panes.some(p => p.id === agentId)) return false
+      if (opts?.mode === 'chat' || opts?.mode === 'term') setPaneViewMode(agentId, opts.mode)
+      pluginSheets.closeActive()
+      // Wait one tick so AppSheet and useSheetBack finish scheduling history reconcile
+      // before Vue Router commits the /a/<agentId> push.
+      await nextTick()
+      try {
+        const failure = await router.push(panePath(agentId))
+        return !failure || isNavigationFailure(failure, NavigationFailureType.duplicated)
+      } catch {
+        return false
+      }
+    },
     readDoc: readPluginDoc,
     prefs: loadPrefs,
     savePrefs,
