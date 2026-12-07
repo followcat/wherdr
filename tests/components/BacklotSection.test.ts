@@ -251,6 +251,7 @@ it('renders waiting_user decision block, reads the doc with jumpable headings, r
   await vi.waitFor(() => expect(posts.at(-1)).toEqual({
     kind: 'tell', machine: '', studio: 'acme-shop', role: 'producer', text: 'Keep WAL enabled',
   }))
+  await vi.waitFor(() => expect(decision.find('[data-testid="backlot-design-reply-form"]').exists()).toBe(false))
 
   // Sign off asks confirmation naming mode and frozen document; Cancel sends nothing.
   await decision.find('[data-testid="backlot-design-sign"]').trigger('click')
@@ -331,6 +332,7 @@ it('renders suggest_skip with Skip (confirmed) and Discuss, quiet phase line, no
   await skipCard.find('[data-testid="backlot-design-skip"]').trigger('click')
   await skipCard.find('[data-testid="backlot-design-confirm-submit"]').trigger('click')
   await vi.waitFor(() => expect(posts.at(-1)).toEqual({ kind: 'design-sign', machine: '', studio: 'acme-skip', skip: true }))
+  await vi.waitFor(() => expect(skipCard.find('[data-testid="backlot-design-confirm"]').exists()).toBe(false))
   await skipCard.find('[data-testid="backlot-design-discuss"]').trigger('click')
   await vi.waitFor(() => expect(posts.at(-1)).toEqual({ kind: 'design-open', machine: '', studio: 'acme-skip' }))
 

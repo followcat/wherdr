@@ -31,6 +31,8 @@ describe('coreQuotaMachines', () => {
       { key: 'vps/review', baseKey: 'vps', label: 'vps', local: false, status: 'online', error: null },
     ]
     expect(coreQuotaMachineKeys({ machines: () => secondary })).toEqual(['', 'vps'])
+    const duplicated = [secondary[1]!, { key: 'vps', label: 'vps', local: false, status: 'online', error: null }]
+    expect(coreQuotaMachineKeys({ machines: () => duplicated })).toEqual(['vps'])
   })
 
   it('lists the local disk, online core machines with their home, and offline ones with none', async () => {
