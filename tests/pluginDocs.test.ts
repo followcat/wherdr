@@ -1,6 +1,6 @@
-// GET /api/client-plugins/[id]/docs/[name]: a declared core document of an
-// installed, running plugin, read on this session only. Every refusal is one
-// identical 404 and reaches no core at all.
+// GET/POST /api/client-plugins/[id]/docs/[name]: declared core documents of an
+// installed, running plugin. Every refusal is one identical 404 and reaches no
+// core at all; writes are compare-and-set and stay in plugin.<id>.*.
 import { createServer, type Server } from 'node:http'
 import { createServer as createSocketServer, type Server as SocketServer } from 'node:net'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -14,7 +14,7 @@ const ID = 'backlot'
 const cleanups: (() => Promise<void> | void)[] = []
 let dir = ''
 let coreRequests: { method: string, params: Record<string, unknown> }[] = []
-let documentExists = false
+let doc: { value: unknown, version: number } = { value: null, version: 0 }
 let port = 0
 const base = () => `http://127.0.0.1:${port}`
 const docUrl = (id: string, name: string) => `${base()}/api/client-plugins/${encodeURIComponent(id)}/docs/${encodeURIComponent(name)}`
@@ -34,13 +34,26 @@ async function get(url: string, state: string | null = PLUGIN_RUNNING, extra: Re
   return { status: res.status, body, headers: headersOut }
 }
 
+async function post(url: string, body: unknown, state: string | null = PLUGIN_RUNNING, raw?: string): Promise<Snap> {
+  const headers: Record<string, string> = { 'content-type': 'application/json', origin: base() }
+  if (state !== null) headers[PLUGIN_STATE_HEADER] = state
+  const res = await fetch(url, { method: 'POST', headers, body: raw ?? JSON.stringify(body) })
+  const text = await res.text()
+  const headersOut: Record<string, string> = {}
+  for (const [key, value] of res.headers) {
+    if (key === 'date' || key === 'connection' || key === 'keep-alive') continue
+    headersOut[key] = value
+  }
+  return { status: res.status, body: text, headers: headersOut }
+}
+
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'wherdr-plugin-docs-'))
   await mkdir(join(dir, 'plugins', ID), { recursive: true })
-  await writeFile(join(dir, 'plugins', ID, 'manifest.json'), JSON.stringify({ name: 'Backlot header', main: 'index.js', docs: ['backlot'] }))
+  await writeFile(join(dir, 'plugins', ID, 'manifest.json'), JSON.stringify({ name: 'Backlot header', main: 'index.js', docs: ['backlot', 'plugin.backlot.req'] }))
   await writeFile(join(dir, 'plugins', ID, 'index.js'), '')
   coreRequests = []
-  documentExists = false
+  doc = { value: null, version: 0 }
 
   const core: SocketServer = createSocketServer((socket) => {
     let buffer = ''
@@ -50,7 +63,16 @@ beforeEach(async () => {
       if (!line) return
       const request = JSON.parse(line)
       coreRequests.push({ method: request.method, params: request.params })
-      const result = { value: documentExists ? { schema: 'backlot/1' } : null, version: documentExists ? 2 : 0 }
+      if (request.method === 'doc.set') {
+        if (request.params.version !== doc.version) {
+          socket.end(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32000, message: 'conflict', data: { kind: 'conflict' } } })}\n`)
+          return
+        }
+        doc = { value: request.params.value, version: doc.version + 1 }
+        socket.end(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { version: doc.version } })}\n`)
+        return
+      }
+      const result = { value: doc.value, version: doc.version }
       socket.end(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, result })}\n`)
     })
   })
@@ -61,9 +83,11 @@ beforeEach(async () => {
   vi.stubEnv('HC_SOCKET', sock)
   vi.resetModules()
   const handler = (await import('../server/api/client-plugins/[id]/docs/[name].get')).default
+  const postHandler = (await import('../server/api/client-plugins/[id]/docs/[name].post')).default
 
   const router = createRouter()
   router.get('/api/client-plugins/:id/docs/:name', handler as unknown as Parameters<typeof router.get>[1])
+  router.post('/api/client-plugins/:id/docs/:name', postHandler as unknown as Parameters<typeof router.post>[1])
   const server: Server = createServer(toNodeListener(createApp().use(router)))
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   port = (server.address() as { port: number }).port
@@ -80,7 +104,7 @@ afterEach(async () => {
 const settings = (community: '0' | '1') => writeFile(join(dir, 'settings.json'), JSON.stringify({ v: 1, settings: { communityPlugins: community } }))
 
 it('reads a declared name with no-store and the CAS version as its ETag, then answers 304', async () => {
-  documentExists = true
+  doc = { value: { schema: 'backlot/1' }, version: 2 }
   const first = await get(docUrl(ID, 'backlot'))
   expect(first.status).toBe(200)
   expect(JSON.parse(first.body)).toEqual({ value: { schema: 'backlot/1' } })
@@ -120,9 +144,9 @@ it('refuses every rejected request with one identical answer, never reaching cor
   for (const c of cases) {
     await settings(c.community ?? '1')
     // Whether the document would exist must change nothing: the route never asks.
-    documentExists = false
+    doc = { value: null, version: 0 }
     const missing = await get(docUrl(c.id, c.name), c.state === undefined ? PLUGIN_RUNNING : c.state)
-    documentExists = true
+    doc = { value: { schema: 'backlot/1' }, version: 2 }
     const present = await get(docUrl(c.id, c.name), c.state === undefined ? PLUGIN_RUNNING : c.state)
     expect(missing.status, c.why).toBe(404)
     expect(present, c.why).toEqual(missing)
@@ -142,4 +166,57 @@ it('keeps each plugin to its own namespace when plugin ids contain dots', async 
   const ask = (id: string) => docsRefusal({ community: true, plugins, id, name, state: PLUGIN_RUNNING } as Parameters<typeof docsRefusal>[0])
   expect(ask('acme')).toBe('another plugin')
   expect(ask('acme.tools')).toBeNull()
+})
+
+it('writes a declared plugin-owned document with compare-and-set', async () => {
+  const res = await post(docUrl(ID, 'plugin.backlot.req'), { value: { schema: 'backlot-req/1', queue: [] }, version: 0 })
+  expect(res.status).toBe(200)
+  expect(JSON.parse(res.body)).toEqual({ version: 1, etag: '"1"' })
+  expect(res.headers.etag).toBe('"1"')
+  expect(coreRequests).toEqual([{ method: 'doc.set', params: { name: 'plugin.backlot.req', value: { schema: 'backlot-req/1', queue: [] }, version: 0 } }])
+})
+
+it('answers a stale CAS write with 409 version_conflict', async () => {
+  doc = { value: { schema: 'backlot-req/1', queue: [{}] }, version: 2 }
+  const res = await post(docUrl(ID, 'plugin.backlot.req'), { value: { schema: 'backlot-req/1', queue: [] }, version: 1 })
+  expect(res.status).toBe(409)
+  expect(JSON.parse(res.body)).toEqual({ error: 'version_conflict' })
+  expect(coreRequests).toEqual([{ method: 'doc.set', params: { name: 'plugin.backlot.req', value: { schema: 'backlot-req/1', queue: [] }, version: 1 } }])
+})
+
+it('refuses writes outside the plugin namespace, malformed names and bad versions before core', async () => {
+  const cases = [
+    { why: 'read-only shared name', name: 'backlot', body: { value: null, version: 0 } },
+    { why: 'another plugin namespace', name: 'plugin.other.req', body: { value: null, version: 0 } },
+    { why: 'herdr-app', name: 'herdr-app', body: { value: null, version: 0 } },
+    { why: 'invalid name', name: 'UPPER', body: { value: null, version: 0 } },
+    { why: 'overlong name', name: `plugin.backlot.${'x'.repeat(32)}`, body: { value: null, version: 0 } },
+    { why: 'negative version', name: 'plugin.backlot.req', body: { value: null, version: -1 } },
+    { why: 'fractional version', name: 'plugin.backlot.req', body: { value: null, version: 1.5 } },
+  ]
+  for (const c of cases) {
+    const res = await post(docUrl(ID, c.name), c.body)
+    expect([400, 404], c.why).toContain(res.status)
+  }
+  expect(coreRequests).toEqual([])
+})
+
+it('refuses a write body over 64 KiB before core', async () => {
+  const raw = JSON.stringify({ value: `x${'x'.repeat(64 * 1024)}`, version: 0 })
+  const res = await post(docUrl(ID, 'plugin.backlot.req'), null, PLUGIN_RUNNING, raw)
+  expect(res.status).toBe(400)
+  expect(coreRequests).toEqual([])
+})
+
+it('applies longest-prefix ownership to writes when plugin ids contain dots', async () => {
+  const name = 'plugin.acme.tools.cfg'
+  for (const id of ['acme', 'acme.tools']) {
+    await mkdir(join(dir, 'plugins', id), { recursive: true })
+    await writeFile(join(dir, 'plugins', id, 'manifest.json'), JSON.stringify({ name: id, main: 'index.js', docs: [name] }))
+    await writeFile(join(dir, 'plugins', id, 'index.js'), '')
+  }
+  expect((await post(docUrl('acme', name), { value: 1, version: 0 })).status).toBe(404)
+  expect(coreRequests).toEqual([])
+  expect((await post(docUrl('acme.tools', name), { value: 1, version: 0 })).status).toBe(200)
+  expect(coreRequests).toEqual([{ method: 'doc.set', params: { name, value: 1, version: 0 } }])
 })
