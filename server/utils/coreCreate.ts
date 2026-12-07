@@ -18,6 +18,7 @@ import { placementLabels, splitLabels } from '../../shared/coreLayout'
 import { codexInstalling, codexLine, EXIT_OR_BASH, quote } from '../../shared/codexLaunch'
 import { coreCapabilities, hasPort, type CoreCapabilities } from '../../shared/coreCapabilities'
 import type { ChatItem, DirEntry, DirListing, MachineConfig, MachineInfo, Pane, QueuedMessage, Workspace } from '../../shared/types'
+import { uniqueBaseMachines } from './uniqueBaseMachines'
 
 export interface CoreAdminDeps {
   call: <T>(method: string, params: object, timeout: number) => Promise<T>
@@ -114,18 +115,6 @@ export async function coreIsGit(deps: CoreAdminDeps, path: string | null, machin
   const dir = home && underHome(path || home, home)
   if (!dir) return { git: false }
   return { git: (await exec(deps, on, 'test -e "$1/.git"', [dir])).code === 0 }
-}
-
-export function uniqueBaseMachines(list: MachineInfo[]): MachineInfo[] {
-  const byBase = new Map<string, MachineInfo>()
-  for (const m of list) {
-    const base = m.baseKey ?? m.key
-    const prev = byBase.get(base)
-    const mScore = (m.baseKey === undefined ? 2 : 0) + (m.local || m.status === 'online' ? 1 : 0)
-    const pScore = prev ? (prev.baseKey === undefined ? 2 : 0) + (prev.local || prev.status === 'online' ? 1 : 0) : -1
-    if (!prev || mScore > pScore) byBase.set(base, m)
-  }
-  return [...byBase.values()]
 }
 
 // Machines of the "New" sheet (only with several physical machines).

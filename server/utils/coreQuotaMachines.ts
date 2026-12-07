@@ -4,7 +4,8 @@
 import { HOME } from './env'
 import { createShellFs, localFs } from './fsx'
 import { coreShell } from './coreTranscripts'
-import { uniqueBaseMachines, type CoreAdminDeps } from './coreCreate'
+import type { CoreAdminDeps } from './coreCreate'
+import { uniqueBaseMachines } from './uniqueBaseMachines'
 import type { QuotaMachine } from './quotas'
 
 const homes = new Map<string, string>()
