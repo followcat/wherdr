@@ -9,14 +9,25 @@ defineProps<{
 
 defineEmits<{
   openStudio: [studioId: string]
+  manage: []
 }>()
 </script>
 
 <template>
   <section class="bl-cs-section" data-testid="backlot-studios-section">
     <div class="bl-cs-sec-head">
-      <h3 class="bl-cs-title">{{ t('Studios') }}</h3>
-      <span class="bl-cs-count">{{ studios.length }}</span>
+      <div class="bl-cs-sec-left">
+        <h3 class="bl-cs-title">{{ t('Studios') }}</h3>
+        <span class="bl-cs-count">{{ studios.length }}</span>
+      </div>
+      <button
+        type="button"
+        class="bl-cs-btn"
+        data-testid="backlot-studios-manage"
+        @click="$emit('manage')"
+      >
+        {{ t('Manage…') }}
+      </button>
     </div>
     <p v-if="!studios.length" class="bl-cs-empty">
       {{ t('No active studios in this Backlot session.') }}
@@ -51,6 +62,11 @@ defineEmits<{
 </template>
 
 <style scoped>
+.bl-cs-sec-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
 .bl-cs-studio-row + .bl-cs-studio-row {
   border-top: 1px solid var(--line-soft);
 }

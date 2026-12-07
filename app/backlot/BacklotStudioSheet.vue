@@ -12,6 +12,7 @@ import { openMenu } from '../composables/useUi'
 import { t, tl } from '../utils/i18n'
 import BacklotStudioAttentions from './BacklotStudioAttentions.vue'
 import BacklotStudioCastList from './BacklotStudioCastList.vue'
+import BacklotArchiveSheet from './BacklotArchiveSheet.vue'
 import BacklotStudioOpsModal from './BacklotStudioOpsModal.vue'
 import BacklotStudioTaskList from './BacklotStudioTaskList.vue'
 import type { BacklotHostAdapter } from './adapter'
@@ -96,6 +97,7 @@ const tellText = ref('')
 const docFile = ref<string | null>(null)
 const docOpen = ref(false)
 const opsModal = ref<BacklotStudioOpsState | null>(null)
+const archiveOpen = ref(false)
 const opsError = ref('')
 const hasProducer = computed(() => roles.value.some(r => r.role === 'producer'))
 const runners = computed(() => hit.value?.catalog?.runners ?? [])
@@ -278,6 +280,7 @@ onBeforeUnmount(() => {
           </p>
           <p v-if="studio.next" class="bl-meta">{{ studio.next }}</p>
         </div>
+        <button type="button" class="bl-btn" data-testid="backlot-studio-archive" @click="archiveOpen = true">{{ studioFinished ? t('Archive…') : t('Finish…') }}</button>
       </div>
 
       <p v-if="feedback" :class="feedback.ok ? 'bl-note' : 'bl-error'" :role="feedback.ok ? 'status' : 'alert'" data-testid="backlot-feedback">{{ feedback.text }}</p>
@@ -348,21 +351,18 @@ onBeforeUnmount(() => {
       </p>
     </div>
 
-    <BacklotDesignDocSheet
-      v-model:open="docOpen" :target="docTarget" :studio="studio" :file="docFile"
-      :adapter="adapter"
-    />
+    <BacklotDesignDocSheet v-model:open="docOpen" :target="docTarget" :studio="studio" :file="docFile" :adapter="adapter" />
     <BacklotStudioOpsModal
-      :modal="opsModal"
-      :runners="runners"
-      :busy="!!busy"
-      :error="opsError"
-      @close="opsModal = null"
-      @recast="ops.submitRecast"
-      @restart="ops.submitRestart"
-      @task-priority="ops.submitTaskPriority"
-      @task-pause="ops.submitTaskReason('task-pause', $event)"
-      @task-abandon="ops.submitTaskReason('task-abandon', $event)"
+      :modal="opsModal" :runners="runners" :busy="!!busy" :error="opsError" @close="opsModal = null"
+      @recast="ops.submitRecast" @restart="ops.submitRestart" @task-priority="ops.submitTaskPriority"
+      @task-pause="ops.submitTaskReason('task-pause', $event)" @task-abandon="ops.submitTaskReason('task-abandon', $event)"
+    />
+    <BacklotArchiveSheet
+      v-model:open="archiveOpen" :mode="studioFinished ? 'prune' : 'finish'" :studio="studio"
+      :studios="summary?.studios ?? store.summary.value?.studios ?? []"
+      :archived="hit?.catalog?.archived ?? store.catalog.value?.archived ?? []"
+      :target="docTarget" :queue="queue"
+      :refresh-catalog="() => store.refresh(docTarget, { includeCatalog: true })" top
     />
   </AppSheet>
 </template>

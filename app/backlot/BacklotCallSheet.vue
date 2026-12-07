@@ -9,6 +9,7 @@ import BacklotCallSheetSetup from './BacklotCallSheetSetup.vue'
 import BacklotCallSheetStudios from './BacklotCallSheetStudios.vue'
 import BacklotCallSheetWaiting from './BacklotCallSheetWaiting.vue'
 import BacklotHollywoodOpsSheet from './BacklotHollywoodOpsSheet.vue'
+import BacklotManageSheet from './BacklotManageSheet.vue'
 import { useBacklotRuntime } from './boot'
 
 const runtime = useBacklotRuntime()
@@ -35,6 +36,7 @@ const {
   hollywoodOpsBusy,
   hollywoodOpsError,
   hollywoodSwitchStatus,
+  resolvedSession, store, queue,
   openRole,
   openHollywood,
   openStudioSheet,
@@ -58,6 +60,9 @@ const hollywood = computed(() => summary.value?.hollywood ?? null)
 const studios = computed(() => summary.value?.studios ?? [])
 const runners = computed(() => catalog.value?.runners ?? [])
 const hollywoodCfg = computed(() => catalog.value?.hollywood_cfg ?? null)
+const manageOpen = ref(false)
+const manageTarget = computed(() => (resolvedSession.value ? { session: resolvedSession.value } : {}))
+const refreshBacklotCatalog = () => store.refresh(manageTarget.value, { includeCatalog: true })
 
 const opsMode = ref<'agent' | 'restart' | null>(null)
 function openOps(mode: 'agent' | 'restart') {
@@ -210,6 +215,7 @@ async function submitTell() {
             <BacklotCallSheetStudios
               :studios="studios"
               @open-studio="id => openStudioSheet(id)"
+              @manage="manageOpen = true"
             />
 
             <BacklotCallSheetExchange
@@ -247,19 +253,15 @@ async function submitTell() {
   </AppSheet>
 
   <BacklotHollywoodOpsSheet
-    :mode="opsMode"
-    :hollywood="hollywood"
-    :hollywood-cfg="hollywoodCfg"
-    :runners="runners"
-    :busy="hollywoodOpsBusy"
-    :error="hollywoodOpsError"
-    :switch-status="hollywoodSwitchStatus"
-    :stopped="Boolean(stoppedServer)"
-    @close="opsMode = null"
-    @switch-agent="submitSwitchAgent"
-    @refresh-switch-status="checkHollywoodSwitchStatus"
-    @cancel-switch="submitCancelSwitch"
+    :mode="opsMode" :hollywood="hollywood" :hollywood-cfg="hollywoodCfg" :runners="runners"
+    :busy="hollywoodOpsBusy" :error="hollywoodOpsError" :switch-status="hollywoodSwitchStatus"
+    :stopped="Boolean(stoppedServer)" @close="opsMode = null" @switch-agent="submitSwitchAgent"
+    @refresh-switch-status="checkHollywoodSwitchStatus" @cancel-switch="submitCancelSwitch"
     @restart="submitRestartHollywood"
+  />
+  <BacklotManageSheet
+    v-model:open="manageOpen" :studios="studios" :catalog="catalog" :session-label="resolvedSession ?? ''"
+    :stopped="Boolean(stoppedServer)" :target="manageTarget" :queue="queue" :refresh-catalog="refreshBacklotCatalog"
   />
 </template>
 
