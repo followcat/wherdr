@@ -38,7 +38,7 @@ function makeMemoryDocs(initial: { req?: BacklotReqDoc, reqVersion?: number, res
 
   const pushAck = (ack: BacklotResDoc['acks'][number], session = '', machine = '') => {
     resDoc = { schema: 'backlot-res/1', acks: [...resDoc.acks, ack] }
-    resVersion = String(Number(resVersion) + 1)
+    resVersion = resVersion + 1
     emitBacklotDocEvent({ type: 'doc', session, machine, name: 'plugin.backlot.res', version: resVersion })
   }
 
@@ -210,6 +210,47 @@ describe('reqQueue', () => {
     const missingToken = await queue.enqueue({ kind: 'studio-delete', studio: 'shop', dry_run: false })
     expect(missingToken).toMatchObject({ ok: false, code: 'confirm_required', error: 'confirm this from a dry run first' })
     expect(docs.writeDoc).not.toHaveBeenCalled()
+  })
+
+  it('enforces confirm_token on studio-restore dry-run envelopes with nested report.renamed and flat renamed', async () => {
+    expect(requiresConfirmToken(
+      { kind: 'studio-restore', archived: 'acme-shop-20261125T000000Z', dry_run: false },
+      { report: { renamed: true }, confirm_token: 'tok' },
+    )).toBe(true)
+    expect(requiresConfirmToken(
+      { kind: 'studio-restore', archived: 'acme-shop-20261125T000000Z', dry_run: false },
+      { report: { renamed: false }, confirm_token: null },
+    )).toBe(false)
+    expect(requiresConfirmToken(
+      { kind: 'studio-restore', archived: 'acme-shop-20261125T000000Z', dry_run: false },
+      { report: { renamed: false }, confirm_token: null },
+      true,
+    )).toBe(true)
+
+    const docs = makeMemoryDocs()
+    const adapter = createBacklotHostAdapter({ readDoc: docs.readDoc, writeDoc: docs.writeDoc })
+    const queue = createBacklotReqQueue(adapter, { now: () => 1732500000000 })
+
+    const missingNested = await queue.enqueue(
+      { kind: 'studio-restore', archived: 'acme-shop-20261125T000000Z' },
+      { dryRunResult: { report: { renamed: true }, confirm_token: 'tok' } },
+    )
+    expect(missingNested).toMatchObject({ ok: false, code: 'confirm_required', error: 'confirm this from a dry run first' })
+    expect(docs.writeDoc).not.toHaveBeenCalled()
+
+    const missingFlat = await queue.enqueue(
+      { kind: 'studio-restore', archived: 'acme-shop-20261125T000000Z' },
+      { dryRunResult: { renamed: true } },
+    )
+    expect(missingFlat).toMatchObject({ ok: false, code: 'confirm_required', error: 'confirm this from a dry run first' })
+    expect(docs.writeDoc).not.toHaveBeenCalled()
+
+    const noRename = await queue.enqueue(
+      { kind: 'studio-restore', archived: 'acme-shop-20261125T000000Z' },
+      { dryRunResult: { report: { renamed: false }, confirm_token: null }, waitForAck: false },
+    )
+    expect(noRename).toMatchObject({ ok: true })
+    expect(docs.writeDoc).toHaveBeenCalledTimes(1)
   })
 
   it('uses safe-integer CAS versions from ETags and isolates primary empty-string session events', async () => {

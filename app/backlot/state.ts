@@ -74,7 +74,7 @@ export function createBacklotStore(adapter: BacklotHostAdapter, options: Backlot
   const callSheetBucket = ref<string | null>(null)
   const studioSheetTarget = shallowRef<BacklotStudioSheetTarget | null>(null)
 
-  let started = false
+  const started = ref(false)
   let offDoc: (() => void) | null = null
   const watchStops: WatchStopHandle[] = []
   const inFlight = new Map<string, Promise<void>>()
@@ -88,7 +88,7 @@ export function createBacklotStore(adapter: BacklotHostAdapter, options: Backlot
   const currentEntry = computed(() => docsByTarget.value[targetKey(defaultTarget())] ?? null)
   const summary = computed<BacklotSummary | null>(() => currentEntry.value?.summary ?? null)
   const catalog = computed<BacklotCatalog | null>(() => currentEntry.value?.catalog ?? null)
-  const active = computed(() => started && enabled.value)
+  const active = computed(() => started.value && enabled.value)
 
   function patchEntry(key: string, next: BacklotTargetDocEntry) {
     docsByTarget.value = { ...docsByTarget.value, [key]: next }
@@ -202,7 +202,7 @@ export function createBacklotStore(adapter: BacklotHostAdapter, options: Backlot
   }
 
   function attachDocListener(): void {
-    if (offDoc || !enabled.value || !started) return
+    if (offDoc || !enabled.value || !started.value) return
     offDoc = adapter.onDoc(handleDocEvent)
   }
 
@@ -213,11 +213,11 @@ export function createBacklotStore(adapter: BacklotHostAdapter, options: Backlot
   }
 
   async function start(): Promise<void> {
-    if (started) return
-    started = true
+    if (started.value) return
+    started.value = true
 
     watchStops.push(watch(enabled, (isOn) => {
-      if (!started) return
+      if (!started.value) return
       if (isOn) {
         attachDocListener()
         void refresh()
@@ -229,7 +229,7 @@ export function createBacklotStore(adapter: BacklotHostAdapter, options: Backlot
     }))
 
     watchStops.push(watch([session, machine], () => {
-      if (started && enabled.value) void refresh()
+      if (started.value && enabled.value) void refresh()
     }))
 
     if (enabled.value) {
@@ -239,7 +239,7 @@ export function createBacklotStore(adapter: BacklotHostAdapter, options: Backlot
   }
 
   function stop(): void {
-    started = false
+    started.value = false
     detachDocListener()
     pendingRefresh.clear()
     while (watchStops.length) watchStops.pop()?.()

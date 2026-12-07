@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ref } from 'vue'
+import { nextTick, ref, watchEffect } from 'vue'
 import type { BacklotDesign, BacklotMachineView, BacklotReqAction, BacklotRole, BacklotStudio } from '../shared/backlot'
 import {
   BACKLOT_REQ_ACK_TIMEOUT_MS,
   BACKLOT_REQ_CAS_RETRIES,
   BACKLOT_REQ_EXPIRY_MS,
   BACKLOT_REQ_QUEUE_MAX,
+  BACKLOT_RES_ACKS_MAX,
   buildBacklotCommand, buildBacklotReportCommand, designQuietStatus,
   parseBacklotCatDoc, parseBacklotDoc, parseBacklotReqDoc, parseBacklotResDoc,
   roleVisualState, studioAsksCount, studioVisualState, studioWaitingAttentions,
@@ -732,6 +733,17 @@ describe('backlot 0.6.28 wire schemas', () => {
     })
     expect(res?.acks[0]?.ok).toBe(true)
     expect(res?.acks[0]?.result).toEqual({ round: 1 })
+
+    const total = BACKLOT_RES_ACKS_MAX + 6
+    const manyAcks = Array.from({ length: total }, (_, i) => ({
+      req_id: `req_m5_${i}`,
+      ts_ms: 1732500000000 + i,
+      ok: true,
+    }))
+    const trimmed = parseBacklotResDoc({ schema: 'backlot-res/1', acks: manyAcks })
+    expect(trimmed?.acks).toHaveLength(BACKLOT_RES_ACKS_MAX)
+    expect(trimmed?.acks[0]?.req_id).toBe('req_m5_6')
+    expect(trimmed?.acks.at(-1)?.req_id).toBe(`req_m5_${total - 1}`)
   })
 
   it('rejects approve and dead 0.6.28 verbs while validating live B1a, B1b, skill.*, and read actions', () => {
@@ -1103,5 +1115,45 @@ describe('event-driven backlot store', () => {
     expect(store.docsByTarget.value['host-b\0']).toBeDefined()
 
     store.stop()
+  })
+
+  it('updates store.active reactively when read before start() and when stop() is called while enabled stays true', async () => {
+    const readDoc = vi.fn(async (): Promise<BacklotDocReadResult> => ({
+      status: 200,
+      etag: '"1"',
+      value: { schema: 'backlot/1', updated_ms: 100, studios: [], hollywood: null },
+    }))
+    const adapter = createBacklotHostAdapter({ readDoc })
+
+    // (a) Reading and watching active before start() tracks false -> true once started and enabled.
+    const enabledA = ref(false)
+    const storeA = createBacklotStore(adapter, { enabled: enabledA })
+    const seenA: boolean[] = []
+    const stopWatchA = watchEffect(() => { seenA.push(storeA.active.value) })
+    expect(storeA.active.value).toBe(false)
+    await storeA.start()
+    enabledA.value = true
+    await nextTick()
+    expect(storeA.active.value).toBe(true)
+    expect(seenA).toEqual([false, true])
+    stopWatchA()
+    storeA.stop()
+
+    // (b) Reading active before start() with enabled=true transitions false -> true, then stop() transitions true -> false.
+    const enabledB = ref(true)
+    const storeB = createBacklotStore(adapter, { enabled: enabledB })
+    const seenB: boolean[] = []
+    const stopWatchB = watchEffect(() => { seenB.push(storeB.active.value) })
+    expect(storeB.active.value).toBe(false)
+    await storeB.start()
+    await nextTick()
+    expect(storeB.active.value).toBe(true)
+
+    storeB.stop()
+    await nextTick()
+    expect(enabledB.value).toBe(true)
+    expect(storeB.active.value).toBe(false)
+    expect(seenB).toEqual([false, true, false])
+    stopWatchB()
   })
 })

@@ -1519,7 +1519,7 @@ export function parseBacklotResDoc(raw: unknown): BacklotResDoc | null {
         ...(ack.result !== undefined ? { result: ack.result } : {}),
         ...(typeof ack.error === 'string' ? { error: ack.error } : {}),
       }
-    }).filter((x): x is BacklotResAck => x !== null).slice(0, BACKLOT_RES_ACKS_MAX)
+    }).filter((x): x is BacklotResAck => x !== null).slice(-BACKLOT_RES_ACKS_MAX)
     : []
   return { schema: 'backlot-res/1', acks }
 }

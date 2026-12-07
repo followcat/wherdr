@@ -124,7 +124,11 @@ export function requiresConfirmToken(action: BacklotReqAction, dryRunResult?: un
   if (action.kind === 'studio-restore' && !action.dry_run) {
     if (dryRunRenamed === true) return true
     if (dryRunResult && typeof dryRunResult === 'object') {
-      return (dryRunResult as { renamed?: unknown }).renamed === true
+      const obj = dryRunResult as { renamed?: unknown, report?: unknown }
+      if (obj.renamed === true) return true
+      if (obj.report && typeof obj.report === 'object') {
+        return (obj.report as { renamed?: unknown }).renamed === true
+      }
     }
   }
   return false
