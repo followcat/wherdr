@@ -500,7 +500,7 @@ export function backlotCatalogDoc(now: number): BacklotCatalog {
       { runner: 'codex', status: 'found', version: '0.1', path: '/usr/local/bin/codex', needs_path: false, models: ['gpt-5-codex', 'gpt-5', 'gpt-5-mini', 'o3', 'o4-mini'], efforts: ['low', 'medium', 'high'] },
       { runner: 'custom-cli', status: 'found', version: null, path: null, needs_path: false, models: [], efforts: ['low', 'medium', 'high'] },
     ],
-    hollywood_cfg: { runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
+    hollywood_cfg: { configured: true, runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
     default_cast: DEFAULT_CAST,
     archived: [
       {

@@ -1,5 +1,5 @@
 // Synchronous W5 Backlot management & W5a operational handlers + SHA-256 confirm-token generation for DemoServer.
-import type { BacklotCatalog, BacklotDefaultCast, BacklotReqAction, BacklotStudio, BacklotSummary } from '../../shared/backlot'
+import { BACKLOT_WIRE_VERSION, type BacklotCatalog, type BacklotDefaultCast, type BacklotReqAction, type BacklotStudio, type BacklotSummary } from '../../shared/backlot'
 import { canonicalJson } from '../backlot/reqQueue'
 import * as S from './scenario'
 
@@ -110,7 +110,7 @@ export function applyDemoBacklotManagementAction(ctx: {
   }
 
   if (action.kind === 'version') {
-    return { ok: true, mutated: false, result: { ok: true, version: summary.backlot_version ?? S.BACKLOT_WIRE_VERSION } }
+    return { ok: true, mutated: false, result: { ok: true, version: summary.backlot_version ?? BACKLOT_WIRE_VERSION } }
   }
 
   if (action.kind === 'studio-new') {
@@ -256,7 +256,7 @@ export function applyDemoBacklotManagementAction(ctx: {
       effort: action.effort ?? null,
       work: 'waiting',
     }
-    catalog.hollywood_cfg = { runner: action.runner, model: action.model, ...(action.effort ? { effort: action.effort } : {}) }
+    catalog.hollywood_cfg = { configured: true, runner: action.runner, model: action.model, ...(action.effort ? { effort: action.effort } : {}) }
     if (action.default_cast) catalog.default_cast = action.default_cast as BacklotDefaultCast
     return { ok: true, mutated: true, catalogMutated: true, result: { ok: true, runner: action.runner, model: action.model, effort: action.effort ?? null } }
   }
