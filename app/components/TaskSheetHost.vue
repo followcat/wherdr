@@ -36,5 +36,5 @@ const waits = computed(() => (card.value?.phase === 'todo' ? waitsFor(card.value
 </script>
 
 <template>
-  <TaskSheet v-if="card" :key="card.id" :card="card" :pane="pane" :waits-for="waits" :project-base="projectBase" @closed="closeTaskSheet" @changed="taskChanged" />
+  <TaskSheet v-if="card" :key="card.id" :card="card" :pane="pane" :waits-for="waits" :project-base="projectBase" :cards="data?.cards" @closed="closeTaskSheet" @changed="taskChanged" />
 </template>

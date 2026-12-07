@@ -26,7 +26,7 @@ import { outBlockOf, outAttrs, outRefOf } from '~/utils/chatOut'
 import { TRIM_CUT } from '#shared/chatTrim'
 import { isStale, noMisses, onError, onUnavailable, type ChatMisses } from '~/utils/chatMiss'
 import { findReplyOrigin, parseReply, type ReplyTarget } from '#shared/replyQuote'
-import { messageId, messageOf, messageRef, pointRef, refLine, refsIn, sameRef, type Reference } from '#shared/reference'
+import { messageId, messageOf, messageRef, pointRef, refLine, type Reference } from '#shared/reference'
 import { WAKE_LABEL, splitWakes, wakeKindOf, type WakeKind } from '#shared/pm/wakes'
 import { cardNoteOf } from '#shared/uiActions'
 import { isStartPrompt } from '#shared/pm/alfred'
@@ -45,6 +45,7 @@ import { foldableReply } from '~/utils/wakeReply'
 import { TONE_ICON, firstSentence, quietStreaks, runSum, wakeSum, type RunSum, type WakeSum } from '~/utils/wakeSummary'
 import { openTaskSheet } from '~/composables/useTaskSheet'
 import { QUESTIONS_HOST, type QuestionsHost } from '~/utils/questionsCard'
+import { answerTo, givenAnswer, tappedChoice } from '~/utils/choiceTap'
 
 const props = defineProps<{ pane: Pane, localQueued: OutboxItem[] }>()
 // A version of a reply replaced while the agent writes takes its question marks with it.
@@ -943,6 +944,8 @@ type Block = ({ k: 'day', key: string, label: string }
   | { k: 'job', key: string, id: string, tool: string, out: string, ms: number | undefined, error: boolean, item: ChatItem }
   // `cmd`: a local '/' command the user ran.
   | { k: 'system', key: string, text: string, full?: string, cmd?: boolean, item?: ChatItem, ms?: number }
+  // Claude Code's recap ("※ recap: …"): a quiet line, never a reply; `latest`: the last one stands out.
+  | { k: 'recap', key: string, text: string, html: string, latest?: boolean }
   | { k: 'notice', key: string, label: string, icon: string, html: string, long: boolean, scheduled?: boolean, ms?: number }
   // Devin's /usage, /context or /session-stats, kept by wherdr (see devinCards.ts): not the agent's turn.
   | { k: 'devinCard', key: string, card: DevinCommandCard, time: string | null, ts: string | null }
@@ -1144,8 +1147,8 @@ const blocks = computed<Block[]>(() => {
         needWho = true
         turn = { key: keys[i]!, start: it.ts, end: null, tools: 0, replies: 0 }
       }
-      if (turn && it.ts && it.role !== 'notice' && it.role !== 'job' && it.role !== 'devinCard') {
-        // A note (background task finished afterwards…) does not extend the turn.
+      if (turn && it.ts && it.role !== 'notice' && it.role !== 'job' && it.role !== 'devinCard' && it.name !== 'recap') {
+        // A note (background task finished afterwards…), a Devin card or Claude's recap does not extend the turn.
         turn.end = it.ts
         if (it.role === 'tool') turn.tools++
         else if (it.role === 'assistant') turn.replies++
@@ -1193,6 +1196,8 @@ const blocks = computed<Block[]>(() => {
       out.push(lazyHtml({ k: 'notice' as const, key, label: t(label), icon, scheduled: it.name === 'scheduled', long: it.name === 'scheduled' || it.text.split('\n').length > SHELL_LINES || it.text.length > 1200, ...msOf(it) }, () => md(it.text)))
     } else if (it.role === 'devinCard' && it.card) {
       out.push({ k: 'devinCard', key, card: it.card, time: it.ts ? fmtTime(it.ts) : null, ts: it.ts || null })
+    } else if (it.role === 'system' && it.name === 'recap') {
+      out.push(lazyHtml({ k: 'recap' as const, key, text: it.text }, () => md(it.text, { inline: true })))
     } else {
       const effort = it.role === 'system' ? it.text.match(/^Effort : (low|medium|high|xhigh|max|ultracode) \(cette session\)$/) : null
       // Local "/" command: one-line system separator ("/cost → …"); a tap
@@ -1212,6 +1217,8 @@ const blocks = computed<Block[]>(() => {
     const last = out[out.length - 1]
     if (last && last.k === 'tools' && (working.value || blocked.value)) last.live = true
   }
+  const recap = out.findLast(b => b.k === 'recap')
+  if (recap?.k === 'recap') recap.latest = true
   return foldWakes(out)
 })
 // Blocks inside a closed fold (a wake's turn, a run of routine wakes) stay
@@ -1410,8 +1417,9 @@ function syncQuoted() {
 }
 // `choices` buttons (utils/markdown.ts): a tap sends the option as the user's
 // reply, quoted to the question before them (or to the message). They stay
-// live until a sent message answers them, even under a later agent message
-// (a wake, a report); then greyed, the answer given pressed.
+// live until a message answers them, even under a later agent message
+// (a wake, a report); then greyed, the answer given pressed. One still on its
+// way counts (no second answer); cancelled, the card is live again.
 function choiceRef(btn: HTMLElement): Reference | null {
   const key = btn.closest<HTMLElement>('[data-hit-key]')?.dataset.hitKey
   const b = key ? blocks.value.find(x => x.key === key) : null
@@ -1421,10 +1429,8 @@ function choiceRef(btn: HTMLElement): Reference | null {
 function sentAnswer(key: string, ref: Reference): string | null {
   const at = blocks.value.findIndex(b => b.key === key)
   for (const b of blocks.value.slice(at + 1)) {
-    if (b.k !== 'user') continue
-    const refs = refsIn(b.text)
-    const i = refs.findIndex(r => sameRef(r, ref))
-    if (i >= 0) return b.text.slice(refs[i]!.end, refs[i + 1]?.start ?? b.text.length).trim()
+    const a = b.k === 'user' ? answerTo(b.text, ref) : null
+    if (a !== null) return a
   }
   return null
 }
@@ -1433,7 +1439,7 @@ function syncChoices() {
     const key = group.closest<HTMLElement>('[data-hit-key]')?.dataset.hitKey || ''
     const buttons = [...group.querySelectorAll<HTMLButtonElement>('.q-choice')]
     const ref = buttons[0] ? choiceRef(buttons[0]) : null
-    const given = ref ? sentAnswer(key, ref)?.toLowerCase() ?? null : null
+    const given = ref ? (sentAnswer(key, ref) ?? givenAnswer(queuedBubbles.value.map(q => q.raw), ref))?.toLowerCase() ?? null : null
     const live = given === null && !readOnly.value
     group.classList.toggle('done', !live)
     for (const b of buttons) {
@@ -1445,8 +1451,20 @@ function syncChoices() {
 function choose(btn: HTMLButtonElement) {
   const ref = choiceRef(btn)
   if (!ref || btn.disabled || !btn.dataset.a) return
+  // Locked at once, before the bubble of the answer shows (syncChoices then keeps it so).
+  for (const b of btn.parentElement?.querySelectorAll<HTMLButtonElement>('.q-choice') || []) {
+    b.disabled = true
+    b.setAttribute('aria-pressed', String(b === btn))
+  }
+  // A send refused or failed leaves no bubble: the card is live again.
+  setTimeout(syncChoices, 5000)
   haptic()
   emit('choose', `${refLine(ref)}\n${btn.dataset.a}`)
+}
+// The option a finger went down on (null: elsewhere in the list), for its click (utils/choiceTap.ts).
+let pressed: { el: HTMLButtonElement | null, at: number } | null = null
+function onListPress(e: PointerEvent) {
+  pressed = { el: (e.target as Element | null)?.closest?.<HTMLButtonElement>('.q-choice') ?? null, at: Date.now() }
 }
 // A `questions` card (QuestionsCard.vue): live and answered as `choices` are;
 // its Send sends all its answers as one reply, quoted to the message.
@@ -1581,11 +1599,13 @@ const copyText = copyCode
 // their menu (event delegation, the HTML comes from v-html).
 function onListClick(e: MouseEvent) {
   const target = e.target as HTMLElement
-  const choice = target.closest?.('.q-choice') as HTMLButtonElement | null
-  if (choice) { e.preventDefault(); choose(choice); return }
-  const ans = target.closest?.('.q-ans') as HTMLElement | null
   // `detail` counts the clicks of a pointer; 0 for a button pressed with the keyboard.
   const click = e.detail > 0
+  const onChoice = target.closest?.('.q-choice') as HTMLButtonElement | null
+  const choice = tappedChoice(pressed, onChoice, Date.now(), click)
+  pressed = null
+  if (choice || onChoice) { e.preventDefault(); if (choice) choose(choice); return }
+  const ans = target.closest?.('.q-ans') as HTMLElement | null
   if (ans?.dataset.q) { e.preventDefault(); answer(refOf(ans), ans.dataset.a === 'no' ? 'no' : 'yes', click); return }
   const rowAns = target.closest?.('.q-tans') as HTMLElement | null
   if (rowAns?.dataset.n) { e.preventDefault(); answer(refOf(rowAns), rowAns.dataset.a === 'no' ? 'no' : 'yes', click); return }
@@ -1871,6 +1891,8 @@ function queuedNow() {
   })
 }
 const queuedBubbles = computed(() => queuedList.value.filter(q => !q.note))
+// An answer of a `choices` card on its way, or cancelled: the card follows (syncChoices).
+watch(() => queuedBubbles.value.map(q => q.raw).join('\0'), () => nextTick(syncChoices), { flush: 'post' })
 // wherdr's own notes in Claude's queue (a card's outcome, a wake), tagged like
 // their row in the conversation: Claude's Send now has the message it sends (WHR-550).
 const queuedNotes = computed(() => queuedList.value.filter(q => q.note))
@@ -1884,18 +1906,21 @@ function cancelQueued(q: { id: string, raw: string }) {
   emit('restored')
 }
 const retrying = ref<string | null>(null)
-async function retryQueued(q: { id: string }) {
+// "Send anyway" for a message refused as already sent (its `repeatAt`).
+async function retryQueued(q: { id: string, repeatAt?: number }) {
   if (retrying.value) return
   retrying.value = q.id
   haptic()
   try {
-    await outboxRetry(props.pane, props.pane.id, q.id)
+    await outboxRetry(props.pane, props.pane.id, q.id, Boolean(q.repeatAt))
   } catch (err) {
     toast((err as Error).message, true)
   } finally {
     retrying.value = null
   }
 }
+// Refused or failed: an answer lost on the way may hide a delivered message.
+const failedLabel = (q: { lost?: boolean, repeatAt?: number }) => (q.repeatAt ? tl(`Already sent at ${fmtTime(q.repeatAt)}`) : q.lost ? tl('Not confirmed') : t('Not sent'))
 function queuedLabel(q: Pick<PendingMessage, 'phase' | 'state' | 'inAgentQueue' | 'inInput' | 'raw'>) {
   const l = pendingLabel(q, waitFor.value, props.pane.agent, props.pane.sending)
   switch (l.kind) {
@@ -1956,11 +1981,13 @@ function statusNow() {
   }
   if (p.status === 'working') return { typing: true, text: `${kindLabel(p.agent)} ${tl('is working…', 'travaille…')}` }
   // Claude's turn is over, only its background jobs run ("1 shell"): a calm line, the composer at rest.
-  if (p.agent === 'claude' && p.background && !p.error) return { typing: false, calm: true, text: `${p.background} ${t('running in the background')}` }
+  if (p.agent === 'claude' && p.background && !p.error) return { typing: false, calm: true, jobs: !readOnly.value, background: p.background, text: `${p.background} ${t('running in the background')}` }
   if (p.error) return { typing: false, error: true, text: p.error }
   if (p.status === 'blocked' && !p.menu && !waiting.value && !(p.prompt && p.prompt.options) && !knownScreen(p)) return { typing: false, text: t('Waiting for your reply — details in the Terminal tab') }
   return null
 }
+// Claude's background jobs' sheet, opened from the status line (WHR-625).
+const jobsOpen = ref(false)
 // The status line sits outside the list too: no ResizeObserver on its growth.
 watch(() => props.pane.status, () => nextTick(() => scrollToEnd(false)))
 
@@ -2214,7 +2241,7 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
         auto-scroll-icon="i-lucide-arrow-down"
         :ui="MSGS_UI"
       >
-        <div ref="listEl" class="chat-list" :class="[noInput ? 'no-reply' : 'can-reply', { asking: asked, skeleton }]" @click="onListClick" @keydown="onListKey">
+        <div ref="listEl" class="chat-list" :class="[noInput ? 'no-reply' : 'can-reply', { asking: asked, skeleton }]" @pointerdown="onListPress" @click="onListClick" @keydown="onListKey">
           <div v-if="shownUnavailable === 'not_found' && firstPrompt" class="msg-user-wrap" data-testid="first-prompt">
             <MsgAttachments :srcs="[]" :files="[]" :text="firstPrompt" />
             <UChatMessage
@@ -2398,6 +2425,8 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
                 </div>
               </div>
               <div v-else-if="b.k === 'system'" class="msg-system"><span>{{ b.text }}</span></div>
+              <!-- eslint-disable-next-line vue/no-v-html -- HTML sanitized by DOMPurify (utils/markdown.ts) -->
+              <div v-else-if="b.k === 'recap'" class="msg-recap" :class="{ latest: b.latest }"><span class="msg-recap-label">{{ t('Recap') }}</span><span class="msg-recap-text" v-html="b.html" /></div>
               <div v-else-if="b.k === 'error'" class="msg-notice msg-error" :class="{ long: b.long, open: isOpen(b.key) }">
                 <div class="msg-notice-head"><UIcon name="i-lucide-circle-alert" /><span>{{ t('Error') }}</span></div>
                 <div class="msg-notice-body msg-error-text">{{ b.text }}</div>
@@ -2531,9 +2560,9 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
               </template>
             </UChatMessage>
             <div v-if="q.state === 'failed' && !q.inInput" class="queued-tag failed" role="alert">
-              <UIcon name="i-lucide-circle-alert" /><span>{{ t('Not sent') }}</span>
+              <UIcon name="i-lucide-circle-alert" /><span>{{ failedLabel(q) }}</span>
               <button type="button" class="queued-cancel" :disabled="Boolean(retrying)" @click="retryQueued(q)">
-                <UIcon :name="retrying === q.id ? 'i-lucide-loader-circle' : 'i-lucide-rotate-cw'" :class="{ spin: retrying === q.id }" />{{ t('Retry') }}
+                <UIcon :name="retrying === q.id ? 'i-lucide-loader-circle' : q.repeatAt ? 'i-lucide-send' : 'i-lucide-rotate-cw'" :class="{ spin: retrying === q.id }" />{{ q.repeatAt ? tl('Send anyway') : t('Retry') }}
               </button>
               <button type="button" class="queued-cancel" @click="cancelQueued(q)">
                 <UIcon name="i-lucide-undo-2" />{{ t('Cancel') }}
@@ -2555,12 +2584,13 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
           <CodexRestartCard v-if="!noInput && pane.stopped" :pane-id="pane.id" />
         </div>
 
-        <ChatStatusLine :get="readStatus" />
+        <ChatStatusLine :get="readStatus" :pane-id="paneId" @jobs="jobsOpen = true" />
       </UChatMessages>
     </div>
     <UDropdownMenu v-if="!sheetMenus" v-model:open="codeMenu.open" :items="codeMenuDropdown" :content="{ align: 'start', side: 'bottom', sideOffset: 4 }" :ui="{ content: 'hw-dropdown' }">
       <span class="path-anchor" :style="{ left: `${codeMenu.x}px`, top: `${codeMenu.y}px`, width: `${codeMenu.w}px`, height: `${codeMenu.h}px` }" aria-hidden="true" />
     </UDropdownMenu>
+    <BackgroundJobsSheet v-if="pane.agent === 'claude'" v-model:open="jobsOpen" :pane-id="pane.id" />
     <AppSheet v-model:open="filePeek.open" :title="filePeek.name || fileName(stripPosition(filePeek.path))" wide full screen>
       <template #sub><div :id="filePeekHead" /></template>
       <FilesView v-if="filePeek.open" :key="filePeek.path" :pane-id="paneId" :file="filePeek.path" :head="filePeekHead" @name="filePeek.name = $event" />

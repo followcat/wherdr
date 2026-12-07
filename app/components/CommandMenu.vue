@@ -7,13 +7,14 @@
 // square window on a computer; ↑/↓ and Enter on the keyboard.
 import type { CommandPaletteGroup, CommandPaletteItem } from '@nuxt/ui'
 import type { ConversationHit, ConversationSearchResponse, Pane } from '#shared/types'
-import type { Board } from '#shared/pm/board'
+import type { BoardSummary } from '#shared/pm/boardSummary'
 import { machineOf } from '#shared/ids'
 import { highlightParts } from '#shared/searchText'
 import { SETTINGS_SECTIONS } from '#shared/appLinks'
 import { UI_TARGETS, projectTarget, uiTargetLink, uiTargetName, type UiTargetId } from '#shared/uiTargets'
 import { settingsSectionIcons, settingsSectionLabels } from '~/utils/settingsNav'
 import { shortcutKbds, shortcutsOpen } from '~/composables/useShortcuts'
+import { PHONE_QUERY } from '~/utils/layoutMode'
 
 type Item = CommandPaletteItem & { id: string, pane?: Pane, hit?: ConversationHit, badge?: { text: string, color?: string } | null }
 
@@ -23,7 +24,8 @@ const hits = ref<ConversationHit[]>([])
 const limited = ref(false)
 const busy = ref(false)
 const error = ref('')
-const board = ref<Board | null>(null)
+// The palette needs each project's name and each task's id and title, not its sheet: the board's summary read.
+const board = ref<BoardSummary | null>(null)
 let timer: ReturnType<typeof setTimeout> | undefined
 let controller: AbortController | undefined
 let sequence = 0
@@ -117,11 +119,14 @@ watch(query, () => {
   timer = setTimeout(run, 280)
 })
 watch(open, (v) => {
-  if (v) api<Board>('/api/pm/board').then((b) => { board.value = b }, () => {})
+  if (v) api<BoardSummary>('/api/pm/board?view=summary').then((b) => { board.value = b }, () => {})
   else { clearTimeout(timer); controller?.abort(); ++sequence; query.value = ''; hits.value = [] }
 }, { immediate: true })
 onUnmounted(() => { clearTimeout(timer); controller?.abort() })
 function close() { open.value = false }
+// Phone (mounted at open): the back gesture closes the palette (useSheetBack.ts).
+const phone = matchMedia(PHONE_QUERY).matches
+useSheetBack(() => open.value && phone, close)
 async function go(path: string) { close(); await navigateTo(path) }
 async function choose(hit: ConversationHit) {
   const q = query.value

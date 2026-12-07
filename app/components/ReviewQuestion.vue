@@ -3,7 +3,7 @@
 // (pmSummary.ts, none while the pace holds it), the agent's whole last message
 // folded under it (open alone when there is no summary), drawn as in the chat
 // (Markdown, `wherdr` blocks, a `questions` card answered there), last; first the options of its `choices` line
-// as buttons and a field for another answer. Each sends `send` with the text,
+// as buttons and a field for another answer (its `choices` buttons are not drawn again in the message). Each sends `send` with the text,
 // which ReviewSheet types to the agent (POST /api/pm/answer). The button pressed alone
 // loads until the server answered (the others disabled), then shows it was sent.
 import type { Card } from '#shared/pm/board'
@@ -28,11 +28,6 @@ provide<QuestionsHost>(QUESTIONS_HOST, {
 })
 // Sent from the field (Send), not a choice: Sent on its button.
 const sentOther = computed(() => !!props.sent && !options.value.includes(props.sent))
-// A choice button drawn in the message itself answers too (its choice button loads).
-const onMessageClick = (e: MouseEvent) => {
-  const b = (e.target as HTMLElement).closest<HTMLButtonElement>('.q-choice')
-  if (b?.dataset.a) send(b.dataset.a)
-}
 </script>
 
 <template>
@@ -50,7 +45,7 @@ const onMessageClick = (e: MouseEvent) => {
     </form>
     <details class="question-full" :open="!summary || undefined" data-testid="review-question-full">
       <summary class="mono-label"><UIcon name="i-lucide-chevron-right" class="question-fold" />{{ tl('Full question') }}</summary>
-      <div class="md-body question-md" @click="onMessageClick">
+      <div class="md-body question-md">
         <ChatMarkdown :html="html" :typing="null" />
       </div>
     </details>
@@ -68,6 +63,8 @@ const onMessageClick = (e: MouseEvent) => {
 .question-fold { width: 14px; height: 14px; transition: transform .15s ease-out; }
 .question-full[open] .question-fold { transform: rotate(90deg); }
 .question-md { min-width: 0; padding: 4px 0 0; overflow-wrap: anywhere; }
+/* Its choices are the buttons above: the message shows its text only. */
+.question-md :deep(.w-choices) { display: none; }
 .question-choices { display: flex; flex-wrap: wrap; gap: 8px; }
 .question .confirmed { pointer-events: none; border-color: var(--done); background: var(--done); color: var(--bg); }
 .question-other { display: flex; gap: 8px; align-items: flex-end; min-width: 0; }

@@ -3,17 +3,18 @@
 // Its lane comes from its sub-tasks, as featureState does from the tasks.
 import type { Card, Phase } from './board'
 
-export type ChipState = 'todo' | 'working' | 'waiting' | 'done' | 'abandoned'
+// closed: marked done where it stood (Mark done): finished, not merged.
+export type ChipState = 'todo' | 'working' | 'waiting' | 'done' | 'closed' | 'abandoned'
 export interface FeatureChip { id: string, shown: string, color?: string, step?: string, state: ChipState }
 export interface FeatureView {
   chips: FeatureChip[]
-  merged: number // sub-tasks done (abandoned ones not counted)
+  merged: number // sub-tasks merged (abandoned and closed ones not counted)
   waits: { shown: string, on: string[] }[] // an open sub-task and the tasks it still waits for (after, mergeAfter)
 }
 
-const chipState = (c: Card): ChipState => (c.state?.abandoned ? 'abandoned' : c.phase === 'done' ? 'done'
+export const chipState = (c: Card): ChipState => (c.state?.abandoned ? 'abandoned' : c.state?.markedDone ? 'closed' : c.phase === 'done' ? 'done'
   : c.yourTurn || c.stopped || c.asks ? 'waiting' : c.phase === 'working' ? 'working' : 'todo')
-const open = (s: ChipState) => s !== 'done' && s !== 'abandoned'
+const open = (s: ChipState) => s !== 'done' && s !== 'closed' && s !== 'abandoned'
 
 export function featureView(f: Pick<Card, 'id'>, cards: Card[]): FeatureView {
   // In start order: each after the sub-tasks it waits for (after, then mergeAfter).

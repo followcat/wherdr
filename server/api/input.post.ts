@@ -9,7 +9,12 @@ import { coreForPane } from '../utils/state'
 export default defineApi(async (_event, b) => {
   if (typeof b.identity === 'string' && !(typeof b.text === 'string' && b.text)) return coreNav(coreChooseDeps(b.pane_id), b)
   const id = typeof b.pane_id === 'string' ? b.pane_id : ''
-  const base = coreInputDeps(id)
-  if (typeof b.text === 'string' && b.text.trim() && coreForPane(id)?.primary) userWrote(findPane(id)?.coreAddress)
+  const base = coreInputDeps(id, heldMessages)
+  if (typeof b.text === 'string' && b.text.trim()) {
+    // Only text with a single Enter is a message (coreInput): a malformed ID is refused before this
+    // note, as coreSend would. Other keys stay 'unsupported', and key-only input ignores the ID.
+    if (Array.isArray(b.keys) && b.keys.length === 1 && b.keys[0] === 'enter') suppliedClientId(b.client_id)
+    if (coreForPane(id)?.primary) userWrote(findPane(id)?.coreAddress)
+  }
   return coreInput({ ...base, refresh: () => { if (id) coreScreens(id).keyed(id); base.refresh() } }, b)
 })

@@ -3,12 +3,13 @@
 // ChatMarkdown in its place: each question with its options, one pick per
 // question (or *Other* and the user's own words), then one Send for all, as a
 // single message (utils/questionsCard.ts). An unanswered question is sent as
-// `skip`; Send needs at least one answer. Keys while the focus is in the card
-// (not in a field): a digit goes to that question, a letter picks that option
+// `skip`; an optional comment for the whole card goes last (`Note: …`); Send
+// needs one answer or the comment. Keys while the focus is in the card (not in
+// a field, the comment's included): a digit goes to that question, a letter picks that option
 // and moves to the next question. `live`: it can still be answered (the
 // agent's last message, not answered yet); `given`: the reply sent, shown.
 import type { WherdrQuestion } from '~/utils/markdown'
-import { optionLetter, questionsReply, readQuestionsReply, SKIP, type QuestionPick } from '~/utils/questionsCard'
+import { optionLetter, questionsReply, readQuestionsReply, SKIP, splitNote, type QuestionPick } from '~/utils/questionsCard'
 
 const props = defineProps<{ items: WherdrQuestion[], live: boolean, given: string | null }>()
 const emit = defineEmits<{ send: [text: string] }>()
@@ -23,7 +24,9 @@ const isText = (p: QuestionPick | undefined): p is { text: string } => !!p && 't
 const answered = (p: QuestionPick | undefined) => !!p && ('option' in p || isText(p))
 const chosen = (i: number, k: number) => { const p = picks.value[i]; return !!p && 'option' in p && p.option === k }
 const left = computed(() => picks.value.filter(p => !answered(p)).length)
-const canSend = computed(() => live.value && left.value < props.items.length)
+const note = ref('')
+const givenNote = computed(() => (props.given !== null ? splitNote(props.given).note : ''))
+const canSend = computed(() => live.value && (left.value < props.items.length || !!note.value.trim()))
 
 function pick(i: number, option: number) {
   if (!live.value) return
@@ -42,7 +45,7 @@ const setText = (i: number, text: string) => { mine.value[i] = { text } }
 function send() {
   if (!canSend.value) return
   sent.value = true
-  emit('send', questionsReply(props.items, mine.value))
+  emit('send', questionsReply(props.items, mine.value, note.value))
 }
 
 const focusQuestion = (i: number) => root.value?.querySelector<HTMLElement>(`[data-q="${i}"] button`)?.focus()
@@ -77,6 +80,9 @@ function onKey(e: KeyboardEvent) {
       <p v-else-if="isText(picks[i])" class="qs-given">↳ {{ (picks[i] as { text: string }).text }}</p>
       <p v-else-if="given !== null && !answered(picks[i])" class="qs-given">{{ SKIP }}</p>
     </div>
+    <input v-if="live" v-model="note" class="qs-input qs-note" maxlength="1000" :placeholder="tl('Add a comment')" :aria-label="tl('Add a comment')"
+      data-testid="questions-note" @keydown.enter="!imeComposing($event) && ($event.preventDefault(), send())">
+    <p v-else-if="givenNote" class="qs-given qs-note-given" data-testid="questions-note-given">{{ givenNote }}</p>
     <div v-if="live" class="qs-foot">
       <span class="qs-left">{{ left ? tl(`${left} unanswered, sent as skip`) : '' }}</span>
       <button type="button" class="qs-send mono-btn" :disabled="!canSend" data-testid="questions-send" @click="send">
@@ -109,6 +115,8 @@ function onKey(e: KeyboardEvent) {
 .qs-other-btn { color: var(--muted); }
 .qs-input { width: min(100%, 420px); min-height: 36px; padding: 6px 10px; font: inherit; font-size: 13px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 0; outline: 0; }
 .qs-input:focus { border-color: var(--accent); }
+.qs-note { width: 100%; }
+.qs-note-given { padding-top: 8px; border-top: 1px solid var(--line); }
 .qs-given { margin: 0; color: var(--text-2); font-size: 13px; overflow-wrap: anywhere; }
 .qs-foot { display: flex; align-items: center; justify-content: flex-end; gap: 12px; min-width: 0; }
 .qs-left { color: var(--muted); font-size: 12px; }

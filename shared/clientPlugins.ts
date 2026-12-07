@@ -88,6 +88,8 @@ export interface ClientPluginInfo {
   description: string
   // Bundle file, relative to the plugin's folder.
   main: string
+  // Core document names this plugin may read through wherdr.readDoc.
+  docs?: string[]
   // Installed from GitHub (pluginInstall.ts): the repo, the ref asked ('' = the
   // latest release, else the default branch) and the exact commit.
   source?: PluginSource
@@ -105,6 +107,39 @@ export function parseSource(raw: unknown): PluginSource | null {
 
 export const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
 export const PLUGIN_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+// A manifest may declare at most this many core documents.
+export const PLUGIN_DOCS_CAP = 8
+// The page reports this plugin's state on a document read; only 'running' is
+// answered (the plugin is on and has not failed on this device).
+export const PLUGIN_STATE_HEADER = 'x-wherdr-plugin-state'
+export const PLUGIN_RUNNING = 'running'
+
+// herdr-core's document name rule (crates/herdr-core/src/addr.rs, check_name):
+// 1-32 of a-z 0-9 - _ . starting with a letter or digit, and not shaped like a
+// terminal id (t1, t1b…). Kept here so the manifest and the route agree.
+const ID_SYMBOLS = '0123456789bcdfghjkmnpqrstvwxyz'
+const DOC_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/
+export function isPluginDocName(name: unknown): name is string {
+  if (typeof name !== 'string' || !DOC_NAME_RE.test(name)) return false
+  if (!name.startsWith('t')) return true
+  const rest = name.slice(1)
+  return !(/^[1-9]/.test(rest) && [...rest].every(c => ID_SYMBOLS.includes(c)))
+}
+
+// The declared names, cleaned: strings passing the core rule, duplicates
+// dropped, at most PLUGIN_DOCS_CAP.
+export function cleanPluginDocs(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const value of raw) {
+    if (!isPluginDocName(value) || seen.has(value)) continue
+    seen.add(value)
+    out.push(value)
+    if (out.length === PLUGIN_DOCS_CAP) break
+  }
+  return out
+}
 
 // Returns the cleaned manifest, or null when it is unusable.
 export function parseManifest(id: string, raw: unknown): ClientPluginInfo | null {
@@ -113,12 +148,15 @@ export function parseManifest(id: string, raw: unknown): ClientPluginInfo | null
   const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '')
   const main = str(m.main, 128) || 'index.js'
   if (!PLUGIN_FILE_RE.test(main) || !/\.m?js$/.test(main)) return null
+  const docs = cleanPluginDocs(m.docs)
   return {
     id,
     name: str(m.name, 80) || id,
     version: str(m.version, 32),
     description: str(m.description, 300),
     main,
+    // A manifest without docs is the one written before the field: unchanged.
+    ...(docs.length ? { docs } : {}),
   }
 }
 

@@ -4,8 +4,8 @@
 // card's indicator is the live state of the agent holding its step.
 import { canCheckGithub } from '#shared/pm/ghCheck'
 import { turnText } from '#shared/pm/refusal'
-import { featureView, withFeatures } from '#shared/pm/featureCard'
-import { asker, boardLanes, boardTags, branchLine, canStart, canStop, cardStatus, linkLabel, mainLink, mergeGoesNow, mergeStuck, mergeWaits, statusText, waitsFor, type Board, type BoardMachine, type Card } from '#shared/pm/board'
+import { featureCard, featureView, withFeatures } from '#shared/pm/featureCard'
+import { asker, boardLanes, boardTags, branchLine, canStart, canStop, cardStatus, linkLabel, mainLink, mergeGoesNow, mergeStuck, mergeWaits, needsPerson, statusText, waitsFor, type Board, type BoardMachine, type Card } from '#shared/pm/board'
 import type { Task } from '#shared/pm/run'
 import { RESUMES } from '#shared/pm/stop'
 import { cardTime } from '#shared/pm/times'
@@ -55,9 +55,14 @@ watch(taskSheetTick, load) // an action in a task's sheet, also read by Tasks to
 
 // An agent asking a question or a permission puts its card in Your turn too.
 const waitsForYou = (c: Card) => { const p = paneOf(c); return !!p && hasAgent(c) && statusKey(p) === 'blocked' }
-const shownCards = computed(() => (data.value?.cards ?? [])
+const fullCards = computed(() => (data.value?.cards ?? [])
   .filter(c => shownProject(c.project) && (!tag.value || c.tags.includes(tag.value)))
   .map(c => (!c.yourTurn && waitsForYou(c) ? { ...c, yourTurn: tl('Answer the agent', 'Réponds à l’agent') } : c)))
+// Its agent works (the user replied to it, or it redoes something): the card shows it working with its
+// agent, not Your turn, until it is idle again, unless it needs a person (needsPerson). Only what the
+// lanes show: the task keeps its step, and its sheet keeps the full card (fullCards).
+const shownCards = computed(() => fullCards.value
+  .map(c => (c.yourTurn && !c.hidden && taskAgentWorking(c.id) && !needsPerson(c) ? { ...c, yourTurn: undefined } : c)))
 // Each feature placed by its sub-tasks; with a workspace picked, its sub-tasks
 // fold into its card unless the switch shows them in their columns too.
 const unfold = ref(false)
@@ -141,7 +146,11 @@ function added(task: Task, refused?: string) {
 // By any key its project had, in any case (a link may name a former key: /board?task=WHR-5 after WHR became WD).
 const openId = computed(() => storedTaskId(data.value?.projects ?? [], open.value) ?? open.value)
 const isOpen = (c: Card) => c.id === openId.value
-const onBoard = computed(() => cards.value.find(isOpen) ?? data.value?.cards.find(isOpen) ?? null)
+// The sheet's card: whole, with its Your turn even while its agent works (its actions, Report a problem).
+const onBoard = computed(() => {
+  const c = fullCards.value.find(isOpen)
+  return (c?.kind === 'feature' ? featureCard(c, fullCards.value) : c) ?? data.value?.cards.find(isOpen) ?? null
+})
 // An archived task (the archived sheet, a link /board?task=ID): not among the board's cards, read on its own.
 const archived = useArchivedCard(() => open.value, () => !!data.value && !onBoard.value)
 const selected = computed(() => onBoard.value ?? archived.value)
@@ -230,7 +239,7 @@ const toReview = computed(() => { const pick = reviewPick(reviewKnown); return (
     </div>
     <ArchivedSheet v-if="archiveOpen" :projects="shownKeys" @pick="openArchived" @closed="archiveOpen = false" />
     <AddTaskSheet v-if="adding && data" v-model:open="adding" :projects="data.projects" :cards="data.cards" :project="project" @added="added" />
-    <TaskSheet v-if="selected" :key="`${selected.id}:${stopping}:${checking}:${reporting}`" :card="selected" :waits-for="waiting(selected)" :pane="paneOf(selected)" :project-base="baseOf(selected)" :stopping="stopping" :checking="checking" :reporting="reporting" @closed="open = null; stopping = false; checking = false; reporting = false; closeTaskSheet()" @changed="taskChanged" />
+    <TaskSheet v-if="selected" :key="`${selected.id}:${stopping}:${checking}:${reporting}`" :card="selected" :waits-for="waiting(selected)" :cards="data?.cards" :pane="paneOf(selected)" :project-base="baseOf(selected)" :stopping="stopping" :checking="checking" :reporting="reporting" @closed="open = null; stopping = false; checking = false; reporting = false; closeTaskSheet()" @changed="taskChanged" />
   </section>
 </template>
 

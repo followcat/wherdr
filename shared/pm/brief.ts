@@ -6,6 +6,7 @@ import type { Task } from './run'
 import { taskStatus } from './autopilot'
 import { STUCK_LONG_MS } from './health'
 import { current } from './pacing'
+import { landed } from './steps'
 
 // A brief with no earlier one of its scope and no --since covers a day.
 export const BRIEF_DAY_MS = 86_400_000
@@ -35,7 +36,7 @@ export function projectFacts(tasks: Task[], since: number, now: number): Project
   for (const t of tasks) {
     const status = taskStatus(t), at = doneAt(t)
     if (status === 'done') {
-      if (!t.step?.abandoned && at !== undefined && at >= since) facts.merged.push({ id: t.id, title: t.title })
+      if (landed(t.step) && at !== undefined && at >= since) facts.merged.push({ id: t.id, title: t.title })
       continue
     }
     const what = waitsFor(t)

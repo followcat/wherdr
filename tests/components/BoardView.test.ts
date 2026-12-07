@@ -169,6 +169,29 @@ it('moves a card to Your turn when its agent waits for the user', async () => {
   } finally { herdrState.value = before }
 })
 
+it('a waiting task whose agent works leaves Your turn and To review, its sheet stays whole; a question keeps it there', async () => {
+  const before = herdrState.value
+  herdrState.value = { ...before, panes: [...before.panes, { ...pane('host-a/t9', 'working'), task: 'CO-2' }] }
+  try {
+    const w = await mount()
+    expect(laneOf(w, 'CO-2')).not.toBe('your-turn')
+    expect(w.find('[data-testid="board-review"]').text()).toBe('To review')
+    // The sheet keeps the full card: its Your turn and Report a problem.
+    await card(w, 'CO-2').trigger('click')
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="task-more"] button')).not.toBeNull())
+    document.querySelector<HTMLElement>('[data-testid="task-more"] button')!.click()
+    await vi.waitFor(() => expect(menuState.items.map(i => ('label' in i ? i.label : ''))).toContain('Report a problem'))
+    menuState.open = false
+    w.unmount()
+    // An agent's question needs a person: it stays in Your turn and counts.
+    board.cards[2] = { ...board.cards[2]!, asks: { kind: 'question', text: 'Which one?' } }
+    const asked = mounted = await mountSuspended(BoardView)
+    await vi.waitFor(() => expect(asked.findAll('[data-testid="board-card"]')).toHaveLength(3))
+    expect(laneOf(asked, 'CO-2')).toBe('your-turn')
+    expect(asked.find('[data-testid="board-review"]').text()).toBe('To review· 1')
+  } finally { herdrState.value = before }
+})
+
 it('moves a card to Your turn whatever its step, and keeps its step and indicator', async () => {
   reset({ yourTurn: { reason: 'timeout', badge: 'Check review: over 90m' } })
   const w = await mount()

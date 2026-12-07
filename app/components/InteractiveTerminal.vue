@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { PHONE_QUERY } from '~/utils/layoutMode'
 // The pane's real terminal in a modal window. It opens watch-only, at the pane's
 // current size: resizing would make the agent redraw the very screen the window
 // opened for. The first key, text or tap takes the same size lease as Terminal
@@ -41,6 +42,9 @@ const content = {
   onOpenAutoFocus,
   onEscapeKeyDown: (e: Event) => e.preventDefault(),
 }
+// Phone: the back gesture closes the window (useSheetBack.ts); mounted while shown.
+const phone = matchMedia(PHONE_QUERY).matches
+useSheetBack(() => phone, () => emit('close'))
 const ui = { overlay: 'hw-scrim interactive-terminal-scrim', content: 'interactive-terminal' }
 </script>
 

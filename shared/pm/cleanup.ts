@@ -6,14 +6,15 @@ import type { PlannedStep } from './steps'
 
 export type Cleanup = 'worktree+branch' | 'worktree'
 
-// What a task's end allows: nothing while it is not done.
+// What a task's end allows: nothing while it is not done. Its branch stays when
+// nothing landed it (archived, or marked done where it stood).
 export const cleanupOf = (task: Task): Cleanup | undefined =>
-  !task.step?.done ? undefined : task.step.abandoned ? 'worktree' : 'worktree+branch'
+  !task.step?.done ? undefined : task.step.abandoned || task.step.markedDone ? 'worktree' : 'worktree+branch'
 
 // The steps that merge a task's PR, and whether one of them proved it merged.
 export const MERGE_KINDS = ['github.merge', 'bitbucket.merge', 'git.verify-merged']
 export const mergedByStep = (plan: PlannedStep[], s: Task['step']) =>
-  !!s?.done && plan.some(p => p.action && MERGE_KINDS.includes(p.action.kind) && Object.keys(s.proofs?.[p.id] ?? {}).length > 0)
+  !!s?.done && !s.markedDone && plan.some(p => p.action && MERGE_KINDS.includes(p.action.kind) && Object.keys(s.proofs?.[p.id] ?? {}).length > 0)
 // The commit a merge step proved merged (the PR's head it merged), when done: the
 // probe counts what is in it as merged. A commit added after it still counts.
 export const mergedCommit = (plan: PlannedStep[], s: Task['step']) =>

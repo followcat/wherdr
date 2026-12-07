@@ -176,8 +176,10 @@ const stateAway = computed(() => stateShown.value.away.map(m => ({
 })))
 // A machine label on each card only when the list mixes several machines.
 const mixed = computed(() => stateShown.value.online.length > 1)
-const stateCards = computed(() => stateShown.value.online.flatMap(m =>
-  studioRows(spaceRows(homeState.value, m.key)).map(row => ({ row, machine: mixed.value ? machineName(m.key) || m.label : undefined }))))
+// A task's agent on an offline machine keeps its card, marked offline (AgentCard).
+const stateCards = computed(() => [...stateShown.value.online, ...stateShown.value.away].flatMap(m =>
+  studioRows(spaceRows(homeState.value, m.key)).filter(row => m.status === 'online' || (isIndividualAgentRow(row) && !!taskAgentOf(row.lead)))
+    .map(row => ({ row, machine: mixed.value ? machineName(m.key) || m.label : undefined }))))
 // Agents of the same task share one row, in the group of the most urgent one.
 const stateEntries = computed(() => groupTaskAgents(stateCards.value, c => (isIndividualAgentRow(c.row) ? taskAgentOf(c.row.lead)?.task : undefined), c => urgency(c.row.lead)))
 const stateCardByKey = computed(() => new Map(stateEntries.value.map(e => [e.lead.row.key, {

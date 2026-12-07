@@ -8,10 +8,10 @@ import { checkable, mergedArchive, openWhy, PR_VIEW_FIELDS, taskPr, type GhCheck
 import { errorText, prReady, taskGuards } from '../../shared/pm/actions'
 import { requiredChecks } from '../../shared/pm/board'
 import { mayMerge } from '../../shared/pm/guards'
-import { taskPlan, type Task } from '../../shared/pm/run'
+import { prLink, taskPlan, type Task } from '../../shared/pm/run'
 import { waitsToMerge } from '../../shared/pm/steps'
 import { actionShell } from './pmActions'
-import { stepAction } from './pmBoard'
+import { stepAction, userClose } from './pmBoard'
 import { runOn } from './pmLaunch'
 import type { CoreAdminDeps } from './coreCreate'
 import { HerdrError } from './herdr'
@@ -58,4 +58,23 @@ export async function checkOnGithub(deps: CoreAdminDeps & { store: PmStore }, id
     text += '. wherdr tries the merge again within a minute'
   }
   return { task: await store.logTask(next, by, `checked on GitHub: ${text}`), check: { outcome: 'open', url, text } }
+}
+
+// Mark done (the task sheet's and the session pill's): its PR, when it has one, read
+// now first. Open: refused (close or merge it first); merged: done as merged; closed
+// or none: done where it stands, not merged (steps.ts close). A PR that cannot be
+// read refuses: nothing is marked done on a guess.
+export async function markDone(deps: CoreAdminDeps & { store: PmStore }, id: unknown): Promise<Task> {
+  const { store } = deps
+  const task = await store.task(id)
+  if (!task) throw new HerdrError('not_found', 'Unknown task')
+  const url = prLink(task)
+  if (!url) return userClose(store, task.id)
+  const run = (await store.runs()).filter(x => x.task === task.id && x.role === 'worker').sort((a, b) => b.startedAt - a.startedAt)[0]
+  if (!run) throw new HerdrError('refused', `Could not read its PR ${url}: the task never started here`)
+  const r = await actionShell(deps, runOn(deps, run))('gh pr view "$1" --json state', [url])
+  let state: PrView['state'] | undefined
+  try { state = (JSON.parse(r.out.split('\n').find(l => l.startsWith('{')) ?? '') as Pick<PrView, 'state'>).state } catch {}
+  if (r.code !== 0 || !state) throw new HerdrError('failed', `Could not read its PR: ${errorText(r).trim().split('\n').pop()?.slice(0, 300) || 'no answer'}`)
+  return userClose(store, task.id, state === 'OPEN' ? 'open' : state === 'MERGED' ? 'merged' : 'closed')
 }

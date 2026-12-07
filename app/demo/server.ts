@@ -93,7 +93,7 @@ export class DemoServer {
 
   // ---------------------------------------------------------------- live state
   state(): HerdrState {
-    return { ok: true, ready: true, session: 'default', sessions: S.sessions(), workspaces: this.workspaces, tabs: this.tabs, panes: this.panes.map(p => ({ ...p })) }
+return { ok: true, ready: true, session: 'default', sessions: S.sessions(), workspaces: this.workspaces, tabs: this.tabs, panes: this.panes.map(p => ({ ...p })), machines: S.machines() }
   }
 
   onState(fn: Listener) {
@@ -371,7 +371,7 @@ export class DemoServer {
         case '/api/settings': return ok({ settings: this.settings })
         case '/api/push/quiet': return ok({})
         case '/api/push/devices': return ok({ devices: [] })
-        case '/api/backlot': return ok({ ok: true, machines: this.backlot })
+case '/api/backlot': return ok({ ok: true, machines: this.backlot })
         case '/api/backlot/doc': {
           const parsed = validateBacklotDocQuery({
             ...(q.get('session') !== null ? { session: q.get('session')! } : {}),
@@ -383,6 +383,7 @@ export class DemoServer {
           const text = this.backlotDocs[`${parsed.studio}:${parsed.file}`]
           return text === undefined ? fail(404, DEMO_REFUSAL) : ok({ ok: true, file: parsed.file, text, truncated: false })
         }
+        case '/api/jobs': return ok({ jobs: this.pane(paneId)?.background ? S.jobs(now, paneId) : [] })
         case '/api/chat': return this.chatReply(paneId, q.get('since'), q.get('before'))
         // The demo's outputs are short: no list reply is trimmed, so "Show all"
         // never asks. Answered anyway, for a stored list from another build.

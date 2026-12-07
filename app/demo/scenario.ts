@@ -1,8 +1,9 @@
 // Content of the browser demo (wherdr.dev/demo): an invented session with
-// Alfred, two projects and their coordinators, three task agents, another
-// agent and a dev server (the projects' tasks: projects.ts). Everything here is fiction, in
+// Alfred, three projects and their coordinators, four task agents, another
+// agent and a dev server (the projects' tasks: projects.ts). The third
+// project's coordinator and task agent run on a second machine, offline. Everything here is fiction, in
 // English, with no real path, machine, person or conversation.
-import type { ChatItem, ModelInfo, OmpToolView, Pane, Quotas, SessionInfo, Tab, Workspace } from '#shared/types'
+import type { BackgroundJob, ChatItem, MachineInfo, ModelInfo, OmpToolView, Pane, Quotas, SessionInfo, Tab, Workspace } from '#shared/types'
 import type { BacklotMachineView } from '#shared/backlot'
 import type { TaskAgent } from '#shared/pm/taskAgents'
 
@@ -10,6 +11,7 @@ export const HOME = '/Users/demo'
 const REPO = `${HOME}/code/acme-api`
 const WT = `${HOME}/.wherdr/worktrees`
 const WEB = `${HOME}/code/acme-web`
+const DOCS = `${HOME}/code/acme-docs`
 
 export const ALFRED = 'w0:p1'
 export const COORD = 'w1:p1'
@@ -21,6 +23,16 @@ export const DEV_SERVER = 'w4:p2'
 export const STUDIO_PRODUCER = 'w6:p1'
 export const STUDIO_ACTOR = 'w6:p2'
 export const STUDIO_SESSION = 's0123456789abcdef'
+
+// The offline machine: its last known terminals (herdr-core keeps them until it is back).
+export const REMOTE = 'mac-mini'
+export const DOCS_COORD = `${REMOTE}~w6:p1`
+export const DOCS_WORKER = `${REMOTE}~w7:p1`
+
+export const machines = (): MachineInfo[] => [
+  { key: '', label: 'studio', local: true, status: 'online', error: null },
+  { key: REMOTE, label: REMOTE, local: false, status: 'offline', error: null },
+]
 
 export const MODELS: Record<string, ModelInfo> = {
   claude: { id: 'claude-sonnet-4-5', label: 'Sonnet 4.5', effort: 'high' },
@@ -46,19 +58,22 @@ export function workspaces(): Workspace[] {
     { id: 'w4', label: 'acme-web', number: 4, status: null, worktree: false, repo: WEB, repoName: 'acme-web', branch: 'main' },
     { id: 'w5', label: 'acme-web', number: 5, status: null, worktree: false },
     { id: 'w6', label: 'acme-shop', number: 6, status: null, worktree: false, session: 'studio' },
+    { id: `${REMOTE}~w6`, machine: REMOTE, label: 'acme-docs', number: 6, status: null, worktree: false },
+    { id: `${REMOTE}~w7`, machine: REMOTE, label: 'Search across the guides', number: 7, status: null, worktree: true, repo: DOCS, repoName: 'acme-docs', branch: 'task/DOCS-4' },
   ]
 }
 
-const oneTab = (ws: string, tab: string, pane: string, label = '1'): Tab => ({
-  id: `${ws}:${tab}`, workspace: ws, label, number: Number(tab.slice(1)) || 1,
+const oneTab = (ws: string, tab: string, pane: string, label = '1', machine?: string): Tab => ({
+  id: `${ws}:${tab}`, workspace: ws, label, number: Number(tab.slice(1)) || 1, ...(machine ? { machine } : {}),
   layout: { tab: `${ws}:${tab}`, workspace: ws, zoomed: false, focused: pane, area: { x: 0, y: 0, width: 160, height: 48 }, panes: [{ pane, rect: { x: 0, y: 0, width: 160, height: 48 } }], splits: [] },
 })
-const one = (ws: string, pane: string): Tab => oneTab(ws, 't1', pane)
+const one = (ws: string, pane: string, machine?: string): Tab => oneTab(ws, 't1', pane, '1', machine)
 
 export function tabs(): Tab[] {
   return [
     one('w0', ALFRED), one('w1', COORD), one('w5', WEB_COORD), one('w2', CODEX), one('w3', OMP),
     { ...oneTab('w6', 't1', STUDIO_PRODUCER, 'producer'), session: 'studio' }, { ...oneTab('w6', 't2', STUDIO_ACTOR, 'actor-b t2'), session: 'studio' },
+    one(`${REMOTE}~w6`, DOCS_COORD, REMOTE), one(`${REMOTE}~w7`, DOCS_WORKER, REMOTE),
     {
       id: 'w4:t1', workspace: 'w4', label: '1', number: 1,
       layout: {
@@ -78,10 +93,10 @@ export function panes(now: number): Pane[] {
   return [
     pane({ id: ALFRED, workspace: 'w0', agent: 'claude', cwd: `${HOME}/.wherdr/alfred`, status: 'idle', model: MODELS.claude, stateSeq: 3, bornAt: now - 5400_000, coreAddress: 'demo/alfred', preview: 'Two things wait for you in Tasks to review.' }),
     pane({ id: COORD, workspace: 'w1', agent: 'claude', cwd: `${HOME}/.wherdr/coordinators/API`, status: 'idle', model: MODELS.claude, stateSeq: 4, bornAt: now - 3600_000, coreAddress: 'demo/coord-api', preview: 'API-12 and API-13 are under way. I will tell you when one is ready to review.' }),
-    pane({ id: WEB_COORD, workspace: 'w5', agent: 'claude', cwd: `${HOME}/.wherdr/coordinators/WEB`, status: 'idle', model: MODELS.claude, stateSeq: 5, bornAt: now - 3000_000, coreAddress: 'demo/coord-web', preview: 'WEB-7 is reviewed: look at its screenshots, then merge.' }),
+    pane({ id: WEB_COORD, workspace: 'w5', agent: 'claude', cwd: `${HOME}/.wherdr/coordinators/WEB`, status: 'idle', model: MODELS.claude, stateSeq: 5, bornAt: now - 3000_000, coreAddress: 'demo/coord-web', preview: 'WEB-7 is reviewed: look at its screenshots, then merge.', background: '1 shell' }),
     pane({ id: CODEX, workspace: 'w2', agent: 'codex', cwd: `${WT}/API-12`, status: 'working', model: MODELS.codex, stateSeq: 7, bornAt: now - 1800_000, coreAddress: 'demo/codex', task: 'API-12', role: 'worker', since: now - 8 * 60_000 }),
     pane({ id: OMP, workspace: 'w3', agent: 'omp', cwd: `${WT}/API-13`, status: 'blocked', model: MODELS.omp, stateSeq: 9, bornAt: now - 1500_000, coreAddress: 'demo/omp', task: 'API-13', role: 'worker', since: now - 2 * 60_000, prompt: approval('npm test -- export.spec.ts --repeat 20') }),
-    pane({ id: CLAUDE_WEB, workspace: 'w4', agent: 'claude', cwd: WEB, status: 'done', model: MODELS.claude, stateSeq: 8, bornAt: now - 2400_000, coreAddress: 'demo/claude-web', task: 'WEB-7', role: 'worker' }),
+    pane({ id: CLAUDE_WEB, workspace: 'w4', agent: 'claude', cwd: WEB, status: 'done', model: MODELS.claude, stateSeq: 8, bornAt: now - 2400_000, coreAddress: 'demo/claude-web', task: 'WEB-7', role: 'worker', background: '1 shell, 1 agent, 1 teammate' }),
     pane({ id: DEV_SERVER, workspace: 'w4', agent: null, cwd: WEB, command: 'npm run dev', status: null, agentSession: null }),
     pane({
       id: STUDIO_PRODUCER, workspace: 'w6', session: 'studio', agent: 'claude', cwd: `${HOME}/code/acme-shop`, status: 'working', model: MODELS.claude, stateSeq: 6, bornAt: now - 1200_000,
@@ -93,8 +108,24 @@ export function panes(now: number): Pane[] {
       coreAddress: 'demo/studio-actor', name: 'bl-acme-shop-t2', backlotRole: 'actor-t2-c1', backlotStudio: 'acme-shop', prompt: approval('git status'),
       labels: { 'backlot.studio': 'acme-shop', 'backlot.role': 'actor-t2-c1', 'herdr.tab': 'actor-b t2' },
     }),
+    // Their last known state: the coordinator and the task's agent were at work when it went offline.
+    pane({ id: DOCS_COORD, machine: REMOTE, workspace: `${REMOTE}~w6`, agent: 'claude', cwd: `${HOME}/.wherdr/coordinators/DOCS`, status: 'working', model: MODELS.claude, stateSeq: 10, bornAt: now - 2000_000, coreAddress: 'mac-mini/coord-docs', preview: 'Putting an agent on DOCS-4.' }),
+    pane({ id: DOCS_WORKER, machine: REMOTE, workspace: `${REMOTE}~w7`, agent: 'claude', cwd: `${WT}/DOCS-4`, status: 'working', model: MODELS.claude, stateSeq: 11, bornAt: now - 1200_000, coreAddress: 'mac-mini/docs', task: 'DOCS-4', role: 'worker', since: now - 15 * 60_000, preview: 'Indexing the guides' }),
   ]
 }
+
+// Claude's background jobs (GET /api/jobs, BackgroundJobsSheet.vue): the WEB coordinator's one
+// described shell (named on its status line), WEB-7's three.
+export const jobs = (now: number, pane: string): BackgroundJob[] => pane === WEB_COORD ? [
+  { id: 'b2', kind: 'shell', title: 'Wait for the WEB-7 preview deploy', command: 'until curl -fsS https://preview.example.com/health; do sleep 15; done', startedAt: now - 3 * 60_000, lines: ['curl: (7) Failed to connect to preview.example.com port 443'] },
+] : [
+  { id: 'tester@web', kind: 'teammate', command: '@tester · Write the checkout e2e tests', startedAt: now - 40_000, lines: [
+    'Write ~/code/acme-web/tests/checkout.spec.ts', 'Bash npx playwright test checkout.spec.ts', '3 passed. Telling the lead.'] },
+  { id: 'a1', kind: 'agent', command: 'Check the checkout page at phone width', startedAt: now - 95_000, lines: [
+    'Opening the checkout page at 390 × 844.', 'Bash npx playwright screenshot --viewport-size=390,844 http://localhost:5173/checkout', 'The pay button wraps under the total: a 2 px overflow.', 'Read ~/code/acme-web/src/pages/Checkout.vue'] },
+  { id: 'b1', kind: 'shell', title: 'Run the e2e tests in watch mode', command: 'npm run test:e2e -- --watch', startedAt: now - 7 * 60_000 - 12_000, lines: [
+    '  ✓ cart › adds an item (412 ms)', '  ✓ cart › removes an item (388 ms)', '  ✓ checkout › shows the total (501 ms)', '  ✓ checkout › pays with a test card (1.2 s)', '', ' Tests  4 passed (4)', ' Waiting for file changes…'] },
+]
 
 // The task agents' rows (GET /api/pm/agents): Codex on its task (by address),
 // omp fixing red CI (by its task and role labels, as after a restart).
@@ -102,6 +133,7 @@ export const taskAgents = (): Record<string, TaskAgent> => ({
   'demo/codex': { task: 'API-12', shown: 'API-12', title: 'Per-key rate limits on the public API', role: 'dev' },
   'API-13#worker': { task: 'API-13', shown: 'API-13', title: 'Fix the flaky CSV export test', role: 'dev' },
   'demo/claude-web': { task: 'WEB-7', shown: 'WEB-7', title: 'Dark mode toggle on the settings page', role: 'dev' },
+  'mac-mini/docs': { task: 'DOCS-4', shown: 'DOCS-4', title: 'Search across the guides', role: 'dev' },
 })
 
 // The notes the agents wrote (GET /api/notes, NotesPanel.vue).
@@ -161,6 +193,7 @@ export function conversations(now: number): Record<string, ChatItem[]> {
       { role: 'tool', name: 'Bash', text: 'wherdr pm task add "Dark mode toggle on the settings page" --type visual --start', ts: at(95) },
       { role: 'tool', name: 'Bash', text: 'wherdr pm task add "Price table on the billing page" --type visual --start', ts: at(36) },
       { role: 'assistant', text: 'Both are on the board: **WEB-7** (dark mode) is reviewed and waits for your merge; **WEB-8** (price table) has a question for you about the yearly discount.', ts: at(4) },
+      { role: 'system', name: 'recap', text: 'WEB-7 (dark mode toggle) is reviewed and waits for your merge; **WEB-8** needs your answer on the yearly discount. Next: merge WEB-7 once its preview deploy is up.', ts: at(1) },
     ],
     [COORD]: [
       { role: 'user', text: 'Plan the 2.3 release: per-key rate limits on the public API, and the CSV export test that fails one run in ten.', ts: at(62) },

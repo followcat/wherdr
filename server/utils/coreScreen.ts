@@ -25,9 +25,29 @@ const AGY_WORKING = /\besc(?:ape)? to cancel\b/i
 const AGY_SPINNER = /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s+\S.*(?:\.\.\.|…)/m
 const AGY_RUNNING = /^\s*●\s+\[\d{2}:\d{2}:\d{2}\]\s+.*\brunning\s*$/m
 const NUMBERED_OPTION = /^\s*[❯›>]?\s*\d{1,2}\.\s+\S/m
-// Claude's folder-trust box: unnumbered options, so it needs the non-strict reading
-// even while core reports no status.
-const TRUST_FOLDER = /Is this a project you created or one you trust\?[\s\S]*Yes, I trust this folder/
+// Claude's trust boxes (its own folder; a folder added with --add-dir, WHR-648):
+// unnumbered options ("❯ No, exit / Yes, add it"), so they need the non-strict
+// reading even while core reports no status. Only the live box counts (WHR-659): the
+// question, then at the bottom of the screen its options (one marked ❯, one "Yes,") and
+// the confirm legend, nothing after. A reply that quotes the box sits above the prompt.
+// Wraps to more lines on a narrow screen.
+const TRUST_QUESTION = /Is\s+this\s+a\s+(?:project|directory|folder)\s+you\s+created\s+or\s+one\s+you\s+trust\?/
+const TRUST_LEGEND = /^\s*Enter\s+to\s+confirm\s*·\s*Esc\s+to\s+cancel\s*$/
+const TRUST_YES = /^\s*(?:❯\s*)?(?:\d+\.\s+)?Yes,/
+export function asksTrust(text: string): boolean {
+  const lines = text.trimEnd().split('\n').slice(-40)
+  // The legend, possibly wrapped: the last non-blank lines up to the blank line above them.
+  let i = lines.length
+  while (i > 0 && lines[i - 1]!.trim()) i--
+  if (!TRUST_LEGEND.test(lines.slice(i).join(' '))) return false
+  while (i > 0 && !lines[i - 1]!.trim()) i--
+  // The options: the non-blank lines right above it.
+  const end = i
+  while (i > 0 && lines[i - 1]!.trim()) i--
+  const options = lines.slice(i, end)
+  return options.some(l => TRUST_YES.test(l)) && options.some(l => /^\s*❯/.test(l))
+    && TRUST_QUESTION.test(lines.slice(0, end).join('\n'))
+}
 // Antigravity's unnumbered `>` picker (workspace trust, permissions): its
 // navigation legend is what distinguishes it from the plain `>` input prompt.
 const AGY_PICKER = /(?:↑\/↓\s*Navigate\s*·\s*enter\s*(?:Confirm|Select)|Do you trust the contents of this project\?)/i
@@ -55,7 +75,7 @@ export function readCoreScreen(text: string, agent: string | null | undefined, s
         : parseChoices(text, {
           agent,
           strict: status !== 'blocked'
-            && !(agent === 'claude' && TRUST_FOLDER.test(tail))
+            && !(agent === 'claude' && asksTrust(text))
             && !(agent === 'agy' && AGY_PICKER.test(tail)),
         })
     if (choices) choices.identity = looseIdentity(choices)
@@ -67,7 +87,8 @@ export function readCoreScreen(text: string, agent: string | null | undefined, s
     : classifyScreen({ text, agent, choices, status: known || derived || 'unknown' })
   // hc reports a starting Codex as idle while its folder-trust question is up:
   // a question on screen is Your turn whatever core says.
-  if (known === 'idle' && choices && interaction === 'native') return { status: 'blocked', choices, interaction }
+  // Never for a Claude whose choices are not its live trust box (a reply quoting one).
+  if (known === 'idle' && choices && interaction === 'native' && (agent !== 'claude' || asksTrust(text))) return { status: 'blocked', choices, interaction }
   return { status: derived, choices, interaction }
 }
 
@@ -247,6 +268,8 @@ export function createCoreScreens(deps: CoreScreenDeps) {
         c.open = status !== 'blocked' && status !== 'working'
         const choices = r.choices && r.interaction === 'native' ? await withTranscript(deps, p, r.choices, c.text) : null
         if (r.status) p.status = r.status
+        // A task's agent at a trust box wherdr leaves to the user: its task waits (pmMechanic's syncWaits).
+        if (r.status === 'blocked' && p.task && !p.wait && p.agent === 'claude' && asksTrust(c.text)) p.wait = 'permission'
         const error = parsed.error
         if (error) p.error = error
         else delete p.error

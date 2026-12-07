@@ -5,15 +5,21 @@ import CommandMenu from '~/components/CommandMenu.vue'
 import { herdrState } from '~/composables/useHerdr'
 import { coordinators } from '~/composables/useCoordinators'
 import { taskAgents } from '~/composables/useTaskAgents'
+import { getQuery } from 'h3'
 import type { Pane } from '#shared/types'
 
 const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }))
 mockNuxtImport('navigateTo', () => navigate)
 
-registerEndpoint('/api/pm/board', () => ({
-  projects: [{ key: 'DEMO', name: 'Demo app', columns: [], types: [] }],
-  cards: [{ id: 'DEMO-7', shown: 'DEMO-7', color: 'blue', project: 'DEMO', title: 'Fix the login banner', description: '' }],
-}))
+// What each read of the board asked: the palette needs no card's sheet.
+const boardReads: Record<string, unknown>[] = []
+registerEndpoint('/api/pm/board', (event) => {
+  boardReads.push(getQuery(event))
+  return {
+    projects: [{ key: 'DEMO', name: 'Demo app', columns: [], types: [] }],
+    cards: [{ id: 'DEMO-7', shown: 'DEMO-7', color: 'blue', project: 'DEMO', title: 'Fix the login banner', description: '' }],
+  }
+})
 registerEndpoint('/api/search', () => ({
   hits: [{ pane: 'w1:p1', agent: 'claude', title: 'api', role: 'assistant', offset: 3, ts: '', text: 'the deploy script', excerpt: 'Run the deploy script' }],
   limited: false,
@@ -41,8 +47,11 @@ it('opens the conversation of a hit on Enter, at the hit', async () => {
 }, 60_000) // the file's first mount is slow when cold
 
 it('finds a task by its title and a setting by its name', async () => {
+  boardReads.length = 0
   const w = await mountSuspended(CommandMenu, { props: { open: true } })
   await flushPromises()
+  // It reads the board's summary, not the whole board with every task's log and plan.
+  expect(boardReads).toEqual([{ view: 'summary' }])
   await typed(w, 'login')
   expect(w.text()).toContain('Fix the login banner')
   expect(w.text()).toContain('DEMO-7')

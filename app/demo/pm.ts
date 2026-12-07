@@ -9,6 +9,8 @@ import { MAIN, type CoordinatorView } from '../../shared/pm/coordinator'
 import { dismiss, hideOf, show, snooze, snoozeEnd, type Hidden } from '../../shared/pm/reviewHide'
 import * as P from './projects'
 
+const COORD_AT: Record<string, string> = { API: P.API_COORD_AT, WEB: P.WEB_COORD_AT, DOCS: P.DOCS_COORD_AT }
+
 type Reply = { status: number, body: unknown }
 const ok = (body: unknown): Reply => ({ status: 200, body })
 
@@ -42,7 +44,7 @@ export class DemoPm {
     const agent = { program: 'claude' as const }
     return [
       { project: MAIN, main: true, name: 'Alfred', agent, ran: agent, terminal: P.ALFRED_AT },
-      ...this.projects.map(p => ({ project: p.key, name: p.name, ...(p.coordinatorName ? { coordinatorName: p.coordinatorName } : {}), ...(p.color ? { color: p.color } : {}), template: 'standard', agent, ran: agent, terminal: p.key === 'API' ? P.API_COORD_AT : P.WEB_COORD_AT })),
+      ...this.projects.map(p => ({ project: p.key, name: p.name, ...(p.coordinatorName ? { coordinatorName: p.coordinatorName } : {}), ...(p.color ? { color: p.color } : {}), template: 'standard', agent, ran: agent, terminal: COORD_AT[p.key]! })),
     ]
   }
 

@@ -54,6 +54,17 @@ describe('Claude', () => {
     expect(texts.some(t => t.includes('task-notification'))).toBe(false)
   })
 
+  it('keeps Claude Code\'s recap (away_summary) as a quiet system line, where it sits', () => {
+    const lines = [
+      JSON.stringify({ type: 'assistant', timestamp: '2026-01-01T00:00:01.000Z', message: { content: [{ type: 'text', text: 'Done.' }] } }),
+      JSON.stringify({ type: 'system', subtype: 'away_summary', content: 'Fixing the **parser**; next: tests.', timestamp: '2026-01-01T00:00:02.000Z' }),
+    ].join('\n')
+    expect(parseLines(lines, 'claude', 0, HOME).map(i => [i.role, i.name, i.text])).toEqual([
+      ['assistant', undefined, 'Done.'],
+      ['system', 'recap', 'Fixing the **parser**; next: tests.'],
+    ])
+  })
+
   it('empties base64 images of very long lines before JSON.parse', () => {
     const big = JSON.stringify({ type: 'user', message: { content: [{ type: 'image', source: { data: 'A'.repeat(60000) } }] } })
     const s = stripBlobs(big)

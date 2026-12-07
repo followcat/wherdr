@@ -41,9 +41,12 @@ fi
 [ -n "$s" ] || exit 0
 git -C "$wt" diff --name-only "$s" 2>/dev/null; git -C "$wt" ls-files --others --exclude-standard 2>/dev/null`
 
+// The separator is a line of its own; the output may come trimmed, with nothing after it.
 export function parseFilesRead(out: string): { files: string[], changed: string[] } {
-  const [marker = '', diff = ''] = out.split(`${SEP}\n`)
-  return { files: parseFiles(marker), changed: parseFiles(diff) }
+  const at = new RegExp(`^${SEP}$`, 'm').exec(out)
+  const marker = at ? out.slice(0, at.index) : out, diff = at ? out.slice(at.index + SEP.length) : ''
+  const paths = (s: string) => parseFiles(s).filter(f => f !== SEP)
+  return { files: paths(marker), changed: paths(diff) }
 }
 
 const READ_EVERY_MS = 5 * 60_000

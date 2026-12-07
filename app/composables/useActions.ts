@@ -50,11 +50,14 @@ export function navKey(paneId: string, key: 'up' | 'down' | 'enter' | 'esc' | 'l
 // `pastes`: where the texts this device pasted into the field sit in the
 // message, so that every device shows them as cards (see shared/pastedText.ts).
 // `signal`: aborts the request (the outbox's deadline).
-export async function sendMessage(p: Pane | undefined, paneId: string, text: string, clientId?: string, signal?: AbortSignal): Promise<QueuedMessage | null> {
+// `clientId`: the server types a message with that id once (server/utils/delivered.ts);
+// `force`: sent even though the same text was already sent there.
+export async function sendMessage(p: Pane | undefined, paneId: string, text: string, clientId?: string, signal?: AbortSignal, force = false): Promise<QueuedMessage | null> {
   const pastes = pasteRanges(text, splitPasted(text, [], sentPastes.value).pastes)
+  const sent = { ...(clientId ? { client_id: clientId } : {}), ...(force ? { force: true } : {}) }
   const r = viaPrompt(p)
-    ? await api<{ queued?: QueuedMessage }>('/api/prompt', { pane_id: paneId, text, tab: notesTab.value ?? 'all', ...(clientId ? { client_id: clientId } : {}), ...(pastes.length ? { pastes } : {}) }, signal)
-    : await api<{ queued?: QueuedMessage }>('/api/input', { pane_id: paneId, text, keys: ['enter'], ...(p?.prompt ? { native: true, identity: p.prompt.identity } : {}) }, signal)
+    ? await api<{ queued?: QueuedMessage }>('/api/prompt', { pane_id: paneId, text, tab: notesTab.value ?? 'all', ...sent, ...(pastes.length ? { pastes } : {}) }, signal, true)
+    : await api<{ queued?: QueuedMessage }>('/api/input', { pane_id: paneId, text, keys: ['enter'], ...sent, ...(p?.prompt ? { native: true, identity: p.prompt.identity } : {}) }, signal, true)
   return r.queued || null
 }
 

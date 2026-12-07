@@ -38,6 +38,9 @@ export interface PendingMessage {
   state: 'held' | 'failed' | 'sending' | null
   // Never reached the server: Retry / Cancel act on the app's copy.
   local?: boolean
+  // Its answer lost ("Not confirmed"), or refused as a repeat ("Already sent"), see outbox.ts.
+  lost?: boolean
+  repeatAt?: number
   // Stored names of its photos.
   photos: string[]
   // Photos Claude's queue counts but whose files are unknown.
@@ -71,19 +74,30 @@ export function rememberSent(paneId: string, list: OutboxItem[]): OutboxItem[] {
 }
 
 // The record's message is in the loaded conversation, for sure: a user message
-// written at or after the record's time that is the whole message, the same
-// text (spacing aside, Claude's "[Image #N]" tags left out) and the same photo
-// lines. Stricter than pendingQueue's display match, since the record is then
+// written at or after the record's time (LANDED_SKEW_MS of clock margin, as
+// inChat) that is the whole message, the same text (spacing aside, Claude's
+// "[Image #N]" tags left out) and the same photos. Claude turns each photo
+// line it reads into an image: the transcript then has the text alone and
+// `images` (WHR-660). An image count does not tell photos apart (the same
+// caption with other photos would match): a photo counted as an image only
+// counts when the server confirmed it typed this very send (`receipt`:
+// Pane.delivered; a paste it is unsure of is not enough), never for photos alone.
+// Stricter than pendingQueue's display match, since the record is then
 // deleted (useOutbox.ts outboxLanded): a false match would lose a message that
 // truly failed.
-const sorted = (l: string[]) => [...l].sort().join('\n')
+export const LANDED_SKEW_MS = 10000
 const bareText = (text: string) => normText(withoutImageTags(withoutUploads(text)))
-export function landedIn(q: Pick<OutboxItem, 'text' | 'at'>, items: ChatItem[]): boolean {
-  const names = sorted(uploadNames(q.text))
+function samePhotos(names: string[], i: ChatItem, sent: string, receipt: boolean): boolean {
+  const found = uploadNames(i.text)
+  if (found.some(n => !names.includes(n))) return false
+  return found.length === names.length || (receipt && Boolean(sent) && found.length + (i.images || 0) === names.length)
+}
+export function landedIn(q: Pick<OutboxItem, 'text' | 'at'>, items: ChatItem[], receipt = false): boolean {
+  const names = uploadNames(q.text)
   const sent = bareText(q.text)
-  if (!q.at || (!names && !sent)) return false
-  return items.some(i => i.role === 'user' && Boolean(i.ts) && Date.parse(i.ts!) >= q.at!
-    && sorted(uploadNames(i.text)) === names && bareText(i.text) === sent)
+  if (!q.at || (!names.length && !sent)) return false
+  return items.some(i => i.role === 'user' && Boolean(i.ts) && Date.parse(i.ts!) >= q.at! - LANDED_SKEW_MS
+    && bareText(i.text) === sent && samePhotos(names, i, sent, receipt))
 }
 
 type Entry = OutboxItem & { missing?: number }
@@ -191,6 +205,8 @@ export function pendingQueue(o: {
       phase: q.state || inAgentQueue || inInput ? 'queued' : q.settledAt && o.idle && !o.screen && !q.id.startsWith('cc-') ? 'sent' : phases[i]!,
       state: q.state || null,
       ...(q.local ? { local: true } : {}),
+      ...(q.lost ? { lost: true } : {}),
+      ...(q.repeatAt ? { repeatAt: q.repeatAt } : {}),
       photos: uploadNames(q.text),
       missing: q.missing || 0,
       ...(q.pasted ? { pasted: q.pasted } : {}),

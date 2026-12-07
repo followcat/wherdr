@@ -48,6 +48,24 @@ it('lists the running project coordinators (Alfred, the main one, has its own ro
   expect(posts).toEqual([])
 })
 
+it('says Offline · its machine with a grey dot while its machine is offline, its place kept (WHR-637)', async () => {
+  const remote = { ...pane('mac-mini~w:p1', 'mac-mini/t1'), machine: 'mac-mini', status: 'working' as const }
+  const online = { key: '', label: 'host', local: true, status: 'online' as const, error: null }
+  herdrState.value = { ok: true, workspaces: [], panes: [pane('w:p1', 'host/t1'), remote], machines: [online, { key: 'mac-mini', label: 'mac-mini', local: false, status: 'offline', error: null }] }
+  // Its first message not delivered either: offline comes first.
+  views = [view('CO', { terminal: 'mac-mini/t1', undelivered: { why: 'unreachable', at: 1 } }), view('UP', { terminal: 'host/t1' })]
+  w = await mountSuspended(CoordinatorsSection)
+  await vi.waitFor(() => expect(w!.findAll('[data-testid="coordinator-row"]')).toHaveLength(2))
+  const [co, up] = w.findAll('[data-testid="coordinator-row"]')
+  expect(co!.find('small').text()).toBe('Offline · mac-mini')
+  expect(co!.classes()).not.toContain('on')
+  expect(up!.find('small').text()).toBe('Claude · Ready')
+  // Back online by itself: its last state again.
+  herdrState.value = { ...herdrState.value, machines: [online, { key: 'mac-mini', label: 'mac-mini', local: false, status: 'online', error: null }] }
+  await vi.waitFor(() => expect(w!.find('[data-testid="coordinator-row"] small').text()).toBe('First message not delivered: Send again in its menu'))
+  expect(w.find('[data-testid="coordinator-row"]').classes()).toContain('on')
+})
+
 it('shows a coordinator that never started with Start, which launches its saved agent (WHR-570)', async () => {
   herdrState.value = { ok: true, workspaces: [], panes: [] }
   views = [view('NEW', { agent: { program: 'codex' } })]

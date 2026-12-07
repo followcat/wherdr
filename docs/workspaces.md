@@ -450,7 +450,9 @@ then, or leave them.
 
 A feature shows on the board as **one card**: its title and id, its progress
 (*2/3 merged*), one chip per sub-task (its id badge, its step and a square for
-its state: to do, working, waits for you, merged, abandoned), its merge order
+its state: to do, working, waits for you, merged, closed, abandoned; a
+sub-task marked done where it stood shows *Closed* and is not counted as
+merged), its merge order
 line (the plan's `order`) and what its sub-tasks still wait for (*MOB-1 waits
 for WEB-1*). A tap on a chip opens that sub-task's sheet; a tap elsewhere opens
 the feature's.

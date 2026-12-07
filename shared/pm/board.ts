@@ -222,14 +222,26 @@ export function shownTexts(projects: Parameters<typeof showIds>[0], c: Card): Ca
   }
 }
 
-export interface ToHandle { id: string, shown: string, project: string, color?: string, title: string, action: string, label: string, terminal?: string, needsHuman?: Card['needsHuman'] }
-export const toHandle = (cards: Card[]): ToHandle[] => cards.filter(c => c.yourTurn && !c.hidden).map(taskRow)
+export interface ToHandle { id: string, shown: string, project: string, color?: string, title: string, action: string, label: string, terminal?: string, needsHuman?: Card['needsHuman'], needsPerson?: true }
+// The one rule for every count of what waits for the user (Tasks to review, Home's card, the board's
+// To review, the coordinators' "n waiting for you"): the task's step or a block hands it
+// to them, it is not done, they did not snooze or dismiss it (Card.hidden), and none of its agents is
+// working (`working`: the client's live read of the panes; the server cannot see them and passes none),
+// unless it needs a person (needsPerson). A task whose agent works again keeps its step and guards: it
+// only leaves the counts until the agent is idle.
+export const waitsOnYou = (c: Pick<Card, 'id' | 'yourTurn' | 'state' | 'hidden' | 'needsHuman' | 'asks' | 'plan' | 'prNow' | 'queueOut'>, working: (id: string) => boolean = () => false) =>
+  !!c.yourTurn && !c.state?.done && !c.hidden && (!working(c.id) || needsPerson(c))
+// What needs a person whatever its agent does, so it still counts while the agent works: a *Needs you now*
+// item, an agent's question (asks) or a red CI.
+export const needsPerson = (c: Pick<Card, 'needsHuman' | 'asks' | 'plan' | 'state' | 'prNow' | 'queueOut'>) =>
+  !!c.needsHuman || !!c.asks || prState(c) === 'red CI'
+export const toHandle = (cards: Card[]): ToHandle[] => cards.filter(c => waitsOnYou(c)).map(taskRow)
 // Any task as that row (a `task <ID>` block in a chat, ChatTaskCard.vue): in
 // Your turn, what to do and its short action; else where it stands and its column.
 export function taskRow(c: Card): ToHandle {
   const turn = c.yourTurn?.split('\n')[0]
   const action = turn ?? (c.stopped ? `Stopped: ${c.stopped.why}` : c.held || c.sameFiles || (c.phase === 'done' ? 'Finished' : c.phase === 'todo' ? 'Not started yet' : c.holder === 'reviewer' ? 'Being reviewed' : 'Being worked on'))
-  return { id: c.id, shown: c.shown, project: c.project, ...(c.color ? { color: c.color } : {}), title: c.title, action, label: turn ? handleLabel(c) : c.column, ...(c.needsHuman ? { needsHuman: c.needsHuman } : {}), ...(asker(c) ? { terminal: asker(c) } : {}) }
+  return { id: c.id, shown: c.shown, project: c.project, ...(c.color ? { color: c.color } : {}), title: c.title, action, label: turn ? handleLabel(c) : c.column, ...(c.needsHuman ? { needsHuman: c.needsHuman } : {}), ...(needsPerson(c) ? { needsPerson: true as const } : {}), ...(asker(c) ? { terminal: asker(c) } : {}) }
 }
 // The agent a task waits on, when what it waits for is that agent's question or permission.
 export const asker = (c: Pick<Card, 'asks' | 'stopped' | 'terminal'>) => (c.asks && !c.stopped ? c.terminal : undefined)
@@ -248,6 +260,21 @@ export const canStart = (c: Pick<Card, 'phase' | 'stopped' | 'state'>) => c.phas
 // The tasks a card still waits for: its 'after' ones not done yet (a removed one is not waited for).
 export const waitsFor = (c: Pick<Card, 'after'>, cards: Pick<Card, 'id' | 'phase'>[]) =>
   (c.after ?? []).filter(id => cards.some(x => x.id === id && x.phase !== 'done'))
+
+// What goes once this task is done (Mark done's confirmation): the tasks that start
+// (an 'after' of theirs, the last one still waited for) and those whose PR may then
+// merge (a 'mergeAfter' of theirs, likewise). An abandoned one is still waited for
+// (advance.ts, mergeQueue.ts); a stopped task does not start.
+type Waiter = Pick<Card, 'id' | 'phase' | 'after' | 'mergeAfter' | 'state' | 'stopped'>
+export function goesWhenDone(id: string, cards: Waiter[]) {
+  const waited = (x: string) => x !== id && cards.some(c => c.id === x && (c.phase !== 'done' || !!c.state?.abandoned))
+  const last = (ids: string[] | undefined) => !!ids?.includes(id) && !ids.some(waited)
+  const live = cards.filter(c => c.id !== id && c.phase !== 'done' && !c.stopped)
+  return {
+    start: live.filter(c => !c.state?.started && last(c.after)).map(c => c.id),
+    merge: live.filter(c => last(c.mergeAfter)).map(c => c.id),
+  }
+}
 
 export const mainLink = (c: Pick<Card, 'links'>) => c.links.find(l => /^pr$/i.test(l.label)) ?? c.links[0]
 // A pull request's address, whatever its host: GitHub /pull/12, Bitbucket
@@ -309,9 +336,11 @@ export function prNow(pr: (PrInfo & { mergeStateStatus?: string }) | undefined, 
 export const requiredChecks = (plan: PlannedStep[]) => plan.flatMap(p => (p.action?.kind === 'github.merge' ? p.action.checks ?? [] : []))
 
 // Its PR's state in one word, a small badge on its link (the task sheet): merged,
-// red CI, conflict, else open; none once done without a merge of its own.
-export type PrState = 'open' | 'merged' | 'red CI' | 'conflict'
+// red CI, conflict, else open; closed once marked done where it stood (refused
+// while its PR was open); none once done otherwise without a merge of its own.
+export type PrState = 'open' | 'merged' | 'red CI' | 'conflict' | 'closed'
 export function prState(c: Pick<Card, 'plan' | 'state' | 'prNow' | 'queueOut'>): PrState | undefined {
+  if (c.state?.markedDone) return 'closed'
   if (c.state?.done) return mergedByStep(c.plan, c.state) ? 'merged' : undefined
   if (c.prNow === 'merged') return 'merged'
   if (redAtMerge(c) || c.prNow?.startsWith('checks failed')) return 'red CI'

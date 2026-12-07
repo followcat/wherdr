@@ -40,6 +40,7 @@ import { agentBack, agentWaits, fixWatch, handToAgent, handedWatch, MACHINE_OFFL
 import { isRoomHold } from '../../shared/pm/placement'
 import { isPaused, type Project } from '../../shared/pm/project'
 import { noteBack, noteStall } from './pmStall'
+import { asksTrust } from './coreScreen'
 import { askedQuestion } from './pmRead'
 import { showIds, shownTaskId } from '../../shared/pm/projectKey'
 import { killTerminal } from './pmProcs'
@@ -55,36 +56,42 @@ const WAITS = { question: 'The agent asks a question', permission: 'The agent as
 // What each running agent waits for, from its terminal (wherdr.report label or
 // a permission prompt): its task waits with that kind, and works again once it is gone.
 const trusted = new Set<string>() // runs whose trust dialog the engine answered
+const TRUST_WAIT = 'The agent asks whether to trust a folder: answer it in its conversation'
 export async function syncWaits(deps: PmLaunchDeps) {
   const { store } = deps
   const install = await store.install()
   const { terminals } = await deps.call<{ terminals: (LabelledTerminal & { status?: { state?: string, msg?: string } })[] }>('terminal.list', { all: true, labels: { [LABEL.install]: install } }, 8000)
   const runs = await store.runs()
+  const tasks = await store.tasks()
+  // Runs at another trust box (a folder added with --add-dir, WHR-648): the user's to answer, their task waits.
+  const trustAsked = new Set<string>()
+  const asking = (r: Run) => tasks.some(t => t.run === r.id && t.waiting === TRUST_WAIT)
   // A new agent stopped on the folder trust dialog of its own worktree (no status yet): "Yes".
-  for (const run of runs.filter(r => r.terminal && r.state !== 'ended' && Date.now() - r.startedAt < 10 * 60_000)) {
+  for (const run of runs.filter(r => r.terminal && r.state !== 'ended' && (Date.now() - r.startedAt < 10 * 60_000 || asking(r)))) {
     const term = terminals.find(x => x.address === run.terminal)
-    if (!term || term.state === 'finished' || term.status?.state || trusted.has(run.id)) continue
-    const screen = String((await deps.call<{ text?: string }>('terminal.read', { terminal: run.terminal, lines: 30 }, 3000).catch(() => null))?.text || '')
-    const keys = trustKeys(screen, run.worktree)
+    if (!term || term.state === 'finished' || term.status?.state) continue
+    const screen = String((await deps.call<{ text?: string }>('terminal.read', { terminal: run.terminal, lines: 40 }, 3000).catch(() => null))?.text || '')
+    const keys = trusted.has(run.id) ? undefined : trustKeys(screen, run.worktree)
+    if (!keys && asksTrust(screen)) trustAsked.add(run.id)
     if (!keys) continue
     trusted.add(run.id)
     await deps.call('terminal.keys', { terminal: run.terminal, keys }, 10000).catch(() => {})
     const task = await store.task(run.task)
     if (task) await store.logTask(task, 'engine', `trusted the task's worktree for the ${run.role} (${run.worktree})`)
   }
-  for (const task of await store.tasks()) {
+  for (const task of tasks) {
     const run = runs.find(r => r.id === task.run)
     const term = run?.terminal && run.state !== 'ended' ? terminals.find(x => x.address === run.terminal) : undefined
     if (!term || term.state === 'finished') continue
     if (task.state === 'working' && await refusedModel(deps, task, run!)) continue
-    const kind = waitOf(term)
+    const kind = waitOf(term) ?? (trustAsked.has(run!.id) ? 'permission' : undefined)
     // A login prompt, not a permission: one login incident for the machine's account, the task waits for the engine.
     if (kind === 'permission' && (task.state === 'working' || task.waitKind === 'permission')) {
       const screen = String((await deps.call<{ text?: string }>('terminal.read', { terminal: run!.terminal, lines: 10 }, 3000).catch(() => null))?.text || '')
       if (isLoginPrompt(`${term.status && typeof term.status === 'object' ? term.status.msg ?? '' : ''}\n${screen}`) && await loginExpired(deps, task, run!)) continue
     }
     // What herdr-core says is asked ("approve Bash: npm test"), else the kind.
-    const msg = typeof term.status === 'object' ? term.status?.msg?.trim().slice(0, 300) : undefined
+    const msg = trustAsked.has(run!.id) ? TRUST_WAIT : typeof term.status === 'object' ? term.status?.msg?.trim().slice(0, 300) : undefined
     // A question carries its text, for the board and the coordinator's wake.
     // A question waiting from before its whole message was kept: read once more.
     const asked = kind === 'question' && (task.state === 'working' || (task.waitKind === 'question' && !task.question)) ? await askedQuestion(deps, run!.terminal!) : undefined

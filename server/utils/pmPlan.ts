@@ -9,6 +9,7 @@ import { planCommitMessage, skippedText, tickPlan } from '../../shared/pm/planRe
 import { shownTaskId } from '../../shared/pm/projectKey'
 import { effectiveProject, isRootMember, membersOf, workspaceOf } from '../../shared/pm/workspace'
 import { taskPlan, type Task } from '../../shared/pm/run'
+import { landed } from '../../shared/pm/steps'
 import type { Project } from '../../shared/pm/project'
 import { machineOn } from './coreCreate'
 import { HerdrError } from './herdr'
@@ -211,7 +212,7 @@ export async function tickPlanFile(deps: PmLaunchDeps, id: string, opts: { notif
 async function tick(deps: PmLaunchDeps, id: string, notify: PlanNotify, now: number) {
   const { store } = deps
   const task = await store.task(id)
-  if (!task?.refs?.length || !task.feature || task.planTick || !task.step?.done || task.step.abandoned) return
+  if (!task?.refs?.length || !task.feature || task.planTick || !landed(task.step)) return
   const waiting = task.planTries
   if (waiting && now - waiting.at < PLAN_RETRY_MS) return
   const projects = await store.projects()

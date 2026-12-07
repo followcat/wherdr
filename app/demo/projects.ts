@@ -1,4 +1,4 @@
-// Projects of the browser demo (wherdr.dev/demo): two invented projects, their
+// Projects of the browser demo (wherdr.dev/demo): three invented projects, their
 // coordinators, Alfred, and tasks in every column of the board. Pure fiction,
 // in English, with no real path, machine, person or conversation. The board is
 // drawn from these tasks by the app's own code (pm.ts).
@@ -19,10 +19,14 @@ export const WEB_COORD_AT = 'demo/coord-web'
 export const CODEX_AT = 'demo/codex'
 export const OMP_AT = 'demo/omp'
 export const WEB_AT = 'demo/claude-web'
+// On the demo's offline machine (scenario.ts REMOTE).
+export const DOCS_COORD_AT = 'mac-mini/coord-docs'
+export const DOCS_AT = 'mac-mini/docs'
 
 export const projects = (): Project[] => [
   { key: 'API', name: 'acme-api', coordinatorName: 'Ada', color: 'blue', machine: '', path: `${HOME}/code/acme-api`, base: 'main', from: { template: 'standard', version: 1 }, addedAt: 0 },
   { key: 'WEB', name: 'acme-web', coordinatorName: 'Grace', color: 'violet', machine: '', path: `${HOME}/code/acme-web`, base: 'main', from: { template: 'standard', version: 1 }, addedAt: 0 },
+  { key: 'DOCS', name: 'acme-docs', coordinatorName: 'Hedy', color: 'teal', machine: 'mac-mini', path: `${HOME}/code/acme-docs`, base: 'main', from: { template: 'standard', version: 1 }, addedAt: 0 },
 ]
 
 // Made-up screenshots, in app/demo/public/shots (the demo's own static files).
@@ -94,6 +98,9 @@ export function tasks(now: number): Task[] {
       step: at(3, min(6)), branch: 'task/API-10',
     }),
     task('API-14', 'study', 'Compare Postgres full-text search with a search service', 'Report only: what each costs, how fast, what changes in the code.', { state: 'todo' }),
+    task('DOCS-4', 'simple', 'Search across the guides', 'One search box over every guide, results as you type.', {
+      step: at(1, min(20)), branch: 'task/DOCS-4', log: [{ at: min(21), by: 'Hedy', text: 'Created from the request "search the docs"' }],
+    }),
     task('API-9', 'simple', 'Cursor pagination on /invoices', 'Replace page numbers with an opaque cursor.', {
       step: at(5, min(26 * 60), { done: true }), log: [{ at: min(26 * 60), by: 'engine', text: 'Merged PR #118' }],
     }),
@@ -103,5 +110,5 @@ export function tasks(now: number): Task[] {
 export const runs = (now: number): Run[] => {
   const run = (task: string, role: Run['role'], program: string, terminal: string, ago: number): Run =>
     ({ id: `r-${task}-${role}`, task, role, program, model: '', machine: '', worktree: `${HOME}/.wherdr/worktrees/${task}`, branch: `task/${task}`, instructions: '', terminal, attempt: 1, state: 'running', startedAt: now - ago * 60_000 })
-  return [run('WEB-7', 'worker', 'claude', WEB_AT, 95), run('API-12', 'worker', 'codex', CODEX_AT, 30), { ...run('API-13', 'worker', 'omp', OMP_AT, 25), agent: 'omp-sub' }] // omp-sub: a named agent (Settings › Agents)
+  return [run('WEB-7', 'worker', 'claude', WEB_AT, 95), run('API-12', 'worker', 'codex', CODEX_AT, 30), { ...run('API-13', 'worker', 'omp', OMP_AT, 25), agent: 'omp-sub' }, { ...run('DOCS-4', 'worker', 'claude', DOCS_AT, 20), machine: 'mac-mini' }] // omp-sub: a named agent (Settings › Agents)
 }

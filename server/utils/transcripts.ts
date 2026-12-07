@@ -26,6 +26,7 @@ import { agySession } from './agySessions'
 import { createClineTranscripts } from './clineTranscripts'
 import { clineSession } from './clineSessions'
 import { type HermesLoc, createHermesTranscripts, locateHermes } from './hermesTranscripts'
+import { readParsedJobs } from './claudeJobs'
 
 const PREVIEW_BYTES = 256 * 1024 // card previews read this much first (latestReply)
 
@@ -450,6 +451,12 @@ export function claudeParser(home = '') {
         const text = unwrapPasted(parts.filter(p => p.type === 'text').map(p => String(p.text || '')).join('\n'))
         const kind = String((d.attachment.origin || {}).kind || '')
         injected(scheduledText(text) || stripImageTags(text), d.attachment.timestamp || ts, /^(scheduled|cron)/.test(kind) || Boolean(scheduledText(text)))
+        continue
+      }
+      // Claude Code's recap when the user comes back ("※ recap: …"): a quiet line, never a reply.
+      if (d.type === 'system' && d.subtype === 'away_summary') {
+        const text = typeof d.content === 'string' ? d.content.trim() : ''
+        if (text) items.push({ role: 'system', name: 'recap', text: clip(text), ts })
         continue
       }
       if (d.type === 'system' && d.subtype === 'compact_boundary') {
@@ -2335,6 +2342,13 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     return { ...await searchFile(fs, loc.file, kind, home, query, deadline), kind }
   }
 
+  // Claude Code's jobs still running in the background, with their latest output (claudeJobs.ts).
+  async function jobs(pane: TranscriptPane) {
+    if (pane.agent !== 'claude') return []
+    const loc = await locate(pane)
+    return loc && transcriptKind(loc.file) !== 'cmd' ? readParsedJobs(fs, loc.file) : []
+  }
+
   // opts.since : token of the last state seen ("unchanged" reply if it has not moved)
   // opts.from  : re-read the bottom from this byte (continuity with older pages)
   // opts.before: load the older slice ending at this byte
@@ -2819,7 +2833,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     claudeAskCache.delete(paneId)
   }
 
-  return { chat, preview, latestReply, image, forget, locate, model, observe, wasActive: activity.was, search, pendingTool, pendingAsk, pendingClaudeQuestions, current, live,
+return { chat, preview, latestReply, image, forget, locate, model, jobs, observe, wasActive: activity.was, search, pendingTool, pendingAsk, pendingClaudeQuestions, current, live,
     // The service's /api/model catalog (opencode only): the drive side of
     // the picker reads it; the session-scoped PATCH is its whitelisted
     // switch (A7). A pane that reselected while the write was in flight

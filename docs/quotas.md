@@ -42,8 +42,9 @@ reading without an account key) keeps a block of its own, titled with the machin
   A **Limit reached** read over an hour ago is no longer stated as fact (the provider may reset
   an account early): the row is muted, not red, and reads **Limit reached 16 h ago · may have
   reset (resets 7:51 PM)**, with how to refresh it on hover. wherdr then asks that machine's Codex
-  for the account's current limits (the app-server's `account/rateLimits/read`: no model turn,
-  no quota spent), at most once every 15 minutes per account, and the row updates. Until a fresh
+  for the account's current limits when recent rollout metadata identifies its workspace
+  (the app-server's `account/rateLimits/read`: no model turn, no quota spent), at most once every
+  15 minutes per account. A matching reply updates the row. Until a fresh
   reading comes, automatic work is not held by the old limit outright: one agent may start to
   find out; if it hits the limit, the fresh reading holds work again, and until then the wait
   reads **the account hit its limit (last read 16 h ago)**.
@@ -91,6 +92,40 @@ reading without an account key) keeps a block of its own, titled with the machin
   Settings › Agents › Claude quotas), then send a message to any Claude agent there; its quotas
   appear on the home screen.
 
+## Refresh Codex quotas on demand
+
+An API client can send `POST /api/quotas/refresh` with `Content-Type: application/json` and a
+body of `{"machine":""}` for the local machine. For a remote machine, use its key from wherdr's
+inventory. The `machine` field is required and must be a known machine key: the hex of the
+machine's name (at most 255 bytes), or `""` for the local machine. A missing, malformed or unknown
+key is refused with HTTP 400 and code `bad_machine` before any machine read. The route uses the usual
+network, app-lock and write-origin checks. It attempts a read for that machine
+when its Codex quota is missing, over an hour old, or has an elapsed window or limit. The machine
+needs a readable recent Codex rollout that identifies the workspace, even without any limits.
+
+| Outcome | Meaning |
+| --- | --- |
+| `refreshed` | A matching reply was accepted. `observation` contains the quota in the same shape as a Codex reading from `GET /api/quotas`. The next GET recomputes its snapshot. |
+| `current` | The available reading already covers the current windows. |
+| `throttled` | This account was already asked in the last 15 minutes, or its read is running on another machine. |
+| `unsupported` | The target machine is unavailable for execution, or the recent rollouts cannot identify its workspace. |
+| `unbound` | The reply has no matching workspace identifier, or the target changed during the read. |
+| `failed` | The read failed, returned unusable data, or exceeded the 60-second request deadline. |
+
+Concurrent requests for the same machine and workspace share the in-flight read. Explicit and
+background reads share the 15-minute throttle, including after failures. The route uses the
+Codex app-server read with reset credit details excluded and starts no model turn. A CLI without
+a supported sign-in or a reply without the required workspace field cannot publish a refresh.
+Failure leaves existing readings at their original times. Missing limits stay unknown.
+
+The RPC's account identifier must match `session_meta.creator_account_id` in the recent rollout
+scan before and after the read. wherdr uses that identifier as a workspace fingerprint and
+requires a matching fingerprint to group a refreshed reading with another machine. The
+observation's `at` is the local receipt time in milliseconds. The RPC supplies no provider sample
+time. The scan covers a limited set of recent files and sees the workspace recorded at thread
+creation. A sign-in change without a new rollout or a switch away and back between scans may
+escape detection. The ordinary 30-second GET cache can briefly retain a reading after a switch.
+
 ## Pace
 
 Needs: [Claude and Codex quotas](#claude-and-codex-quotas).
@@ -134,10 +169,13 @@ yourself, in a terminal, when no conversation needs it.
 - **A message sent while Codex installs or updates itself** is never typed into it: it waits
   as **Queued · sent when Codex is ready** and is typed once Codex is ready. If Codex exits
   instead, it comes back into the message field. The first message of a new Codex agent waits
-  the same way, also behind its startup dialog. Waiting messages survive a restart of wherdr,
-  and sending one again (its answer lost) never queues it twice. If typing it times out, or
+  the same way, also behind its startup dialog. Waiting messages show on every device that
+  opens the conversation and after a reload, and survive a restart of wherdr. Sending one again
+  (its answer lost), or the same text while it waits, short or long, never queues it twice: the
+  second one reads **Already sent at HH:MM**. If Codex exits, every device that showed the
+  message puts it back into its field, even one reloaded meanwhile. If typing it times out, or
   wherdr restarts while typing it, it may have reached Codex: it is never typed again, and
-  comes back into the field for you to check.
+  comes back into the field for you to check, also on a device that was offline meanwhile.
 - **If Codex still updates itself and exits** (a new version once it has stopped), the space
   stays open: its terminal becomes a plain `sh`, and the conversation shows a **Your turn**
   card with **Resume conversation** (the same session; Codex's picker when wherdr cannot

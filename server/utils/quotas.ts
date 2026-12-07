@@ -32,18 +32,19 @@ import { readDismissed } from './claudeSetup'
 import type { ExecResult, MachineFs } from './fsx'
 import { HerdrError } from './herdr'
 import type { Machine } from './machines'
-import { coreQuotaMachines } from './coreQuotaMachines'
+import { coreQuotaMachineKeys, coreQuotaMachines } from './coreQuotaMachines'
 import { coreFailureKind } from './coreTranscripts'
 import { fmt } from '../../shared/message'
 import { type KnownWeek, type WeekReading, codexWeekWindow } from '../../shared/codexStatus'
-import { limitState } from '../../shared/quotaLimit'
-import { codexLimitsLine, mayRefresh, runCodexLimits } from './codexLimitsRead'
+import { limitState, STALE_MS } from '../../shared/quotaLimit'
+import { decodeCodexLimits, mayRefresh, runCodexLimits } from './codexLimitsRead'
 
 // What a quota reading needs of a machine (core's machines, coreQuotaMachines.ts).
 export type QuotaMachine = Pick<Machine, 'key' | 'label' | 'local' | 'status' | 'home' | 'fs' | 'exec'>
 
 // Lazy: coreAdminDeps reaches state.ts, which itself registers into this module.
 const coreMachines = async () => coreQuotaMachines((await import('./coreAdminDeps')).coreAdminDeps())
+const coreMachineKeys = async () => coreQuotaMachineKeys((await import('./coreAdminDeps')).coreAdminDeps())
 
 const TTL = 30000
 let cache: { at: number, q: Quotas } | null = null
@@ -361,11 +362,21 @@ export function latestCodexQuota(readings: CodexReading[]): Quota | null {
 // (rate_limits carry none). Codex sets it when a thread is created with a
 // ChatGPT login; older Codex versions, API-key logins and threads created before
 // the field existed have none. Only a truncated hash comes out, never the value.
-export function codexAccount(head: string): string | null {
+export function codexAccount(head: string, allowCut = true): string | null {
   const first = head.split('\n', 1)[0] || ''
   if (!first.includes('"session_meta"')) return null
+  try {
+    const meta = JSON.parse(first)
+    const id = meta?.type === 'session_meta' ? meta.payload?.creator_account_id : null
+    return typeof id === 'string' && id.length > 0 && id.length <= 200 ? codexFingerprint(id) : null
+  } catch { /* the passive collector can still use a cut header */ }
+  if (!allowCut) return null
   const m = /"creator_account_id"\s*:\s*"([^"\\]{1,200})"/.exec(first)
-  return m ? crypto.createHash('sha256').update(`wherdr:${m[1]}`).digest('hex').slice(0, 16) : null
+  return m ? codexFingerprint(m[1]!) : null
+}
+
+function codexFingerprint(id: string): string {
+  return crypto.createHash('sha256').update(`wherdr:${id}`).digest('hex').slice(0, 16)
 }
 
 // Codex quota of a machine: that of the account of the most recent conversation
@@ -438,23 +449,116 @@ function codexReading(hit: CodexLimits, at: number): Quota | null {
   return read && hit.credits ? { ...read, credits: hit.credits } : read
 }
 
-// A machine's stale "limit reached" (shared/quotaLimit.ts): ask its Codex for
-// the current limits (codexLimitsRead.ts), in the background; the answer
-// stands for the machine's reading until a newer one comes, and the next read
-// shows it.
-const refreshed = new Map<string, CodexAccountReading>()
-function refreshCodex(m: QuotaMachine, q: CodexAccountReading | null, now: number): CodexAccountReading | null {
-  const r = refreshed.get(m.key)
-  const best = r && (!q || r.at > q.at) ? { ...r, account: q?.account ?? r.account, ...(q?.lastAccount ? { lastAccount: q.lastAccount } : {}) } : q
-  if (!m.home || (!m.local && !m.exec) || !best || limitState(best, now) !== 'stale' || !mayRefresh(best.account ?? best.lastAccount ?? m.key, now)) return best
-  void runCodexLimits(script => (m.local ? runLocal(script, m.home!, 30000) : m.exec!('exec sh -s', [], { input: Buffer.from(script), timeoutMs: 30000 }))).then((out) => {
-    const at = Date.now(), line = codexLimitsLine(out, at), hit = line && lastCodexLimits(line)
-    const read = hit && codexReading(hit, at)
-    if (!read) return
-    refreshed.set(m.key, { ...read, account: best.account })
+// Both routes use the same throttle and publish to the existing in-memory
+// refresh map. A result belongs to one machine home and one workspace.
+type CodexSnapshot = { q: CodexAccountReading | null, seen: boolean, account?: string }
+type RefreshResult = { outcome: 'refreshed', observation: Quota } |
+  { outcome: 'current' | 'throttled' | 'failed' | 'unbound' | 'unsupported' }
+type RefreshTarget = Pick<QuotaMachine, 'key' | 'home' | 'local' | 'label'>
+const refreshed = new Map<string, { target: RefreshTarget, q: CodexAccountReading }>()
+const refreshing = new Map<string, { machine: QuotaMachine, result: Promise<RefreshResult> }>()
+const sameTarget = (a: RefreshTarget, b: RefreshTarget) =>
+  a.key === b.key && a.home === b.home && a.local === b.local && (a.local || a.label === b.label)
+const available = (m: QuotaMachine) => Boolean(m.home && (m.local || (m.status === 'online' && m.exec)))
+
+function boundRefresh(m: QuotaMachine, snapshot: CodexSnapshot | null) {
+  const previous = refreshed.get(m.key)
+  return previous && sameTarget(previous.target, m) && previous.q.account === snapshot?.account ? previous.q : null
+}
+
+function needsRefresh(q: Quota | null, now: number, explicit: boolean): boolean {
+  const state = q && limitState(q, now)
+  if (state === 'stale') return true
+  if (!explicit) return false
+  if (!q || state === 'expired') return true
+  return !q.at || q.at > now || now - q.at > STALE_MS ||
+    [q.five, q.week].some(w => w?.resetsAt != null && w.resetsAt <= now)
+}
+
+async function fetchCodexQuota(m: QuotaMachine, account: string, signal?: AbortSignal): Promise<RefreshResult> {
+  const out = await runCodexLimits(script => (m.local ? runLocal(script, m.home, 30000) : m.exec!('exec sh -s', [], { input: Buffer.from(script), timeoutMs: 30000 })))
+  const at = Date.now()
+  signal?.throwIfAborted()
+  // Re-read the target even on a failed reply, so a switch also drops any
+  // cached response for the previous workspace.
+  const current = await quotaMachine(m.key)
+  const matchingTarget = current && available(current) && sameTarget(m, current)
+  const snapshot = matchingTarget ? await readCodexMachine(current.fs, current.home) : null
+  signal?.throwIfAborted()
+  if (snapshot?.account !== account) {
     forgetQuotas()
-  })
-  return best
+    return { outcome: 'unbound' }
+  }
+  const reply = decodeCodexLimits(out, at)
+  const hit = reply && lastCodexLimits(reply.line)
+  const observation = hit && codexReading(hit, at)
+  if (!observation) return { outcome: 'failed' }
+  if (!reply?.accountId || codexFingerprint(reply.accountId) !== account) return { outcome: 'unbound' }
+  const { key, home, local, label } = m
+  refreshed.set(key, { target: { key, home, local, label }, q: { ...observation, account } })
+  forgetQuotas()
+  return { outcome: 'refreshed', observation }
+}
+
+async function refreshCodex(m: QuotaMachine, snapshot: CodexSnapshot, now: number, explicit = false, signal?: AbortSignal): Promise<RefreshResult> {
+  const account = snapshot.account
+  if (!available(m) || !account) return { outcome: 'unsupported' }
+  const pending = refreshing.get(account)
+  if (pending) return sameTarget(m, pending.machine) ? pending.result : { outcome: 'throttled' }
+  const reading = snapshot.q?.account === account ? snapshot.q : null
+  const best = fresher(reading, boundRefresh(m, snapshot))
+  if (!needsRefresh(best, now, explicit)) return { outcome: 'current' }
+  if (!mayRefresh(account, now)) return { outcome: 'throttled' }
+  const result = fetchCodexQuota(m, account, signal)
+    .catch((): RefreshResult => ({ outcome: 'failed' }))
+    .finally(() => { refreshing.delete(account) })
+  refreshing.set(account, { machine: m, result })
+  return result
+}
+
+const REFRESH_DEADLINE_MS = 60_000
+// The last explicit answer of each machine, replayed for TTL: the account
+// throttle needs a scan of the machine's sessions (about 15 remote commands
+// through its background slots), so a polling client must not trigger one
+// per request.
+const explicitReads = new Map<string, { at: number, result: Promise<RefreshResult> }>()
+// A machine key is the hex of its name ('' for this machine), see shared/coreState.ts.
+const MACHINE_KEY = /^(?:[0-9a-f]{2}){0,255}$/
+export async function refreshCodexQuota(key: string): Promise<RefreshResult> {
+  // Refused before any machine read or cache entry, so the cache only ever
+  // holds known machines.
+  if (!MACHINE_KEY.test(key) || !(await coreMachineKeys()).includes(key)) {
+    throw new HerdrError('bad_machine', 'Unknown machine')
+  }
+  const now = Date.now()
+  for (const [k, r] of explicitReads) if (now - r.at >= TTL || r.at > now) explicitReads.delete(k)
+  const recent = explicitReads.get(key)
+  if (recent) return recent.result
+  const result = readAndRefresh(key)
+  explicitReads.set(key, { at: now, result })
+  return result
+}
+
+function readAndRefresh(key: string): Promise<RefreshResult> {
+  const controller = new AbortController()
+  const deadline = Promise.withResolvers<RefreshResult>()
+  const timer = setTimeout(() => {
+    controller.abort()
+    deadline.resolve({ outcome: 'failed' })
+  }, REFRESH_DEADLINE_MS)
+  const { signal } = controller
+  const refresh = async (): Promise<RefreshResult> => {
+    const m = await quotaMachine(key)
+    signal.throwIfAborted()
+    if (!m || !available(m)) return { outcome: 'unsupported' }
+    const snapshot = await readCodexMachine(m.fs, m.home)
+    signal.throwIfAborted()
+    if (refreshed.has(key) && !boundRefresh(m, snapshot)) forgetQuotas()
+    return refreshCodex(m, snapshot, Date.now(), true, signal)
+  }
+  return Promise.race([refresh(), deadline.promise])
+    .catch((): RefreshResult => ({ outcome: 'failed' }))
+    .finally(() => clearTimeout(timer))
 }
 
 export async function readCodex(fs: MachineFs, home: string): Promise<CodexAccountReading | null> {
@@ -465,7 +569,7 @@ export async function readCodex(fs: MachineFs, home: string): Promise<CodexAccou
 // all (`seen`): a machine with conversations but no reading (a new account's
 // first conversation, before its first limits) must not show another
 // machine's account as its own.
-export async function readCodexMachine(fs: MachineFs, home: string, memo?: CodexMemo): Promise<{ q: CodexAccountReading | null, seen: boolean }> {
+export async function readCodexMachine(fs: MachineFs, home: string, memo?: CodexMemo): Promise<CodexSnapshot> {
   const root = path.posix.join(home, '.codex/sessions')
   const files: string[] = []
   const now = new Date()
@@ -479,22 +583,29 @@ export async function readCodexMachine(fs: MachineFs, home: string, memo?: Codex
   const recent = files.map((f, i) => ({ f, s: st[i] })).filter(x => x.s && x.s.isFile)
     .sort((a, b) => b.s!.mtimeMs - a.s!.mtimeMs).slice(0, 6)
   // End of each file: 64 KiB is usually enough (one token_count per
-  // reply), 512 KiB at most if nothing is there.
-  const readings = await Promise.all(recent.map(async ({ f, s }): Promise<CodexSessionReading> => {
-    const head = await readHead(fs, f, s!.size).catch(failedSession)
-    const account = codexAccount(head) ?? memo?.files.get(f) ?? null
+  // reply), 512 KiB at most if nothing is there. A file gone between `ls`
+  // and `stat` is no longer a session: skip it rather than drop the binding.
+  let incomplete = false
+  const readings = await Promise.all(recent.map(async ({ f, s }) => {
+    const head = await readHead(fs, f, s!.size).catch((e) => {
+      incomplete = true
+      return failedSession(e)
+    })
+    const headAccount = codexAccount(head, false)
+    const account = headAccount ?? codexAccount(head) ?? memo?.files.get(f) ?? null
     if (account) memo?.files.set(f, account)
     const started = codexSessionStart(head)
     // Even without limits, a new session can identify an account switch.
     // File time is only a fallback when there is no timestamp in the session.
-    const empty = { q: null, account, stamp: started || s!.mtimeMs }
+    const empty = { q: null, account, headAccount, stamp: started || s!.mtimeMs }
     for (const max of [64 * 1024, 512 * 1024]) {
       const len = Math.min(s!.size, max)
       try {
         const hit = lastCodexLimits((await fs.read(f, s!.size - len, len)).toString('utf8'))
         const q = hit && codexReading(hit, s!.mtimeMs)
-        if (q) return { q, stamp: Math.max(started, hit!.at || s!.mtimeMs), account }
+        if (q) return { q, stamp: Math.max(started, hit!.at || s!.mtimeMs), account, headAccount }
       } catch (e) {
+        incomplete = true
         failedSession(e)
         return empty /* unreadable file: never reuse an older identity */
       }
@@ -503,14 +614,18 @@ export async function readCodexMachine(fs: MachineFs, home: string, memo?: Codex
     return empty
   }))
   const q = machineCodexQuota(readings)
-  if (!memo) return { q, seen: true }
+  const newest = readings.reduce<(typeof readings)[number] | null>((a, b) => (!a || b.stamp > a.stamp ? b : a), null)
+  const account = newest?.headAccount
+  const binding = !incomplete && newest && account && !readings.some(r => r.stamp === newest.stamp && r.headAccount !== account)
+    ? { account } : {}
+  if (!memo) return { q, seen: true, ...binding }
   for (const f of memo.files.keys()) if (!recent.some(r => r.f === f)) memo.files.delete(f)
   const identified = readings.reduce<CodexSessionReading | null>((a, b) => (b.account && (!a || b.stamp > a.stamp) ? b : a), null)
   if (identified && identified.stamp >= memo.lastStamp) {
     memo.last = identified.account!
     memo.lastStamp = identified.stamp
   }
-  return { q: q && memo.last ? { ...q, lastAccount: memo.last } : q, seen: true }
+  return { q: q && memo.last ? { ...q, lastAccount: memo.last } : q, seen: true, ...binding }
 }
 
 // Codex gauge of a machine checked against the latest weekly window known
@@ -568,7 +683,7 @@ export function sameCodexAccount(a: ClaudeReading, b: ClaudeReading, now = Date.
 // `codexSeen: false`: the machine has no recent Codex conversation (missing:
 // unknown, as after a failed read).
 // `names`: the user's account names, by key (accountNames.ts).
-export function mergeQuotas(readings: { key: string, label: string, claude: ClaudeReading | null, codex: (Quota & { account?: string | null, lastAccount?: string | null }) | null, codexSeen?: boolean, setup?: ClaudeSetup | null }[], names: Record<string, string> = {}): Quotas {
+export function mergeQuotas(readings: { key: string, label: string, claude: ClaudeReading | null, codex: (Quota & { account?: string | null, lastAccount?: string | null }) | null, codexSeen?: boolean, codexNative?: boolean, setup?: ClaudeSetup | null }[], names: Record<string, string> = {}): Quotas {
   let codex: Quota | null = null
   for (const r of readings) {
     if (!r.codex) continue
@@ -576,7 +691,14 @@ export function mergeQuotas(readings: { key: string, label: string, claude: Clau
     codex = fresher(codex, q)
   }
   const named = (a: AccountQuota): AccountQuota => (names[a.key] ? { ...a, name: names[a.key] } : a)
-  const codexAccounts = groupAccounts(readings.flatMap(r => (r.codex ? [{ key: r.key, label: r.label, q: { ...r.codex, account: r.codex.account ?? null } }] : [])), (a, b) => sameCodexAccount(a, b), 'codex').map(named)
+  const nativeAccounts = new Set(readings.flatMap(r => r.codexNative && r.codex?.account ? [r.codex.account] : []))
+  const codexAccounts = groupAccounts(
+    readings.flatMap(r => r.codex ? [{ key: r.key, label: r.label, q: { ...r.codex, account: r.codex.account ?? null } }] : []),
+    (a, b) => (a.account && nativeAccounts.has(a.account)) || (b.account && nativeAccounts.has(b.account))
+      ? a.account === b.account
+      : sameCodexAccount(a, b),
+    'codex',
+  ).map(named)
   const accounts = groupAccounts(readings.flatMap(r => (r.claude ? [{ key: r.key, label: r.label, q: r.claude }] : []))).map(named)
   let claude: Quota | null = null
   for (const { machines: _, key: _k, name: _n, ...a } of accounts) claude = fresher(claude, a)
@@ -686,18 +808,20 @@ export async function readQuotas(force = false): Promise<Quotas> {
     ])
     const claude = lastGoodRead(claudeGood, m.key, claudeRead, version)
     const { q: read, seen: codexSeen } = lastGoodRead(codexGood, m.key, codexRead, version) ?? { q: null, seen: true }
-    const rolled = refreshCodex(m, read, Date.now())
+    const native = boundRefresh(m, codexRead)
+    const rolled = !read || (native && native.at > read.at) ? native : read
+    if (codexRead) void refreshCodex(m, codexRead, Date.now())
     const kept = { claude: !claudeRead, codex: !codexRead }
     const week = rolled?.week ? { used: rolled.week.used, resetsAt: rolled.week.resetsAt, at: rolled.at, account: rolled.account } : null
     const known = knownWeek ? await knownWeek(m.key, week).catch(() => null) : null
-    const codex = rolled && applyCodexKnown(rolled, known, Date.now())
+    const codex = rolled && (rolled === native ? rolled : applyCodexKnown(rolled, known, Date.now()))
     // Every machine read gets its state (Settings lists them all); a failed
     // read gets none, so it never looks "not set up".
     const state = claude?.setup
     const setup: ClaudeSetup | null = state
       ? { key: m.key, state, installable: await canInstall(m), ...(dismissed.has(m.key) ? { dismissed: true } : {}) }
       : null
-    return { key: m.key, label: m.label, claude: claude?.q || null, codex, codexSeen, setup, kept }
+    return { key: m.key, label: m.label, claude: claude?.q || null, codex, codexSeen, codexNative: !!native && rolled === native, setup, kept }
   }))
   const q = mergeQuotas(readings, await readAccountNames())
   // A slow older poll must not replace a newer completed snapshot.

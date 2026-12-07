@@ -4,6 +4,7 @@
 import crypto from 'node:crypto'
 import { posix as px } from 'node:path'
 import { CoreError } from './core'
+import { asksTrust } from './coreScreen'
 import { HerdrError } from './herdr'
 import { failure } from './coreInput'
 import { AGENT_KINDS, RESUME_ARGS } from './env'
@@ -176,7 +177,9 @@ const READ_MISSES = 5
 // nothing ('skipped'); one that shows a dialog or blocks is 'dialog' (see sendAfterDialog).
 // Codex installing or updating itself (its title or status says so): 'installing'.
 // A send that timed out or lost core may have been typed: 'uncertain', never sent again.
-export async function sendFirstMessage(deps: CoreAdminDeps, address: string, text: string): Promise<'sent' | 'skipped' | 'dialog' | 'installing' | 'uncertain'> {
+// `seen.held`, on 'dialog': a real question waits for the user (core says blocked, or
+// Claude's live trust box), not just a screen that looks like a dialog.
+export async function sendFirstMessage(deps: CoreAdminDeps, address: string, text: string, seen?: { held?: boolean }): Promise<'sent' | 'skipped' | 'dialog' | 'installing' | 'uncertain'> {
   const step = deps.pollMs ?? 500
   const end = Date.now() + (deps.readyWatchMs ?? 15000)
   let last = '', stable = 0, sawStatus = false, misses = 0
@@ -187,10 +190,10 @@ export async function sendFirstMessage(deps: CoreAdminDeps, address: string, tex
     if (!t || t.state === 'finished') return 'skipped'
     misses = 0
     if (codexInstalling(t.title, typeof t.status === 'object' ? t.status?.msg : null)) return 'installing'
-    if (state === 'blocked') return 'dialog'
+    if (state === 'blocked') { if (seen) seen.held = true; return 'dialog' }
     if (state) sawStatus = true
     const screen = String((await deps.call<{ text?: string }>('terminal.read', { terminal: address, lines: 40 }, 3000).catch(() => null))?.text || '')
-    if (DIALOG_RE.test(screen)) return 'dialog'
+    if (DIALOG_RE.test(screen)) { if (seen) seen.held = asksTrust(screen); return 'dialog' }
     stable = screen.trim() && screen === last ? stable + 1 : 0
     last = screen
     // done is a rest state too (Devin, Antigravity): at rest it accepts input.

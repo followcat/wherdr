@@ -33,3 +33,7 @@ export function useBoardCard(id: MaybeRefOrGetter<string>) {
   const archived = useArchivedCard(() => toValue(id), () => found.value === null)
   return computed<Card | null | undefined>(() => (found.value === null ? archived.value : found.value))
 }
+
+// Every card on the board as last read (empty before the first read), for a card
+// that names others (Mark done's waiting tasks, TaskPill): read while one shows.
+export const useBoardCards = () => computed<Card[]>(() => board.value?.cards ?? [])

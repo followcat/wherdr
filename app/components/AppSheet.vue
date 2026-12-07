@@ -15,16 +15,25 @@ import { PHONE_QUERY } from '~/utils/layoutMode'
 // `sub` slot: a row under the title, the header's full width (a shown file's
 // folder · size and controls, FilesView).
 // `actions` slot: the sheet's own controls, just before the close cross (a project's ⋯ menu).
+// `routed`: the route already gives the sheet its back entry (?task): no other.
 // `clamp`: a long title (a task's) on the phone: two lines in smaller type, a tap
 // shows it whole; one line once the body is scrolled or a field is typed in.
 import { kbOpen } from '~/composables/useViewport'
 
 const open = defineModel<boolean>('open', { default: false })
-const props = defineProps<{ title?: string, tall?: boolean, wide?: boolean, full?: boolean, screen?: boolean, top?: boolean, clamp?: boolean }>()
+const props = defineProps<{ title?: string, tall?: boolean, wide?: boolean, full?: boolean, screen?: boolean, top?: boolean, clamp?: boolean, routed?: boolean }>()
 const emit = defineEmits<{ closed: [] }>()
 const slots = defineSlots<{ default?: () => unknown, footer?: () => unknown, lead?: () => unknown, actions?: () => unknown, sub?: () => unknown }>()
 watch(open, (v, old) => { if (old && !v) emit('closed') })
-const phone = useMediaQuery(PHONE_QUERY)
+// The layout is fixed while the sheet is open: a large phone turned to landscape
+// (≥ 900 px) would otherwise swap the drawer for a window and remount the
+// content, losing what was typed (a send-back note, an answer).
+const phoneQuery = useMediaQuery(PHONE_QUERY)
+const phone = ref(phoneQuery.value)
+watch(phoneQuery, (q) => { if (!open.value) phone.value = q })
+watch(open, (v) => { if (v) phone.value = phoneQuery.value }, { flush: 'sync' })
+// Phone: the back gesture closes the sheet (useSheetBack.ts).
+useSheetBack(() => open.value && phone.value && !props.routed, () => { open.value = false })
 // Typing on the phone: a text field of the sheet has focus, the keyboard over
 // the page. The bars pinned over the body hide (`.typing` on the body or the
 // footer, main.css), so nothing covers the field; its form (the field and its

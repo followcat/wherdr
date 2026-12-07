@@ -53,6 +53,11 @@ describe('declared files', () => {
     expect(parseFilesRead('app/\n\n--wherdr-files--\napp/x.vue\nnew.ts\n')).toEqual({ files: ['app'], changed: ['app/x.vue', 'new.ts'] })
   })
 
+  it('reads a trimmed output with no change yet, so the declared files stay', () => {
+    expect(parseFilesRead('\n--wherdr-files--')).toEqual({ files: [], changed: [] })
+    expect(parseFilesRead('app/\nnew.ts\n\n--wherdr-files--')).toEqual({ files: ['app', 'new.ts'], changed: [] })
+  })
+
   it('a worktree\'s changes leave out what merging its base brought in', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-files-'))
     const git = (...a: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=user@example.com', ...a], { stdio: 'pipe' }).toString().trim()

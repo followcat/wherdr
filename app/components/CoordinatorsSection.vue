@@ -15,7 +15,7 @@
 // Their order is the user's (drag a row by its handle, or long press it on a
 // phone), and Move to hidden (or a drop on the group) puts one in the Hidden
 // group at the end, collapsed; one there that needs the user shows above.
-import { canResume, type CoordinatorView } from '#shared/pm/coordinator'
+import { canResume, liveCounts, type CoordinatorView } from '#shared/pm/coordinator'
 import type { Pane } from '#shared/types'
 import { HIDDEN_MARK, dropSlots, orderKeys } from '#shared/pm/coordinatorOrder'
 import { paneGroup } from '#shared/spaces'
@@ -81,10 +81,13 @@ function restartStopped(how: 'resume' | 'new') {
 
 // Its conversation is the one open: the same selected style as agent cards.
 const selected = (c: CoordinatorView) => { const id = coordinatorPane(c)?.id; return !!id && id === curPane.value }
+// Its machine offline: a muted dot and "Offline · mac-mini" in place of its last state,
+// before an undelivered first message (Send again cannot reach it until the machine is back).
 const sub = (c: CoordinatorView) => {
   const p = coordinatorPane(c)
   const program = kindLabel((c.ran ?? coordinatorAgent(c))?.program)
   if (!p && startError(c)) return `${tl('Did not start')}: ${startError(c)}`
+  if (p && paneOfflineLabel(p)) return paneOfflineLabel(p)
   if (c.undelivered) return tl('First message not delivered: Send again in its menu')
   if (p) return `${program} · ${statusLabel(p)}`
   if (coordinatorStopped(c)) return `${program} · ${tl('Stopped')}`
@@ -212,7 +215,7 @@ onUnmounted(() => clearInterval(timer))
               <UInput v-model="newName" autofocus size="lg" class="w-full" maxlength="80" :placeholder="c.name" :aria-label="t('Coordinator name')" @blur="rename(c)" @keydown.esc.prevent="renaming = ''" />
             </form>
             <button
-              v-else type="button" class="coord-row" :class="{ on: !!coordinatorPane(c), sel: selected(c), aside: g.key === 'hidden', joined: hasStrip(c) }" :aria-current="selected(c) ? 'page' : undefined"
+              v-else type="button" class="coord-row" :class="{ on: !!coordinatorPane(c) && !paneOfflineLabel(coordinatorPane(c)), sel: selected(c), aside: g.key === 'hidden', joined: hasStrip(c) }" :aria-current="selected(c) ? 'page' : undefined"
               :disabled="!!busy" data-testid="coordinator-row" :title="c.main ? undefined : tl(`Coordinator of ${c.name}`)" v-on="rowMenu.on(menu(c), coordinatorName(c))" @click="open(c)"
             >
               <i class="coord-dot" aria-hidden="true" />
@@ -227,7 +230,7 @@ onUnmounted(() => clearInterval(timer))
                 v-if="c.workspace.members.length" type="button" class="ws-members" :aria-expanded="membersOpen === c.project"
                 :aria-label="tl(`Members of ${coordinatorName(c)}`)" data-testid="workspace-members" @click="toggleMembers(c)"
               >
-                <span v-for="m in c.workspace.members" :key="m.key" class="ws-badge" :class="{ waits: m.waiting.length }"><ProjectBadge :text="m.label ?? m.key" :color="m.color" /></span>
+                <span v-for="m in c.workspace.members" :key="m.key" class="ws-badge" :class="{ waits: liveCounts(m, taskAgentWorking).waiting.length }"><ProjectBadge :text="m.label ?? m.key" :color="m.color" /></span>
                 <UIcon name="i-lucide-chevron-down" class="ws-chevron" :class="{ open: membersOpen === c.project }" />
               </button>
               <WorkspaceCounts :counts="c.workspace" class="ws-counts" @open="ids => openWaiting(ids, c.project, false)" />

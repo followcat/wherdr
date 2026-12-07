@@ -1,9 +1,9 @@
 // wherdr plugins: the page-side host (utils/pluginHost.ts) wired to the app.
 import { effectScope, onBeforeUnmount, watch } from 'vue'
-import { projectAgents, projectMachines, readPrefs } from '#shared/clientPlugins'
+import { PLUGIN_RUNNING, PLUGIN_STATE_HEADER, projectAgents, projectMachines, readPrefs } from '#shared/clientPlugins'
 import type { ClientPluginInfo, PluginPrefs, PluginSource, PublicAgent } from '#shared/clientPlugins'
 import { createHeaderActionsMount } from '~/utils/headerActions'
-import { createPluginHost, type HostDeps, type PluginRow } from '~/utils/pluginHost'
+import { createPluginHost, type HostDeps, type PluginRow, type ReadDocResult } from '~/utils/pluginHost'
 import { settingsSync, syncedRef } from './useSyncedSettings'
 
 const PREFS_KEY = 'wherdr:plugins'
@@ -62,6 +62,21 @@ function createHerdrAgentsSubscription() {
   }
 }
 
+// A declared core document through the host route (server/api/client-plugins/
+// [id]/docs/[name].get.ts). A refusal, a missing document or an unavailable
+// core reads as null; a matching ETag reads as `notModified`.
+async function readPluginDoc(id: string, name: string, opts?: { etag?: string }): Promise<ReadDocResult> {
+  try {
+    const headers: Record<string, string> = { [PLUGIN_STATE_HEADER]: PLUGIN_RUNNING }
+    if (opts?.etag) headers['if-none-match'] = opts.etag
+    const r = await fetch(`/api/client-plugins/${encodeURIComponent(id)}/docs/${encodeURIComponent(name)}`, { headers, cache: 'no-store' })
+    if (r.status === 304) return { notModified: true }
+    if (!r.ok) return null
+    const body = await r.json().catch(() => ({})) as { value?: unknown }
+    return { value: body.value ?? null, etag: r.headers.get('etag') ?? '' }
+  } catch { return null }
+}
+
 // Host dependencies wired to the running app (exported for the component tests).
 export function createAppPluginDeps(changed: () => void, overrides: Partial<HostDeps> = {}): HostDeps {
   const router = useRouter()
@@ -100,6 +115,7 @@ export function createAppPluginDeps(changed: () => void, overrides: Partial<Host
     subscribeNavigate: cb => router.afterEach(to => cb(to.fullPath)),
     subscribeAgents,
     mountHeaderAction,
+    readDoc: readPluginDoc,
     prefs: loadPrefs,
     savePrefs,
     changed,

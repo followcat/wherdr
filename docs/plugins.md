@@ -71,6 +71,12 @@ Settings shows it as a link to the repository at that commit, with:
 { "id": "hello-mic", "name": "Hello mic", "version": "1.0.0", "description": "What it does.", "main": "index.js", "folder": "dist" }
 ```
 
+An optional `"docs": ["backlot"]` names the herdr-core documents the plugin may
+read through [`wherdr.readDoc`](#core-documents-wherdrreaddoc): up to 8 names,
+each following herdr-core's document name rule (1–32 of `a-z 0-9 - _ .`,
+starting with a letter or digit, not shaped like a terminal id). Other names are
+refused.
+
 Users then type `you/your-repo` in Install from GitHub.
 
 ### Install by hand
@@ -99,6 +105,7 @@ A plugin is two files in one folder: `manifest.json` and a prebuilt ES module. T
 - [`docs/examples/plugins/agents-count/`](examples/plugins/agents-count/): shows the live agent count and one terminal label in `header-actions`, updating reactively through `wherdr.agents()` and `wherdr.onAgents()`.
 - [`docs/examples/plugins/hello-header/`](examples/plugins/hello-header/): mounts a button in `header-actions` using only `wherdr.mountHeaderAction` and `wherdr.draft`.
 - [`docs/examples/plugins/hello-mic/`](examples/plugins/hello-mic/): a microphone button in `composer-actions` that inserts a fixed sample text (no audio).
+- [`docs/examples/plugins/backlot-header/`](examples/plugins/backlot-header/): a read-only header count of what needs the person in [backlot](https://github.com/followcat/backlot)'s studios, read through `wherdr.readDoc`.
 
 To follow the steps without writing code, install either example as is.
 
@@ -154,7 +161,8 @@ export default function (wherdr) {
 | `wherdr.machines()` | Returns copied `PublicMachine[]` snapshots from the client's live state (zero extra requests). |
 | `wherdr.onNavigate(cb)` | `cb(path)` after each page change (`/`, `/settings?section=plugins`…). Returns a tracked, idempotent disposer. |
 | `wherdr.onAgents(cb)` | `cb(agents)` with copied `PublicAgent[]` snapshots whenever live state changes the projected agent list. Returns a tracked, idempotent disposer. |
-| `wherdr.mountHeaderAction(render)` | Mounts a widget into `[data-wherdr="header-actions"]` across the Home and agent headers. Returns a tracked, idempotent disposer. |
+| `wherdr.mountHeaderAction(render)` | Mounts a widget into every `[data-wherdr="header-actions"]` slot (the Home header and each agent header). Returns a tracked, idempotent disposer. |
+| `wherdr.readDoc(name, { etag })` | Reads a core document declared in the manifest's `docs`. Resolves `{ value, etag }`, `{ notModified: true }` for a matching ETag, or `null`. |
 
 ### Drafts (`wherdr.draft`)
 
@@ -198,6 +206,39 @@ state the client already holds over `/ws/events`, with zero extra network reques
 - **Never exposed.** Internal transport and host fields (`coreAddress`, socket paths, SSH targets, working directories `cwd`, transcript `agentSession` ids, connection errors, and any session name) are never projected because they are internal routing/host details plugins do not need and must not read or mutate.
 - **Copied snapshots and zero idle cost.** Every call to `agents()`, `machines()`, and every `onAgents(cb)` delivery receives freshly copied objects and `labels` maps, so mutating them changes nothing in wherdr or other plugins. `onAgents(cb)` watches state only while subscribers exist and ignores pushes whose projected `PublicAgent[]` list did not change.
 
+### Core documents (`wherdr.readDoc`)
+
+A plugin can read a herdr-core document only when its manifest declares the name:
+
+```json
+{ "name": "Backlot header", "version": "1.0.0", "main": "index.js", "docs": ["backlot"] }
+```
+
+`wherdr.readDoc(name, { etag })` resolves:
+
+- `{ value, etag }`: the document's JSON (its CAS version as the ETag), with `value: null` for a
+  name never written;
+- `{ notModified: true }` when `etag` matches, so a poll costs no body;
+- `null`: the name was refused, or herdr-core is unavailable. Nothing throws.
+
+A plugin never builds the URL: the host calls
+`GET /api/client-plugins/<its id>/docs/<name>` with the plugin's own id, behind the same
+[gate](security.md) as every other route. The name must be one of that plugin's manifest `docs`,
+the plugin must be installed and running on the device, and the name is refused when it is
+`herdr-app` or another plugin's `plugin.<id>.…` namespace. **Every refusal is the same 404**, with
+the same headers and body whether or not the document exists, and is decided before any core
+call, so the route cannot be used to probe which documents are there.
+
+The route reads only the session in `HC_SOCKET`, with `doc.get { name }`: never `on`, another
+machine or another session, and it never writes, lists terminals or reads another plugin's names.
+It answers `Cache-Control: no-store` and `ETag: "<version>"`, and `304` to a matching
+`If-None-Match`. When herdr-core is unavailable it answers `503`, the route's usual unavailable
+answer; a name allowed but unreadable never reveals whether the document exists.
+
+This is a **narrow read route, not a permission**: plugins still run with full access to the page
+and its API (above), and `fetch('/api/*')` is outside the plugin contract. The rule only keeps a
+declared, read-only path convenient and small.
+
 ### Lifecycle and failure isolation
 
 The host owns registration lifecycles:
@@ -228,5 +269,6 @@ marker on each `onNavigate`, or observe the document, rather than once at load.
 
 ### Not yet
 
-A server part for plugins, and signing or permissions. A plugin's CSS is its
-own business: use wherdr's theme variables (`var(--line)`, `var(--dim)`…) to blend in.
+Signing or permissions for plugins, and writes to core documents. The document
+route above is read-only; a plugin's CSS is its own business: use wherdr's theme
+variables (`var(--line)`, `var(--dim)`…) to blend in.

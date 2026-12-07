@@ -2,7 +2,7 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { communityOn, parseManifest } from '../shared/clientPlugins'
+import { communityOn, isPluginDocName, parseManifest, PLUGIN_DOCS_CAP } from '../shared/clientPlugins'
 import { communityPluginsOn, listClientPlugins, pluginFile } from '../server/utils/clientPlugins'
 
 describe('manifest', () => {
@@ -14,6 +14,26 @@ describe('manifest', () => {
     expect(parseManifest('demo', { main: '../index.js' })).toBeNull()
     expect(parseManifest('demo', { main: 'a.html' })).toBeNull()
     expect(parseManifest('demo', null)).toBeNull()
+  })
+  it('cleans docs: the core name rule, deduplicated, capped, and absent when empty', () => {
+    expect(isPluginDocName('backlot')).toBe(true)
+    expect(isPluginDocName('a'.repeat(32))).toBe(true)
+    expect(isPluginDocName('a'.repeat(33))).toBe(false)
+    expect(isPluginDocName('t0')).toBe(true)
+    expect(isPluginDocName('t1')).toBe(false)
+    expect(isPluginDocName('t1b')).toBe(false)
+    expect(isPluginDocName('UPPER')).toBe(false)
+    expect(isPluginDocName('a/b')).toBe(false)
+    expect(isPluginDocName('-x')).toBe(false)
+    expect(isPluginDocName(7)).toBe(false)
+
+    const raw = ['backlot', 'backlot', 'acme-shop', 't1', 't1b', 't0', 'UPPER', 'a/b', '-x', 'acme-shop', 'a.b_c', 't1a', 't2a', 'n1', 'n2', 'n3', 'n4', 7]
+    expect(parseManifest('demo', { docs: raw })!.docs).toEqual(['backlot', 'acme-shop', 't0', 'a.b_c', 't1a', 't2a', 'n1', 'n2'])
+    expect(PLUGIN_DOCS_CAP).toBe(8)
+    expect(parseManifest('demo', { docs: ['backlot', 7, 'UPPER'] })!.docs).toEqual(['backlot'])
+    expect(parseManifest('demo', { docs: 'backlot' })).not.toHaveProperty('docs')
+    expect(parseManifest('demo', { docs: [] })).not.toHaveProperty('docs')
+    expect(parseManifest('demo', { name: 'Demo' })).not.toHaveProperty('docs')
   })
 })
 

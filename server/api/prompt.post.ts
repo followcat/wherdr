@@ -1,6 +1,5 @@
 import { userMessageTo } from '../utils/pmCoordinator'
 import { pmStore } from '../utils/pmStore'
-import { keepPastes } from '../utils/pastes'
 import { userWrote } from '../utils/pmTalk'
 import { coreForPane } from '../utils/state'
 
@@ -11,18 +10,18 @@ import { coreForPane } from '../utils/state'
 // typed once Codex is ready (coreHeld.ts). Codex stopped by its update: refused
 // ("Not sent"), the conversation offers to restart it first.
 export default defineApi(async (_event, b) => {
-  const deps = coreInputDeps(b.pane_id)
+  // A supplied malformed ID is refused first, whatever the pane's state (coreSend does the same).
+  suppliedClientId(b.client_id)
+  const deps = coreInputDeps(b.pane_id, heldMessages)
   const p = deps.pane(String(b.pane_id))
   const text = typeof b.text === 'string' ? b.text : ''
   if (p?.stopped && text.trim()) throw new HerdrError('agent_stopped', 'Codex exited after updating itself: restart it, then send again.')
-  if (p?.installing && p.coreAddress && text.trim()) {
-    keepPastes(text, b.pastes)
-    const queued = heldMessages.hold(p, text, b.client_id)
-    deps.refresh()
-    return { ok: true, queued }
-  }
-  const onPrimary = p ? coreForPane(p.id)?.primary : false
-  if (onPrimary && text.trim()) userWrote(p?.coreAddress)
-  if (onPrimary && text.trim()) await userMessageTo(pmStore(), p?.coreAddress, text, b.tab).catch(() => {})
-  return coreSend(deps, b)
+  return coreSend(deps, b, {
+    holdWhileInstalling: true,
+    beforeSend: async () => {
+      const onPrimary = p ? coreForPane(p.id)?.primary : false
+      if (onPrimary) userWrote(p?.coreAddress)
+      if (onPrimary && text.trim()) await userMessageTo(pmStore(), p?.coreAddress, text, b.tab).catch(() => {})
+    },
+  })
 })

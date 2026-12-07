@@ -4,8 +4,12 @@
 // bottom bar or + / - / 0; zoomed, a drag or the wheel pans in every direction.
 // When it belongs to a set (message with several images): ← → keys, swipe (not
 // zoomed) or the side buttons go through all of them, with a counter. A tap
-// outside the image, the close button or Escape closes it. In body, so it
-// also covers a window (a task's screenshots open it from a sheet).
+// outside the image, the close button or Escape closes it; on the phone, so do a
+// swipe down (not zoomed) and the back gesture (its own history entry). In body,
+// so it also covers a window (a task's screenshots open it from a sheet), and
+// closing it never closes that window (the root's pointerdown, the history entry).
+import { useMediaQuery } from '@vueuse/core'
+import { PHONE_QUERY } from '~/utils/layoutMode'
 import { canPan, clampView, fitScale, fitView, isZoomed, toggleZoom, wheelFactor, ZOOM_STEP, zoomAt, zoomBounds } from '~/utils/imageZoom'
 import type { ImageSize, ZoomView } from '~/utils/imageZoom'
 
@@ -81,6 +85,15 @@ let gesture: {
   onImage: boolean
 } | null = null
 let lastTap: { x: number, y: number, t: number } | null = null
+// A tap outside the image closes on its click, not on pointerup: closed on
+// pointerup, the viewer is gone when the browser fires the click, which would
+// land on what is under it (a choice, a link) and activate it.
+let closeOnClick = false
+function onStageClick() {
+  if (!closeOnClick) return
+  closeOnClick = false
+  close()
+}
 
 function local(x: number, y: number) {
   const r = stage.value?.getBoundingClientRect()
@@ -92,6 +105,7 @@ function pinchOf() {
   return { mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, dist: Math.hypot(a.x - b.x, a.y - b.y) }
 }
 function onDown(e: PointerEvent) {
+  closeOnClick = false
   if (pointers.size >= 2) return
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
   ;(e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId)
@@ -136,13 +150,17 @@ function onUp(e: PointerEvent) {
   if (g.moved) {
     // Swipe between the images of a set, only when not zoomed (otherwise it pans).
     const dx = e.clientX - g.start.x
-    if (multi.value && !g.pinched && !zoomed.value && swipeAxis(dx, e.clientY - g.start.y) === 'x') {
+    const dy = e.clientY - g.start.y
+    const axis = g.pinched || zoomed.value ? null : swipeAxis(dx, dy)
+    if (multi.value && axis === 'x') {
       const step = swipeStep(dx, Date.now() - g.start.t, window.innerWidth)
       if (step) go(step)
     }
+    // A finger's swipe down closes it (swipeStep: -1 = towards the bottom).
+    else if (axis === 'y' && e.pointerType !== 'mouse' && swipeStep(dy, Date.now() - g.start.t, window.innerHeight) === -1) close()
     return
   }
-  if (!g.onImage) { close(); return }
+  if (!g.onImage) { closeOnClick = true; return }
   const at = local(e.clientX, e.clientY)
   if (e.pointerType === 'mouse') { view.value = toggleZoom(view.value, at.x, at.y, img.value, box.value); return }
   // Touch: double tap.
@@ -178,26 +196,48 @@ function onResize() {
 // iOS: Safari's own pinch (page zoom) must not start on top of ours.
 function stopGesture(e: Event) { if (lightboxSrc.value) e.preventDefault() }
 
-watch(lightboxSrc, () => { img.value = null; pointers.clear(); gesture = null; lastTap = null })
+watch(lightboxSrc, () => { img.value = null; pointers.clear(); gesture = null; lastTap = null; closeOnClick = false })
+
+// Phone: the viewer has its own history entry (same URL), so the back gesture
+// closes it and not the sheet or the screen under it. Vue Router does not see
+// that entry: its listeners are paused for the pop that leaves it (an internal
+// RouterHistory method, absent from its types; without it, that pop is a same-URL
+// navigation). Closed any other way, the entry is taken back.
+const ENTRY = 'wherdrImageViewer'
+const phone = useMediaQuery(PHONE_QUERY)
+const routerHistory = useRouter().options.history as { pauseListeners?: () => void }
+const onEntry = () => Boolean(history.state?.[ENTRY])
+watch(() => Boolean(lightboxSrc.value), (shown) => {
+  if (shown && phone.value && !onEntry()) {
+    history.pushState({ ...history.state, [ENTRY]: true }, '')
+    routerHistory.pauseListeners?.()
+  } else if (!shown && onEntry()) history.back()
+})
+function onPop() { if (lightboxSrc.value && !onEntry()) close() }
 
 onMounted(() => {
   window.addEventListener('keydown', onKey, true)
   window.addEventListener('resize', onResize)
+  window.addEventListener('popstate', onPop)
   document.addEventListener('gesturestart', stopGesture)
 })
 onUnmounted(() => {
   window.removeEventListener('keydown', onKey, true)
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('popstate', onPop)
   document.removeEventListener('gesturestart', stopGesture)
 })
 </script>
 
 <template>
   <Teleport to="body">
-    <div v-if="lightboxSrc" class="lightbox" role="dialog" aria-modal="true" :aria-label="t('Image')" @click.self="close">
+    <!-- pointerdown stops here: the sheet under it (Reka's dismissable layer) must
+         not take it for a tap outside. On a touch it acts only on the click that
+         follows, once the viewer is gone, and would close the sheet too. -->
+    <div v-if="lightboxSrc" class="lightbox" role="dialog" aria-modal="true" :aria-label="t('Image')" @click.self="close" @pointerdown.stop>
       <div
         ref="stage" class="lightbox-stage" :class="{ pannable, zoomed }"
-        @pointerdown="onDown" @pointermove="onMove" @pointerup="onUp" @pointercancel="onUp" @wheel.prevent="onWheel"
+        @pointerdown="onDown" @pointermove="onMove" @pointerup="onUp" @pointercancel="onUp" @click="onStageClick" @wheel.prevent="onWheel"
       >
         <img :key="lightboxSrc" :src="lightboxSrc" alt="" draggable="false" :style="imgStyle" @load="onLoad">
       </div>

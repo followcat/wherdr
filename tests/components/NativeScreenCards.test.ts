@@ -17,6 +17,8 @@ const cases = [
   ['omp-ask-tabs.ansi', 'omp', '.choices-tabs'],
   ['claude-security-guide.txt', 'claude', '.choices'],
   ['codex-approve-edits.txt', 'codex', '.choices-list'],
+  // Claude's trust box for a folder added with --add-dir (WHR-648): the user's to answer, the folder shown.
+  ['core-screens/claude-add-dir.txt', 'claude', '.choices'],
 ] as const
 
 afterEach(() => { eventsOpen.value = false })
@@ -30,6 +32,8 @@ it.each(cases)('renders the native card for %s', async (file, agent, selector) =
   const w = await mountSuspended(ChoicesPanel, { props: { paneId: 'w1:p1', prompt } })
   expect(w.find(selector).exists() || w.element.matches(selector)).toBe(true)
   expect(w.text()).toContain(prompt?.question ?? '')
+  for (const o of prompt!.options) expect(w.text()).toContain(o.label)
+  if (prompt!.detail?.command) expect(w.text()).toContain(prompt!.detail.command)
   if (file === 'omp-ask-multi.txt') {
     expect(prompt!.identity).toEqual(expect.any(String))
     await w.find('.choices-next').trigger('click')

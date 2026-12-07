@@ -7,6 +7,10 @@ import type { HeaderActionCleanup, HeaderActionRender } from './headerActions'
 export type { PublicAgent, PublicMachine }
 
 export interface CurrentAgent { id: string, agent: string | null, name: string | null, machine: string | null }
+export interface ReadDocOptions { etag?: string }
+// A declared core document: its value and version tag, `notModified` for a
+// matching ETag (304), or null (refused, missing, or core unavailable).
+export type ReadDocResult = { value: unknown, etag: string } | { notModified: true } | null
 export interface WherdrApi {
   apiVersion: 1
   draft: {
@@ -24,6 +28,8 @@ export interface WherdrApi {
   onAgents: (cb: (agents: PublicAgent[]) => unknown) => () => void
   // Mounts a widget into every [data-wherdr="header-actions"] slot; returns the disposer.
   mountHeaderAction: (render: HeaderActionRender) => () => void
+  // Reads a name the plugin's manifest declares, through the host route.
+  readDoc: (name: string, opts?: ReadDocOptions) => Promise<ReadDocResult>
 }
 type Plugin = ((w: WherdrApi) => unknown) | { activate: (w: WherdrApi) => unknown, deactivate?: () => unknown }
 
@@ -45,6 +51,8 @@ export interface HostDeps {
   subscribeAgents: (cb: (agents: PublicAgent[]) => void) => () => void
   // Mounts a renderer into the [data-wherdr="header-actions"] slots; returns the disposer.
   mountHeaderAction: (render: HeaderActionRender) => () => void
+  // Reads a declared document of a plugin; absent in tests that do not use it.
+  readDoc?: (id: string, name: string, opts?: ReadDocOptions) => Promise<ReadDocResult>
   prefs: () => PluginPrefs
   savePrefs: (p: PluginPrefs) => void
   // Called when anything about a plugin's state changed (the Settings list).
@@ -173,6 +181,16 @@ export function createPluginHost(deps: HostDeps) {
           }) as HeaderActionCleanup | Promise<HeaderActionCleanup | void> | void
         })
         return track(off)
+      },
+      // A refused, missing or failed read is null: one plugin's read never
+      // fails it, and a result arriving after it stopped is dropped.
+      readDoc: async (name, opts) => {
+        if (typeof name !== 'string' || !name || !isCurrent()) return null
+        if (!deps.readDoc) return null
+        try {
+          const result = await deps.readDoc(id, name, opts)
+          return isCurrent() ? result : null
+        } catch { return null }
       },
     }
   }

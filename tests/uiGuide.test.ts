@@ -10,7 +10,7 @@ import { parseAlfredCommand } from '../shared/pm/alfredCli'
 import { parseStatusBlock } from '../shared/statusBlock'
 import { parseWherdrBlock } from '../app/utils/markdown'
 import { UI_ACTIONS } from '../shared/uiActions'
-import { CHOICES_MAX, CHOICE_MAX_CHARS, QUESTIONS_MAX, QUESTION_CHOICES_MIN, QUESTION_MAX_CHARS } from '../shared/wherdrBlockLimits'
+import { CHOICES_MAX, CHOICE_DRAWN_MAX_CHARS, CHOICE_MAX_CHARS, QUESTIONS_MAX, QUESTION_CHOICES_MIN, QUESTION_DRAWN_MAX_CHARS, QUESTION_MAX_CHARS } from '../shared/wherdrBlockLimits'
 
 const cases: [UiRole, { key?: string }][] = [['task', {}], ['coordinator', { key: 'WEB' }]]
 
@@ -47,13 +47,18 @@ describe('uiGuide', () => {
     expect(t).toMatch(/never say a button's action is done/)
   })
 
-  it.each(cases)('tells %s the card limits the parser enforces', (role, o) => {
+  // WHR-636: agents are told less than the parser draws, so a near miss still shows as a card.
+  it.each(cases)('tells %s the card limits, below what the parser draws', (role, o) => {
     const t = uiGuide(role, o).join('\n')
     expect(t).toContain(`an option up to ${CHOICE_MAX_CHARS} characters, a question up to ${QUESTION_MAX_CHARS}`)
+    expect([CHOICE_DRAWN_MAX_CHARS, QUESTION_DRAWN_MAX_CHARS]).toEqual([120, 250])
     const block = (q: number, c: number) => `questions\n1 "${'q'.repeat(q)}" | "${'c'.repeat(c)}" | "No"`
-    expect(parseWherdrBlock(block(QUESTION_MAX_CHARS, CHOICE_MAX_CHARS))).toBeTruthy()
-    expect(parseWherdrBlock(block(QUESTION_MAX_CHARS + 1, CHOICE_MAX_CHARS))).toBeNull()
-    expect(parseWherdrBlock(block(QUESTION_MAX_CHARS, CHOICE_MAX_CHARS + 1))).toBeNull()
+    for (const c of [84, 120]) expect(parseWherdrBlock(block(QUESTION_MAX_CHARS, c)), `option ${c}`).toBeTruthy()
+    expect(parseWherdrBlock(`choices "${'c'.repeat(120)}" | "No"`)).toBeTruthy()
+    expect(parseWherdrBlock(`choices "${'c'.repeat(121)}" | "No"`)).toBeNull()
+    expect(parseWherdrBlock(block(250, CHOICE_MAX_CHARS))).toBeTruthy()
+    expect(parseWherdrBlock(block(251, CHOICE_MAX_CHARS))).toBeNull()
+    expect(parseWherdrBlock(block(QUESTION_MAX_CHARS, 121))).toBeNull()
   })
 })
 

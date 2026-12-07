@@ -1,5 +1,6 @@
 // The board's data, and the user's button on a step that waits for them.
-import { boardColumns, cardOf, shownTexts, type Board, type BoardMachine, type Card } from '../../shared/pm/board'
+import { boardColumns, cardOf, shownTexts, type Board, type BoardMachine, type BoardProject, type Card } from '../../shared/pm/board'
+import { SUMMARY_VERSION, summaryCard, summaryProject, type BoardSummary } from '../../shared/pm/boardSummary'
 import { initialState, onEvent, planSteps, reviewedCommit, reworkSince, waitsToMerge, type StepEvent } from '../../shared/pm/steps'
 import { endsMerged, taskGuards, type ActionResult } from '../../shared/pm/actions'
 import type { MergeBy, Template } from '../../shared/pm/workflow'
@@ -12,7 +13,7 @@ import { allowedMachines, type Project } from '../../shared/pm/project'
 import { FEATURE, isWorkspace } from '../../shared/pm/workspace'
 import type { MachineInfo } from '../../shared/types'
 import { lastReadiness } from './pmReady'
-import { showIds, shownTaskId } from '../../shared/pm/projectKey'
+import { projectOf, showIds, shownTaskId } from '../../shared/pm/projectKey'
 import { commitMessageFor } from '../../shared/pm/branchName'
 import { taskAgents, type TaskAgent } from '../../shared/pm/taskAgents'
 import { CHOICES, type Choice } from '../../shared/pm/verdict'
@@ -34,9 +35,10 @@ import { archiveDays, archiveDue, archivedMatch, archivedText, doneAt } from '..
 
 const planOf = (t: Template | null, task: Task, p?: Project) => (t ? taskPlan(t, task, p) : [])
 
-async function templatesOf(store: PmStore) {
+// only: the projects whose workflow is read (all by default).
+async function templatesOf(store: PmStore, only?: Set<string>) {
   const out = new Map<string, Template | null>()
-  for (const p of await store.projects()) out.set(p.key, p ? await store.workflow(p.key) : null)
+  for (const p of await store.projects()) if (!only || only.has(p.key)) out.set(p.key, p ? await store.workflow(p.key) : null)
   return out
 }
 
@@ -56,7 +58,9 @@ const machinesOf = (p: Project, known: MachineInfo[]): BoardMachine[] | undefine
 
 // The cards of these tasks, as the board shows them.
 async function cardsOf(store: PmStore, tasks: Task[], known: MachineInfo[]): Promise<Card[]> {
-  const [projects, templates, runs] = [await store.projects(), await templatesOf(store), await store.runs()]
+  const ids = new Set(tasks.map(t => t.id))
+  const [projects, templates, all] = [await store.projects(), await templatesOf(store, new Set(tasks.map(t => t.project))), await store.runs()]
+  const runs = all.filter(r => ids.has(r.task))
   return tasks.map((task) => {
     const p = projects.find(x => x.key === task.project)
     // A project with several machines: the card names the one its task went to.
@@ -65,21 +69,64 @@ async function cardsOf(store: PmStore, tasks: Task[], known: MachineInfo[]): Pro
   })
 }
 
+// The cards as every list shows them: with what the user snoozed or dismissed (Card.hidden).
+const listedCards = async (store: PmStore, tasks: Task[], known: MachineInfo[]) => hiddenCards(await cardsOf(store, tasks, known), readHidden((await readSettings()).reviewHidden))
+// The cards of the live tasks (not done, not archived: only they can wait for the user), as the board has
+// them, for the counts that must agree with Tasks to review: the coordinators' workspace rows, so none
+// without a workspace.
+export const countedCards = async (store: PmStore, projects: Pick<Project, 'kind'>[], tasks: Task[]) =>
+  projects.some(isWorkspace) ? listedCards(store, tasks.filter(t => !t.archived && !t.step?.done), []) : []
+
+// The tasks the board lists, in its order: those not done in board order, then the done ones not archived, newest done first.
+const boardTasks = (all: Task[]) => [...all.filter(t => !t.step?.done), ...all.filter(t => t.step?.done && !t.archived).sort((a, b) => doneAt(b) - doneAt(a))]
+const archivedPer = (all: Task[]) => {
+  const archived: Record<string, number> = {}
+  for (const t of all) if (t.archived) archived[t.project] = (archived[t.project] ?? 0) + 1
+  return archived
+}
+
+// A project as the board describes it: its columns, task types and machines.
+function boardProject(p: Project, t: Template | null | undefined, known: MachineInfo[]): BoardProject {
+  const machines = machinesOf(p, known)
+  const plans = t ? Object.keys(t.taskTypes).map(type => ({ id: type, steps: planSteps(t, { type }, p.base) })) : []
+  return { key: p.key, ...(p.kind ? { kind: p.kind } : {}), ...(p.workspace ? { workspace: p.workspace } : {}), ...(p.base ? { base: p.base } : {}), ...(p.label ? { label: p.label } : {}), ...(p.aliases ? { aliases: p.aliases } : {}), ...(p.color ? { color: p.color } : {}), name: p.name, columns: boardColumns(plans.map(x => x.steps)), types: isWorkspace(p) ? [{ id: FEATURE, plan: '' }] : plans.map(x => ({ id: x.id, plan: x.steps.map(s => s.id).join(' → '), weight: weightText(weightOf(t, { type: x.id })) })), ...(machines ? { machines } : {}) }
+}
+
 // known: the machines wherdr knows, to name those a project allows.
 // Archived tasks stay off it: only their count per project.
 export async function board(store: PmStore, known: MachineInfo[] = []): Promise<Board> {
   const [projects, templates, all] = [await store.projects(), await templatesOf(store), boardOrder(await store.tasks())]
-  const archived: Record<string, number> = {}
-  for (const t of all) if (t.archived) archived[t.project] = (archived[t.project] ?? 0) + 1
   return {
-    projects: projects.map((p) => {
-      const t = templates.get(p.key), machines = machinesOf(p, known)
-      const plans = t ? Object.keys(t.taskTypes).map(type => ({ id: type, steps: planSteps(t, { type }, p.base) })) : []
-      return { key: p.key, ...(p.kind ? { kind: p.kind } : {}), ...(p.workspace ? { workspace: p.workspace } : {}), ...(p.base ? { base: p.base } : {}), ...(p.label ? { label: p.label } : {}), ...(p.aliases ? { aliases: p.aliases } : {}), ...(p.color ? { color: p.color } : {}), name: p.name, columns: boardColumns(plans.map(x => x.steps)), types: isWorkspace(p) ? [{ id: FEATURE, plan: '' }] : plans.map(x => ({ id: x.id, plan: x.steps.map(s => s.id).join(' → '), weight: weightText(weightOf(t, { type: x.id })) })), ...(machines ? { machines } : {}) }
-    }),
+    projects: projects.map(p => boardProject(p, templates.get(p.key), known)),
     // Done ones last, newest done first; the others in board order.
-    cards: hiddenCards(await cardsOf(store, [...all.filter(t => !t.step?.done), ...all.filter(t => t.step?.done && !t.archived).sort((a, b) => doneAt(b) - doneAt(a))], known), readHidden((await readSettings()).reviewHidden)),
-    archived,
+    cards: await listedCards(store, boardTasks(all), known),
+    archived: archivedPer(all),
+  }
+}
+
+// GET /api/pm/board?view=summary&projects=A,B: the board's cards of these projects (all when none named) without
+// what only a sheet needs (boardSummary.ts), in the board's own order, the same cards the full board lists:
+// the projects are chosen before any card is built, so a small filter costs a small share of the board.
+// A name that is no project of this wherdr is refused, never read as an empty project.
+export async function boardSummary(store: PmStore, known: MachineInfo[] = [], names?: string[]): Promise<BoardSummary> {
+  const projects = await store.projects()
+  const chosen = names ? names.map((n) => {
+    const p = projectOf(projects, n)
+    if (!p) throw new HerdrError('bad_input', `projects: unknown project ${n}`)
+    return p
+  }) : projects
+  const keys = new Set(chosen.map(p => p.key))
+  const readAt = Date.now()
+  // Only a filter narrows the tasks: with none, the board's own list, a removed project's retained tasks included.
+  const all = boardOrder(names ? (await store.tasks()).filter(t => keys.has(t.project)) : await store.tasks())
+  const templates = await templatesOf(store, keys)
+  // Tasks to handle lists nothing while project management is off: no card waits for the user then.
+  const on = await store.enabled()
+  return {
+    v: SUMMARY_VERSION, readAt,
+    projects: projects.filter(p => keys.has(p.key)).map(p => summaryProject(boardProject(p, templates.get(p.key), known))),
+    cards: (await listedCards(store, boardTasks(all), known)).map(c => summaryCard(c, on)),
+    archived: archivedPer(all),
   }
 }
 
@@ -322,6 +369,10 @@ export async function userDecide(store: PmStore, id: unknown, choice: unknown) {
   if (!CHOICES.includes(choice as Choice)) throw new HerdrError('bad_input', `choice: one of ${CHOICES.join(', ')}`)
   return userEvent(store, id, { kind: 'decide', by: 'user', choice: choice as Choice })
 }
+
+// The user finishes the task where it stands (Mark done): done, with no step's action run.
+// pr: its PR as GitHub says now (pmGhCheck.ts markDone), when it has one.
+export const userClose = (store: PmStore, id: unknown, pr?: 'open' | 'merged' | 'closed') => userEvent(store, id, { kind: 'close', ...(pr ? { pr } : {}) })
 
 // The user sends their step (a visual merge) back to the worker, saying what to change.
 // shots: screenshots of the task the user points at (the worker's, or their own

@@ -50,7 +50,13 @@ another project's workflow, ask Alfred: it reads that one and proposes it.
    follow a minimal default: one task type, `task`, *to do → work → done*.
    Its folder is new at its
    first start: wherdr answers the agent's "trust this folder?" question for
-   it (that folder only, never yours), as for Alfred's. While the agent is
+   it (that folder only, never yours), as for Alfred's. Its question about
+   your repository (Claude's "Adding a new directory… Is this a directory
+   you created or one you trust?") is yours: it shows in the coordinator's
+   conversation with its options as buttons, the coordinator is under
+   *Your turn* with a notification, and its first message waits until you
+   answer, up to 30 minutes (a task's agent asking the same puts its task in Tasks to review).
+   While the agent is
    still starting, the step says so; if it asks something (a login, say),
    *Answer its question* opens its conversation. Next (*Finish*) waits until
    it runs.
@@ -1083,6 +1089,19 @@ delay starts again. `wherdr pm list` leaves archived tasks out; `wherdr pm list
 --archived` lists only them. Check on GitHub still works on an archived task
 with a PR.
 
+### The summary read: cards without their sheets
+
+A consumer that only needs to know where each task stands (an integration, a
+dashboard, the *Search and actions* palette) can read a lighter board on the
+same route, under the same guard:
+`GET /api/pm/board?view=summary&projects=WEB,API` (all projects when
+`projects` is left out). It lists the same cards as the full board, in board
+order, without what only a task's sheet shows (description, log, plan, step
+state, reports); read one card whole with `GET /api/pm/archived?id=<task>`.
+A bad `view`, an unknown parameter or project, or `projects` without
+`view=summary` is a 400 `bad_input`. With no query, the route answers with the
+full board, as before.
+
 ### Board order
 
 Each column lists its cards in board order: the tasks the coordinator put
@@ -1269,7 +1288,8 @@ An agent's question shows its [summary](#tldr), the options of the agent's
 `choices` line as buttons and *Another answer* with *Send*: either goes to the
 agent as if you had typed it in its conversation, and the next task slides in.
 Under them, *Full question*, folded: the agent's whole last message, drawn as in
-its conversation (Markdown, its `wherdr` blocks), scrolling inside the window
+its conversation (Markdown, its `wherdr` blocks; its `choices`, already the
+buttons above, are not drawn again), scrolling inside the window
 when it is long (open when there is no summary). *Open the task* stays. A question answered anywhere (here, in the agent's conversation, a
 coordinator's `tell`) leaves *Tasks to review* and *Tasks to handle* at once,
 without waiting for the engine's next pass; so does a question or permission
@@ -1289,6 +1309,24 @@ happens on the task: a new step, a new block or question, a new timeout. A pause
 only moves the step's deadline is nothing new. They are kept on the server, so every device and every count
 (Home's card, the board's *To review*) follows. *N hidden* under the filter
 has **Show**, which brings them all back.
+
+Each item has a clock (**Snooze**: 1 hour, 4 hours, until tomorrow at 8:00) and an eye
+(**Dismiss**). Both act on the entry only, never on the task, its step or its agent. A
+snoozed item comes back when its time ends, if it still waits for you. A dismissed one
+stays away until something new happens on the task: a new step, a new block or
+question, a new timeout. They are kept on the server, so every device and every count
+(Home's card, the board's *To review*, the coordinators' *n waiting for you*) follows. *N hidden* under the filter
+has **Show**, which brings them all back.
+
+One rule counts what waits for you, everywhere: *Tasks to review*, Home's card, the board's *To review*
+and the coordinators' *n waiting for you* list the same tasks. A task whose step waits
+for you while its agent is seen working (you replied to it, or it redoes something) shows as *working*
+with its agent, not *waiting for you*, and leaves those counts and *Tasks to review* until the agent is
+idle again; then it comes back as waiting, read again with the agent's new words. Only the reading
+changes: its step, its guards and its agent are not touched, and you still press the step's button.
+What needs a person stays waiting even while its agent works: a *Needs you now* item, an agent's
+question and a red CI. The task's sheet always shows the whole card, with its actions and *Report a
+problem*. Live, from the same events as the board, without a reload.
 
 While the window is open, its list keeps its order and the task on screen never
 changes by itself: a task that becomes ready goes at the end (*2 of 6*), one

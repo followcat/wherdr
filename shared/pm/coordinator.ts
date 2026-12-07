@@ -13,6 +13,7 @@ import pkg from '../../package.json'
 type AgentRole = Run['role']
 import type { WorkflowChanges } from './workflowChanges'
 import type { ProjectColor } from './projectKey'
+import { needsPerson, waitsOnYou, type Card } from './board'
 import { FIXES_PER_STEP, FIX_KINDS, FIX_TEXT, taskStatus, type Autopilot, type FixKind, type limitsLeft } from './autopilot'
 import type { Wake, WakeSkip } from './wakes'
 import type { PaceGauge } from './pace'
@@ -126,23 +127,35 @@ export interface CoordinatorView {
   // A workspace's coordinator (workspace.ts): its tab group, its members and their tasks at work or waiting for the user.
   workspace?: WorkspaceView
 }
-// Tasks at work (stalled ones too), and the ids of those waiting for the user.
-export interface WorkCounts { working: number, waiting: string[] }
+// Tasks at work (stalled ones too), and the ids of those waiting for the user; needsPerson: those of them
+// that keep waiting while their agent works (needsPerson in board.ts), when any.
+export interface WorkCounts { working: number, waiting: string[], needsPerson?: string[] }
 export interface WorkspaceView extends WorkCounts { group?: string, members: ({ key: string, name: string, label?: string, color?: ProjectColor } & WorkCounts)[] }
 
-const workCounts = (tasks: Task[]): WorkCounts => {
-  const by = tasks.map(t => ({ id: t.id, s: taskStatus(t) }))
-  return { working: by.filter(x => x.s === 'working' || x.s === 'stalled').length, waiting: by.filter(x => x.s === 'waiting' || x.s === 'ready').map(x => x.id) }
+// Waiting: the cards the board's Tasks to review lists (waitsOnYou: snoozed and dismissed ones are not counted).
+// Working: tasks at work, not already counted as waiting.
+const workCounts = (tasks: Task[], cards: Card[]): WorkCounts => {
+  const waits = new Set(cards.filter(c => waitsOnYou(c)).map(c => c.id))
+  const waiting = tasks.filter(t => waits.has(t.id)).map(t => t.id)
+  const person = new Set(cards.filter(c => waits.has(c.id) && needsPerson(c)).map(c => c.id)), urgent = waiting.filter(id => person.has(id))
+  return { working: tasks.filter(t => !waits.has(t.id) && ['working', 'stalled'].includes(taskStatus(t))).length, waiting, ...(urgent.length ? { needsPerson: urgent } : {}) }
+}
+
+// The counts as the client sees them: a waiting task whose agent works (`working`, from the live panes)
+// counts as working until it is idle again, unless it needs a person. Same rule as Tasks to review (waitsOnYou).
+export const liveCounts = (c: WorkCounts, working: (id: string) => boolean): WorkCounts => {
+  const waiting = c.waiting.filter(id => !working(id) || !!c.needsPerson?.includes(id))
+  return { working: c.working + c.waiting.length - waiting.length, waiting }
 }
 
 // The sidebar's workspace row: its members (in the order they were added), each
 // with its own counts, and the total: theirs plus the workspace's own tasks (its features).
-export function workspaceView(ws: Pick<Project, 'key' | 'group'>, projects: Project[], tasks: Task[]): WorkspaceView {
+export function workspaceView(ws: Pick<Project, 'key' | 'group'>, projects: Project[], tasks: Task[], cards: Card[]): WorkspaceView {
   const members = projects.filter(p => p.workspace === ws.key)
   return {
     ...(ws.group ? { group: ws.group } : {}),
-    members: members.map(m => ({ key: m.key, name: m.name, ...(m.label ? { label: m.label } : {}), ...(m.color ? { color: m.color } : {}), ...workCounts(tasks.filter(t => t.project === m.key)) })),
-    ...workCounts(tasks.filter(t => t.project === ws.key || members.some(m => m.key === t.project))),
+    members: members.map(m => ({ key: m.key, name: m.name, ...(m.label ? { label: m.label } : {}), ...(m.color ? { color: m.color } : {}), ...workCounts(tasks.filter(t => t.project === m.key), cards) })),
+    ...workCounts(tasks.filter(t => t.project === ws.key || members.some(m => m.key === t.project)), cards),
   }
 }
 
@@ -631,6 +644,11 @@ export const PROMPT_LEAD: Partial<Record<CoordinatorProgram, string>> = { agy: "
 // resume --last would read it as something else: theirs are typed. Devin's
 // takes one after `--` and Antigravity's after `-i` on the resume line too.
 export const promptArgOnResume = (program: CoordinatorProgram) => program === 'devin' || program === 'agy'
+// A command line with its first message as the last argument. Claude's
+// --add-dir takes every word after it as a folder (`--add-dir <directories...>`),
+// the message included: `--` ends its options first.
+export const withFirstMessage = (program: CoordinatorProgram, argv: string[], message: string): string[] =>
+  [...argv, ...(program === 'claude' && argv.includes('--add-dir') ? ['--'] : []), ...(PROMPT_ARG_FLAG[program] ? [PROMPT_ARG_FLAG[program]!] : []), message]
 
 // `wherdr` in the coordinator's folder (bin/, first in its PATH): the project's
 // machine may have no wherdr installed, and a build ships none. sh, base64 and

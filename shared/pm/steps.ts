@@ -61,6 +61,7 @@ export interface StepState {
   swapped?: Record<string, true> // verdict steps after which the agent was changed
   done?: boolean
   abandoned?: true
+  markedDone?: true // done where it stood (Mark done): closed, not merged; what waits on it starts, nothing counts it as merged
   approved?: Approval // the user accepted: it stays, the merge queue merges it once the PR is clean
   catchUp?: CatchUp // the PR conflicts with or is behind its base: being updated, one at a time
   caughtUp?: CaughtUp // updated with its base: not the user's turn until GitHub reads the PR clean (caughtUpSettled)
@@ -89,6 +90,12 @@ export const caughtUpSettled = (c: CaughtUp, pr: { headRefOid: string, mergeStat
 // A merge step that waits for the user's click (a visual merge).
 export const waitsToMerge = (step: Pick<Step, 'ends' | 'action'> | undefined) => step?.ends === 'user' && step.action?.kind === 'github.merge'
 
+// Mark done while the task's PR is open: refused, the PR closed or merged first.
+export const CLOSE_PR_OPEN = 'Its PR is open: close or merge it on GitHub first, then mark the task done'
+// Done with what it was for landed: neither abandoned nor marked done where it stood
+// (merged automations, plan ticks, the brief's merged list count only these).
+export const landed = (s: Pick<StepState, 'done' | 'abandoned' | 'markedDone'> | undefined) => !!s?.done && !s.abandoned && !s.markedDone
+
 export type StepEvent =
   | { kind: 'start' }
   // disputes: ids of the findings the worker contests after a send-back.
@@ -111,6 +118,9 @@ export type StepEvent =
   | { kind: 'catch-up', base: string, head: string }
   | { kind: 'caught-up', head?: string, review?: Rereview, error?: string }
   | { kind: 'tick' }
+  // The user finishes the task where it stands: done, no step's action run (nothing to land, merge or verify).
+  // pr: its PR as GitHub says now (the server reads it): open refuses; merged ends it as merged, not marked done.
+  | { kind: 'close', pr?: 'open' | 'merged' | 'closed' }
   | { kind: 'skip' } // the user takes a stopped task as it is: on to the next step
   | { kind: 'back', note: string, redo?: string[] } // the user sends a step of theirs (a visual merge) back to the worker, with what to change and the worker's shots to redo
 
@@ -307,6 +317,13 @@ export function onEvent(plan: PlannedStep[], state: StepState, ev: StepEvent, no
     return { state: enter(plan, state, step.ends ? 0 : 1, now, effects), effects }
   }
   if (!state.started) return refuse('Not started')
+  if (ev.kind === 'close') {
+    if (state.acting) return refuse('A step is running: wait for it to end')
+    if (ev.pr === 'open') return refuse(CLOSE_PR_OPEN)
+    const merged = ev.pr === 'merged'
+    effects.push({ kind: 'log', text: `${step.id}: ${merged ? 'its PR is merged on GitHub, closed as done' : 'closed as done (not merged)'} by the user` }, { kind: 'done' })
+    return { state: { ...state, done: true, ...(merged ? {} : { markedDone: true as const }), yourTurn: undefined, deadline: undefined, recheckAt: undefined, waitUser: undefined, paused: undefined, watch: undefined, agent: undefined }, effects }
+  }
   const fromHolder = (from: Holder) => from === step.holder
 
   switch (ev.kind) {

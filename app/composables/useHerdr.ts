@@ -337,6 +337,13 @@ export const paneStale = (p: Pane | null | undefined) => {
   const m = p ? machineInfo(p.machine) : undefined
   return Boolean(m && m.status !== 'online')
 }
+// Said in a list in place of a stale pane's last state, in the conversation
+// header's words: "Offline · mac-mini" ('' while its machine is online).
+export const paneOfflineLabel = (p: Pane | null | undefined) => {
+  const m = p ? machineInfo(p.machine) : undefined
+  if (!m || m.status === 'online') return ''
+  return `${m.status === 'connecting' ? t('Reconnecting…') : t('Offline')} · ${machineName(m.key) || m.key}`
+}
 // "Open in editor" applies to a pane with a folder on a Mac. The core state does not
 // give a remote machine's system: unknown is offered, the server answers "not a Mac".
 export const canOpenOnMachine = (p: Pane | null | undefined) => {
@@ -412,15 +419,23 @@ export class ApiError extends Error {
   status: number
   // The server may have done it (a message typed, its Enter lost): never redone as is.
   unconfirmed?: boolean
-  constructor(message: string, status: number, code?: string, unconfirmed?: boolean) {
+  // 'already_sent': when that message was sent (server/utils/delivered.ts).
+  at?: number
+  // Not wherdr's own answer: a proxy's 502/503/504 or a body that is not JSON
+  // (wherdr restarting). A send may have gone through (useOutbox.ts).
+  get unanswered() { return !this.code && (this.raw || [502, 503, 504].includes(this.status)) }
+  raw?: boolean
+  constructor(message: string, status: number, code?: string, unconfirmed?: boolean, at?: unknown) {
     super(message)
     this.status = status
     this.code = code
     if (unconfirmed) this.unconfirmed = true
+    if (typeof at === 'number') this.at = at
   }
 }
 
-export async function api<T = Record<string, unknown>>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+// `json`: an answer that is not JSON fails even with a 2xx status (a send: it may have gone through).
+export async function api<T = Record<string, unknown>>(path: string, body?: unknown, signal?: AbortSignal, json = false): Promise<T> {
   if (useRuntimeConfig().public.core && !coreRouteAllowed(path, body === undefined ? 'GET' : 'POST')) throw new Error('Unavailable with herdr-core')
   const opts: RequestInit = body === undefined
     ? { signal }
@@ -428,7 +443,8 @@ export async function api<T = Record<string, unknown>>(path: string, body?: unkn
   const r = await fetch(path, opts)
   // Aborted mid-body (deadline): a failure, not an empty answer (`{}` from the
   // status check would read as "lock off").
-  const data = await r.json().catch(() => { signal?.throwIfAborted(); return {} })
+  let raw = false
+  const data = await r.json().catch(() => { signal?.throwIfAborted(); raw = true; return {} })
   // Session expired or app locked: back through the passkey, but only once the
   // server confirms it (a single 401 is not enough to drop the user's screen).
   if (r.status === 401 && data.code === 'locked' && !path.startsWith('/api/auth/')) confirmLock()
@@ -437,7 +453,7 @@ export async function api<T = Record<string, unknown>>(path: string, body?: unkn
   // herdr-projects' own refusal (a wait in a circle, an unknown task…): its words as they are,
   // never pieced together from the dictionary's templates.
   if (!r.ok && data.code === 'projects_failed' && data.error) throw new ApiError(String(data.error), r.status, data.code)
-  if (!r.ok) throw new ApiError(t(known || data.error || `HTTP ${r.status}`), r.status, data.code, data.unconfirmed === true)
+  if (!r.ok || (raw && json)) throw Object.assign(new ApiError(t(known || data.error || `HTTP ${r.status}`), r.status, data.code, data.unconfirmed === true, data.at), raw ? { raw } : {})
   return data as T
 }
 

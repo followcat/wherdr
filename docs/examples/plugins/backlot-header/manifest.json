@@ -1,0 +1,1 @@
+{ "name": "Backlot header", "version": "1.0.0", "description": "Test plugin: a header count of what needs you in backlot's studios, read from its core document.", "main": "index.js", "docs": ["backlot"] }

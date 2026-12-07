@@ -33,10 +33,10 @@ import { nextRecheck } from '#shared/pm/steps'
 // reporting: opened from its Report a problem, the form shown (TaskReport).
 // projectBase: the project's working branch, where a task goes by default.
 // checking: opened from the card menu's Check on GitHub, the check run at once.
-const props = defineProps<{ card: Card, pane?: Pane, stopping?: boolean, reporting?: boolean, checking?: boolean, waitsFor?: string[], projectBase?: string }>()
+const props = defineProps<{ card: Card, pane?: Pane, stopping?: boolean, reporting?: boolean, checking?: boolean, waitsFor?: string[], projectBase?: string, cards?: Card[] }>()
 const emit = defineEmits<{ closed: [], changed: [] }>()
 const open = ref(true)
-const { busy, error, pressing, refused, run, press, start, resume, decide, sendBack, restartReview, startWorker, askCoordinator, askFix } = useTaskActions(() => props.card, () => emit('changed'))
+const { busy, error, pressing, refused, run, press, start, resume, decide, sendBack, restartReview, startWorker, askCoordinator, askFix, markDone } = useTaskActions(() => props.card, () => emit('changed'))
 
 const at = computed(() => (props.card.state?.started ? props.card.state.at : -1))
 const done = computed(() => !!props.card.state?.done)
@@ -110,6 +110,10 @@ const tab = computed(() => (picked.value && tabs.value.includes(picked.value) ? 
 // The step's own button, in the header (not in the To do tab).
 const stepAbove = computed(() => !!todo.value && !!props.card.userLabel && !['decide', 'stopped', 'refused'].includes(todo.value))
 const confirmStop = ref(!!props.stopping)
+const confirmDone = ref(false)
+// Refused while its PR is open: the refusal stays said under the confirmation.
+const finish = async () => { await markDone(); if (!error.value) confirmDone.value = false }
+const doneWaiting = computed(() => (confirmDone.value ? markDoneWaiting(props.card.id, props.cards ?? []) : ''))
 const why = ref('')
 const stop = () => run(async () => { await stopTaskApi(props.card.id, why.value); confirmStop.value = false })
 // A problem reported to the coordinator: open on the card until it acts or the user withdraws it.
@@ -137,7 +141,7 @@ const remove = () => run(async () => { const yes = await removeTaskApi(props.car
 </script>
 
 <template>
-  <AppSheet v-model:open="open" :title="card.title" tall clamp @closed="emit('closed')">
+  <AppSheet v-model:open="open" :title="card.title" tall clamp routed @closed="emit('closed')">
     <template #lead>
       <span class="task-sheet-lead">
         <ProjectBadge :text="card.shown" :color="card.color" copy />
@@ -161,6 +165,7 @@ const remove = () => run(async () => { const yes = await removeTaskApi(props.car
           <AgentButton v-if="!card.archived" :card="card" :primary="todo === 'ask'" />
           <UButton v-if="card.parked?.room && !card.stopped" color="primary" size="xl" icon="i-lucide-play" :loading="busy" :title="tl(`Paused for room on ${card.parked.room}: ${card.parked.need}`)" data-testid="task-room-resume" @click="resume('continue')">{{ tl('Resume now') }}</UButton>
           <UButton v-if="canStop(card) && agentRuns(card) && !confirmStop" color="error" variant="outline" size="xl" icon="i-lucide-square" data-testid="task-stop" @click="confirmStop = true">{{ tl('Stop', 'Arrêter') }}</UButton>
+          <UButton v-if="canStop(card) && !confirmDone" color="neutral" variant="outline" size="xl" icon="i-lucide-check" data-testid="task-done" @click="confirmDone = true">{{ tl('Mark done') }}</UButton>
           <UButton v-if="card.archived" color="neutral" variant="outline" size="xl" icon="i-lucide-archive-restore" :loading="busy" data-testid="task-unarchive" @click="unarchive">{{ tl('Unarchive') }}</UButton>
           <UButton v-if="card.removable" color="error" variant="outline" size="xl" icon="i-lucide-trash-2" :loading="busy" data-testid="task-remove" @click="remove">{{ tl('Delete…', 'Supprimer…') }}</UButton>
           <span v-if="hasMore" class="task-more" data-testid="task-more"><SpaceMenu :items="more" :title="card.title" :label="tl('More actions')" size="lg" /></span>
@@ -175,6 +180,14 @@ const remove = () => run(async () => { const yes = await removeTaskApi(props.car
             <UButton color="neutral" variant="outline" size="xl" :disabled="busy" @click="confirmStop = false">{{ t('Cancel') }}</UButton>
           </div>
         </form>
+        <div v-if="canStop(card) && confirmDone" class="task-stop-confirm" data-testid="task-done-confirm">
+          <p>{{ tl('Mark this task done? Nothing is merged or landed and no step runs; it moves to Done as it stands.') }}</p>
+          <p v-if="doneWaiting" data-testid="task-done-waiting">{{ doneWaiting }}</p>
+          <div class="task-sheet-actions">
+            <UButton color="primary" size="xl" :loading="busy" data-testid="task-done-yes" @click="finish">{{ tl('Mark done') }}</UButton>
+            <UButton color="neutral" variant="outline" size="xl" :disabled="busy" @click="confirmDone = false">{{ t('Cancel') }}</UButton>
+          </div>
+        </div>
         <TaskReport v-if="canReport && reportOpen" :card="card" :busy="busy" @send="report" @cancel="reportOpen = false" />
         <div v-if="card.report" class="task-report-open" data-testid="task-report-open">
           <p><b>{{ tl('Problem reported') }} {{ fmtTime(card.report.at) }}</b><template v-if="card.report.block"> · {{ tl('merge blocked') }}</template></p>

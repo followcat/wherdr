@@ -9,7 +9,9 @@ Claude Code, Codex, Devin, Command Code, OpenCode, Antigravity, Cline and Hermes
 from the pane's: they count only when the wherdr service has them too.
 
 - **Conversation view**: the agent's real transcript (Claude Code, Codex, Devin, Command Code, OpenCode, Antigravity, Cline and Hermes Agent), rendered as
-  Markdown, with grouped tool calls, images (full-screen viewer with pinch / wheel zoom and pan),
+  Markdown, with grouped tool calls, images (full-screen viewer with pinch / wheel zoom and pan; it closes
+  with its cross, Escape, a tap outside the image and, on a phone, a swipe down or the back gesture,
+  and closing it leaves the sheet it was opened from open, such as Tasks to review or a task's sheet),
   timestamps, search and infinite scroll back to the first message (Command Code follows the bounded
   reads described under [herdr-core › Conversations](core.md#conversations)). Every message shows its time,
   muted and always on the right: under your messages, at the end of the agent reply's action
@@ -207,6 +209,11 @@ from the pane's: they count only when the wherdr service has them too.
   question changed meanwhile. A free answer selects its option, waits for the field, then types
   the text. Cline's permission box answers with its own letters (`[y] Approve`, `[n] Deny`).
   Unrecognized blocking screens offer the real terminal.
+- **Recap**: when you come back to a Claude Code conversation, Claude Code writes a short summary
+  of the work in progress (its terminal's *※ recap: …*). It shows where it sits in the
+  conversation as a quiet italic line with a small *Recap* label, not a message: it is never an
+  agent reply (no notification, no read-aloud, not the latest reply). The latest recap is a shade
+  brighter than older ones.
 - **While the agent works**: the line under the conversation shows what it is doing, read from
   its screen: Claude Code's own verb with its spinning star (*✻ Orbiting…*, orange), omp's running
   step and the turn's time; other agents, or a Claude conversation that is not open, show
@@ -214,8 +221,30 @@ from the pane's: they count only when the wherdr service has them too.
 - **Background jobs**: when Claude Code's turn is over but jobs it started still run (its footer
   counts them, *· 1 shell*), the line says so with a still dot, *1 shell running in the
   background*, instead of *Claude is working…*; the composer is at rest, messages go at once.
+  With exactly one job, the line names it instead: a shell by the short description Claude gave
+  its command (*Wait for the preview deploy running in the background*, the name shortened with
+  an ellipsis on a phone), an agent or a monitor by its own; a shell without one keeps the count.
+  Tap the line to open **Background jobs**: a sheet with each job Claude Code still runs (its
+  shells started with `run_in_background`, a `!` command sent there with ctrl+b, its background
+  agents, its teammates (*@name · description*; the output of one in its own pane read from its own session) and monitors), all of them, newest first, each with its kind and running time, its command (a shell's
+  description above it when Claude gave one, the command then smaller; an agent's or monitor's description), its latest output (12 lines; an agent: its latest words and tool
+  calls) and **Stop**. wherdr reads the list from Claude's whole transcript: its last 8 MB first,
+  so a long conversation answers at once (a job started earlier shows a moment later, once the
+  rest is read in the background), then only what was added (a job's start, then its *task-notification*, or a teammate's shutdown, once it ends) and the output from the file Claude Code writes it to, on the
+  machine the agent runs on; the sheet refreshes every 2 s. A slow first read says *Reading the
+  conversation…*, and after 20 s *Reading the conversation took too long.* with **Try again**,
+  which goes on from what was read. Stop asks first, then goes through
+  Claude Code itself, as you would in its terminal: ↓ to its footer, Enter for its Background
+  list, the job's row, x. Claude's list shows no job ID: the row is taken as the job's only when
+  no other running job could be shown the same way (two commands cut to the same *…*), or when
+  the whole list lines up with the running jobs, else nothing is pressed. It never kills a process: when Claude is working, text waits in its
+  field or its list does not show that job, nothing is pressed and the sheet says to use the
+  Terminal tab. Other agents show no such line.
 - **Composer**: send messages while the agent works (queued: the agent's own queue when it takes
-  them, else held by wherdr and sent when the turn ends; never sent twice; a message sent while
+  them, else held by wherdr and sent when the turn ends; a matching Retry from any device uses the
+  existing send while it runs or its receipt while retained. A send whose answer was lost reads **Not confirmed**,
+  and a message with photos or a long text already sent there asks first, **Already sent at
+  HH:MM** with **Send anyway** / **Cancel**, see [Conversations on hc](core.md#conversations); a message sent while
   wherdr types a wake or another of its own messages into the agent waits for it, then goes;
   while Codex installs or updates itself, a message waits as **Queued · sent when Codex is ready**,
   and comes back into the field if Codex exits instead, see [Codex updates](quotas.md#codex-updates)), attach or paste
@@ -357,10 +386,16 @@ choices "Rate limits" | "CSV export" | "Both"
 ````
 
 A tap sends that option at once as your reply, quoted to the last question written before the
-block (to the whole message when there is none), the same as typing it. The buttons stay live
+block (to the whole message when there is none), the same as typing it; to add words, type your
+own reply in the message field instead. The option answered is the one your finger went down
+on, even if the page moves before the tap ends (the message field folding as it loses focus),
+and from the tap the card takes no other answer while yours is on its way; Cancel on that
+message puts the card back live. The buttons stay live
 until a sent message answers them, even when the agent wrote another message below (a wake, a
 report); then they are greyed, the answer given marked. A `wherdr` block with a line wherdr does not understand (a
-missing quote, no option or more than four, an option over 80 characters, an unknown kind) shows as ordinary code.
+missing quote, no option or more than four, an option over 120 characters, an unknown kind) shows as ordinary code.
+Agents are told 80 characters per option and 200 per question; the cards draw up to 120 and 250, so
+a near miss still shows as a card, a long option wrapping inside its button.
 
 **Several questions in one card.** When an agent has several questions at once (a plan to
 settle, say), it asks them in one `questions` card instead of a numbered list or one message
@@ -382,9 +417,13 @@ answer. On a computer, with the focus in the card, a digit goes to that question
 (`a` to `d`) picks that option and moves to the next one. **Send** sends all the answers as one
 reply, quoted to the message, one line per question: `1A Postgres`, then `2B No, remove it`: the
 number, the option's letter and its text, or your own words, exactly as typed, after the number. Send needs one answer at least; a question left
-unanswered is sent as `skip`, and the card says how many will be. Like choice buttons, the card stays
+unanswered is sent as `skip`, and the card says how many will be. **Add a comment**, under the
+questions, takes words for the whole card ("yes, and also…"): they go in the same reply, on a
+last line of their own, `Note: <your words>`, which the agent is told to read and follow; a
+comment alone is enough to send (every question then `skip`). Typing in it or in an Other… field
+never triggers the digit and letter keys. Like choice buttons, the card stays
 live until you answer it, even under a later agent message; once answered it is greyed with the
-answers given. In
+answers given and the comment under them. In
 Tasks to review, the card in the agent's question answers it the same way.
 
 Above the field, **N questions unanswered** counts the questions of the agent's last message

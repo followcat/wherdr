@@ -91,3 +91,22 @@ it('a reviewer\'s verdict JSON previews as a short readable line', async () => {
     expect(line()).toBe('review · Leaks the token')
   } finally { w.unmount() }
 })
+
+it('a task agent on an offline machine: Offline · its machine, a grey square, back to its state once online (WHR-637)', async () => {
+  const remote: Pane = { ...pane, id: 'mac-mini~w1:p1', machine: 'mac-mini', status: 'working', preview: 'Indexing the guides' }
+  const machines = (status: 'online' | 'offline') => [{ key: '', label: 'host', local: true, status: 'online' as const, error: null }, { key: 'mac-mini', label: 'mac-mini', local: false, status, error: null }]
+  herdrState.value = { ok: true, panes: [remote], workspaces: [], machines: machines('offline') }
+  taskAgentsNow.value = 8 * 60_000
+  taskAgents.value = { t1: { task: 'CO-1', shown: 'AC-1', title: 'Fix the login', role: 'dev' } }
+  const w = await mountSuspended(AgentCard, { props: { pane: remote, row: { ...row, key: remote.id, pane: remote, lead: remote }, machineBadge: 'mac-mini' } })
+  try {
+    expect(w.find('[data-testid="task-agent-line"]').text()).toBe('dev · Offline · mac-mini')
+    expect(w.find('.card-state').classes()).toContain('offline')
+    expect(w.find('.card-state').attributes('aria-label')).toBe('Offline · mac-mini')
+    expect(w.find('.card-age').exists()).toBe(false)
+    herdrState.value = { ...herdrState.value, machines: machines('online') }
+    await w.vm.$nextTick()
+    expect(w.find('[data-testid="task-agent-line"]').text()).toBe('dev · mac-mini · Indexing the guides')
+    expect(w.find('.card-state').classes()).toContain('working')
+  } finally { w.unmount() }
+})

@@ -426,12 +426,30 @@ Claude's `[Pasted text #N]` stand-in, also once the send is over and the message
 conversation at once, without leaving it.
 A message reading **Not sent** survives a page reload, with its Retry; one still reading
 **Sending…** when the page reloaded may have been typed, so it comes back into the message
-field to check, never sent again by itself, unless the conversation already shows it. A
-**Not sent** or **Sending…** message found in the conversation (a user message at or after it,
-same text, same photos) was delivered: its record is deleted on the device, in every tab, so it
-never comes back as **Not sent** once the conversation has moved past it. A message typed whose Enter then failed (machine
+field to check, never sent again by itself, unless the conversation already shows it. Only
+the tab that was sending it takes it back after its own reload: another open tab (a duplicated one included) leaves it alone
+(a tab closed mid-send leaves it to the next tab opened after about 20 s). A
+**Not sent** or **Sending…** message found in the conversation (a user message from about 10 s
+before it on, same text, same photos, as paths, or as the images Claude made of them when the server confirmed it typed that very send) was
+delivered: its record is deleted on the device, in every tab, so it never comes back as
+**Not sent** once the conversation has moved past it. A **Not sent** message still there a day
+after its send, no longer checkable against the conversation, goes. A message typed whose Enter then failed (machine
 unreachable) is never **Not sent** with Retry: the text is already in the terminal, a toast
 says to check it.
+The server remembers each message it typed (the app's id for it and text hashes, three
+days, at most 500, kept across a wherdr restart in `delivered.json` of its data folder). The pane
+state lists those ids, so a **Not sent** record of a message that did go is dropped on every
+device, also in a conversation never opened again. A retry with the same id, terminal and text
+is answered as sent while its receipt is kept. While the send is in progress, a matching retry
+gets that send's own answer. The server notes each send on disk just before its paste and
+records it as sent once it succeeds. One that fails after the paste, or that a wherdr restart
+interrupts, may be in the terminal: its retry is refused with "check the terminal before sending
+again", never typed a second time. When
+only the answer was lost (the network, no answer in 120 s, a proxy's 502/503/504 or an answer
+that is not JSON while wherdr restarts), the bubble reads **Not confirmed** with Retry instead of **Not sent**. A new message with uploads or 200 characters or more whose
+text matches one typed there in the last three days is refused: its bubble reads **Already sent
+at HH:MM** with **Send anyway** and **Cancel** (Cancel puts it back in the field). Short repeats
+(*yes*, *continue*) always go.
 A message whose photo still reached Claude as its path is shown as sent, its photo as a
 photo, and leaves one line in the server log (photo count and text size, never the text). This also holds for a
 message sent while Claude works or ends its turn: Enter then puts it in Claude's own queue.
@@ -460,6 +478,60 @@ message has photos, or a photo still as its path. A new message is never typed i
 as one message. The send is refused ("Not sent", with Retry): send or clear that text
 first (`server/utils/coreInput.ts`).
 
+### Read a message's delivery outcome
+
+Use `GET /api/delivery?pane_id=<pane_id>&client_id=<client_id>` under the same network,
+origin and session guard as the other agent routes. Supply the pane ID from
+`/api/state` and the ID used with `POST /api/prompt` or text plus Enter in `POST /api/input`.
+A client ID is `w-` followed by 1–32 lowercase letters or digits. The read has no
+side effects on the terminal and returns no message text.
+
+| `delivery` | Evidence for this pane and client ID |
+| --- | --- |
+| `sent` | The native send completed successfully and its receipt is still retained. A matching already-delivered retry reads the same receipt. |
+| `pending` | Wherdr is handling the send in this process. It may still be waiting for the terminal's writer slot. |
+| `queued` | The message is held by wherdr while Codex starts or updates. |
+| `unknown` | There is no current confirmation. This includes an unresolved or different pane, an unseen held send, a timeout without a receipt, an unused ID, and an expired or evicted receipt. |
+
+When present, `observed_at` is a Unix timestamp in milliseconds for the receipt,
+the start of handling the send, or the queue entry, respectively. The response
+always includes `reply: "unknown"`. A successful send records native input
+delivery evidence. The terminal's current status, its turn transitions, and
+messages in its transcript can reflect other writers or other requests, so the
+read contains no correlated turn status or reply.
+
+Generate a fresh ID per message and retry with the same terminal and exact text.
+A client ID supplied to `POST /api/prompt`, or to `POST /api/input` with text and
+`keys: ["enter"]`, must have that same form. A malformed one (`""`, a wrong prefix,
+capitals, other characters, more than 32 characters, or a value that is not a string)
+is refused with HTTP 400 and `{ "code": "bad_delivery", "error": "The client ID must
+be w- followed by 1–32 lowercase letters or digits, or left out" }`, the code and
+status `GET /api/delivery` also uses, before wherdr notes the message, holds it or
+types anything, so it is never sent as if it had no ID. The refusal records no
+receipt and reserves nothing. Leaving `client_id` out, or sending `null`, keeps
+the legacy send: no receipt and no retry protection, so two submissions are
+typed twice, and no repeat check against earlier sends, except that a message
+held while Codex installs or updates still refuses a repeated long or upload
+message (`already_sent`) as before. With or without an ID, a message whose text
+already waits there for Codex, short ones included, is refused (`already_sent`,
+with the time it was held) unless sent with `force`. Key-only calls to
+`POST /api/input` ignore `client_id`. While wherdr knows an ID through a receipt, active request, or held entry,
+reusing it for another terminal or text returns `delivery_conflict`. A retry with
+the ID and text of a receipt is answered as sent before the pane is looked up,
+even if the terminal has closed or moved since. Older receipts
+compare text after trimming surrounding whitespace because that is what they
+stored. Paste ranges and the prompt's tab are metadata outside the text identity.
+A held send that may already have reached the terminal returns
+`delivery_unconfirmed` on a matching retry while its failed queue entry remains.
+
+Receipts survive ordinary restarts when the local save succeeds. They expire
+after three days, and only the newest 500 are retained. A crash can interrupt
+the send before the receipt is saved, and Claude's input recovery after restart
+does not establish a receipt for the original client ID. With an `unknown`
+outcome, check the terminal before retrying. An explicit retry can type again
+if the original send may have reached the terminal and its ID has no surviving
+evidence.
+
 ## Creating terminals and agents, machines
 
 New opens the usual sheet. A terminal or an agent CLI (Claude, Codex…) is started with
@@ -475,7 +547,8 @@ app says when it was not sent. Worktrees are not offered with core.
 
 Claude and Codex quotas work as in v2 (home rows, Settings › Agents › Claude quotas): the server reads each
 machine's quota files, this machine's from disk and core machines' through `machine.exec` (the status line
-installer goes on its stdin), with a 30 s cache.
+installer goes on its stdin), with a 30 s cache. The [explicit Codex quota refresh](quotas.md#refresh-codex-quotas-on-demand)
+uses the selected machine's Codex app-server, through the same `machine.exec` path for remote machines.
 
 Settings › Machines lists core's machines with their state, reconnects one
 (`machine.connect`), renames (`machine.rename`) or forgets (`machine.rm`) one, and adds one over

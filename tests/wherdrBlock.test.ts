@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest'
 import { marked } from 'marked'
 import { md, messageChoices, parseWherdrBlock } from '../app/utils/markdown'
-import { questionsReply, readQuestionsReply } from '../app/utils/questionsCard'
+import { questionsReply, readQuestionsReply, splitNote } from '../app/utils/questionsCard'
 import { markQuestions } from '../app/utils/questionReply'
 import { taskRow, type Card } from '../shared/pm/board'
 
@@ -44,6 +44,20 @@ describe('wherdr blocks', () => {
       expect(sent).toBe(`1 ${text}\n2A Yes`)
       expect(readQuestionsReply(items, sent)).toEqual([{ text }, { option: 0 }])
     }
+  })
+
+  it('sends a card\'s comment last, as a note line, and reads it back apart from the answers', () => {
+    const items = [{ q: 'Which database?', options: ['Postgres', 'SQLite'] }, { q: 'Name?', options: ['x', 'y'] }]
+    const sent = questionsReply(items, [{ option: 1 }, { text: 'Note: mine' }], ' yes,\n and also ')
+    expect(sent).toBe('1B SQLite\n2 Note: mine\nNote: yes, and also')
+    expect(readQuestionsReply(items, sent)).toEqual([{ option: 1 }, { text: 'Note: mine' }])
+    expect(splitNote(sent)).toEqual({ reply: '1B SQLite\n2 Note: mine', note: 'yes, and also' })
+    // A comment alone: every question skipped, the note after them.
+    const alone = questionsReply(items, [null, null], 'later')
+    expect(alone).toBe('1 skip\n2 skip\nNote: later')
+    expect(readQuestionsReply(items, alone)).toEqual([null, null])
+    // A blank comment adds nothing.
+    expect(questionsReply(items, [{ option: 0 }, null], '  ')).toBe('1A Postgres\n2 skip')
   })
 
   it('draws an invalid block as an ordinary code block', () => {

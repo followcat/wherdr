@@ -71,6 +71,18 @@ export interface QueuedMessage { inputText?: string, id: string, text: string, a
 // Claude Code's screen while working (see server/utils/claudeScreen.ts): the
 // "!" command running, the last message sent, the messages
 // still in its queue. The transcript only has the "!" command at the end.
+// A job Claude Code runs in the background (WHR-625: the sheet of the "1 shell running in the background" line).
+export interface BackgroundJob {
+  id: string
+  kind: 'shell' | 'agent' | 'teammate' | 'monitor'
+  // The shell's command, the agent's or monitor's description, a teammate's "@name · description".
+  command: string
+  // A shell's own short description (the Bash call's `description`), shown above its command.
+  title?: string
+  // Its latest output lines (an agent: its latest words and tool calls).
+  lines: string[]
+  startedAt: number | null
+}
 export interface ShellRun {
   command: string
   // Last output lines shown (Claude only shows a few).
@@ -169,6 +181,8 @@ export interface Pane {
   since?: number
   pendingPrompt?: boolean
   queued?: QueuedMessage[]
+  // Ids of the app's messages the server typed there lately (server/utils/delivered.ts).
+  delivered?: string[]
   prompt?: Choices
   // Live wait in this pane, independent of the account-wide quota gauges.
   usageLimit?: UsageLimit

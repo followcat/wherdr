@@ -11,7 +11,9 @@ import { clearKeys } from './unqueue'
 import { inTurn, typingInto } from './terminalTurns'
 import { devinCards } from './devinCards'
 import { getPoolRuntime } from './corePool'
-import type { Pane } from '../../shared/types'
+import { CLIENT_ID, checkRepeat, deliveredMemory, matchesDeliveryText, type DeliveredMemory } from './delivered'
+import type { createHeld } from './coreHeld'
+import type { Pane, QueuedMessage } from '../../shared/types'
 
 type Call = <T>(method: string, params: object, timeout: number) => Promise<T>
 export interface CoreInputDeps {
@@ -32,6 +34,9 @@ export interface CoreInputDeps {
   photoWaitMs?: number
   /** Longest time before typing starts (its turn, the looks at the field), from the request (START_BY_MS). */
   startByMs?: number
+  /** What was typed, by the app's message id (delivered.ts). */
+  delivered?: DeliveredMemory
+  held?: Pick<ReturnType<typeof createHeld>, 'find' | 'hold'>
   /** Quiet time after a send before the next writer of the terminal (see terminalTurns.ts). */
   turnSettleMs?: number
   /** Devin's /usage, /context, /session-stats: the send, and the card read off the screen after it (devinCards.ts). */
@@ -41,8 +46,9 @@ export interface CoreInputDeps {
 const KEY_RE = /^[a-z0-9+\-]{1,24}$/i
 const MAX_TEXT = 256 * 1024
 
-export function coreInputDeps(paneId?: unknown): CoreInputDeps {
-  const id = typeof paneId === 'string' && paneId ? paneId : undefined
+export function coreInputDeps(paneIdOrHeld?: unknown, heldArg?: CoreInputDeps['held']): CoreInputDeps {
+  const id = typeof paneIdOrHeld === 'string' && paneIdOrHeld ? paneIdOrHeld : undefined
+  const held = heldArg ?? (paneIdOrHeld && typeof paneIdOrHeld === 'object' ? paneIdOrHeld as CoreInputDeps['held'] : undefined)
   const rt = getPoolRuntime()
   const entryFor = (p?: Pane) => (p?.id ? rt?.forPane(p.id) : undefined) ?? (id ? rt?.forPane(id) : rt?.primary())
   const entry = entryFor()
@@ -64,8 +70,14 @@ export function coreInputDeps(paneId?: unknown): CoreInputDeps {
       if (pasting(plain)) throw new HerdrError('pasting', 'Claude is still pasting')
       return null
     },
-    screen: async p => ((await coreCall(process.env.HC_SOCKET || '', 'terminal.read', { terminal: p.coreAddress, lines: 0 }, 4000)) as { text?: string }).text,
+    screen: async (p) => {
+      const targetEntry = entryFor(p)
+      if (!targetEntry) throw new CoreError('unavailable', 'Missing core endpoint')
+      return ((await targetEntry.call('terminal.read', { terminal: p.coreAddress, lines: 0 }, 4000)) as { text?: string }).text
+    },
     submitting: noteSubmitting,
+    delivered: deliveredMemory(),
+    held,
     card: devinCards.sending,
     takeBack: async (p) => {
       const targetEntry = entryFor(p)
@@ -141,13 +153,110 @@ export function failure(e: unknown): never {
 // left there, a draft typed in the terminal): Claude would submit both as one
 // message. It is refused instead, and the conversation shows that text with
 // Send now / Clear (see coreDraft.ts): the user decides, then sends again.
-export async function coreSend(deps: CoreInputDeps, b: { pane_id?: unknown, text?: unknown, pastes?: unknown }) {
-  const p = target(deps, b.pane_id)
+// With the app's id for the message (`client_id`, see delivered.ts): one
+// already typed is answered as sent, and one still being typed gets that
+// send's own answer, after checking the terminal and text. A new message with the text of one
+// delivered there is refused ('already_sent', with its time) unless `force`:
+// checked again and recorded inside the terminal's turn, so two sends of the
+// same text in a row never both type it. A supplied `client_id` that is not valid is
+// refused ('bad_delivery', suppliedClientId); with none, the send is unprotected.
+// An ID that is supplied (anything but absent or null) must be a valid one: a
+// malformed one is refused ('bad_delivery') before anything is noted, held or
+// typed, never sent as if it had no ID, which would leave the message
+// unprotected against a second submission. Left out, the send is the legacy one.
+export function suppliedClientId(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw === 'string' && CLIENT_ID.test(raw)) return raw
+  throw new HerdrError('bad_delivery', 'The client ID must be w- followed by 1–32 lowercase letters or digits, or left out')
+}
+
+interface SendOptions {
+  beforeSend?: () => Promise<void>
+  holdWhileInstalling?: boolean
+  /** Only the held worker can advance its queue entry to a send. */
+  held?: QueuedMessage
+}
+
+export async function coreSend(deps: CoreInputDeps, b: { pane_id?: unknown, text?: unknown, pastes?: unknown, client_id?: unknown, force?: unknown }, options: SendOptions = {}) {
+  // The held queue types with its own entry's id, which may be one it numbered itself ("held-…"): no ID of the sender's.
+  const id = options.held ? (typeof b.client_id === 'string' && CLIENT_ID.test(b.client_id) ? b.client_id : null) : suppliedClientId(b.client_id)
   const text = typeof b.text === 'string' ? b.text : ''
+  const mem = deps.delivered
+  const recorded = id && mem?.find(id)
+  // A retry of a message already typed (same ID and text) is answered as sent
+  // before the pane is looked up: the pane may have closed, or its terminal
+  // moved, since the answer was lost.
+  if (recorded && !recorded.state && matchesDeliveryText(recorded, text)) return { ok: true, started: null, delivered: true }
+  const running = id && sending.get(id)
+  // Pasted, its send over with no receipt (an error after the paste, a
+  // restart mid-send): it may be in the terminal, never typed again.
+  if (recorded && !running && matchesDeliveryText(recorded, text)) throw unconfirmedDelivery()
+  const p = target(deps, b.pane_id)
+  const terminal = p.coreAddress!
+  const waiting = id && deps.held?.find(id)
+  if ((recorded && !running) ||
+      (running && (running.terminal !== terminal || running.text !== text)) ||
+      (waiting && (waiting.terminal !== terminal || waiting.queued.text !== text))) {
+    throw new HerdrError('delivery_conflict', 'This delivery ID belongs to a different terminal or message')
+  }
+  if (running) return running.run
+  if (waiting && waiting.queued !== options.held) {
+    if (waiting.queued.state === 'failed') throw unconfirmedDelivery()
+    return { ok: true, queued: waiting.queued }
+  }
   if (!text.trim() || isBareBang(text)) throw new HerdrError('empty', 'Empty message')
   if (text.length > MAX_TEXT) throw new HerdrError('too_large', 'Message too large')
+  if (options.holdWhileInstalling && p.installing && deps.held) {
+    if (mem) checkRepeat(mem, terminal, text, b.force, p.queued)
+    keepPastes(text, b.pastes)
+    const queued = deps.held.hold(p, text, id)
+    deps.refresh()
+    return { ok: true, queued }
+  }
+  if (!id || !mem) return sendOnce(deps, p, text, b.pastes, options.beforeSend)
+  const check = () => checkRepeat(mem, terminal, text, b.force)
+  check()
+  const at = Date.now()
+  const run = sendOnce(deps, p, text, b.pastes, options.beforeSend, {
+    check,
+    paste: () => mem.begin(terminal, id, text),
+    none: () => mem.drop(id),
+    done: () => mem.record(terminal, id, text),
+  }).finally(() => sending.delete(id))
+  sending.set(id, { terminal, text, at, run })
+  return run
+}
+const unconfirmedDelivery = () => Object.assign(new HerdrError('delivery_unconfirmed', 'Delivery was not confirmed: check the terminal before sending again'), { unconfirmed: true })
+const sending = new Map<string, { terminal: string, text: string, at: number, run: ReturnType<typeof sendOnce> }>()
+
+// Read only the evidence tied to this ID and terminal. The pane's current
+// status and its transcript do not link a turn or a reply to a client ID.
+export function deliveryOutcome(deps: Pick<CoreInputDeps, 'pane' | 'delivered' | 'held'>, paneId: unknown, id: unknown) {
+  if (typeof paneId !== 'string' || !paneId || typeof id !== 'string' || !CLIENT_ID.test(id)) {
+    throw new HerdrError('bad_delivery', 'A pane ID and a valid client ID are required')
+  }
+  const reply = 'unknown' as const
+  const unknown = { delivery: 'unknown', reply } as const
+  const terminal = deps.pane(paneId)?.coreAddress
+  if (!terminal) return unknown
+  const recorded = deps.delivered?.find(id)
+  if (recorded && !recorded.state) return recorded.terminal === terminal ? { delivery: 'sent', reply, observed_at: recorded.at } : unknown
+  const running = sending.get(id)
+  if (running) return running.terminal === terminal ? { delivery: 'pending', reply, observed_at: running.at } : unknown
+  const waiting = deps.held?.find(id, terminal)
+  if (waiting?.queued.state === 'held') {
+    return { delivery: 'queued', reply, observed_at: waiting.queued.at }
+  }
+  return unknown
+}
+
+// `turn`: run in the terminal's turn, before typing (`check`), just before
+// the paste (`paste`), when that paste typed nothing (`none`) and once typed (`done`).
+type Turn = { check: () => void, paste: () => void, none: () => void, done: () => void }
+async function sendOnce(deps: CoreInputDeps, p: Pane, text: string, pastes: unknown, beforeSend?: () => Promise<void>, turn?: Turn) {
+  if (beforeSend) await beforeSend()
   const waited = typingInto(p.coreAddress!)
-  const send = () => {
+const send = () => {
     const queuedAt = Date.now()
     // Bounded under the app's SEND_DEADLINE_MS (app/utils/outbox.ts, 120 s).
     // Not typed within START_BY_MS (its turn behind another writer, the looks at
@@ -160,16 +269,17 @@ export async function coreSend(deps: CoreInputDeps, b: { pane_id?: unknown, text
     const late = () => new HerdrError('busy', 'Another message to this terminal took too long: nothing was typed, send again.')
     let expired = false
     let timer: ReturnType<typeof setTimeout> | undefined
-    const turn = inTurn(p.coreAddress!, () => {
+    const mine = inTurn(p.coreAddress!, () => {
       clearTimeout(timer)
       if (expired || Date.now() >= startBy) throw late()
-      return typeIn(deps, p, text, b.pastes, waited, startBy, queuedAt + SEND_BUDGET_MS)
+      turn?.check()
+      return typeIn(deps, p, text, pastes, waited, startBy, queuedAt + SEND_BUDGET_MS, turn).then((r) => { turn?.done(); return r })
     }, deps.turnSettleMs)
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => { expired = true; reject(late()) }, Math.max(0, startBy - Date.now()))
     })
     // The timer only refuses a request still waiting for its turn: once typing started it is cleared.
-    return Promise.race([turn, deadline])
+    return Promise.race([mine, deadline])
   }
   return deps.card ? deps.card(p, text, send) : send()
 }
@@ -209,7 +319,7 @@ const unread = new Map<string, string>()
 // Plain screen, undefined when not read.
 const screenOf = async (deps: CoreInputDeps, p: Pane) => deps.screen?.(p).catch(() => undefined)
 
-async function typeIn(deps: CoreInputDeps, p: Pane, text: string, pastes: unknown, waited: boolean, startBy = Infinity, until = Infinity) {
+async function typeIn(deps: CoreInputDeps, p: Pane, text: string, pastes: unknown, waited: boolean, startBy = Infinity, until = Infinity, turn?: Pick<Turn, 'paste' | 'none'>) {
   const field = p.agent === 'claude' ? deps.field : undefined
   for (let left = unread.get(p.coreAddress!); field && left !== undefined; left = unread.get(p.coreAddress!)) {
     const now = await screenOf(deps, p)
@@ -243,9 +353,11 @@ async function typeIn(deps: CoreInputDeps, p: Pane, text: string, pastes: unknow
     const send = (hold = true) => deps.call<{ started?: boolean | null, status?: string | null }>('terminal.send', { terminal: p.coreAddress, text: field && hold ? holdEnter(text) : text }, 30000)
     // The photo wait counts from here: before core's send returns (WHR-472).
     const pastedAt = Date.now()
+    turn?.paste()
     // A send with no answer may have been typed too.
     const r = await send().catch((e: unknown) => {
       if (e instanceof CoreError && (e.kind === 'timeout' || e.kind === 'disconnected')) sent()
+      else turn?.none()
       throw e
     })
     sent()
@@ -478,7 +590,7 @@ async function submitLeftInput(deps: CoreInputDeps, p: Pane, field: (p: Pane) =>
 }
 
 // Raw route: text + Enter is a message, named keys go through terminal.keys.
-export async function coreInput(deps: CoreInputDeps, b: { pane_id?: unknown, text?: unknown, keys?: unknown }) {
+export async function coreInput(deps: CoreInputDeps, b: { pane_id?: unknown, text?: unknown, keys?: unknown, client_id?: unknown }) {
   const keys = Array.isArray(b.keys) ? b.keys : []
   if (typeof b.text === 'string' && b.text) {
     if (keys.length !== 1 || keys[0] !== 'enter') throw new HerdrError('unsupported', 'Type this text in the terminal')

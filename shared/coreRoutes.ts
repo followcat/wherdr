@@ -38,6 +38,7 @@ const BASE = [
   'auth/status', 'auth/lock', 'auth/lock-all', 'auth/disable', 'auth/max-session',
   'auth/login/options', 'auth/login/verify', 'auth/register/options', 'auth/register/verify',
   'core', 'core/terminals', 'client-plugins', 'client-plugins/:id/:file',
+  'client-plugins/:id/docs/:name',
   'client-plugins/preview', 'client-plugins/install', 'client-plugins/check', 'client-plugins/remove',
   'state', 'config', 'settings', 'health', 'search',
   'GET backlot', 'GET backlot/doc', 'backlot/action',

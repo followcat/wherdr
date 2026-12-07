@@ -53,6 +53,8 @@ test('core smoke: home, conversation attach and key bar, terminal attach', async
     })
   })
   try {
+    // The delivery read is behind the API guard.
+    expect((await page.request.get(core.url + '/api/delivery')).status()).toBe(401)
     await core.open(page)
     // Worker policies come from their own script responses. Keep the ORT
     // permission off the page, and prove Nitro applies this exact route rule.

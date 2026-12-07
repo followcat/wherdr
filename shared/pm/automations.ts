@@ -7,6 +7,7 @@
 import type { Task } from './run'
 import { nextRun, parseSchedule } from './schedule'
 import { isPrUrl } from './board'
+import { landed } from './steps'
 
 export const AUTOMATION_EVENTS = ['added', 'approval', 'review-failed', 'failed', 'needs-you', 'merged'] as const
 export type AutomationEvent = typeof AUTOMATION_EVENTS[number]
@@ -71,8 +72,8 @@ export function markOf(t: Task): Mark {
     ...(s?.yourTurn?.reason === 'user' ? { turn: s.yourTurn.badge } : {}),
     ...(failed ? { failed } : {}),
     ...(s?.yourTurn || t.state === 'waiting' ? { needs: true } : {}),
-    // Done with a PR: merged. A study task ends done without one.
-    ...(s?.done && !s.abandoned && (t.links ?? []).some(l => isPrUrl(l.url)) ? { merged: true } : {}),
+    // Done with a PR: merged. A study task ends done without one; one marked done where it stood is not merged.
+    ...(landed(s) && (t.links ?? []).some(l => isPrUrl(l.url)) ? { merged: true } : {}),
   }
 }
 

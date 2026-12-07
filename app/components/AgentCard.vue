@@ -32,12 +32,16 @@ const props = defineProps<{ pane: Pane, row?: Row | null, machineBadge?: string,
 const space = computed(() => (props.row && props.row.kind === 'space' ? props.row : null))
 // Pane whose state the card shows.
 const statePane = computed(() => props.pane)
-const cardStatus = computed(() => statusKey(statePane.value))
+// Its machine offline: "Offline · mac-mini" in place of its last state and activity, a muted square.
+const offline = computed(() => paneOfflineLabel(statePane.value))
+const stateKey = (p: Pane) => (paneOfflineLabel(p) ? 'offline' : statusKey(p))
+const stateText = (p: Pane) => paneOfflineLabel(p) || statusLabel(p)
+const cardStatus = computed(() => stateKey(statePane.value))
 // One line (avatar, title, tab dots or pane count, state dot);
 // while the agent waits for an answer, its question and one-tap answers open below.
 const compact = computed(() => compactMeta({ tabs: space.value?.tabs.length, panes: space.value?.panes.length }))
 const compactDots = computed(() => (compact.value.dots && space.value ? tabStates(space.value) : []))
-const stateTitle = computed(() => [statusLabel(statePane.value), counts.value].filter(Boolean).join(' · '))
+const stateTitle = computed(() => [stateText(statePane.value), counts.value].filter(Boolean).join(' · '))
 const busy = ref(false)
 const card = ref<HTMLElement | null>(null)
 let pointerType = ''
@@ -60,7 +64,8 @@ const agentLines = computed(() => !task.value ? [] : (grouped.value ? props.agen
   const agent = taskAgentOf(p)
   // The lead's message is already below when its answers show.
   const message = p.id === props.pane.id ? (more.value ? '' : preview.value) : p.preview
-  return { pane: p, role: agent?.role, reserve: agent?.reserve, rest: [machine, message && verdictLine(message)].filter(Boolean).join(' · ') }
+  const off = paneOfflineLabel(p)
+  return { pane: p, role: agent?.role, reserve: agent?.reserve, rest: off || [machine, message && verdictLine(message)].filter(Boolean).join(' · ') }
 }))
 // A reviewer's verdict JSON, as a short line: 'Passed, 0 findings', '2 findings: 1 major, 1 minor'.
 function verdictLine(text: string): string {
@@ -72,8 +77,8 @@ function verdictLine(text: string): string {
   return `${tl(`${v.total} findings`)}: ${[...SEVERITIES].reverse().filter(s => v.count[s]).map(s => `${v.count[s]} ${tl(s)}`).join(', ')}`
 }
 // Normal mode: the current activity on a second line, unless the answers show below.
-const activityLine = computed(() => !props.agentSubtitle && !task.value && !more.value ? preview.value || '' : '')
-const agentSubtitleLine = computed(() => props.agentSubtitle ? [kindLabel(props.pane.agent), preview.value].filter(Boolean).join(' · ') : '')
+const activityLine = computed(() => !props.agentSubtitle && !task.value && !more.value ? offline.value || preview.value || '' : '')
+const agentSubtitleLine = computed(() => props.agentSubtitle ? [kindLabel(props.pane.agent), offline.value || preview.value].filter(Boolean).join(' · ') : '')
 const subtitle = computed(() => (isAlfredPane(props.pane) ? '' : conversationSubtitle(props.pane, ws.value)))
 // Selection (computer): the pane being viewed, or for a space one of its panes / tabs.
 const route = useRoute()
@@ -103,7 +108,7 @@ const interactive = computed(() => props.pane.interaction === 'terminal' && prop
 // Recognized waiting screen (Codex hooks…): its title says better what is expected.
 const screen = computed(() => knownScreen(props.pane))
 const preview = computed(() => props.pane.usageLimit ? tl('Provider quota reached', 'Quota fournisseur atteint') : interactive.value ? tl('Interactive agent screen', 'Écran interactif de l’agent') : (screen.value && screenSummary(screen.value)) || (props.pane.menu && props.pane.status !== 'working' && menuSummary(props.pane.menu)) || (prompt.value ? prompt.value.kind === 'self-update' ? t(prompt.value.question || '') : prompt.value.question : props.pane.preview))
-const more = computed(() => compactOpen({ status: props.pane.status, preview: preview.value, detail: prompt.value?.detail, choices: quick.value.length }))
+const more = computed(() => !offline.value && compactOpen({ status: props.pane.status, preview: preview.value, detail: prompt.value?.detail, choices: quick.value.length }))
 // Read / unread: only for an agent that has finished (ready).
 const unread = computed(() => (space.value ? space.value.panes.filter(p => p.agent && p.status === 'done') : []))
 const readItem = computed(() => {
@@ -241,7 +246,7 @@ onUnmounted(list.unmount)
       @contextmenu="onContext" @selectstart.prevent @click="open" @keydown.enter.self="open"
     >
       <!-- A task's row: state, key, title and duration, then a line per agent. -->
-      <span v-if="task" class="card-state" :class="statusKey(statePane)" :title="stateTitle" role="img" :aria-label="stateTitle"><i /></span>
+      <span v-if="task" class="card-state" :class="cardStatus" :title="stateTitle" role="img" :aria-label="stateTitle"><i /></span>
       <AgentAvatar v-else :agent="pane.agent" />
       <ProjectBadge v-if="badge" class="card-key" :text="badge.text" :color="badge.color" />
       <span class="card-title">{{ title }}</span>
@@ -249,8 +254,8 @@ onUnmounted(list.unmount)
       <span v-if="statePane.usageLimit" class="card-tag quota-limit" :title="stateTitle">{{ tl('Quota', 'Quota') }}</span>
       <span v-if="compactDots.length" class="card-tab-dots" :title="counts" :aria-label="tl('Tab states', 'États des onglets')"><i v-for="(d, i) in compactDots" :key="i" :class="d" /></span>
       <span v-else-if="compact.panes" class="card-panes" :title="counts">{{ compact.panes }}</span>
-      <span v-if="age" class="card-age" :title="tl(`${statusLabel(statePane)} for ${age}`)">{{ age }}</span>
-      <span v-if="!task" class="card-state" :class="statusKey(statePane)" :title="stateTitle" role="img" :aria-label="stateTitle"><i /></span>
+      <span v-if="age && !offline" class="card-age" :title="tl(`${statusLabel(statePane)} for ${age}`)">{{ age }}</span>
+      <span v-if="!task" class="card-state" :class="cardStatus" :title="stateTitle" role="img" :aria-label="stateTitle"><i /></span>
       <div
         v-for="l in agentLines" :key="l.pane.id" class="task-agent-line" :class="{ reserve: l.reserve, link: grouped }" data-testid="task-agent-line"
         :role="grouped ? 'button' : undefined" :tabindex="grouped ? 0 : undefined"
@@ -258,7 +263,7 @@ onUnmounted(list.unmount)
       >
         <AgentAvatar v-if="l.pane.agent" :agent="l.pane.agent" />
         <span class="task-agent-text"><b v-if="l.role" class="task-role" :class="l.role" :title="l.reserve ? tl('Reviewer kept for the next round') : roleTitleOf(l.role)" data-testid="agent-role">{{ tl(l.role) }}</b><template v-if="l.role && l.rest"> · </template>{{ l.rest }}</span>
-        <span v-if="grouped" class="card-state" :class="statusKey(l.pane)" :title="statusLabel(l.pane)" role="img" :aria-label="statusLabel(l.pane)"><i /></span>
+        <span v-if="grouped" class="card-state" :class="stateKey(l.pane)" :title="stateText(l.pane)" role="img" :aria-label="stateText(l.pane)"><i /></span>
       </div>
       <span v-if="activityLine" class="home-task-line" :title="activityLine">{{ activityLine }}</span>
       <span v-if="agentSubtitleLine" class="home-task-line card-subtitle" :title="agentSubtitleLine" data-testid="studio-role-subtitle">{{ agentSubtitleLine }}</span>
@@ -313,4 +318,5 @@ onUnmounted(list.unmount)
 /* A reviewer kept between rounds: dimmed, not mistaken for an active agent. */
 .card.task-reserve .card-title, .card.task-reserve .card-state, .task-agent-line.reserve { opacity: .5; }
 .card.task-row .card-more-in { padding-left: 18px; }
+.card-state.offline { color: var(--dim); }
 </style>

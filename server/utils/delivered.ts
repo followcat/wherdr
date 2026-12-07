@@ -1,0 +1,105 @@
+// What the server typed into each agent (coreInput.ts coreSend): the app's id
+// for the message ("w-…", app/utils/outbox.ts) and a hash of its text, kept
+// DELIVERED_TTL_MS in DATA_DIR/delivered.json (a restart keeps it), at most
+// DELIVERED_MAX records. A record is written as `sending` just before the
+// paste, then becomes a receipt once the native send succeeds; dropped only
+// when the send is known to have typed nothing. One still `sending` after
+// its send ended (an error after the paste, a restart mid-send) is uncertain:
+// a retry of that id is refused ('delivery_unconfirmed'), never typed again.
+// - While retained, the same id, terminal and text sent again (Retry after
+//   a lost answer, from any device) is answered as sent without typing.
+// - The pane state lists the ids (Pane.delivered): the app drops their
+//   "Not sent" records, also for a conversation never opened again.
+// - A new message with the same text as a delivered one (Cancel then Send, a
+//   second device) is refused with its time, unless sent anyway (`repeatChecked`).
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { uploadNames } from '../../shared/queuedMatch'
+import { writeJsonAtomicSync } from './atomicWrite'
+import { DATA_DIR } from './env'
+import { HerdrError } from './herdr'
+import type { QueuedMessage } from '../../shared/types'
+
+export interface DeliveredRecord { id: string, terminal: string, hash: string, textHash?: string, at: number, state?: 'sending' }
+// `required`: a failed write throws (the note before a paste), else it is only lost after a restart.
+export interface DeliveredStore { load: () => unknown, save: (list: DeliveredRecord[], required?: boolean) => void }
+
+export const DELIVERED_TTL_MS = 3 * 24 * 3600_000
+export const DELIVERED_MAX = 500
+export const CLIENT_ID = /^w-[a-z0-9]{1,32}$/
+// Short repeats ("yes", "continue") are legitimate: only a message with
+// uploads or a long text is checked.
+const LONG = 200
+export const repeatChecked = (text: string) => uploadNames(text).length > 0 || text.trim().length >= LONG
+
+const hashOf = (text: string) => createHash('sha256').update(text).digest('hex')
+const exactHashOf = (text: string) => hashOf(JSON.stringify(text))
+export const matchesDeliveryText = (r: DeliveredRecord, text: string) => r.textHash === undefined
+  ? r.hash === hashOf(text.trim()) // Older receipts retained only the trimmed hash.
+  : r.textHash === exactHashOf(text)
+const valid = (r: unknown): r is DeliveredRecord => {
+  const x = r as DeliveredRecord
+  return Boolean(x) && typeof x.id === 'string' && typeof x.terminal === 'string' && typeof x.hash === 'string' && typeof x.at === 'number'
+}
+
+export function deliveredFile(file: string): DeliveredStore {
+  return {
+    load: () => { try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return null } },
+    save: (list, required) => { try { writeJsonAtomicSync(file, list) } catch (e) { if (required) throw e } },
+  }
+}
+
+export function createDelivered(store?: DeliveredStore, now = Date.now) {
+  const raw = store?.load()
+  let list: DeliveredRecord[] = Array.isArray(raw) ? raw.filter(valid) : []
+  const fresh = () => {
+    const t = now()
+    list = list.filter(r => t - r.at < DELIVERED_TTL_MS).slice(-DELIVERED_MAX)
+    return list
+  }
+  const put = (terminal: string, id: string, text: string, sending: boolean) => {
+    const r: DeliveredRecord = { id, terminal, hash: hashOf(text.trim()), textHash: exactHashOf(text), at: now(), ...(sending ? { state: 'sending' as const } : {}) }
+    const next = [...fresh().filter(x => x.id !== id), r].slice(-DELIVERED_MAX)
+    // Not on disk, a restart would forget it was pasted: nothing is typed.
+    if (sending) {
+      try { store?.save(next, true) } catch { throw new HerdrError('io', 'wherdr could not note the send on disk: nothing was typed, check its data folder') }
+    } else store?.save(next)
+    list = next
+  }
+  const sent = () => fresh().filter(r => r.state !== 'sending')
+  return {
+    find: (id: string) => fresh().findLast(r => r.id === id),
+    // Just before the paste: on disk, so a restart mid-send leaves it uncertain.
+    begin: (terminal: string, id: string, text: string) => put(terminal, id, text, true),
+    record: (terminal: string, id: string, text: string) => put(terminal, id, text, false),
+    // The send typed nothing after all: its Retry types it.
+    drop(id: string) {
+      const before = fresh().length
+      list = list.filter(r => !(r.id === id && r.state === 'sending'))
+      if (list.length !== before) store?.save(list)
+    },
+    // All of them: a device back after many sends still drops its records.
+    ids: (terminal: string) => sent().filter(r => r.terminal === terminal).map(r => r.id),
+    // When the same text last went to this terminal, if it did.
+    sentAt: (terminal: string, text: string) => {
+      const h = hashOf(text.trim())
+      return sent().findLast(r => r.terminal === terminal && r.hash === h)?.at
+    },
+  }
+}
+export type DeliveredMemory = ReturnType<typeof createDelivered>
+
+// A new message whose text waits there to be typed (`held`, coreHeld.ts), short
+// ones included, or one (uploads or long text) whose text was typed there or may
+// have been ('unseen'), is refused with that time, unless `force`: never held,
+// then typed, twice.
+export function checkRepeat(mem: DeliveredMemory, terminal: string, text: string, force: unknown, held: QueuedMessage[] = []) {
+  if (force === true) return
+  const waits = held.find(q => (q.state !== 'failed' || repeatChecked(text)) && q.text.trim() === text.trim())?.at
+  const at = repeatChecked(text) ? mem.sentAt(terminal, text) ?? waits : waits
+  if (at) throw Object.assign(new HerdrError('already_sent', 'This message was already sent'), { at })
+}
+
+let memory: DeliveredMemory | undefined
+export const deliveredMemory = () => (memory ||= createDelivered(deliveredFile(path.join(DATA_DIR, 'delivered.json'))))

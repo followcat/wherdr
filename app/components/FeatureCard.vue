@@ -9,8 +9,8 @@ import type { ChipState, FeatureView } from '#shared/pm/featureCard'
 defineProps<{ card: Card, view: FeatureView }>()
 const emit = defineEmits<{ open: [id: string] }>()
 // The state square's look (docs/design.md) and its words.
-const LOOK: Record<ChipState, string> = { todo: 'inactive', working: 'working', waiting: 'blocked', done: 'done', abandoned: 'unknown' }
-const SAID: Record<ChipState, string> = { todo: 'To do', working: 'Working', waiting: 'Waits for you', done: 'Merged', abandoned: 'Abandoned' }
+const LOOK: Record<ChipState, string> = { todo: 'inactive', working: 'working', waiting: 'blocked', done: 'done', closed: 'done', abandoned: 'unknown' }
+const SAID: Record<ChipState, string> = { todo: 'To do', working: 'Working', waiting: 'Waits for you', done: 'Merged', closed: 'Closed', abandoned: 'Abandoned' }
 </script>
 
 <template>

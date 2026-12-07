@@ -854,6 +854,8 @@ describe('role files', () => {
     expect(trustKeys((await fixture('claude-trust')).replace('/home/user/code/example', folder), folder)).toEqual(['enter'])
     expect(trustKeys((await fixture('codex-trust-folder')).replace('/home/user/code/example', folder), folder)).toEqual(['enter'])
     expect(trustKeys(await fixture('claude-trust-folder'), folder)).toBeUndefined()
+    // The user's repository added with --add-dir (WHR-648): theirs to answer, even named exactly.
+    expect(trustKeys(await fixture('core-screens/claude-add-dir'), '~/project')).toBeUndefined()
     expect(trustKeys(`${folder}\n❯ 1. Yes\n  2. No`, folder)).toBeUndefined()
     expect(trustKeys((await fixture('claude-trust-folder')).replace('/home/user/projects/new-folder', `${folder}-other`), folder)).toBeUndefined()
     expect(trustKeys((await fixture('codex-trust')).replace('/home/user/code/example', folder), folder)).toEqual(['enter'])
@@ -965,6 +967,19 @@ describe('role files', () => {
     expect(runs.filter(r => r.method === 'terminal.run')[1]!.line).not.toContain(FIRST_REPLY)
     await startCoordinator(deps, 'NW', { program: 'codex' }, urls)
     expect(runs.filter(r => r.method === 'terminal.run')[2]!.line).not.toContain(FIRST_REPLY)
+  })
+
+  it('a fresh Claude start gives its first message after `--`: the variadic --add-dir must not take it as a second folder', async () => {
+    const { runs, deps } = fakeCore()
+    const projects = JSON.parse(await fs.readFile(store.files.projects, 'utf8'))
+    await fs.writeFile(store.files.projects, JSON.stringify({ ...projects, projects: [...projects.projects, { key: 'NW', name: 'New', machine: '', path: '/src/nw', addedAt: 1 }] }))
+    await startCoordinator(deps, 'NW', { program: 'claude' }, urls)
+    const line = String(runs[0]!.line)
+    const quoted = `'${FIRST_REPLY.replace(/'/g, `'\\''`)}'`
+    expect(line).toContain(`exec 'claude' '--add-dir' '/src/nw' '--' ${quoted}`)
+    expect(line.endsWith(quoted)).toBe(true)
+    // Its delivery logs in the background: wait for it, or afterEach removes the folder under it (ENOTEMPTY).
+    await expect.poll(async () => (await store.projectLog('NW')).map(e => e.text)).toContain('first message given at its start, its session is up')
   })
 
   it('first start of a new workspace: its first reply offers to build the map; not again', async () => {

@@ -70,6 +70,28 @@ describe('plugin host', () => {
     expect(s.insert).toHaveBeenCalledWith('nav:/settings')
   })
 
+  it('scopes readDoc to the plugin id, passes the ETag, and reads a failure as null', async () => {
+    const got: unknown[] = []
+    const readDoc = vi.fn(async (id: string, name: string, opts?: { etag?: string }) => {
+      if (name === 'broken') throw new Error('core down')
+      return { value: { id, name }, etag: opts?.etag ? '"2"' : '"1"' }
+    })
+    const s = setup({ reader: async (w: { readDoc: (n: string, o?: { etag?: string }) => Promise<unknown> }) => {
+      got.push(await w.readDoc('backlot'))
+      got.push(await w.readDoc('backlot', { etag: '"1"' }))
+      got.push(await w.readDoc('broken'))
+    } })
+    s.deps.readDoc = readDoc
+    await s.host.init()
+    expect(s.status('reader')).toBe('running')
+    expect(got).toEqual([
+      { value: { id: 'reader', name: 'backlot' }, etag: '"1"' },
+      { value: { id: 'reader', name: 'backlot' }, etag: '"2"' },
+      null,
+    ])
+    expect(readDoc).toHaveBeenNthCalledWith(1, 'reader', 'backlot', undefined)
+  })
+
   it('disables a plugin that throws, keeps the others', async () => {
     const s = setup({ bad: () => { throw new Error('boom') }, good: () => {} })
     await s.host.init()

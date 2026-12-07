@@ -288,6 +288,10 @@ export function parseChoices(text: string | null | undefined, { strict = false, 
     const detail = screenDetail(lines, question.i, top)
     if (detail) out.detail = detail
   }
+  // Claude's trust box for a folder it adds (--add-dir) or moves to (/cd): which folder.
+  const dir = lastMatch(lines.slice(0, top), /^\s*(?:Adding a new|Moving to a new|Now in a new) directory:\s*$/)
+  const folder = dir >= 0 && top - dir < 30 ? lines.slice(dir + 1, top).find(l => l.trim())?.trim() : undefined
+  if (folder && !out.detail) out.detail = { tool: lines[dir]!.trim().slice(0, -1), command: folder }
   return out
 }
 

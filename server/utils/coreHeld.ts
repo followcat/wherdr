@@ -13,11 +13,13 @@
 // restart of wherdr resumes it: a message whose send the restart cut is 'unseen'
 // (it may have been typed), and so is one its holder had not handed over yet (the
 // holder may have typed it, and is gone): its device puts it back for the user to check.
+// An 'unseen' one stays listed while that Codex runs, never typed: a device that
+// showed it held, even offline meanwhile, puts it back when it next sees it.
 import fs from 'node:fs'
 import type { Pane, QueuedMessage } from '../../shared/types'
 import { writeJsonAtomicSync } from './atomicWrite'
+import { CLIENT_ID } from './delivered'
 
-const CLIENT_ID = /^w-[a-z0-9]{1,32}$/
 const ready = (p: Pane) => p.agent === 'codex' && !p.installing && !p.stopped && p.status !== 'working' && p.status !== 'blocked'
 // Timed out, or the connection lost during the send (failure() in coreInput.ts): it may have been typed.
 const mayHaveReached = (e: unknown) => (e as { code?: string })?.code === 'timeout' || (e as { unconfirmed?: boolean })?.unconfirmed === true
@@ -71,6 +73,16 @@ export function createHeld(send: (p: Pane, q: QueuedMessage) => Promise<unknown>
     else held.delete(address)
   }
   return {
+    find(id: string, address?: string) {
+      if (address !== undefined) {
+        const queued = held.get(address)?.find(q => q.id === id)
+        return queued ? { terminal: address, queued } : undefined
+      }
+      for (const [terminal, list] of held) {
+        const queued = list.find(q => q.id === id)
+        if (queued) return { terminal, queued }
+      }
+    },
     // `clientId`: the app's id for the bubble it already shows (app/utils/outbox.ts).
     // Sent again (its answer lost): the message already held is returned, not held twice.
     hold(p: Pane, text: string, clientId?: unknown, byHolder = false): QueuedMessage {

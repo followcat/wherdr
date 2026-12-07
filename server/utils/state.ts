@@ -13,6 +13,7 @@ import { scanHcSessionSockets } from './hcSessions'
 import { notificationAllowed } from './notificationRules'
 import { DATA_DIR, HOME, NOTIFY_SETTLE_MS, POLL_MS, log } from './env'
 import { HerdrError, sleep } from './herdr'
+import { deliveredMemory } from './delivered'
 import { takeBackInterrupted } from './interruptRestore'
 import { uploadNames } from '../../shared/queuedMatch'
 import { startingState } from '../../shared/stateReady'
@@ -53,6 +54,7 @@ const coreModelCtlMap = new Map<string, ReturnType<typeof createCoreModelCtl>>()
 const entryPollTimers = new Map<string, { last: number; timer: ReturnType<typeof setTimeout> | null }>()
 const entryPollGates = new Map<string, ReturnType<typeof corePollGate>>()
 const enrichingStates = new Map<string, HerdrState>()
+const lastCoreStatuses = new Map<string, string | null | undefined>()
 
 function transcriptsForEntry(entry: CoreEntry): CoreTranscripts {
   let tr = coreTranscriptsMap.get(entry.endpoint)
@@ -130,6 +132,7 @@ export const transcripts = {
   preview: (p: TranscriptPane) => coreTranscriptsOf(p).preview(p),
   image: (p: TranscriptPane, file: string | null, ref: string | null, i: number) => coreTranscriptsOf(p).image(p, file, ref, i),
   model: (p: TranscriptPane, o?: Parameters<CoreTranscripts['model']>[1]) => coreTranscriptsOf(p).model(p, o),
+  jobs: (p: TranscriptPane) => coreTranscriptsOf(p).jobs(p),
   opencodeModels: (p: TranscriptPane) => coreTranscriptsOf(p).opencodeModels(p),
   opencodePatchModel: (p: TranscriptPane, model: { id: string, providerID: string, variant?: string }) => coreTranscriptsOf(p).opencodePatchModel(p, model),
   locate: (p: TranscriptPane) => coreTranscriptsOf(p).locate(p),
@@ -332,12 +335,17 @@ export function takeBackFromClaude(p: Pane, io: { screen: () => Promise<string>,
 // ---------------------------------------------------------------- held messages
 // Sent while Codex installs or updates itself: typed once it is ready (coreHeld.ts),
 // kept on disk so that a restart of wherdr resumes them.
-export const heldMessages = createHeld((p, q) => coreSend(coreInputDeps(p.id), { pane_id: p.id, text: q.text }), Date.now, heldFile(path.join(DATA_DIR, 'held.json')))
+// With the app's id (delivered.ts): typed once, listed as delivered. Checked
+// as a repeat when held (prompt.post.ts), never again when typed: the user chose.
+export const heldMessages: ReturnType<typeof createHeld> = createHeld((p, q) => coreSend(
+  coreInputDeps(p.id, heldMessages), { pane_id: p.id, text: q.text, client_id: q.id, force: true }, { held: q },
+), Date.now, heldFile(path.join(DATA_DIR, 'held.json')))
 
 // ---------------------------------------------------------------- poll
 async function enrichEntryState(entry: CoreEntry, es: HerdrState) {
   enrichingStates.set(entry.endpoint, es)
   try {
+    for (const p of es.panes) lastCoreStatuses.set(p.id, p.status)
     await coreScreens(entry).enrich(es.panes).catch(() => {})
     void transcriptsForEntry(entry).observe(es.panes)
     corePreviewsFor(entry).apply(es.panes)
@@ -367,6 +375,12 @@ async function pollEntry(entry: CoreEntry, publish = true) {
 function publishMergedState() {
   const next = corePool.state()
   if (next.ok !== false) heldMessages.apply(next.panes)
+  // The app's messages typed there lately: their "Not sent" records go (delivered.ts).
+  for (const p of next.panes) {
+    const ids = p.coreAddress ? deliveredMemory().ids(p.coreAddress) : []
+    if (ids.length) p.delivered = ids
+  }
+  notifyScreenQuestions(new Map(next.panes.map(p => [p.id, lastCoreStatuses.get(p.id)])))
   // A task's question or permission gone from its agent leaves Tasks to review now (pmMechanic.ts).
   if (next.ok !== false) { const panes = next.panes; void import('./pmMechanic').then(m => m.clearGoneWaits(pmStore(), panes)).catch(() => {}) }
   const alive = new Set(next.panes.map(p => p.id))
@@ -522,6 +536,26 @@ const coordinatorAt = async (address: string) => {
     const name = p ? projectCoordinatorName(p) : (await (await import('./pmCoordinator')).alfredView({ store })).name
     return { target: coordinatorTarget(c.project), name }
   } catch { return undefined }
+}
+
+// A trust question only the screen shows, core reporting no status (Claude's box for a
+// folder added with --add-dir, at its start: WHR-648): core's alerts never see it, so its
+// push goes from here, once per question. Only once it stayed up SCREEN_ASK_MS: the box of
+// a folder wherdr made is answered by wherdr within that time (answerOwnTrust, syncWaits).
+const SCREEN_ASK_MS = 10_000
+const screenAsked = new Map<string, { asked: string, at: number, sent?: true }>()
+function notifyScreenQuestions(coreStatus: Map<string, string | null | undefined>, now = Date.now()) {
+  for (const p of state.panes) {
+    const core = coreStatus.get(p.id)
+    const asked = (!core || core === 'unknown') && p.status === 'blocked' && p.coreAddress && /\bone\s+you\s+trust\?/.test(p.prompt?.question || '') ? p.prompt!.identity || p.prompt!.question! : null
+    let seen = screenAsked.get(p.id)
+    if (asked === null) { screenAsked.delete(p.id); continue }
+    if (seen?.asked !== asked) screenAsked.set(p.id, seen = { asked, at: now })
+    if (seen.sent || now - seen.at < SCREEN_ASK_MS) continue
+    seen.sent = true
+    notifyCorePane(p.machine ?? '', p.coreAddress!, 'needs-you').catch(e => log('notification:', e.message))
+  }
+  for (const id of screenAsked.keys()) if (!state.panes.some(p => p.id === id)) screenAsked.delete(id)
 }
 
 async function notifyCorePane(entryOrMachine: CoreEntry | string, machineKeyOrAddress: string, addressOrKind: string, kindArg?: CoreAlertKind) {

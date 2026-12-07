@@ -124,7 +124,11 @@ it is Nuxt UI's `UDrawer` on the phone and `UModal` on a computer (same props an
 slots, `PHONE_QUERY` decides), restyled by `.hw-sheet` / `.hw-scrim` (square, no
 library rounding). Outside tap and downward swipe close a phone sheet (the
 drawer's own drag, from the handle, the header or the content scrolled to its
-top); the handle also supports tap, and Escape closes either. On open, focus goes
+top); the handle also supports tap, and Escape closes either. On a phone the back
+gesture closes the topmost open window first (a sheet, the menu, a confirmation,
+search, the interactive terminal; `useSheetBack`), and only then navigates. A
+sheet keeps the layout it opened with until it closes: rotating a large phone to
+a wide landscape does not swap the drawer for a window or lose what is typed. On open, focus goes
 to the sheet itself (no outline), not to its handle or first button; Tab reaches
 the buttons, which keep their keyboard focus ring; the focus stays inside while
 it is open and returns where it was on close. A sheet with a title shows
