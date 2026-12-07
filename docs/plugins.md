@@ -72,10 +72,13 @@ Settings shows it as a link to the repository at that commit, with:
 ```
 
 An optional `"docs": ["backlot"]` names the herdr-core documents the plugin may
-read through [`wherdr.readDoc`](#core-documents-wherdrreaddoc): up to 8 names,
-each following herdr-core's document name rule (1–32 of `a-z 0-9 - _ .`,
-starting with a letter or digit, not shaped like a terminal id). Other names are
-refused.
+read through [`wherdr.readDoc`](#core-documents-wherdrreaddoc), subscribe to
+through [`wherdr.onDoc`](#live-document-updates-and-writes-wherdrondoc-wherdrwritedoc),
+or — under its own `plugin.<id>.*` namespace — write with
+[`wherdr.writeDoc`](#live-document-updates-and-writes-wherdrondoc-wherdrwritedoc):
+up to 8 names, each following herdr-core's document name rule (1–32 of
+`a-z 0-9 - _ .`, starting with a letter or digit, not shaped like a terminal id).
+Other names (including `herdr-app`) are refused.
 
 Users then type `you/your-repo` in Install from GitHub.
 
@@ -162,7 +165,11 @@ export default function (wherdr) {
 | `wherdr.onNavigate(cb)` | `cb(path)` after each page change (`/`, `/settings?section=plugins`…). Returns a tracked, idempotent disposer. |
 | `wherdr.onAgents(cb)` | `cb(agents)` with copied `PublicAgent[]` snapshots whenever live state changes the projected agent list. Returns a tracked, idempotent disposer. |
 | `wherdr.mountHeaderAction(render)` | Mounts a widget into every `[data-wherdr="header-actions"]` slot (the Home header and each agent header). Returns a tracked, idempotent disposer. |
-| `wherdr.readDoc(name, { etag })` | Reads a core document declared in the manifest's `docs`. Resolves `{ value, etag }`, `{ notModified: true }` for a matching ETag, or `null`. |
+| `wherdr.sheet(opts)` | Opens a host-backed dialog or drawer sheet (`{ title, wide?, screen?, render, onClose? }`), closing any open plugin sheet first. Returns a tracked, idempotent `{ close() }` handle. |
+| `wherdr.open(agentId, opts?)` | Closes any active plugin sheet, optionally sets view mode (`{ mode: 'chat' \| 'term' }`), and navigates to the agent pane. Resolves `true` if opened, or `false`. |
+| `wherdr.readDoc(name, opts?)` | Reads a core document declared in the manifest's `docs` (`{ etag?, session? }`). Resolves `{ value, etag }`, `{ notModified: true }` for a matching ETag, or `null`. |
+| `wherdr.onDoc(cb)` | Subscribes to live document invalidations (`{ session, machine, name, version }`) filtered to declared `manifest.docs` and owned `plugin.<id>.*` names. Returns a tracked, idempotent disposer. |
+| `wherdr.writeDoc(name, value, version, opts?)` | Writes an owned `plugin.<id>.*` document declared in the manifest (`version >= 0`, optional `{ session? }`) using compare-and-set. Resolves `{ ok: true, version, etag }`, `{ conflict: true }` on conflict, or `null`. |
 
 ### Drafts (`wherdr.draft`)
 
@@ -206,6 +213,27 @@ state the client already holds over `/ws/events`, with zero extra network reques
 - **Never exposed.** Internal transport and host fields (`coreAddress`, socket paths, SSH targets, working directories `cwd`, transcript `agentSession` ids, connection errors, and any session name) are never projected because they are internal routing/host details plugins do not need and must not read or mutate.
 - **Copied snapshots and zero idle cost.** Every call to `agents()`, `machines()`, and every `onAgents(cb)` delivery receives freshly copied objects and `labels` maps, so mutating them changes nothing in wherdr or other plugins. `onAgents(cb)` watches state only while subscribers exist and ignores pushes whose projected `PublicAgent[]` list did not change.
 
+### Sheets and agent navigation (`wherdr.sheet`, `wherdr.open`)
+
+`wherdr.sheet(opts)` opens one host-backed modal or drawer sheet (`wide` or full-`screen` optional) and replaces any previously open plugin sheet:
+
+```js
+const sheet = wherdr.sheet({
+  title: 'Tasks',
+  wide: true,
+  render(el, ctl) {
+    const btn = document.createElement('button')
+    btn.textContent = 'Open worker'
+    btn.onclick = () => wherdr.open('w1:p2', { mode: 'chat' })
+    el.appendChild(btn)
+    return () => btn.remove()
+  },
+  onClose() { /* optional cleanup after dismiss */ },
+})
+```
+
+`render(el, ctl)` may return a cleanup function synchronously or as a promise, and `ctl.close()` dismisses the sheet cleanly. Calling `await wherdr.open(agentId, { mode })` closes any active plugin sheet, optionally sets the pane view mode (`'chat'` or `'term'`), and opens `/a/<agentId>`.
+
 ### Core documents (`wherdr.readDoc`)
 
 A plugin can read a herdr-core document only when its manifest declares the name:
@@ -229,23 +257,45 @@ the plugin must be installed and running on the device, and the name is refused 
 the same headers and body whether or not the document exists, and is decided before any core
 call, so the route cannot be used to probe which documents are there.
 
-The route reads only the session in `HC_SOCKET`, with `doc.get { name }`: never `on`, another
-machine or another session, and it never writes, lists terminals or reads another plugin's names.
-It answers `Cache-Control: no-store` and `ETag: "<version>"`, and `304` to a matching
-`If-None-Match`. When herdr-core is unavailable it answers `503`, the route's usual unavailable
-answer; a name allowed but unreadable never reveals whether the document exists.
+By default the route targets the primary session in `HC_SOCKET` (or a specific session when `{ session }` is passed, except `herdr-app` which is always refused), never `on`, another machine, terminal lists, or another plugin's `plugin.<other>.*` namespace. It answers `Cache-Control: no-store` and `ETag: "<version>"`, and `304` to a matching `If-None-Match`. When herdr-core is unavailable it answers `503`, the route's usual unavailable answer; a name allowed but unreadable never reveals whether the document exists.
 
-This is a **narrow read route, not a permission**: plugins still run with full access to the page
-and its API (above), and `fetch('/api/*')` is outside the plugin contract. The rule only keeps a
-declared, read-only path convenient and small.
+This is a **narrow document route, not a permission**: plugins still run with full access to the page
+and its API (above), and `fetch('/api/*')` is outside the plugin contract. The rule only keeps declared reads and plugin-owned writes convenient and small.
+
+### Live document updates and writes (`wherdr.onDoc`, `wherdr.writeDoc`)
+
+`wherdr.onDoc(cb)` pushes server-broadcast document invalidations from `/ws/events` without polling timers:
+
+```js
+const off = wherdr.onDoc(async ({ session, name }) => {
+  const res = await wherdr.readDoc(name, { etag: lastEtag, session })
+  if (res && 'value' in res) {
+    lastEtag = res.etag
+    renderState(res.value)
+  }
+})
+```
+
+Incoming events carry copied `{ session, machine, name, version }` snapshots and are filtered by the host to documents declared in the plugin's `manifest.docs` or owned `plugin.<id>.*` names (enforcing longest-prefix ownership when plugin ids share a dotted prefix, and never delivering `herdr-app` or another plugin's namespace).
+
+Plugins may persist their own state under `plugin.<id>.*` (also listed in `manifest.docs` so server routes allow it) with optimistic compare-and-set via `wherdr.writeDoc(name, value, version, opts?)`:
+
+```js
+const res = await wherdr.writeDoc('plugin.my-plugin.state', { count: 1 }, currentVersion)
+if (res && 'ok' in res) {
+  currentVersion = res.version // updated ETag is in res.etag
+} else if (res && 'conflict' in res) {
+  // Version mismatch (HTTP 409): re-read before retrying
+}
+```
 
 ### Lifecycle and failure isolation
 
 The host owns registration lifecycles:
 
-- **Tracked, idempotent disposers.** Every registration call (`onNavigate`, `onAgents`, `mountHeaderAction`) returns a disposer `() => void` that can be called safely more than once.
-- **Cleaned up on stop.** Stopping a plugin — by flipping its switch off, updating or removing it, turning [Community plugins](#community-plugins-switch) off, or after an error — automatically disposes all of its registrations, whether `deactivate()` is missing, throws synchronously, or returns a rejected promise.
-- **Failures are isolated.** A plugin that throws while loading or activating, does not answer within 8 seconds, has no valid default export, or whose host-invoked callback (`onNavigate`, `onAgents`, `mountHeaderAction` renderer) throws or returns a rejected promise, is **disabled**: its registrations are disposed and Settings › Plugins shows it as "Disabled after an error" with the message. Other plugins and the app keep working, and flipping its switch tries it again. Errors thrown inside your own DOM event listeners (such as a button's `click` handler) are yours to catch.
+- **Tracked, idempotent disposers.** Every registration call (`onNavigate`, `onAgents`, `onDoc`, `mountHeaderAction`, and `sheet` handles) returns a disposer/close callback (`() => void`) that can be called safely more than once.
+- **Cleaned up on stop.** Stopping a plugin — by flipping its switch off, updating or removing it, turning [Community plugins](#community-plugins-switch) off, or after an error — automatically disposes all of its registrations (and closes any open `sheet`), whether `deactivate()` is missing, throws synchronously, or returns a rejected promise.
+- **Failures are isolated.** A plugin that throws while loading or activating, does not answer within 8 seconds, has no valid default export, or whose host-invoked callback (`onNavigate`, `onAgents`, `onDoc`, `mountHeaderAction` renderer, or `sheet` `render`/`onClose`) throws or returns a rejected promise, is **disabled**: its registrations are disposed and Settings › Plugins shows it as "Disabled after an error" with the message. Other plugins and the app keep working, and flipping its switch tries it again. Errors thrown inside your own DOM event listeners (such as a button's `click` handler) are yours to catch.
 
 ### Markers: `data-wherdr`
 
@@ -269,6 +319,7 @@ marker on each `onNavigate`, or observe the document, rather than once at load.
 
 ### Not yet
 
-Signing or permissions for plugins, and writes to core documents. The document
-route above is read-only; a plugin's CSS is its own business: use wherdr's theme
-variables (`var(--line)`, `var(--dim)`…) to blend in.
+Signing or permissions for plugins, and writes to shared or host-owned core
+documents (`writeDoc` applies only to the plugin's own `plugin.<id>.*`
+namespace; shared documents remain read-only for plugins). A plugin's CSS is its
+own business: use wherdr's theme variables (`var(--line)`, `var(--dim)`…) to blend in.
