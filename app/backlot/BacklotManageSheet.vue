@@ -3,8 +3,9 @@
 import { computed, ref } from 'vue'
 import type { BacklotArchivedStudio, BacklotCatalog, BacklotStudio } from '#shared/backlot'
 import AppSheet from '~/components/AppSheet.vue'
-import BacklotNewStudioSheet, { type BacklotQueueLike } from '~/backlot/BacklotNewStudioSheet.vue'
-import BacklotArchiveSheet, { type ArchiveSheetMode } from '~/backlot/BacklotArchiveSheet.vue'
+import BacklotNewStudioSheet from '~/backlot/BacklotNewStudioSheet.vue'
+import BacklotArchiveSheet from '~/backlot/BacklotArchiveSheet.vue'
+import type { ArchiveSheetMode, BacklotQueueLike } from '~/backlot/archiveHelpers'
 import { useInjectedBacklot } from '~/backlot/studioSheetContext'
 import './manageSheet.css'
 

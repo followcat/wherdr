@@ -1,8 +1,11 @@
 // Pure request builders and toast-restore coordinator for BacklotArchiveSheet.
 import type { BacklotReqAction } from '#shared/backlot'
-import type { BacklotQueueLike } from '~/backlot/BacklotReposBrowser.vue'
-import { extractDryRunConfirmToken } from '~/backlot/reqQueue'
+import { extractDryRunConfirmToken, type BacklotEnqueueOptions, type BacklotReqOutcome } from '~/backlot/reqQueue'
 import { extractDryRunReportLines, extractRestoreRenamedFlag } from '~/backlot/castToml'
+
+export interface BacklotQueueLike {
+  enqueue: (action: BacklotReqAction, options?: BacklotEnqueueOptions) => Promise<BacklotReqOutcome>
+}
 
 export type ArchiveSheetMode = 'finish' | 'prune' | 'delete' | 'restore'
 

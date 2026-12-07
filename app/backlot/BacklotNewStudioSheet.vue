@@ -81,7 +81,7 @@ function onSelectRepo(entry: RepoEntry) {
 }
 
 function enqueueAsUser(action: BacklotReqAction): Promise<BacklotReqOutcome> {
-  if (!effQueue.value) return Promise.resolve({ ok: false, req_id: '', ts_ms: Date.now(), code: 'no_queue', error: t('Backlot request queue is unavailable.') })
+  if (!effQueue.value) return Promise.resolve({ ok: false, req_id: '', ts_ms: Date.now(), code: 'write_failed', error: t('Backlot request queue is unavailable.') })
   return effQueue.value.enqueue(action, { machine: effTarget.value.machine, session: effTarget.value.session, as: 'user' })
 }
 

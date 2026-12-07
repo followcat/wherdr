@@ -68,6 +68,7 @@ function makeDemoStudio(id: string, title: string, next: string, now: number): B
     requirement_version: 1,
     next,
     waiting: 0,
+    open_reviews: 0,
     tasks_done: 0,
     tasks_total: 0,
     roles: [
