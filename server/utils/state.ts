@@ -137,7 +137,14 @@ export const corePool = createCorePool({
   enrich: enrichEntryState,
   onAlert: (entry, machineKey, address, kind) => { notifyCorePane(entry, machineKey, address, kind).catch(e => log('notification:', e.message)) },
   onEvent: (entry, event) => { handleCoreEvent(entry, event) },
-  onChange: (entry) => { gateForEntry(entry).schedule() },
+  onChange: (entry, what) => {
+    if (what === 'snapshot' && backlotPushEnabled) {
+      queueMicrotask(() => {
+        if (backlotPushEnabled) void scanBacklotPush(corePool.entries()).catch(e => log('backlot notification:', e instanceof Error ? e.message : e))
+      })
+    }
+    gateForEntry(entry).schedule()
+  },
   onStatus: (entry) => { gateForEntry(entry).schedule() },
 })
 

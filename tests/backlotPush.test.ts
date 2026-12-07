@@ -239,8 +239,8 @@ describe('state core document events', () => {
       })
     })
     await new Promise<void>(resolve => server.listen(sock, resolve))
-    const emit = (event: object) => {
-      const line = JSON.stringify({ jsonrpc: '2.0', method: 'event', params: event }) + '\n'
+    const emit = (event: object, method = 'event') => {
+      const line = JSON.stringify({ jsonrpc: '2.0', method, params: event }) + '\n'
       for (const socket of subscribers) socket.write(line)
     }
 
@@ -282,6 +282,9 @@ describe('state core document events', () => {
       emit({ seq: 4, type: 'doc', machine: 'host-a', data: { name: 'backlot', version: 8 } })
       await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(2))
       expect(scan.mock.calls.at(-1)?.[2]).toBe(true)
+
+      emit({ seq: 5, terminals: [] }, 'missed')
+      await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(3))
     } finally {
       state?.stopPolling()
       for (const socket of sockets) socket.destroy()
