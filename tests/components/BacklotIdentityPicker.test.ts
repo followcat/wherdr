@@ -132,3 +132,47 @@ it('uses USelect automatically when runner or model options exceed four items', 
   expect(w.find('[data-testid="many-model"] button').exists()).toBe(true)
   expect(w.find('[data-testid="many-effort"] .hw-seg').exists()).toBe(true)
 })
+
+it('treats wire runner status "found" as ready alongside "available", "ok", and "ready"', async () => {
+  const runner = ref('')
+  const model = ref('')
+  const effort = ref('')
+  const runners: BacklotRunnerInfo[] = [
+    {
+      runner: 'local-unavailable',
+      status: 'needs_path',
+      needs_path: true,
+      models: [],
+      efforts: [],
+    },
+    {
+      runner: 'codex',
+      status: 'found',
+      needs_path: false,
+      models: ['gpt-5.4'],
+      efforts: ['xhigh', 'high'],
+    },
+  ]
+
+  const Host = defineComponent({
+    components: { BacklotIdentityPicker },
+    setup: () => ({ runners, runner, model, effort }),
+    template: `
+      <BacklotIdentityPicker
+        v-model:runner="runner"
+        v-model:model="model"
+        v-model:effort="effort"
+        :runners="runners"
+        test-id-prefix="found"
+      />
+    `,
+  })
+
+  w = await mountSuspended(Host, { attachTo: document.body })
+  await nextTick()
+
+  expect(runner.value).toBe('codex')
+  expect(model.value).toBe('gpt-5.4')
+  expect(effort.value).toBe('xhigh')
+  expect(w.find('[data-testid="found-runner-note"]').exists()).toBe(false)
+})

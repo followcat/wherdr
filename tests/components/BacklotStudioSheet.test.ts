@@ -14,6 +14,8 @@ import type {
   BacklotSummary,
   BacklotTask,
 } from '#shared/backlot'
+import { useRouter } from '#app'
+import AppSheet from '~/components/AppSheet.vue'
 import BacklotStudioSheet from '~/backlot/BacklotStudioSheet.vue'
 import MenuSheet from '~/components/MenuSheet.vue'
 import { menuState } from '~/composables/useUi'
@@ -647,4 +649,21 @@ it('handles Task MenuSheet Priority, Pause (required 1-line reason), Resume, and
     task: 'T1',
     reason: 'superseded by T4',
   }))
+})
+
+it('binds AppSheet routed prop to Boolean(route.query.studio) for phone Back vs ?studio= navigation', async () => {
+  const router = useRouter()
+  await router.replace('/')
+  const s = studio({ id: 'acme-shop' })
+  try {
+    await mountSheet(s, { catalog: testCatalog })
+    await wait('[data-testid="backlot-studio-sheet"]')
+    expect(w!.findComponent(AppSheet).props('routed')).toBe(false)
+
+    await router.replace('/?studio=acme-shop')
+    await vi.waitFor(() => expect(w!.findComponent(AppSheet).props('routed')).toBe(true))
+  }
+  finally {
+    await router.replace('/')
+  }
 })

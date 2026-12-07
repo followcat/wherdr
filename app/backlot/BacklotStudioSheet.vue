@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// Principle-1 studio detail sheet mounted over AppSheet (:routed="true") using
+// Principle-1 studio detail sheet mounted over AppSheet (:routed="Boolean(route.query.studio)") using
 // BacklotHostAdapter + BacklotReqQueue. Zero permission-prompt or terminal-control actions.
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { UIcon } from '#components'
@@ -45,6 +45,8 @@ const adapter = computed(() => props.adapter ?? injected?.adapter ?? fallback!.a
 const store = computed(() => props.store ?? injected?.store ?? fallback!.store)
 const queue = computed(() => props.queue ?? injected?.queue ?? fallback!.queue)
 
+const route = useRoute()
+const isStudioRouted = computed(() => Boolean(route.query.studio))
 const target = computed(() => store.value.studioSheetTarget.value)
 const open = computed<boolean>({
   get: () => Boolean(target.value),
@@ -264,7 +266,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <AppSheet v-model:open="open" :title="sheetTitle" wide screen routed>
+  <AppSheet v-model:open="open" :title="sheetTitle" wide screen :routed="isStudioRouted">
     <div v-if="hit && studio" class="bls" data-testid="backlot-studio-sheet">
       <div class="bls-head">
         <span class="card-state" :class="studioVisualState(studio)" :title="t(STATE_LABEL[studioVisualState(studio)])" aria-hidden="true"><i /></span>

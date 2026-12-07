@@ -2,7 +2,7 @@
 // Phone-first + 920 px 2-column desktop Hollywood Call Sheet inside AppSheet:
 // stopped-server command banner, overseer strip / setup card, Waiting on you,
 // Studios switcher, Round-8 Exchange, and sticky Tell Hollywood footer.
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import './callSheet.css'
 import BacklotCallSheetExchange from './BacklotCallSheetExchange.vue'
 import BacklotCallSheetSetup from './BacklotCallSheetSetup.vue'
@@ -83,12 +83,22 @@ async function copyStartCommand() {
     await navigator.clipboard?.writeText(cmd)
     copiedCmd.value = true
     if (copyTimer) clearTimeout(copyTimer)
-    copyTimer = setTimeout(() => { copiedCmd.value = false }, 2000)
+    copyTimer = setTimeout(() => {
+      copiedCmd.value = false
+      copyTimer = null
+    }, 2000)
   }
   catch {
     copiedCmd.value = false
   }
 }
+
+onBeforeUnmount(() => {
+  if (copyTimer) {
+    clearTimeout(copyTimer)
+    copyTimer = null
+  }
+})
 
 const tellDraft = ref('')
 const tellDisabled = computed(() => Boolean(stoppedServer.value) || hollywoodUnconfigured.value || tellSending.value)
@@ -126,7 +136,7 @@ async function submitTell() {
             {{ tl(`Start the server for session “${stoppedServer.sessionName}”, then updates resume automatically.`) }}
           </p>
           <div class="bl-cs-cmd-row">
-            <code class="bl-cs-cmd" data-testid="backlot-stopped-cmd">{{ stoppedServer.command }}</code>
+            <code class="bl-cs-code bl-cs-cmd" data-testid="backlot-stopped-cmd">{{ stoppedServer.command }}</code>
             <button
               type="button"
               class="bl-cs-btn"
@@ -177,8 +187,8 @@ async function submitTell() {
                 <span v-if="buckets.urgentCount" :class="{ 'tone-blocking': buckets.blockingCount > 0, 'tone-warn': buckets.blockingCount === 0 }">
                   {{ tl(`${buckets.urgentCount} urgent`) }}
                 </span>
-                <span v-if="buckets.asksCount" class="tone-asks">{{ tl(`${buckets.asksCount} asks`) }}</span>
-                <span v-if="buckets.cardsCount" class="tone-cards">{{ tl(`${buckets.cardsCount} cards`) }}</span>
+                <span v-if="buckets.asksCount" class="tone-asks">{{ tl(`${buckets.asksCount} ${buckets.asksCount === 1 ? 'ask' : 'asks'}`) }}</span>
+                <span v-if="buckets.cardsCount" class="tone-cards">{{ tl(`${buckets.cardsCount} ${buckets.cardsCount === 1 ? 'card' : 'cards'}`) }}</span>
                 <span v-if="buckets.readyCount" class="tone-ready">{{ tl(`${buckets.readyCount} ready`) }}</span>
               </div>
             </section>

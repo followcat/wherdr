@@ -20,7 +20,7 @@ const runner = defineModel<string>('runner', { default: '' })
 const model = defineModel<string>('model', { default: '' })
 const effort = defineModel<string>('effort', { default: '' })
 
-const READY_STATUSES = new Set(['available', 'ok', 'ready'])
+const READY_STATUSES = new Set(['available', 'ok', 'ready', 'found'])
 
 const selectedRunner = computed(() => props.runners.find(r => r.runner === runner.value) ?? null)
 

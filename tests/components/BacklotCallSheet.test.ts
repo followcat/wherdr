@@ -267,6 +267,12 @@ it('shows ordered Waiting on you with zero Allow/Deny buttons, Studio navigation
   const sheet = await mountSuspended(BacklotCallSheet, { global, attachTo: document.body })
   try {
     await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-call-sheet"]')).not.toBeNull())
+    const bucketText = document.querySelector('.bl-cs-bucket-bar')?.textContent ?? ''
+    expect(bucketText).toContain('1 studio')
+    expect(bucketText).toContain('1 ask')
+    expect(bucketText).toContain('1 card')
+    expect(bucketText).not.toContain('1 asks')
+    expect(bucketText).not.toContain('1 cards')
     const kinds = Array.from(document.querySelectorAll('[data-waiting-kind]')).map(el => el.getAttribute('data-waiting-kind'))
     expect(kinds).toEqual(['role-prompt', 'hollywood-blocked', 'role-ask', 'card', 'studio-ready'])
 
@@ -339,7 +345,9 @@ it('shows stopped-server banner with Copy button when no daemon pane is live, an
   const sheet = await mountSuspended(BacklotCallSheet, { global, attachTo: document.body })
   try {
     await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-stopped-banner"]')).not.toBeNull())
-    expect(document.querySelector('[data-testid="backlot-stopped-cmd"]')?.textContent).toBe('backlot server start')
+    const stoppedCmd = document.querySelector('[data-testid="backlot-stopped-cmd"]')
+    expect(stoppedCmd?.textContent).toBe('backlot server start')
+    expect(stoppedCmd?.classList.contains('bl-cs-code')).toBe(true)
     h.sessionPref.value = 'work'
     await vi.waitFor(() => {
       expect(document.querySelector('[data-testid="backlot-stopped-cmd"]')?.textContent).toBe('backlot server start --session work')

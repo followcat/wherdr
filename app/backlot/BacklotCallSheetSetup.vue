@@ -58,7 +58,7 @@ function submit() {
         {{ busy ? t('Setting up…') : t('Set up Hollywood') }}
       </button>
     </form>
-    <code v-else class="bl-cs-cmd">backlot hollywood setup</code>
+    <code v-else class="bl-cs-code bl-cs-cmd">backlot hollywood setup</code>
   </section>
 </template>
 
