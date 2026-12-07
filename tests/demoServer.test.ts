@@ -279,4 +279,94 @@ describe('demo server', () => {
     s.handle('POST', '/api/settings', { settings: { backlotEnabled: '0' } })
     expect(s.handle('GET', `/api/backlot/docs/backlot?session=${sess}`).status).toBe(404)
   })
+
+  it('supports W5 backlot management actions (repos, studio-new, finish, prune, delete, restore) with confirm tokens', () => {
+    const c = clock()
+    const s = new DemoServer(c)
+    const sess = 's0123456789abcdef'
+
+    const cat = s.handle('GET', `/api/backlot/docs/backlot-cat?session=${sess}`).body as {
+      value: {
+        default_cast: { producer?: { runner?: string } } | null
+        archived: Array<{ name: string, studio: string }>
+      }
+    }
+    expect(cat.value.default_cast?.producer?.runner).toBe('claude')
+    expect(cat.value.archived.map(a => a.studio)).toContain('acme-api')
+
+    const enqueue = (version: number, reqId: string, action: Record<string, unknown>, confirmToken: string | null = null) => {
+      const r = s.handle('POST', `/api/backlot/docs/plugin.backlot.req?session=${sess}`, {
+        version,
+        value: {
+          schema: 'backlot-req/1',
+          queue: [{ req_id: reqId, ts_ms: c.now(), confirm_token: confirmToken, as: 'user', action }],
+        },
+      })
+      expect(r.status).toBe(200)
+      c.advance(100)
+      const res = s.handle('GET', `/api/backlot/docs/plugin.backlot.res?session=${sess}`).body as {
+        value: { acks: Array<{ req_id: string, ok: boolean, error?: string, result?: Record<string, unknown> }> }
+      }
+      return res.value.acks.find(a => a.req_id === reqId)!
+    }
+
+    // 1. repos browse
+    const reposAck = enqueue(1, 'r-repos', { kind: 'repos' })
+    expect(reposAck.ok).toBe(true)
+    expect((reposAck.result as { entries: Array<{ name: string, kind: string }> }).entries.some(e => e.kind === 'repo')).toBe(true)
+
+    // 2. studio-new dry_run then commit
+    const cast = '[producer]\nrunner = "claude"\nmodel = "claude-sonnet-4-5"\neffort = "high"\n[director]\nrunner = "claude"\nmodel = "claude-opus-4-1"\neffort = "high"\n[writer]\nrunner = "codex"\nmodel = "gpt-5-codex"\neffort = "medium"\n[[candidates]]\nname = "actor-a"\nrunner = "claude"\nmodel = "claude-sonnet-4-5"\neffort = "high"\n'
+    const newDry = enqueue(2, 'r-new-dry', { kind: 'studio-new', id: 'acme-docs', title: 'Acme Docs', repo: '/home/user/code/acme-docs', cast, dry_run: true })
+    expect(newDry.ok).toBe(true)
+    expect(newDry.result).toMatchObject({ studio: 'acme-docs', dry_run: true })
+
+    const newCommit = enqueue(3, 'r-new-ok', { kind: 'studio-new', id: 'acme-docs', title: 'Acme Docs', repo: '/home/user/code/acme-docs', cast })
+    expect(newCommit.ok).toBe(true)
+
+    // 3. studio-finish then studio-prune (with confirm_token)
+    const finAck = enqueue(4, 'r-fin', { kind: 'studio-finish', studio: 'acme-docs', force: true })
+    expect(finAck.ok).toBe(true)
+
+    const pruneDry = enqueue(5, 'r-prune-dry', { kind: 'studio-prune', studio: 'acme-docs', dry_run: true })
+    expect(pruneDry.ok).toBe(true)
+    const pruneToken = (pruneDry.result as { confirm_token: string }).confirm_token
+    expect(pruneToken).toMatch(/^[a-f0-9]{64}$/)
+
+    const pruneBad = enqueue(6, 'r-prune-bad', { kind: 'studio-prune', studio: 'acme-docs' }, 'wrong-token')
+    expect(pruneBad.ok).toBe(false)
+
+    const pruneOk = enqueue(7, 'r-prune-ok', { kind: 'studio-prune', studio: 'acme-docs' }, pruneToken)
+    expect(pruneOk.ok).toBe(true)
+
+    // 4. studio-delete dirty-worktree gate on acme-shop + archive creation
+    const delDryDirty = enqueue(8, 'r-del-dirty', { kind: 'studio-delete', studio: 'acme-shop', dry_run: true })
+    expect(delDryDirty.ok).toBe(true)
+    expect((delDryDirty.result as { report: { dirty: boolean } }).report.dirty).toBe(true)
+    const delDirtyToken = (delDryDirty.result as { confirm_token: string }).confirm_token
+
+    const delRefused = enqueue(9, 'r-del-refused', { kind: 'studio-delete', studio: 'acme-shop' }, delDirtyToken)
+    expect(delRefused.ok).toBe(false)
+
+    const delDryForce = enqueue(10, 'r-del-force-dry', { kind: 'studio-delete', studio: 'acme-shop', dry_run: true, force: true })
+    const delForceToken = (delDryForce.result as { confirm_token: string }).confirm_token
+    const delForceOk = enqueue(11, 'r-del-force-ok', { kind: 'studio-delete', studio: 'acme-shop', force: true }, delForceToken)
+    expect(delForceOk.ok).toBe(true)
+    const archivedName = (delForceOk.result as { archived: string }).archived
+
+    // 5. studio-restore non-renamed then renamed (confirm_token)
+    const restDry = enqueue(12, 'r-rest-dry', { kind: 'studio-restore', archived: archivedName, dry_run: true })
+    expect(restDry.ok).toBe(true)
+    const restOk = enqueue(13, 'r-rest-ok', { kind: 'studio-restore', archived: archivedName })
+    expect(restOk.ok).toBe(true)
+
+    const renDry = enqueue(14, 'r-ren-dry', { kind: 'studio-restore', archived: 'acme-api-20261201', name: 'acme-api-copy', dry_run: true })
+    expect(renDry.ok).toBe(true)
+    const renToken = (renDry.result as { confirm_token: string }).confirm_token
+    expect(renToken).toMatch(/^[a-f0-9]{64}$/)
+    const renBad = enqueue(15, 'r-ren-bad', { kind: 'studio-restore', archived: 'acme-api-20261201', name: 'acme-api-copy' }, null)
+    expect(renBad.ok).toBe(false)
+    const renOk = enqueue(16, 'r-ren-ok', { kind: 'studio-restore', archived: 'acme-api-20261201', name: 'acme-api-copy' }, renToken)
+    expect(renOk.ok).toBe(true)
+  })
 })

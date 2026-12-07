@@ -4,7 +4,7 @@
 // project's coordinator and task agent run on a second machine, offline. Everything here is fiction, in
 // English, with no real path, machine, person or conversation.
 import type { BackgroundJob, ChatItem, MachineInfo, ModelInfo, OmpToolView, Pane, Quotas, SessionInfo, Tab, Workspace } from '#shared/types'
-import { BACKLOT_WIRE_VERSION, type BacklotCatalog, type BacklotSummary } from '../../shared/backlot'
+import { BACKLOT_WIRE_VERSION, type BacklotCatalog, type BacklotDefaultCast, type BacklotSummary } from '../../shared/backlot'
 import type { TaskAgent } from '#shared/pm/taskAgents'
 
 export const HOME = '/Users/demo'
@@ -22,6 +22,7 @@ export const CLAUDE_WEB = 'w4:p1'
 export const DEV_SERVER = 'w4:p2'
 export const STUDIO_PRODUCER = 'w6:p1'
 export const STUDIO_ACTOR = 'w6:p2'
+export const STUDIO_SERVER = 'w6:p3'
 export const STUDIO_SESSION = 's0123456789abcdef'
 
 // The offline machine: its last known terminals (herdr-core keeps them until it is back).
@@ -73,6 +74,7 @@ export function tabs(): Tab[] {
   return [
     one('w0', ALFRED), one('w1', COORD), one('w5', WEB_COORD), one('w2', CODEX), one('w3', OMP),
     { ...oneTab('w6', 't1', STUDIO_PRODUCER, 'producer'), session: 'studio' }, { ...oneTab('w6', 't2', STUDIO_ACTOR, 'actor-b t2'), session: 'studio' },
+    { ...oneTab('w6', 't3', STUDIO_SERVER, 'backlot-server'), session: 'studio' },
     one(`${REMOTE}~w6`, DOCS_COORD, REMOTE), one(`${REMOTE}~w7`, DOCS_WORKER, REMOTE),
     {
       id: 'w4:t1', workspace: 'w4', label: '1', number: 1,
@@ -107,6 +109,10 @@ export function panes(now: number): Pane[] {
       id: STUDIO_ACTOR, workspace: 'w6', tab: 'w6:t2', session: 'studio', agent: 'claude', cwd: `${HOME}/code/acme-shop`, status: 'blocked', model: MODELS.claude, stateSeq: 9, bornAt: now - 900_000,
       coreAddress: 'demo/studio-actor', name: 'bl-acme-shop-t2', backlotRole: 'actor-t2-c1', backlotStudio: 'acme-shop', prompt: approval('git status'),
       labels: { 'backlot.studio': 'acme-shop', 'backlot.role': 'actor-t2-c1', 'herdr.tab': 'actor-b t2' },
+    }),
+    pane({
+      id: STUDIO_SERVER, workspace: 'w6', tab: 'w6:t3', session: 'studio', agent: null, cwd: HOME, command: 'backlot server start', status: null, agentSession: null,
+      name: 'backlot-server', backlotRole: 'server', labels: { 'backlot.role': 'server' },
     }),
     // Their last known state: the coordinator and the task's agent were at work when it went offline.
     pane({ id: DOCS_COORD, machine: REMOTE, workspace: `${REMOTE}~w6`, agent: 'claude', cwd: `${HOME}/.wherdr/coordinators/DOCS`, status: 'working', model: MODELS.claude, stateSeq: 10, bornAt: now - 2000_000, coreAddress: 'mac-mini/coord-docs', preview: 'Putting an agent on DOCS-4.' }),
@@ -415,6 +421,58 @@ export function backlotSummaryDoc(now: number): BacklotSummary {
   }
 }
 
+export const DEFAULT_CAST: BacklotDefaultCast = {
+  producer: { runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
+  director: { runner: 'claude', model: 'claude-opus-4-1', effort: 'high' },
+  writer: { runner: 'codex', model: 'gpt-5-codex', effort: 'medium' },
+  candidates: [{ name: 'actor-a', runner: 'claude', model: 'claude-sonnet-4-5', effort: 'medium', permission_profile: 'worktree' }],
+  limits: { max_actors: 4 },
+}
+
+export interface DemoRepoEntry {
+  name: string
+  path: string
+  kind: 'dir' | 'repo'
+  in_use_studio?: string | null
+  branch?: string | null
+  members?: string[]
+  git?: boolean
+}
+
+export function backlotRepoEntries(from?: string, all = false): { cwd: string, entries: DemoRepoEntry[] } {
+  const cwd = from && from.startsWith(HOME) ? from : HOME
+  const codeDir = `${HOME}/code`
+  if (cwd === codeDir) {
+    return {
+      cwd,
+      entries: [
+        { name: 'examples', path: `${codeDir}/examples`, kind: 'dir' },
+        { name: 'acme-api', path: REPO, kind: 'repo', branch: 'main', git: true },
+        { name: 'acme-docs', path: DOCS, kind: 'repo', branch: 'main', git: true },
+        { name: 'acme-web', path: WEB, kind: 'repo', in_use_studio: 'acme-shop', branch: 'main', git: true },
+        ...(all ? [{ name: 'acme-notes', path: `${codeDir}/acme-notes`, kind: 'repo' as const, git: false }] : []),
+      ],
+    }
+  }
+  if (cwd === `${codeDir}/examples`) {
+    return {
+      cwd,
+      entries: [
+        { name: 'acme-starter', path: `${codeDir}/examples/acme-starter`, kind: 'repo', branch: 'main', git: true },
+      ],
+    }
+  }
+  return {
+    cwd: HOME,
+    entries: [
+      { name: 'code', path: codeDir, kind: 'dir' },
+      { name: 'acme-api', path: REPO, kind: 'repo', branch: 'main', git: true },
+      { name: 'acme-web', path: WEB, kind: 'repo', in_use_studio: 'acme-shop', branch: 'main', git: true },
+      ...(all ? [{ name: 'acme-docs', path: DOCS, kind: 'repo' as const, git: false }] : []),
+    ],
+  }
+}
+
 export function backlotCatalogDoc(now: number): BacklotCatalog {
   return {
     schema: 'backlot-catalog/1',
@@ -425,8 +483,17 @@ export function backlotCatalogDoc(now: number): BacklotCatalog {
       { runner: 'codex', status: 'ready', version: '0.1', path: '/usr/local/bin/codex', needs_path: false, models: ['gpt-5-codex'], efforts: ['low', 'medium', 'high'] },
     ],
     hollywood_cfg: null,
-    default_cast: null,
-    archived: [],
+    default_cast: DEFAULT_CAST,
+    archived: [
+      {
+        name: 'acme-api-20261201',
+        stamp: '20261201-120000',
+        studio: 'acme-api',
+        repo: REPO,
+        requirement: 'API rate limiter v1',
+        last_ms: now - 86_400_000,
+      },
+    ],
     home: HOME,
   }
 }

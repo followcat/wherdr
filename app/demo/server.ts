@@ -19,6 +19,7 @@ import { applySettingsPatch, cleanSettingsPatch, type SettingsMap } from '../../
 import { applySent, applyToggle, sanitizeChecklist, type ChecklistItem, type ChecklistMark, type ChecklistState } from '../../shared/checklist'
 import * as S from './scenario'
 import { DemoPm } from './pm'
+import { applyDemoBacklotManagementAction, type DemoActionOutcome } from './backlotActions'
 
 export const DEMO_REFUSAL = 'Demo — nothing runs here. Install wherdr to drive your own agents.'
 
@@ -93,9 +94,10 @@ export class DemoServer {
   private backlotRes: BacklotDocEntry<BacklotResDoc>
   private backlotDocs: Record<string, string>
   private processedReqIds = new Set<string>()
-  private pendingReqs: Array<{ req_id: string, action: unknown }> = []
+  private pendingReqs: Array<{ req_id: string, confirm_token: string | null, action: unknown }> = []
   private reqFlushScheduled = false
   private exchangeSeq = 1
+  private dirtyStudios = new Set<string>(['acme-shop'])
 
   interactiveScreen(id: string): string | null {
     const menu = this.interactive.get(id)
@@ -558,7 +560,7 @@ export class DemoServer {
     for (const item of parsed.queue) {
       if (this.processedReqIds.has(item.req_id)) continue
       this.processedReqIds.add(item.req_id)
-      this.pendingReqs.push({ req_id: item.req_id, action: item.action })
+      this.pendingReqs.push({ req_id: item.req_id, confirm_token: item.confirm_token ?? null, action: item.action })
     }
     const nextEtag = `"${this.backlotReq.version}"`
     this.emitDoc('plugin.backlot.req', this.backlotReq.version)
@@ -575,6 +577,7 @@ export class DemoServer {
     if (!batch.length) return
     const now = this.clock.now()
     let summaryChanged = false
+    let catalogChanged = false
     const acks: BacklotResAck[] = [...this.backlotRes.value.acks]
     for (const entry of batch) {
       const validated = validateBacklotReqAction(entry.action)
@@ -582,8 +585,9 @@ export class DemoServer {
         acks.push({ req_id: entry.req_id, ok: false, ts_ms: now, error: validated.error })
         continue
       }
-      const outcome = this.applyBacklotAction(validated.action, now)
+      const outcome = this.applyBacklotAction(validated.action, entry.confirm_token, now)
       if (outcome.mutated) summaryChanged = true
+      if (outcome.catalogMutated) catalogChanged = true
       acks.push({
         req_id: entry.req_id,
         ok: outcome.ok,
@@ -597,6 +601,11 @@ export class DemoServer {
       this.backlotSummary.version += 1
       this.emitDoc('backlot', this.backlotSummary.version)
     }
+    if (catalogChanged) {
+      this.backlotCat.value.ts_ms = now
+      this.backlotCat.version += 1
+      this.emitDoc('backlot-cat', this.backlotCat.version)
+    }
     this.backlotRes.value = {
       schema: 'backlot-res/1',
       acks: acks.slice(-BACKLOT_RES_ACKS_MAX),
@@ -605,8 +614,17 @@ export class DemoServer {
     this.emitDoc('plugin.backlot.res', this.backlotRes.version)
   }
 
-  private applyBacklotAction(action: BacklotReqAction, now: number): { ok: boolean, mutated: boolean, code?: string, error?: string, result?: Record<string, unknown> } {
+  private applyBacklotAction(action: BacklotReqAction, confirmToken: string | null, now: number): DemoActionOutcome {
     const summary = this.backlotSummary.value
+    const managed = applyDemoBacklotManagementAction({
+      action,
+      confirmToken,
+      summary,
+      catalog: this.backlotCat.value,
+      dirtyStudios: this.dirtyStudios,
+      now,
+    })
+    if (managed) return managed
     if (action.kind === 'design-sign') {
       const s = summary.studios.find(x => x.id === action.studio)
       if (!s?.design) return { ok: false, mutated: false, code: 'not_found', error: 'Studio design not found' }
