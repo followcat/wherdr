@@ -380,7 +380,6 @@ function publishMergedState() {
     const ids = p.coreAddress ? deliveredMemory().ids(p.coreAddress) : []
     if (ids.length) p.delivered = ids
   }
-  notifyScreenQuestions(new Map(next.panes.map(p => [p.id, lastCoreStatuses.get(p.id)])))
   // A task's question or permission gone from its agent leaves Tasks to review now (pmMechanic.ts).
   if (next.ok !== false) { const panes = next.panes; void import('./pmMechanic').then(m => m.clearGoneWaits(pmStore(), panes)).catch(() => {}) }
   const alive = new Set(next.panes.map(p => p.id))
@@ -390,6 +389,8 @@ function publishMergedState() {
   // A closed pane's cut outputs leave with it (server/utils/chatOut.ts).
   for (const pane of chatOut.panes()) if (!alive.has(pane)) chatOut.forget(pane)
   state = next
+  for (const id of lastCoreStatuses.keys()) if (!alive.has(id)) lastCoreStatuses.delete(id)
+  notifyScreenQuestions(new Map(next.panes.map(p => [p.id, lastCoreStatuses.get(p.id)])))
   const json = JSON.stringify(state)
   if (json !== stateJson) { stateJson = json; broadcastState() }
 }

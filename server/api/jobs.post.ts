@@ -9,7 +9,7 @@ export default defineApi(async (_event, b) => {
   const jobs = await transcripts.jobs(p)
   const target = jobs.findIndex(j => j.id === b.id)
   if (target < 0) throw new HerdrError('not_found', 'This job is no longer running')
-  const deps = coreInputDeps()
+  const deps = coreInputDeps(p.id)
   if (p.status === 'working' || await deps.field?.(p)) throw new HerdrError('busy', 'Claude is busy: stop the job from the Terminal tab')
   const r = await stopClaudeJob({
     keys: keys => deps.call('terminal.keys', { terminal: p.coreAddress, keys }, 10000),
