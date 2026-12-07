@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { createServer, type Socket } from 'node:net'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BacklotMachineView, BacklotRole, BacklotStudio } from '../shared/backlot'
 
@@ -205,4 +206,89 @@ describe('backlot push store maintenance', () => {
       logSpy.mockRestore()
     }
   })
+})
+
+describe('state core document events', () => {
+  it('broadcasts document metadata and wakes scanBacklotPush only when enabled', async () => {
+    const sock = path.join(dir, 'state-core.sock')
+    const sockets = new Set<Socket>()
+    const subscribers = new Set<Socket>()
+    const server = createServer((socket) => {
+      sockets.add(socket)
+      socket.on('error', () => {})
+      socket.once('close', () => { sockets.delete(socket); subscribers.delete(socket) })
+      let buffer = ''
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString()
+        let nl: number
+        while ((nl = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, nl).trim()
+          buffer = buffer.slice(nl + 1)
+          if (!line) continue
+          const request = JSON.parse(line)
+          if (request.method === 'events.subscribe') {
+            subscribers.add(socket)
+            socket.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { seq: 1, terminals: [] } }) + '\n')
+            continue
+          }
+          const result = request.method === 'terminal.list' ? { terminals: [], machines: [], hidden_finished: 0 }
+            : request.method === 'machine.list' ? { machines: [] }
+              : {}
+          socket.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\n')
+        }
+      })
+    })
+    await new Promise<void>(resolve => server.listen(sock, resolve))
+    const emit = (event: object) => {
+      const line = JSON.stringify({ jsonrpc: '2.0', method: 'event', params: event }) + '\n'
+      for (const socket of subscribers) socket.write(line)
+    }
+
+    const scan = vi.fn(() => Promise.resolve(0))
+    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ v: 1, settings: { backlotEnabled: '0' } }))
+    vi.resetModules()
+    vi.doMock('../server/utils/hcSessions', () => ({ scanHcSessionSockets: () => [] }))
+    vi.doMock('../server/utils/backlotPush', async () => ({
+      ...(await vi.importActual<typeof import('../server/utils/backlotPush')>('../server/utils/backlotPush')),
+      scanBacklotPush: scan,
+    }))
+    vi.stubEnv('HC_SOCKET', sock)
+    vi.stubEnv('HC_SOCKETS', '')
+
+    let state: typeof import('../server/utils/state') | undefined
+    try {
+      state = await import('../server/utils/state')
+      const sent: string[] = []
+      const docMessages = () => sent.map(msg => JSON.parse(msg) as { type?: string }).filter(msg => msg.type === 'doc')
+      state.eventClients.set('doc-test', { send: (msg: string) => sent.push(msg) } as never)
+      state.startPolling()
+      await vi.waitFor(() => expect(subscribers.size).toBe(1))
+
+      emit({ seq: 2, type: 'doc', machine: 'host-a', data: { name: 'backlot', version: 7 } })
+      await vi.waitFor(() => expect(docMessages()).toHaveLength(1))
+      expect(docMessages()[0]).toEqual({ type: 'doc', session: '', machine: 'host-a', name: 'backlot', version: 7 })
+      await new Promise(resolve => setTimeout(resolve, 120))
+      expect(scan).not.toHaveBeenCalled()
+
+      const settings = await import('../server/utils/settings')
+      await settings.patchSettings({ backlotEnabled: '1' })
+      await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(1))
+
+      emit({ seq: 3, type: 'doc', machine: 'host-a', data: { name: 'herdr-app', version: 1 } })
+      await vi.waitFor(() => expect(docMessages()).toHaveLength(2))
+      await new Promise(resolve => setTimeout(resolve, 80))
+      expect(scan).toHaveBeenCalledTimes(1)
+
+      emit({ seq: 4, type: 'doc', machine: 'host-a', data: { name: 'backlot', version: 8 } })
+      await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(2))
+      expect(scan.mock.calls.at(-1)?.[2]).toBe(true)
+    } finally {
+      state?.stopPolling()
+      for (const socket of sockets) socket.destroy()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      vi.doUnmock('../server/utils/hcSessions')
+      vi.doUnmock('../server/utils/backlotPush')
+      vi.unstubAllEnvs()
+    }
+  }, 10_000)
 })
