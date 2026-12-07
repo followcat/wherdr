@@ -17,6 +17,10 @@ export interface CoreSessionOptions {
   // The held terminals changed (snapshot or event); `doc`: a shared document changed.
   onChange?: (what: 'terminal' | 'doc' | 'snapshot') => void
   onStatus?: (connected: boolean) => void
+  // When a terminal's status last changed, read on its own (`terminal.get`). Cores up to
+  // 0.1.22 send `status_ms: null` for a remote machine's terminals in a snapshot, a
+  // `missed` list and `created`, while `terminal.get` has the real time.
+  statusTime?: (address: string) => Promise<number | null | undefined>
 }
 interface Resync { resync: true; seq: number; terminals: CoreTerminal[] }
 const MAX_LINE = 16 * 1024 * 1024
@@ -36,6 +40,38 @@ export class CoreSession {
   snapshot(): CoreTerminal[] | null { return this.ready ? [...this.terminals.values()] : null }
   get(address: string): CoreTerminal | undefined { return this.ready ? this.terminals.get(address) : undefined }
   get connected() { return this.ready }
+
+  // Terminals with a status but no time get it from `statusTime`, one after the other.
+  // Until it answers they show no time (never wherdr's clock); a time that arrived
+  // meanwhile (a live event) is kept. Each lookup belongs to the terminal as a snapshot,
+  // a resync or a created/restarted event gave it: one replaced since is discarded (the
+  // replacement has its own lookup).
+  private filling = false
+  private missing = new Set<string>()
+  private revision = 0
+  private revisions = new Map<string, number>()
+  private fill(addresses: Iterable<string>) {
+    if (!this.opts.statusTime) return
+    for (const a of addresses) {
+      this.revisions.set(a, ++this.revision)
+      const t = this.terminals.get(a)
+      if (t?.status && typeof t.status_ms !== 'number') this.missing.add(a)
+    }
+    if (this.filling) return
+    this.filling = true
+    void (async () => {
+      for (const a of this.missing) {
+        this.missing.delete(a)
+        const asked = this.revisions.get(a)
+        const ms = await this.opts.statusTime!(a).catch(() => null)
+        const t = this.terminals.get(a)
+        if (typeof ms !== 'number' || !t || typeof t.status_ms === 'number' || this.revisions.get(a) !== asked) continue
+        this.terminals.set(a, { ...t, status_ms: ms })
+        this.opts.onChange?.('terminal')
+      }
+      this.filling = false
+    })()
+  }
 
   start() {
     this.stopped = false
@@ -82,6 +118,7 @@ export class CoreSession {
       last = seq
       this.terminals = liveTerminals(terminals)
       this.opts.onChange?.('snapshot')
+      this.fill(this.terminals.keys())
     }
     const live = (event: CoreEvent | Resync) => {
       if ('resync' in event) return resync(event)
@@ -97,6 +134,7 @@ export class CoreSession {
       if (!what) return
       this.opts.onEvent?.(event, before, event.terminal ? this.terminals.get(event.terminal) : undefined)
       this.opts.onChange?.(what)
+      if (event.terminal && (event.type === 'created' || event.type === 'restarted')) this.fill([event.terminal])
     }
     const line = (text: string) => {
       let m: { id?: number; method?: string; params?: CoreEvent & { terminals?: CoreTerminal[] }; result?: { seq?: number; terminals?: CoreTerminal[] }; error?: { data?: { kind?: string } } }
@@ -111,6 +149,7 @@ export class CoreSession {
         this.delay = 250
         this.opts.onStatus?.(true)
         this.opts.onChange?.('snapshot')
+        this.fill(this.terminals.keys())
         for (const event of queue.splice(0)) live(event)
       } else if ((m.method === 'event' || m.method === 'missed') && m.params) {
         let item: CoreEvent | Resync = m.params

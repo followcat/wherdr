@@ -8,7 +8,7 @@ import { PATH_SETUP, type CoreAdminDeps } from './coreCreate'
 import { exec } from './pmLaunch'
 import type { PmStore } from './pmStore'
 import { mayMerge } from '../../shared/pm/guards'
-import { BB_STRATEGY, CODE, RETRY_MS, SCRIPT, SLOW, SLOW_SECS, allText, bbReady, errorText, keepsBranch, commandState, guardAction, isTransient, leaks, outputTail, prReady, readPrInfo, receiptId, runsState, type ActionResult, type GhRun, type PrInfo, type ShellResult } from '../../shared/pm/actions'
+import { BB_STRATEGY, CODE, CORE_BUSY, RETRY_MS, SCRIPT, SLOW, SLOW_SECS, allText, bbReady, errorText, keepsBranch, commandState, guardAction, isTransient, leaks, outputTail, prReady, readPrInfo, receiptId, runsState, type ActionResult, type GhRun, type PrInfo, type ShellResult } from '../../shared/pm/actions'
 import type { ResolvedGuards } from '../../shared/pm/guards'
 import type { BbStatus } from '../../shared/pm/actions'
 import { actionField, isPrMerge, type MergeBy, type StepAction } from '../../shared/pm/workflow'
@@ -151,6 +151,14 @@ export async function runAction(deps: ActionDeps, job: ActionJob): Promise<Actio
   }
 }
 
+// herdr-core's busy refusal is thrown (nothing ran): read here as a failed
+// command, so it passes by itself like any transient error.
+const tried = (sh: Shell, script: string, args: string[], input?: string): Promise<ShellResult> =>
+  sh(script, args, input).catch((e: Error) => {
+    if (!CORE_BUSY.test(e.message)) throw e
+    return { code: 1, out: '', err: e.message }
+  })
+
 // Runs a script in the worktree; a transient error is tried again, a timeout
 // too unless `once` (a merge cut off may have gone through). halted: the task
 // stopped during a wait, no new try (null).
@@ -158,7 +166,7 @@ async function run(deps: ActionDeps, script: string, args: string[], input?: str
 async function run(deps: ActionDeps, script: string, args: string[], input: string | undefined, once: boolean, halted: ActionJob['halted']): Promise<ShellResult | null>
 async function run(deps: ActionDeps, script: string, args: string[], input?: string, once = false, halted?: ActionJob['halted']) {
   for (let i = 0; ; i++) {
-    const r = await deps.sh(script, args, input)
+    const r = await tried(deps.sh, script, args, input)
     if (r.code === 0 || (once && r.code === null) || !isTransient(r.code, allText(r)) || i >= RETRY_MS.length) return r
     await (deps.sleep ?? pause)(RETRY_MS[i]!)
     if (await halted?.()) return null
@@ -195,7 +203,9 @@ async function perform(deps: ActionDeps, job: ActionJob, resumed = false): Promi
     }
     case 'github.pr': {
       const r = await run(deps, SCRIPT.pr, [wt, branch, a.base!, `${job.shown ?? job.task.id}: ${job.task.title}`], job.task.description || job.task.title)
-      return r.code === 0 ? { ok: true, link: lastLine(r.out) } : fail(r)
+      if (r.code !== 0) return fail(r)
+      const moved = /^branch (\S+)$/m.exec(r.out)?.[1]
+      return { ok: true, link: lastLine(r.out), ...(moved ? { branch: moved, note: `${branch} already had a merged PR: its later commits go on ${moved}` } : {}) }
     }
     case 'github.merge': {
       // Waits for GitHub to show a fresh push, or for the checks: later, a later pass looks again.
@@ -428,10 +438,11 @@ async function restricted(rules: BbRule[], branch: string, model: () => Promise<
 export async function watch(deps: Pick<ActionDeps, 'sh'>, job: Pick<ActionJob, 'action' | 'worktree'>): Promise<ActionResult> {
   const a = job.action
   if (a.source === 'command') {
-    const r = await deps.sh(SCRIPT.watchCommand, [job.worktree, a.command!])
+    const r = await tried(deps.sh, SCRIPT.watchCommand, [job.worktree, a.command!])
+    if (CORE_BUSY.test(r.err ?? '')) return { ok: false, later: true }
     return commandState(r.code, r.out)
   }
-  const r = await deps.sh(SCRIPT.ghRuns, [job.worktree, a.branch ?? '', a.workflow ?? ''])
+  const r = await tried(deps.sh, SCRIPT.ghRuns, [job.worktree, a.branch ?? '', a.workflow ?? ''])
   if (r.code !== 0) return isTransient(r.code, allText(r)) ? { ok: false, later: true } : { ok: false, error: `pipeline: ${lastLine(errorText(r)) || `exit code ${r.code}`}` }
   let runs: GhRun[]
   try { runs = JSON.parse(r.out.trim().split('\n').pop() || '[]') }
@@ -439,7 +450,9 @@ export async function watch(deps: Pick<ActionDeps, 'sh'>, job: Pick<ActionJob, '
   const st = runsState(runs)
   if (st.state === 'running') return { ok: false, later: true }
   if (st.state === 'done') return { ok: true, link: st.link }
-  const f = await deps.sh(SCRIPT.ghFailed, [job.worktree, String(st.run.databaseId)])
+  const f = await tried(deps.sh, SCRIPT.ghFailed, [job.worktree, String(st.run.databaseId)])
+  // Busy: the next poll reads what failed.
+  if (CORE_BUSY.test(f.err ?? '')) return { ok: false, later: true }
   const [jobs = '', ...tail] = f.out.split('\n')
   return { ok: false, error: `pipeline: ${st.run.workflowName || 'a run'} failed${jobs.trim() ? ` (${jobs.trim()})` : ''}: ${st.run.url}`, ...(tail.join('\n').trim() ? { detail: tail.join('\n').trim().slice(-2000) } : {}) }
 }

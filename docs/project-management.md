@@ -190,6 +190,9 @@ its message under the field and keeps what you typed.
   The color, picked from a small palette, is the project's key badge everywhere:
   its coordinator row and conversation header, board cards, the task sheet, its
   task agents' headers and *Tasks to review*.
+
+  <img src="screenshots/home-phone.png" width="260" alt="Home on a phone: the acme-api coordinator with its blue API badge and the acme-web coordinator with its violet WEB badge; task badges WEB-7, WEB-8 and API-13 take their project's color. Fictional demo data.">
+
 - **Coordinator name**: what the project's coordinator is called after its key badge,
   in its sidebar row, its conversation header and what names it (notifications,
   decisions, proposals). Empty: the project's name, which follows a rename.
@@ -433,6 +436,11 @@ project's, the step's, the task type's `start`) nor the repository's default bra
 and the task's log says why (*kept the remote branch task/WHR-12: commit
 1a2b3c4 was pushed after its merge*). A PR closed without a merge, or an
 archived task, keeps its branch.
+A task sent back after its PR was merged (from a later step, say) goes on with
+a new branch: at its PR step, the commits after the merged PR go on
+`task/WHR-12-2` (then `-3`…), rebased onto the base, with a new PR. The task
+follows that branch and PR from then on. When the PR's head already holds
+the task's commit, that merged PR is the step's PR, as before.
 In JSON, a task type may set `weight` (`light`, `standard` or `heavy`, see
 *Add task* under [Board](#board)).
 In a workspace's member project, a task type may also set `context` (`"all"` or
@@ -1389,7 +1397,11 @@ it follows you across devices like the Board's picker.
   writes its result in the task's History each time, even when it fails the
   same way. PR details that come back unreadable are read again (1, 2, 4 and
   8 minutes later), then the error ends with the last lines of the output,
-  private parts masked.
+  private parts masked. An action herdr-core refuses because 16 commands
+  already run on the machine (*16 execs are running already*) is tried again
+  in the same way, and a pipeline watch polls again later. wherdr's own
+  background reads run at most 8 at a time on each machine; a read that waits
+  longer than its own time limit for its turn is skipped.
 - **Ask the agent to fix it**: on a block the task's worker could fix (a
   failed step action such as a conflict, red checks, a refused push or new
   commits to review, a stalled or ended worker, a step past its time limit),
@@ -1765,6 +1777,10 @@ Once the cause is gone, the engine resumes it by itself, every minute:
 - **in order**: the tasks before it (`after`) first. A task that starts after
   one being resumed stays to do and *Waits for WEB-1 to resume*, never
   *stopped*; it starts once that one is done;
+- **herdr-core first**: a worker herdr-core resumed itself ([herdr-core](core.md#agent-actions))
+  is live again in its terminal: the engine finds it by its labels, takes it back (*herdr-core
+  resumed its worker after incident …: not started again*) and starts none. While wherdr runs or
+  at its start, a kept terminal herdr-core is bringing back counts as running: no incident;
 - **within the rules**: on its own machine when that machine has room and its
   account's pace lets it ([Machines](machines.md#manage-machines)), one start per machine and
   minute, never a second worker on the task;

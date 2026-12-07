@@ -1,8 +1,8 @@
 // A message shows in the conversation from the tap on Send: one bubble, from
 // "sending" to the server's record to the transcript, never two, never lost.
 import { describe, expect, it } from 'vitest'
-import { GONE_MAX_MS, type OutboxItem, REPEAT_MS, SETTLED_MS, SendTimeout, addSending, chainSend, failLocal, fromSaved, isRepeat, mergeSaved, newOutboxId, prune, recentSends, resend, settle, toSave, withOutbox } from '../app/utils/outbox'
-import { pendingQueue } from '../app/utils/pendingQueue'
+import { GONE_MAX_MS, type OutboxItem, REPEAT_MS, SETTLED_MS, SendTimeout, addSending, chainSend, dropLanded, failLocal, fromSaved, isRepeat, mergeSaved, newOutboxId, prune, recentSends, removedElsewhere, resend, settle, toSave, withOutbox } from '../app/utils/outbox'
+import { landedIn, pendingQueue } from '../app/utils/pendingQueue'
 import type { ChatItem, QueuedMessage } from '../shared/types'
 
 const T0 = Date.parse('2026-01-01T10:00:00Z')
@@ -187,7 +187,7 @@ describe('outbox: across a page reload', () => {
     box = settle(addSending(box, 'w-c', 'confirmed', T0 + 2), 'w-c', null, T0 + 3)
     const back = fromSaved(JSON.parse(JSON.stringify({ p1: toSave(box) })))
     expect(back.boxes).toEqual({ p1: [{ id: 'w-a', text: 'not sent', at: T0, state: 'failed', local: true }] })
-    expect(back.back).toEqual({ p1: [{ id: 'w-b', text: 'was sending', unsure: true }] })
+    expect(back.back).toEqual({ p1: [{ id: 'w-b', text: 'was sending', at: T0 + 1, unsure: true }] })
     expect(fromSaved('garbage')).toEqual({ boxes: {}, back: {} })
   })
 
@@ -197,5 +197,50 @@ describe('outbox: across a page reload', () => {
     expect(mergeSaved(other, new Set(['w-b']), [])).toEqual(other)
     // A record the tab owns is replaced by what it holds now (gone once confirmed).
     expect(mergeSaved(other, new Set(['w-a']), [])).toEqual([])
+  })
+})
+
+describe('outbox: a delivered message loses its "Not sent" record', () => {
+  const user = (text: string, at: number): ChatItem => ({ role: 'user', text, ts: new Date(at).toISOString() })
+  const photo = (name: string) => `/x/.cache/herdr-web/uploads/${name}`
+  const failed = (text: string) => failLocal(addSending([], 'w-a', text, T0), 'w-a')
+
+  it('drops a failed or sending record found in the conversation, keeps the rest', () => {
+    const items = [user('fix the build please', T0 + 2000)]
+    const box = [...failed('fix the build please'), ...addSending([], 'w-b', 'fix the build please', T0 + 1), ...failed('something else').map(q => ({ ...q, id: 'w-c' }))]
+    expect(dropLanded(box, q => landedIn(q, items)).map(q => q.id)).toEqual(['w-c'])
+  })
+
+  it('only a user message at or after the record matches', () => {
+    const q = failed('fix the build please')[0]!
+    expect(landedIn(q, [user('fix the build please', T0 - 60_000)])).toBe(false)
+    expect(landedIn(q, [{ role: 'assistant', text: 'fix the build please', ts: new Date(T0 + 1000).toISOString() }])).toBe(false)
+    expect(landedIn(q, [user('another message', T0 + 1000)])).toBe(false)
+    expect(landedIn({ ...q, at: undefined }, [user('fix the build please', T0 + 1000)])).toBe(false)
+    // The whole message, never a part of it.
+    const yes = failed('yes')[0]!
+    expect(landedIn(yes, [user('Yesterday the build failed', T0 + 1000)])).toBe(false)
+    expect(landedIn(q, [user('fix the build please, and the tests too', T0 + 1000)])).toBe(false)
+    expect(landedIn(yes, [user('Yes', T0 + 1000)])).toBe(true)
+  })
+
+  it('a message with photos needs the same photos', () => {
+    const text = `look at these\n${photo('a.jpg')}\n${photo('b.jpg')}`
+    const q = failed(text)[0]!
+    expect(landedIn(q, [user(`look at these\n${photo('a.jpg')}`, T0 + 1000)])).toBe(false)
+    expect(landedIn(q, [user(`look at these\n${photo('a.jpg')}\n${photo('b.jpg')}`, T0 + 1000)])).toBe(true)
+    const alone = failed(photo('c.jpg'))[0]!
+    expect(landedIn(alone, [{ ...user('[Image #1]', T0 + 1000), images: 1 }])).toBe(false)
+    expect(landedIn(alone, [user('Do not use c.jpg', T0 + 1000)])).toBe(false)
+    expect(landedIn(alone, [user(`${photo('c.jpg')}\n${photo('d.jpg')}`, T0 + 1000)])).toBe(false)
+    expect(landedIn(alone, [user(`${photo('c.jpg')}\n[Image #1]`, T0 + 1000)])).toBe(true)
+  })
+
+  it('a record another tab removed from storage is not written back', () => {
+    const mine = toSave(failed('fix the build please'))
+    expect([...removedElsewhere([], new Set(['w-a']), mine)]).toEqual(['w-a'])
+    // Not yet written by this tab: kept.
+    expect(removedElsewhere([], new Set(), mine).size).toBe(0)
+    expect(removedElsewhere(mine, new Set(['w-a']), mine).size).toBe(0)
   })
 })

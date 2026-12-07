@@ -19,7 +19,7 @@ const ev = (seq: number, type: string, terminal: string, data: object = {}) => (
 beforeEach(() => { vi.useFakeTimers() })
 afterEach(() => { vi.useRealTimers() })
 
-function open(opts: { watchdogMs?: number } = {}) {
+function open(opts: { watchdogMs?: number, statusTime?: (a: string) => Promise<number | null | undefined> } = {}) {
   const sockets: FakeSocket[] = []
   const log: string[] = []
   const onEvent = vi.fn()
@@ -39,6 +39,41 @@ it('subscribes, holds the snapshot and applies events in order', async () => {
   sockets[0]!.feed(ev(6, 'status', 't1', { status: { state: 'working' } }), { jsonrpc: '2.0', method: 'event', params: { type: 'heartbeat' } })
   expect(session.get('t1')?.status?.state).toBe('working')
   expect(onEvent).toHaveBeenCalledTimes(1)
+  session.stop()
+})
+
+it('reads a remote terminal\'s status time with a get when the snapshot has none', async () => {
+  // Cores up to 0.1.22 give a remote machine's terminals `status_ms: null` in a snapshot.
+  const asked: string[] = []
+  const statusTime = (a: string) => { asked.push(a); return Promise.resolve(a === 'box/t1' ? 1234 : null) }
+  const { session, sockets, log } = open({ statusTime })
+  await Promise.resolve()
+  const working = { status: { state: 'working' } }
+  sockets[0]!.feed({ jsonrpc: '2.0', id: 1, result: { seq: 1, terminals: [term('t0', { ...working, status_ms: 99 }), term('box/t1', { ...working, status_ms: null }), term('box/t2', { ...working, status_ms: null }), term('box/sh')] } })
+  // No time until the get answers: nothing is shown, never wherdr's own clock.
+  expect(session.get('box/t1')?.status_ms).toBeNull()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(asked).toEqual(['box/t1', 'box/t2'])
+  expect(session.get('box/t1')?.status_ms).toBe(1234)
+  expect(session.get('box/t2')?.status_ms).toBeNull()
+  expect(session.get('t0')?.status_ms).toBe(99)
+  expect(log.filter(w => w === 'terminal')).toHaveLength(1)
+  session.stop()
+})
+
+it('discards a status time lookup for a terminal a resync replaced since', async () => {
+  const pending: ((ms: number) => void)[] = []
+  const statusTime = () => new Promise<number>(resolve => pending.push(resolve))
+  const { session, sockets } = open({ statusTime })
+  await Promise.resolve()
+  sockets[0]!.feed({ jsonrpc: '2.0', id: 1, result: { seq: 1, terminals: [term('machine-a/t1', { status: { state: 'working' }, status_ms: null })] } })
+  sockets[0]!.feed({ jsonrpc: '2.0', method: 'missed', params: { seq: 2, terminals: [term('machine-a/t1', { status: { state: 'blocked' }, status_ms: null })] } })
+  pending[0]!(1000)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(session.get('machine-a/t1')?.status_ms).toBeNull()
+  pending[1]!(2000)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(session.get('machine-a/t1')).toMatchObject({ status: { state: 'blocked' }, status_ms: 2000 })
   session.stop()
 })
 

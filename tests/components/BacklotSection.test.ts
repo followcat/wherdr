@@ -1,8 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import { readBody } from 'h3'
 import BacklotSection from '~/components/BacklotSection.vue'
-import { allSessionsState, herdrState, pickSessionTab } from '~/composables/useHerdr'
+import { allSessionsState, desk, herdrState, pickSessionTab } from '~/composables/useHerdr'
 import { refreshBacklot } from '~/composables/useBacklot'
 import { machineBarSaved } from '~/composables/useMachineBar'
 import type { BacklotDesign, BacklotMachineView, BacklotRole, BacklotStudio } from '#shared/backlot'
@@ -71,6 +72,7 @@ afterEach(() => {
   apiMachines = []
   machineBarSaved.value = null
   localStorage.removeItem('sessionTab')
+  desk.value = false
   allSessionsState.value = { ok: false, workspaces: [], panes: [] }
   herdrState.value = { ok: false, workspaces: [], panes: [] }
   document.body.innerHTML = ''
@@ -354,6 +356,117 @@ it('opens the studio sheet named by the home deep link', async () => {
   w = await mountSuspended(BacklotSection, { props: { machines: [view()] }, route: '/?studio=shop', attachTo: document.body })
   await vi.waitFor(() => expect(document.body.querySelector('[data-testid="backlot-studio-sheet"]')).not.toBeNull())
   await useRouter().replace('/')
+})
+
+it('a live role whose pane is in another session opens that pane and stays there', async () => {
+  // The studio document is in the selected (default) session, but its role runs
+  // in the backlot session: tapping it must open that pane's agent view, not
+  // leave the sheet open with a dead row.
+  const secKey = '8401adadadadadad'
+  const paneId = `s${secKey}~w1:p1`
+  allSessionsState.value = {
+    ok: true,
+    ready: true,
+    workspaces: [],
+    panes: [{
+      id: paneId, coreAddress: 't1c8h', session: 'backlot', status: 'idle', agent: 'claude', workspace: `s${secKey}~w1`,
+      tab: `s${secKey}~w1:t1`, tabLabel: null, name: null, label: null, title: null, cwd: '/home/user/acme-shop', agentSession: null,
+    }],
+    sessions: [
+      { key: '', name: 'default', primary: true, status: 'online' },
+      { key: secKey, name: 'backlot', primary: false, status: 'online' },
+    ],
+  }
+  pickSessionTab('')
+  const s = studio({ roles: [role({ terminal: 't1c8h' })] })
+  const m = view({ session: '', summary: { schema: 'backlot/1', updated_ms: 1, studios: [s], hollywood: null } } as Partial<BacklotMachineView>)
+  w = await mountSuspended(BacklotSection, { props: { machines: [m] }, route: '/?studio=shop', attachTo: document.body })
+  await vi.waitFor(() => expect(document.body.querySelector('[data-testid="backlot-studio-sheet"]')).not.toBeNull())
+
+  const main = document.body.querySelector<HTMLButtonElement>('[data-testid="backlot-role-dev"] .bls-role-main')!
+  expect(main.disabled).toBe(false)
+  main.click()
+
+  const target = `/a/${paneId}`
+  await vi.waitFor(() => expect(useRouter().currentRoute.value.path).toBe(target), { timeout: 8000 })
+  // It stays there once the router settles (the sheet's own closing must not undo it).
+  await new Promise(resolve => setTimeout(resolve, 50))
+  await nextTick()
+  expect(useRouter().currentRoute.value.path).toBe(target)
+})
+
+it('Back from a role opened in the sheet returns to the studio sheet', async () => {
+  const s = studio({ roles: [role({ terminal: 'host-a/t1' })] })
+  herdrState.value = { ok: true, workspaces: [], panes: [{ id: 'w:p1', coreAddress: 'host-a/t1', status: 'idle', agent: 'claude', workspace: 'w', tab: 'w:t' }] }
+  w = await mountSuspended(BacklotSection, { props: { machines: [view({ summary: { schema: 'backlot/1', updated_ms: 1, studios: [s], hollywood: null } })] }, route: '/', attachTo: document.body })
+  const router = useRouter()
+  // Open the sheet from its card: the link entry goes under the role view.
+  await w.find('[data-testid="backlot-studio-local-shop"]').trigger('click')
+  await vi.waitFor(() => expect(router.currentRoute.value.query.studio).toBe('shop'))
+
+  document.body.querySelector<HTMLButtonElement>('[data-testid="backlot-role-dev"] .bls-role-main')!.click()
+  await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/a/w:p1'), { timeout: 8000 })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  await nextTick()
+  expect(router.currentRoute.value.path).toBe('/a/w:p1')
+
+  // Back returns to the studio sheet, open again.
+  router.back()
+  await vi.waitFor(() => expect(router.currentRoute.value.query.studio).toBe('shop'))
+  await vi.waitFor(() => expect(document.body.querySelector('[data-testid="backlot-studio-sheet"]')).not.toBeNull())
+})
+
+it('a live role on a remote machine opens its pane the same way, and on a computer too', async () => {
+  // Pane of a remote machine (its `machine` set) in another session: same route.
+  const secKey = 'fadefacefaceface'
+  const paneId = `s${secKey}~6b~w1:p1`
+  allSessionsState.value = {
+    ok: true,
+    ready: true,
+    workspaces: [],
+    panes: [{
+      id: paneId, coreAddress: 'host-b/t2', machine: '6b', session: 'backlot', status: 'idle', agent: 'claude', workspace: `s${secKey}~6b~w1`,
+      tab: `s${secKey}~6b~w1:t1`, tabLabel: null, name: null, label: null, title: null, cwd: '/home/user/acme-shop', agentSession: null,
+    }],
+    sessions: [
+      { key: '', name: 'default', primary: true, status: 'online' },
+      { key: secKey, name: 'backlot', primary: false, status: 'online' },
+    ],
+  }
+  pickSessionTab('')
+  const s = studio({ roles: [role({ terminal: 'host-b/t2' })] })
+  const m = view({ session: '', summary: { schema: 'backlot/1', updated_ms: 1, studios: [s], hollywood: null } } as Partial<BacklotMachineView>)
+
+  // Same on a computer, where the sheet stays over the page the person is on.
+  desk.value = true
+  try {
+    w = await mountSuspended(BacklotSection, { props: { machines: [m] }, route: '/?studio=shop', attachTo: document.body })
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="backlot-studio-sheet"]')).not.toBeNull())
+    const main = document.body.querySelector<HTMLButtonElement>('[data-testid="backlot-role-dev"] .bls-role-main')!
+    expect(main.disabled).toBe(false)
+    main.click()
+    const target = `/a/${paneId}`
+    await vi.waitFor(() => expect(useRouter().currentRoute.value.path).toBe(target), { timeout: 8000 })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    await nextTick()
+    expect(useRouter().currentRoute.value.path).toBe(target)
+  } finally {
+    desk.value = false
+  }
+})
+
+it('a role with no terminal or a closed one is not openable', async () => {
+  const s = studio({
+    roles: [
+      role({ role: 'dev', name: 'alice', terminal: null }),
+      role({ role: 'qa', name: 'bob', terminal: 'host-a/t9', state: 'closed' }),
+    ],
+  })
+  herdrState.value = { ok: true, workspaces: [], panes: [{ id: 'w:p9', coreAddress: 'host-a/t9', status: 'idle', agent: 'claude', workspace: 'w', tab: 'w:t' }] }
+  w = await mountSuspended(BacklotSection, { props: { machines: [view({ summary: { schema: 'backlot/1', updated_ms: 1, studios: [s], hollywood: null } })] }, route: '/?studio=shop', attachTo: document.body })
+  await vi.waitFor(() => expect(document.body.querySelector('[data-testid="backlot-studio-sheet"]')).not.toBeNull())
+  expect(document.body.querySelector<HTMLButtonElement>('[data-testid="backlot-role-dev"] .bls-role-main')!.disabled).toBe(true)
+  expect(document.body.querySelector<HTMLButtonElement>('[data-testid="backlot-role-qa"] .bls-role-main')!.disabled).toBe(true)
 })
 
 it('opening a studio card writes its deep link, and closing the sheet clears it', async () => {

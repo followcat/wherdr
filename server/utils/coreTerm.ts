@@ -11,6 +11,11 @@
 // Sizes set by others arrive as `size` events (events.subscribe), not by polling.
 // core 0.1.17's `resize_notifications` is for `observe` attaches only, which can
 // never type: these viewers type, so they do not ask for it.
+// Replies the browser's terminal makes to a program's queries (colors, cursor,
+// DECRQSS…) arrive as `terminal.input` with `auto`: they go as AUTOMATIC_INPUT
+// when both core's hello and the attach confirm it, so core never takes them for
+// typing (before herdr-core#374 such a reply left a draft that held every later
+// send for the whole draft wait); else as DATA, as before. They never take control.
 // Flow control: core grants 256 KiB; the browser returns credit after xterm has
 // written the bytes, so the WebSocket queue stays bounded by that window.
 import { CoreError } from './core'
@@ -78,6 +83,7 @@ export function openCoreTerm(ws: WsLike, url: URL, deps: CoreTermDeps): TermSess
   let control = url.searchParams.get('takeover') !== '0'
   let core: FramedCore | null = null
   let channel = -1
+  let automatic = false
   let done = false
   let outstanding = 0
   // Input before the attach answers: delivered after it, in order.
@@ -102,11 +108,11 @@ export function openCoreTerm(ws: WsLike, url: URL, deps: CoreTermDeps): TermSess
     announce()
   }
   // A wheel is not typing: it leaves the terminal's size to whoever has it.
-  const input = (bytes: Buffer, take = true) => {
+  const input = (bytes: Buffer, take = true, auto = false) => {
     const go = () => {
       if (!core || channel < 0 || !bytes.length) return
       if (take) takeControl()
-      core.send(channel, FRAME.DATA, bytes)
+      core.send(channel, auto && automatic ? FRAME.AUTOMATIC_INPUT : FRAME.DATA, bytes)
     }
     if (channel < 0) { if (early.length < 64) early.push(go) }
     else go()
@@ -159,9 +165,10 @@ export function openCoreTerm(ws: WsLike, url: URL, deps: CoreTermDeps): TermSess
       // The size the terminal is at, never a new `want`: a re-attach keeps the
       // size lease and control exactly as they were.
       const at = size ?? want
-      const attached = await core.call<{ channel: number }>('terminal.attach', { terminal: address, cols: at.cols, rows: at.rows, history: lines })
+      const attached = await core.call<{ channel: number, automatic_input?: boolean }>('terminal.attach', { terminal: address, cols: at.cols, rows: at.rows, history: lines })
       if (done) return false
       channel = attached.channel
+      automatic = attached.automatic_input === true && core.features.includes('automatic_input')
       outstanding = 0
       // The browser reads `core` from the capabilities before it treats a full
       // frame as a replay (reveal gate): sent once, ahead of the first paint.
@@ -277,7 +284,7 @@ export function openCoreTerm(ws: WsLike, url: URL, deps: CoreTermDeps): TermSess
           break
         }
         case 'terminal.input':
-          if (typeof m.text === 'string' && m.text.length <= 65536) input(Buffer.from(m.text, 'utf8'))
+          if (typeof m.text === 'string' && m.text.length <= 65536) input(Buffer.from(m.text, 'utf8'), m.auto !== true, m.auto === true)
           else if (typeof m.bytes === 'string' && m.bytes.length <= 90000) input(Buffer.from(m.bytes, 'base64'))
           break
         case 'terminal.wheel':

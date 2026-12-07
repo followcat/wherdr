@@ -12,7 +12,7 @@ import { planSteps } from '../shared/pm/steps'
 import { dueText } from '../shared/pm/advance'
 import { startFileWaits } from '../server/utils/pmFiles'
 import { startHeld } from '../server/utils/pmMechanic'
-import { resumeInterrupted } from '../server/utils/pmRecovery'
+import { interruptTask, resumeInterrupted } from '../server/utils/pmRecovery'
 import { loginRestartText } from '../shared/pm/recovery'
 import { CoreError } from '../server/utils/core'
 import { PROBE_SCRIPT } from '../server/utils/pmFolder'
@@ -364,6 +364,35 @@ describe('startTask', () => {
     expect(t.log!.at(-1)!.text).toBe(`started after incident ${i!.id}: ${machine} is back`)
     expect(runs).toHaveLength(1)
     expect(runs[0]!.line).not.toContain('Your login was renewed')
+  })
+
+  it('on a core that resumes (OSC 7577), a Claude worker reports its resume command; herdr-core resuming it means no second start', async () => {
+    const { store, deps, runs, machine } = await setup()
+    const call = deps.call
+    let list: unknown[] = []
+    deps.call = (async (m: string, p: Record<string, unknown>) => m === 'rpc.discover'
+      ? { methods: [{ name: 'terminal.run', params: [{ name: 'keep', description: 'Recover a lost terminal in place using its OSC 7577 resume command, if available, or a shell.' }] }] }
+      : m === 'terminal.list' ? { terminals: list } : call(m, p)) as never
+    await startTask(deps, 'WEB-1')
+    const worker = (await store.runs())[0]!
+    const env = runs[0]!.env as Record<string, string>
+    expect(runs[0]!.line).toContain('OSC7577_TOKEN')
+    expect(runs[0]!.line).toMatch(new RegExp(`'--session-id' '${worker.session}' '[^']+'$`))
+    expect(env.WHERDR_RESUME).toContain(`'--model' 'opus' '--resume' "$1" 'You were interrupted (herdr-core or wherdr restarted`)
+    expect([runs[0]!.line, env.WHERDR_RESUME].map(l => (l as string).includes("exec claude '--settings' '{\"hooks\""))).toEqual([true, true])
+    expect(runs[0]!.line).toContain(`printf %s '${worker.session}' > "$WHERDR_SESSION_FILE"`)
+    expect(env.DISABLE_AUTOUPDATER).toBe('1')
+    // A reboot: the engine saw the agent gone, then its core brought the kept terminal back.
+    const [i] = await store.addIncidents([{ at: Date.now(), machine, label: machine, cause: 'restart', evidence: [], tasks: ['WEB-1'], runs: [worker.id] }])
+    await store.saveRun({ ...worker, state: 'ended', endedBy: 'lost' })
+    await interruptTask(deps, (await store.task('WEB-1'))!, i!)
+    list = [{ address: worker.terminal, labels: { 'wherdr.install': await store.install(), 'wherdr.run': worker.id } }]
+    expect((await resumeInterrupted(deps)).resumed).toEqual(['WEB-1'])
+    expect(runs).toHaveLength(1)
+    const back = (await store.task('WEB-1'))!
+    expect([back.state, back.run, back.waiting]).toEqual(['working', worker.id, undefined])
+    expect((await store.runs())[0]).toMatchObject({ state: 'running', terminal: worker.terminal })
+    expect((await resumeInterrupted(deps)).resumed).toEqual([])
   })
 
   it('agents on the login prompt: one login incident, not a permission; restarted one by one once the credentials file changes', async () => {

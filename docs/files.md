@@ -53,6 +53,11 @@
   message, kept for the conversation; a folder outside the setting above is skipped and
   protected files are never offered. In a note, inline code naming a notes file (`` `plans/x.md` ``)
   opens it like a link.
+- <a id="task-files"></a>**A task's files**: a task's folder (`.wherdr/pm/tasks/ABC-24/` under the
+  home of the machine it ran on) exists on that machine only. A path to a file in it (absolute or
+  `~/…`), clicked in a conversation on another machine (its coordinator's) or shown with
+  `ui show file`, is read and downloaded from the task's machine, under the same setting and
+  protections. While that machine is offline, the file does not open.
 - **Remote agents**: on this machine the files are read from disk; on a core machine they are
   read with `machine.exec` on that machine, with the same scripts, and only while it is online.
   macOS may need "Allow full disk access for remote users" (System Settings › General › Sharing ›

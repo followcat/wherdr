@@ -602,6 +602,8 @@ async function loadStep(current: () => boolean): Promise<boolean> {
         if (!m.clear) return false
       }
       resetChat(r.reason || 'unsupported')
+      // No conversation to check: a message sending at the reload goes back to its field.
+      outboxLanded(pane, [])
       integration.value = r.reason === 'no_integration' ? r.integration || null : null
       // Conversation opened before its first reply: that reply is new.
       synced = true
@@ -660,6 +662,8 @@ async function loadStep(current: () => boolean): Promise<boolean> {
     // A full list (no `keep`) re-sends every trimmed text, so the server keeps
     // them again: a past refusal is over. A delta only touches its suffix.
     if (r.keep === undefined) clearRefused(pane)
+    // Delivered messages lose their "Not sent" record (see composables/useOutbox.ts).
+    outboxLanded(pane, items.value)
     // Paint the prepared tail first, then revalidate using its token and cursor.
     if (ready) return true
   } catch (err) {
@@ -816,6 +820,7 @@ async function loadOlder() {
     if (staleGen(gen)) return
     retainToolUpdates(pendingUpdates, [chat.value.tail, chat.value.older], updates)
     saveChat(pane, items.value, chat.value.file, chat.value.queue)
+    outboxLanded(pane, items.value)
     if (b) b.scrollTop = b.scrollHeight - fromBottom
   } catch (err) {
     if (!staleGen(gen)) toast((err as Error).message, true)
