@@ -4,6 +4,7 @@ import path from 'node:path'
 import { createServer, type Socket } from 'node:net'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BacklotMachineView, BacklotRole, BacklotStudio } from '../shared/backlot'
+import type { BacklotPoolEntry } from '../server/utils/backlotDocs'
 
 const sendNotification = vi.fn()
 vi.mock('web-push', () => ({
@@ -208,6 +209,80 @@ describe('backlot push store maintenance', () => {
   })
 })
 
+describe('scanBacklotPush scheduling', () => {
+  const emptySummary = () => ({ schema: 'backlot/1' as const, updated_ms: 1, studios: [], hollywood: null })
+  const clearDocs = async () => (await import('../server/utils/backlotDocs')).clearBacklotDocs()
+
+  function scanEntry(id: string, readDoc?: (count: number) => Promise<unknown> | unknown) {
+    let docGets = 0
+    const entry: BacklotPoolEntry = {
+      localKey: id,
+      endpoint: id,
+      primary: true,
+      sessionKey: '',
+      call: async <T>(method: string, params: object): Promise<T> => {
+        if (method === 'hello') return { core: { id } } as T
+        if (method === 'machine.list') return { machines: [] } as T
+        if (method === 'terminal.list') return { terminals: [] } as T
+        if (method === 'doc.get') {
+          docGets += 1
+          const value = await readDoc?.(docGets)
+          return { value: value ?? emptySummary(), version: docGets } as T
+        }
+        return {} as T
+      },
+    }
+    return { entry, docGets: () => docGets }
+  }
+
+  it('throttles an unforced scan but lets a forced resync scan through', async () => {
+    const { entry, docGets } = scanEntry('scan-throttle')
+    await clearDocs()
+    const start = Date.now()
+    await backlotPush.scanBacklotPush([entry], start, true)
+    expect(docGets()).toBe(1)
+
+    await clearDocs()
+    expect(await backlotPush.scanBacklotPush([entry], start + 1000)).toBe(0)
+    expect(docGets()).toBe(1)
+
+    await clearDocs()
+    expect(await backlotPush.scanBacklotPush([entry], start + 1100, true)).toBe(0)
+    expect(docGets()).toBe(2)
+  })
+
+  it('coalesces a forced scan during an in-flight scan into one trailing rescan', async () => {
+    let releaseFirst!: () => void
+    let markStarted!: () => void
+    const firstStarted = new Promise<void>(resolve => { markStarted = resolve })
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve })
+    const { entry, docGets } = scanEntry('scan-overlap', async (count) => {
+      if (count === 1) {
+        markStarted()
+        await firstGate
+      }
+      return emptySummary()
+    })
+
+    await clearDocs()
+    const start = Date.now()
+    const first = backlotPush.scanBacklotPush([entry], start, true)
+    await firstStarted
+    await clearDocs()
+    const second = backlotPush.scanBacklotPush([entry], start + 5000, true)
+    const third = backlotPush.scanBacklotPush([entry], start + 5100, true)
+    try {
+      expect(second).not.toBe(first)
+      expect(third).toBe(second)
+    } finally {
+      releaseFirst()
+    }
+    await expect(first).resolves.toBe(0)
+    await expect(second).resolves.toBe(0)
+    expect(docGets()).toBe(2)
+  })
+})
+
 describe('state core document events', () => {
   it('broadcasts document metadata and wakes scanBacklotPush only when enabled', async () => {
     const sock = path.join(dir, 'state-core.sock')
@@ -285,6 +360,16 @@ describe('state core document events', () => {
 
       emit({ seq: 5, terminals: [] }, 'missed')
       await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(3))
+      expect(scan.mock.calls.at(-1)?.[2]).toBe(true)
+
+      state.stopPolling()
+      scan.mockClear()
+      fs.writeFileSync(path.join(dir, 'settings.json'), '{not json')
+      state.startPolling()
+      await new Promise(resolve => setTimeout(resolve, 120))
+      emit({ seq: 6, type: 'doc', machine: 'host-a', data: { name: 'backlot', version: 9 } })
+      await new Promise(resolve => setTimeout(resolve, 80))
+      expect(scan).not.toHaveBeenCalled()
     } finally {
       state?.stopPolling()
       for (const socket of sockets) socket.destroy()

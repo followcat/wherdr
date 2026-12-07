@@ -176,6 +176,25 @@ it('writes a declared plugin-owned document with compare-and-set', async () => {
   expect(coreRequests).toEqual([{ method: 'doc.set', params: { name: 'plugin.backlot.req', value: { schema: 'backlot-req/1', queue: [] }, version: 0 } }])
 })
 
+it('rejects a CAS write body missing its required value before core', async () => {
+  const res = await post(docUrl(ID, 'plugin.backlot.req'), { version: 0 })
+  expect(res.status).toBe(400)
+  expect(JSON.parse(res.body)).toEqual({ error: 'invalid_body' })
+  expect(coreRequests).toEqual([])
+})
+
+it('never forwards an on machine parameter on reads or writes', async () => {
+  doc = { value: { schema: 'backlot/1' }, version: 2 }
+  const read = await get(`${docUrl(ID, 'backlot')}?on=host-b`)
+  expect(read.status).toBe(200)
+  expect(coreRequests.at(-1)).toEqual({ method: 'doc.get', params: { name: 'backlot' } })
+
+  doc = { value: null, version: 0 }
+  const written = await post(`${docUrl(ID, 'plugin.backlot.req')}?on=host-b`, { value: { schema: 'backlot-req/1', queue: [] }, version: 0 })
+  expect(written.status).toBe(200)
+  expect(coreRequests.at(-1)).toEqual({ method: 'doc.set', params: { name: 'plugin.backlot.req', value: { schema: 'backlot-req/1', queue: [] }, version: 0 } })
+})
+
 it('answers a stale CAS write with 409 version_conflict', async () => {
   doc = { value: { schema: 'backlot-req/1', queue: [{}] }, version: 2 }
   const res = await post(docUrl(ID, 'plugin.backlot.req'), { value: { schema: 'backlot-req/1', queue: [] }, version: 1 })
@@ -201,10 +220,15 @@ it('refuses writes outside the plugin namespace, malformed names and bad version
   expect(coreRequests).toEqual([])
 })
 
-it('refuses a write body over 64 KiB before core', async () => {
+it('refuses a write body over 64 KiB before core and closes the connection', async () => {
   const raw = JSON.stringify({ value: `x${'x'.repeat(64 * 1024)}`, version: 0 })
-  const res = await post(docUrl(ID, 'plugin.backlot.req'), null, PLUGIN_RUNNING, raw)
+  const res = await fetch(docUrl(ID, 'plugin.backlot.req'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: base(), [PLUGIN_STATE_HEADER]: PLUGIN_RUNNING },
+    body: raw,
+  })
   expect(res.status).toBe(400)
+  expect(res.headers.get('connection')).toBe('close')
   expect(coreRequests).toEqual([])
 })
 

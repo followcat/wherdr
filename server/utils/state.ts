@@ -39,7 +39,7 @@ import { chatOut } from './chatOut'
 import { coreFilesMachine } from './coreFilesMachine'
 import { createShellFs } from './fsx'
 import { onSubmittingChange } from './submitting'
-import { onSettingsChange, readSettings } from './settings'
+import { loadSettings, onSettingsChange } from './settings'
 import type { CoreEvent } from '../../shared/coreEvents'
 
 const fsp = fs.promises
@@ -98,8 +98,9 @@ let backlotPushEnabled = false
 let backlotSettingsSeq = 0
 async function refreshBacklotPushGate() {
   const seq = ++backlotSettingsSeq
-  const settings = await readSettings().catch(() => null)
-  if (seq !== backlotSettingsSeq) return
+  if (stopped) return
+  const settings = await loadSettings().catch(() => null)
+  if (stopped || seq !== backlotSettingsSeq) return
   backlotPushEnabled = settings ? settings.backlotEnabled !== '0' : false
   if (backlotPushEnabled) void scanBacklotPush(corePool.entries(), Date.now(), true).catch(e => log('backlot notification:', e instanceof Error ? e.message : e))
 }
@@ -140,7 +141,7 @@ export const corePool = createCorePool({
   onChange: (entry, what) => {
     if (what === 'snapshot' && backlotPushEnabled) {
       queueMicrotask(() => {
-        if (backlotPushEnabled) void scanBacklotPush(corePool.entries()).catch(e => log('backlot notification:', e instanceof Error ? e.message : e))
+        if (backlotPushEnabled) void scanBacklotPush(corePool.entries(), Date.now(), true).catch(e => log('backlot notification:', e instanceof Error ? e.message : e))
       })
     }
     gateForEntry(entry).schedule()
@@ -551,6 +552,7 @@ export function startPolling() {
 
 export function stopPolling() {
   stopped = true
+  backlotSettingsSeq += 1
   backlotPushEnabled = false
   stopSettingsWatch?.()
   stopSettingsWatch = null

@@ -91,11 +91,16 @@ export async function readCasBody(event: H3Event): Promise<CasBodyResult> {
     return { ok: false, status: 403, error: 'Origin refused' }
   }
   const raw = await readBodyLimited(event.node.req, DOC_WRITE_MAX)
-  if (!raw) return { ok: false, status: 400, error: 'document_too_large' }
+  if (!raw) {
+    setResponseHeader(event, 'connection', 'close')
+    return { ok: false, status: 400, error: 'document_too_large' }
+  }
   let body: unknown
   try { body = raw.length ? JSON.parse(raw.toString('utf8')) : {} } catch { return { ok: false, status: 400, error: 'invalid_json' } }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, status: 400, error: 'invalid_body' }
-  const version = (body as Record<string, unknown>).version
+  const record = body as Record<string, unknown>
+  if (!Object.hasOwn(record, 'value')) return { ok: false, status: 400, error: 'invalid_body' }
+  const version = record.version
   if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0) return { ok: false, status: 400, error: 'invalid_version' }
-  return { ok: true, body: { value: (body as Record<string, unknown>).value, version } }
+  return { ok: true, body: { value: record.value, version } }
 }
