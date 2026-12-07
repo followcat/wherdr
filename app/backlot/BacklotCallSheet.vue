@@ -8,6 +8,7 @@ import BacklotCallSheetExchange from './BacklotCallSheetExchange.vue'
 import BacklotCallSheetSetup from './BacklotCallSheetSetup.vue'
 import BacklotCallSheetStudios from './BacklotCallSheetStudios.vue'
 import BacklotCallSheetWaiting from './BacklotCallSheetWaiting.vue'
+import BacklotHollywoodOpsSheet from './BacklotHollywoodOpsSheet.vue'
 import { useBacklotRuntime } from './boot'
 
 const runtime = useBacklotRuntime()
@@ -31,6 +32,9 @@ const {
   cardErrors,
   setupBusy,
   setupError,
+  hollywoodOpsBusy,
+  hollywoodOpsError,
+  hollywoodSwitchStatus,
   openRole,
   openHollywood,
   openStudioSheet,
@@ -39,6 +43,10 @@ const {
   cancelCard,
   tellHollywood,
   setupHollywood,
+  switchHollywood,
+  cancelHollywoodSwitch,
+  checkHollywoodSwitchStatus,
+  restartHollywood,
 } = runtime
 
 const openModel = computed({
@@ -49,6 +57,22 @@ const openModel = computed({
 const hollywood = computed(() => summary.value?.hollywood ?? null)
 const studios = computed(() => summary.value?.studios ?? [])
 const runners = computed(() => catalog.value?.runners ?? [])
+const hollywoodCfg = computed(() => catalog.value?.hollywood_cfg ?? null)
+
+const opsMode = ref<'agent' | 'restart' | null>(null)
+function openOps(mode: 'agent' | 'restart') {
+  hollywoodOpsError.value = ''
+  opsMode.value = mode
+}
+async function submitSwitchAgent(input: { runner: string, model: string, effort?: string }) {
+  if (await switchHollywood(input)) opsMode.value = null
+}
+async function submitCancelSwitch() {
+  if (await cancelHollywoodSwitch()) opsMode.value = null
+}
+async function submitRestartHollywood(input: { fresh: boolean, reason?: string }) {
+  if (await restartHollywood(input)) opsMode.value = null
+}
 
 const copiedCmd = ref(false)
 let copyTimer: ReturnType<typeof setTimeout> | null = null
@@ -136,14 +160,11 @@ async function submitTell() {
                   <span v-if="hollywood.model" class="bl-cs-meta-tag">{{ hollywood.model }}</span>
                   <span v-if="hollywood.effort" class="bl-cs-meta-tag">{{ hollywood.effort }}</span>
                 </div>
-                <button
-                  type="button"
-                  class="bl-cs-btn bl-cs-strip-open"
-                  data-testid="backlot-hollywood-open"
-                  @click="openHollywood"
-                >
-                  {{ t('Open') }}
-                </button>
+                <div class="bl-cs-strip-actions">
+                  <button type="button" class="bl-cs-btn bl-cs-strip-open" data-testid="backlot-hollywood-open" @click="openHollywood">{{ t('Open') }}</button>
+                  <button type="button" class="bl-cs-btn" data-testid="backlot-hollywood-agent" :disabled="Boolean(stoppedServer)" @click="openOps('agent')">{{ t('Agent…') }}</button>
+                  <button type="button" class="bl-cs-btn" data-testid="backlot-hollywood-restart" :disabled="Boolean(stoppedServer)" @click="openOps('restart')">{{ t('Restart…') }}</button>
+                </div>
               </div>
               <p v-if="hollywood.headline" class="bl-cs-headline" data-testid="backlot-hollywood-headline">
                 {{ hollywood.headline }}
@@ -214,9 +235,30 @@ async function submitTell() {
       </form>
     </template>
   </AppSheet>
+
+  <BacklotHollywoodOpsSheet
+    :mode="opsMode"
+    :hollywood="hollywood"
+    :hollywood-cfg="hollywoodCfg"
+    :runners="runners"
+    :busy="hollywoodOpsBusy"
+    :error="hollywoodOpsError"
+    :switch-status="hollywoodSwitchStatus"
+    :stopped="Boolean(stoppedServer)"
+    @close="opsMode = null"
+    @switch-agent="submitSwitchAgent"
+    @refresh-switch-status="checkHollywoodSwitchStatus"
+    @cancel-switch="submitCancelSwitch"
+    @restart="submitRestartHollywood"
+  />
 </template>
 
 <style scoped>
+.bl-cs-strip-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .bl-call-sheet {
   display: grid;
   gap: 14px;
@@ -270,9 +312,10 @@ async function submitTell() {
 }
 .bl-cs-strip-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  gap: 8px 10px;
   min-width: 0;
 }
 .bl-cs-stopped-head,
@@ -284,7 +327,7 @@ async function submitTell() {
   min-width: 0;
 }
 .bl-cs-strip-top {
-  flex: 1 1 auto;
+  flex: 1 1 13rem;
 }
 .bl-cs-strip-top b,
 .bl-cs-stopped-head b {

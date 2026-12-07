@@ -8,8 +8,19 @@ import { roleVisualState, studioVisualState, studioWaitingAttentions } from '../
 import AppSheet from '../components/AppSheet.vue'
 import BacklotDesignDecision from '../components/BacklotDesignDecision.vue'
 import BacklotDesignDocSheet from '../components/BacklotDesignDocSheet.vue'
+import { openMenu } from '../composables/useUi'
 import { t, tl } from '../utils/i18n'
+import BacklotStudioAttentions from './BacklotStudioAttentions.vue'
+import BacklotStudioCastList from './BacklotStudioCastList.vue'
+import BacklotStudioOpsModal from './BacklotStudioOpsModal.vue'
+import BacklotStudioTaskList from './BacklotStudioTaskList.vue'
 import type { BacklotHostAdapter } from './adapter'
+import {
+  createStudioOpsActions,
+  isClosedRole,
+  isStandbyRole,
+  type BacklotStudioOpsState,
+} from './backlotOps'
 import type { BacklotEnqueueOptions, BacklotReqOutcome, createBacklotReqQueue } from './reqQueue'
 import type { createBacklotStore } from './state'
 import {
@@ -82,7 +93,11 @@ const tellRole = ref('')
 const tellText = ref('')
 const docFile = ref<string | null>(null)
 const docOpen = ref(false)
+const opsModal = ref<BacklotStudioOpsState | null>(null)
+const opsError = ref('')
 const hasProducer = computed(() => roles.value.some(r => r.role === 'producer'))
+const runners = computed(() => hit.value?.catalog?.runners ?? [])
+const studioFinished = computed(() => studio.value?.state === 'finished' || studio.value?.state === 'done')
 const studioLocked = computed(() => Boolean(studio.value?.needs_upgrade))
 
 function openDoc(file: string) {
@@ -107,12 +122,12 @@ function roleAgent(role: BacklotRole) {
 }
 
 function canOpenRole(role: BacklotRole) {
-  return roleVisualState(role) !== 'inactive' && roleAgent(role) !== null
+  return !isStandbyRole(role) && !isClosedRole(role) && roleVisualState(role) !== 'inactive' && roleAgent(role) !== null
 }
 
 async function openRole(role: BacklotRole) {
   const agent = roleAgent(role)
-  if (!agent || roleVisualState(role) === 'inactive') return
+  if (!agent || isStandbyRole(role) || isClosedRole(role) || roleVisualState(role) === 'inactive') return
   store.value.closeStudioSheet()
   await nextTick()
   await adapter.value.open(agent.id)
@@ -179,6 +194,31 @@ function cardAction(card: BacklotCard, kind: 'card-apply' | 'card-cancel') {
   void act(`${kind}-${card.id}`, { kind, id: card.id })
 }
 
+async function runModalAction(key: string, action: BacklotReqAction) {
+  opsError.value = ''
+  const ok = await act(key, action)
+  if (ok) opsModal.value = null
+  else opsError.value = feedback.value?.text ?? t('Failed')
+}
+
+const ops = createStudioOpsActions({
+  studioId: () => studio.value?.id ?? null,
+  locked: () => studioLocked.value,
+  finished: () => studioFinished.value,
+  busy: () => Boolean(busy.value),
+  t,
+  act,
+  runModal: (key, action) => { void runModalAction(key, action) },
+  openModal: (next) => {
+    opsError.value = ''
+    opsModal.value = next
+    if (next.kind === 'recast' && !hit.value?.catalog) {
+      void store.value.refresh(docTarget.value, { includeCatalog: true })
+    }
+  },
+  openMenu,
+})
+
 watch(() => [target.value?.machine, target.value?.session, target.value?.studioId], () => {
   busy.value = ''
   feedback.value = null
@@ -186,6 +226,8 @@ watch(() => [target.value?.machine, target.value?.session, target.value?.studioI
   tellText.value = ''
   docOpen.value = false
   docFile.value = null
+  opsModal.value = null
+  opsError.value = ''
 })
 
 watch(() => [target.value?.machine, target.value?.session, store.value.enabled.value] as const, ([m, s, isOn]) => {
@@ -244,79 +286,36 @@ onBeforeUnmount(() => {
         @read="openDoc" @reply="openProducerReply" @acted="feedback = $event"
       />
 
-      <section v-if="attentions.length" class="bls-block" data-testid="backlot-attentions">
-        <h3 class="bls-title">{{ t('Waiting for you') }}</h3>
-        <div v-for="role in attentions" :key="`att-${role.role}`" class="bls-att" :data-testid="`backlot-attention-${role.role}`">
-          <span class="card-state blocked" aria-hidden="true"><i /></span>
-          <div class="bls-att-text">
-            <p class="bls-row-top"><b>{{ role.name }}</b><span v-if="role.attention_user" class="bl-tag">{{ t('USER') }}</span></p>
-            <p class="bl-line">{{ role.attention }}</p>
-            <p v-if="role.attention_detail" class="bl-line">{{ role.attention_detail }}</p>
-          </div>
-          <div class="bls-actions">
-            <button
-              v-if="role.can_answer_prompt || role.attention === 'permission prompt'"
-              type="button" class="mono-btn bl-btn" :disabled="!canOpenRole(role)"
-              data-testid="backlot-open-terminal" @click="openRole(role)"
-            >
-              <UIcon name="i-lucide-terminal" />{{ t('Open terminal') }}
-            </button>
-            <button
-              v-if="role.attention_seq != null || role.role"
-              type="button" class="mono-btn bl-btn" :disabled="studioLocked || !!busy"
-              data-testid="backlot-clear" @click="clearAttention(role)"
-            >
-              <UIcon name="i-lucide-eraser" />{{ t('Clear') }}
-            </button>
-          </div>
-        </div>
-      </section>
+      <BacklotStudioAttentions
+        :attentions="attentions"
+        :locked="studioLocked"
+        :busy="!!busy"
+        :can-open="canOpenRole"
+        @open-role="openRole"
+        @clear="clearAttention"
+      />
 
-      <section v-if="roles.length" class="bls-block" data-testid="backlot-cast">
-        <h3 class="bls-title">{{ t('Cast') }}</h3>
-        <ul class="bls-list">
-          <li v-for="role in roles" :key="role.role" class="bls-role" :data-testid="`backlot-role-${role.role}`">
-            <button type="button" class="bls-role-main" :disabled="!canOpenRole(role)" @click="openRole(role)">
-              <span class="card-state" :class="roleVisualState(role)" aria-hidden="true"><i /></span>
-              <span class="bls-role-text">
-                <span class="bls-row-top">
-                  <b>{{ role.name }}</b>
-                  <span class="bl-meta">{{ role.role }}</span>
-                  <span v-if="role.standby" class="bl-pill">{{ t('Standby') }}</span>
-                  <span v-else-if="role.waiting" class="bl-pill">{{ t('Waiting') }}</span>
-                </span>
-                <span v-if="role.runner || role.model || role.effort" class="bl-meta">{{ [role.runner, role.model, role.effort].filter(Boolean).join(' · ') }}</span>
-                <span class="bl-meta">{{ t(STATE_LABEL[roleVisualState(role)]) }}<template v-if="role.task"> · {{ role.task }}</template></span>
-                <span v-if="role.failed" class="bl-line error">{{ role.failed }}</span>
-                <span v-else-if="role.doing" class="bl-line">{{ role.doing }}</span>
-              </span>
-            </button>
-            <button type="button" class="mono-btn bl-btn" :disabled="studioLocked" :aria-expanded="tellRole === role.role" data-testid="backlot-role-tell" @click="tellRole = tellRole === role.role ? '' : role.role">
-              <UIcon name="i-lucide-send" />{{ t('Tell') }}
-            </button>
-            <form v-if="tellRole === role.role" class="bls-tell" @submit.prevent="tell(role)">
-              <input v-model="tellText" class="bl-input" :placeholder="tl(`Tell ${role.name}…`)" :aria-label="tl(`Tell ${role.name}…`)" maxlength="4000" :disabled="studioLocked">
-              <button type="submit" class="mono-btn bl-btn" :disabled="studioLocked || !!busy || !tellText.trim()" data-testid="backlot-tell-send">{{ t('Send') }}</button>
-            </form>
-          </li>
-        </ul>
-      </section>
+      <BacklotStudioCastList
+        v-model:tell-role="tellRole"
+        v-model:tell-text="tellText"
+        :roles="roles"
+        :locked="studioLocked"
+        :busy="!!busy"
+        :finished="studioFinished"
+        :can-open="canOpenRole"
+        :state-labels="STATE_LABEL"
+        @open-role="openRole"
+        @open-menu="ops.openRoleMenu"
+        @tell="tell"
+      />
 
-      <section v-if="tasks.length" class="bls-block" data-testid="backlot-tasks">
-        <h3 class="bls-title">{{ t('Tasks') }}</h3>
-        <ul class="bls-list">
-          <li v-for="task in tasks" :key="task.id" class="bls-task" :data-testid="`backlot-task-${task.id}`">
-            <p class="bl-meta"><b>{{ task.id }}</b><span>{{ task.status }}</span><span>{{ task.priority }}</span><span v-if="task.behind">{{ t('Behind') }}</span></p>
-            <p class="bl-line">{{ task.title }}</p>
-            <p v-if="task.actor_name" class="bl-meta"><span v-if="task.actor_role">{{ task.actor_role }}</span><span>{{ task.actor_name }}</span></p>
-            <p v-if="task.latest_verdict || task.latest_delivery != null || task.latest_checks" class="bl-meta">
-              <span v-if="task.latest_verdict">{{ task.latest_verdict }}</span>
-              <span v-if="task.latest_checks">{{ task.latest_checks }}</span>
-              <span v-if="task.latest_delivery != null">{{ task.latest_delivery }}</span>
-            </p>
-          </li>
-        </ul>
-      </section>
+      <BacklotStudioTaskList
+        :tasks="tasks"
+        :locked="studioLocked"
+        :busy="!!busy"
+        :finished="studioFinished"
+        @open-menu="ops.openTaskMenu"
+      />
 
       <section v-if="cards.length" class="bls-block" data-testid="backlot-hollywood-cards">
         <h3 class="bls-title">{{ t('Hollywood cards') }}</h3>
@@ -351,6 +350,18 @@ onBeforeUnmount(() => {
       v-model:open="docOpen" :target="docTarget" :studio="studio" :file="docFile"
       :adapter="adapter"
     />
+    <BacklotStudioOpsModal
+      :modal="opsModal"
+      :runners="runners"
+      :busy="!!busy"
+      :error="opsError"
+      @close="opsModal = null"
+      @recast="ops.submitRecast"
+      @restart="ops.submitRestart"
+      @task-priority="ops.submitTaskPriority"
+      @task-pause="ops.submitTaskReason('task-pause', $event)"
+      @task-abandon="ops.submitTaskReason('task-abandon', $event)"
+    />
   </AppSheet>
 </template>
 
@@ -377,19 +388,7 @@ onBeforeUnmount(() => {
 .bls-block { display: grid; gap: 8px; }
 .bls-title { margin: 0; font: 500 10.5px/1 var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--muted); }
 .bls-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); }
-.bls-att { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: flex-start; padding: 10px 12px; background: var(--surface); }
-.bls-att + .bls-att, .bls-role + .bls-role, .bls-task + .bls-task, .bls-card + .bls-card { border-top: 1px solid var(--line-soft); }
-.bls-att-text { display: grid; gap: 3px; flex: 1 1 12rem; min-width: 0; }
-.bls-row-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; min-width: 0; }
-.bls-row-top b { overflow: hidden; font: 600 14px/1.3 var(--display); text-overflow: ellipsis; white-space: nowrap; }
+.bls-card + .bls-card { border-top: 1px solid var(--line-soft); }
 .bls-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.bls-role { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 6px 8px 6px 6px; background: var(--surface); }
-.bls-role-main { display: flex; flex: 1 1 12rem; gap: 10px; align-items: flex-start; min-width: 0; min-height: 44px; padding: 6px; border: 0; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
-.bls-role-main:disabled { opacity: .5; cursor: default; }
-.bls-role-main:not(:disabled):hover { background: var(--surface-2); }
-.bls-role-text { display: grid; gap: 3px; min-width: 0; }
-.bls-tell { display: flex; flex-basis: 100%; gap: 6px; }
-.bl-input { flex: 1 1 12rem; min-width: 0; min-height: 44px; padding: 0 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: 400 13px/1.4 var(--mono); }
-.bl-input:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
-.bls-task, .bls-card { display: grid; gap: 4px; padding: 10px 12px; background: var(--surface); }
+.bls-card { display: grid; gap: 4px; padding: 10px 12px; background: var(--surface); }
 </style>

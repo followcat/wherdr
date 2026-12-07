@@ -1,7 +1,7 @@
 // Action handlers for Backlot Call Sheet: role/Hollywood pane opens, studio navigation,
 // Tell Hollywood over plugin.backlot.req queue, card Apply/Cancel, and Hollywood setup.
 import { ref, type ComputedRef, type Ref } from 'vue'
-import type { BacklotCardRef, BacklotRole } from '../../shared/backlot'
+import type { BacklotCardRef, BacklotReqAction, BacklotRole } from '../../shared/backlot'
 import type { BacklotHostAdapter } from './adapter'
 import type { createBacklotReqQueue } from './reqQueue'
 import { normalizeLotBucket, type LotBucketKey } from './selectors'
@@ -27,6 +27,9 @@ export function createBacklotActions(deps: BacklotActionDeps) {
   const cardErrors = ref<Record<string, string>>({})
   const setupBusy = ref(false)
   const setupError = ref('')
+  const hollywoodOpsBusy = ref(false)
+  const hollywoodOpsError = ref('')
+  const hollywoodSwitchStatus = ref<Record<string, unknown> | null>(null)
 
   const targetArgs = () => ({
     ...(effectiveSession.value !== undefined ? { session: effectiveSession.value } : {}),
@@ -150,6 +153,70 @@ export function createBacklotActions(deps: BacklotActionDeps) {
     }
   }
 
+  async function runHollywoodOp(action: BacklotReqAction, onOk?: (result: unknown) => void): Promise<boolean> {
+    if (hollywoodOpsBusy.value) return false
+    hollywoodOpsError.value = ''
+    hollywoodOpsBusy.value = true
+    try {
+      const res = await reqQueue.enqueue(action, targetArgs())
+      if (!res.ok) {
+        hollywoodOpsError.value = res.error
+        return false
+      }
+      onOk?.(res.result)
+      void store.refresh()
+      return true
+    }
+    finally {
+      hollywoodOpsBusy.value = false
+    }
+  }
+
+  const switchHollywood = (input: { runner: string, model: string, effort?: string, force?: boolean }): Promise<boolean> => {
+    const runner = input.runner.trim()
+    const model = input.model.trim()
+    const effort = input.effort?.trim()
+    if (!runner || !model) return Promise.resolve(false)
+    return runHollywoodOp({
+      kind: 'hollywood-switch',
+      runner,
+      model,
+      ...(effort ? { effort } : {}),
+      ...(input.force ? { force: true } : {}),
+    }, (result) => {
+      if (result && typeof result === 'object') {
+        hollywoodSwitchStatus.value = result as Record<string, unknown>
+      }
+    })
+  }
+
+  const cancelHollywoodSwitch = (): Promise<boolean> =>
+    runHollywoodOp({ kind: 'hollywood-switch-cancel' }, () => {
+      hollywoodSwitchStatus.value = null
+    })
+
+  const checkHollywoodSwitchStatus = async (): Promise<boolean> => {
+    const res = await reqQueue.enqueue({ kind: 'hollywood-switch-status' }, targetArgs())
+    if (!res.ok) {
+      hollywoodOpsError.value = res.error
+      return false
+    }
+    hollywoodSwitchStatus.value = res.result && typeof res.result === 'object'
+      ? (res.result as Record<string, unknown>)
+      : {}
+    return true
+  }
+
+  const restartHollywood = (input: { fresh: boolean, reason?: string }): Promise<boolean> => {
+    const reason = input.reason?.replace(/\r?\n/g, ' ').trim()
+    return runHollywoodOp({
+      kind: 'restart',
+      person: 'hollywood',
+      fresh: input.fresh,
+      ...(reason ? { reason } : {}),
+    })
+  }
+
   return {
     tellSending,
     tellError,
@@ -158,6 +225,9 @@ export function createBacklotActions(deps: BacklotActionDeps) {
     cardErrors,
     setupBusy,
     setupError,
+    hollywoodOpsBusy,
+    hollywoodOpsError,
+    hollywoodSwitchStatus,
     openCallSheet,
     closeCallSheet,
     openStudioSheet,
@@ -168,5 +238,9 @@ export function createBacklotActions(deps: BacklotActionDeps) {
     applyCard,
     cancelCard,
     setupHollywood,
+    switchHollywood,
+    cancelHollywoodSwitch,
+    checkHollywoodSwitchStatus,
+    restartHollywood,
   }
 }

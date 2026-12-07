@@ -109,6 +109,10 @@ function makeHarness(opts: {
     openedPanes,
     writes,
     reads,
+    setCatalog(next: BacklotCatalog | null) {
+      currentCatalog = next
+      docListeners.forEach(cb => cb({ name: 'backlot-cat' }))
+    },
     setSummary(next: BacklotSummary | null) {
       currentSummary = next
       docListeners.forEach(cb => cb({ name: 'backlot' }))
@@ -523,5 +527,118 @@ it('attaches zero visibilitychange listeners while disabled and removes them whe
     runtime.stop()
     addSpy.mockRestore()
     removeSpy.mockRestore()
+  }
+})
+
+it('uses BacklotIdentityPicker for Hollywood setup and supports Agent… switch/status/cancel and Restart… on configured strip', async () => {
+  const multiRunnerCatalog: BacklotCatalog = {
+    schema: 'backlot-catalog/1',
+    updated_ms: 1_700_000_000_000,
+    backlot_version: '0.4.20',
+    runners: [
+      { runner: 'claude', status: 'available', needs_path: false, models: ['sonnet', 'opus'], efforts: ['high', 'medium'] },
+      { runner: 'codex', status: 'available', needs_path: false, models: ['gpt-5.4', 'gpt-5.3-codex'], efforts: ['xhigh', 'high', 'medium'] },
+    ],
+    hollywood_cfg: { configured: false },
+  }
+  const summaryUnconfigured: BacklotSummary = {
+    schema: 'backlot/1',
+    updated_ms: 1_700_000_000_000,
+    backlot_version: '0.4.20',
+    studios: [],
+  }
+
+  const h = makeHarness({ enabled: true, summary: summaryUnconfigured, catalog: multiRunnerCatalog, agents: [daemonAgent] })
+  await h.runtime.start()
+  h.runtime.openCallSheet('all')
+
+  const sheet = await mountSuspended(BacklotCallSheet, { global, attachTo: document.body })
+  try {
+    // 1. Setup via BacklotIdentityPicker cascading to codex defaults.
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-setup-runner"]')).not.toBeNull())
+    document.querySelector('[data-testid="backlot-setup-runner"] [data-value="codex"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+    expect(document.querySelector('[data-testid="backlot-setup-model"] [data-state="on"]')?.getAttribute('data-value')).toBe('gpt-5.4')
+    document.querySelector('[data-testid="backlot-setup-submit"]')!.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await vi.waitFor(() => {
+      const setupWrite = h.writes.find(w => w.value.queue.some(q => q.action.kind === 'hollywood-setup'))
+      expect(setupWrite?.value.queue[0]?.action).toEqual({
+        kind: 'hollywood-setup',
+        runner: 'codex',
+        model: 'gpt-5.4',
+        effort: 'high',
+      })
+    })
+
+    // 2. Switch to configured Hollywood strip and exercise Agent… + Restart….
+    h.setCatalog({
+      ...multiRunnerCatalog,
+      hollywood_cfg: { configured: true, runner: 'claude', model: 'sonnet', effort: 'high' },
+    })
+    h.setSummary({
+      schema: 'backlot/1',
+      updated_ms: 1_700_000_001_000,
+      backlot_version: '0.4.20',
+      hollywood: {
+        state: 'working',
+        work: 'working',
+        runner: 'claude',
+        model: 'sonnet',
+        effort: 'high',
+        cards: [],
+        exchange: [],
+      },
+      studios: [],
+    })
+    h.setAgents([daemonAgent, hollywoodAgent])
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-hollywood-strip"]')).not.toBeNull())
+
+    // Agent… opens modal, checks hollywood-switch-status, switches runner -> codex, and can cancel switch.
+    document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-agent"]')!.click()
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-hollywood-agent-sheet"]')).not.toBeNull())
+    await vi.waitFor(() => {
+      expect(h.writes.some(w => w.value.queue.some(q => q.action.kind === 'hollywood-switch-status'))).toBe(true)
+    })
+
+    document.querySelector('[data-testid="backlot-hollywood-picker-runner"] [data-value="codex"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+    document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-switch-submit"]')!.click()
+    await vi.waitFor(() => {
+      const sw = h.writes.at(-1)?.value.queue.at(-1)?.action
+      expect(sw).toEqual({ kind: 'hollywood-switch', runner: 'codex', model: 'gpt-5.4', effort: 'high' })
+    })
+
+    document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-agent"]')!.click()
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-hollywood-switch-cancel"]')).not.toBeNull())
+    document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-switch-cancel"]')!.click()
+    await vi.waitFor(() => {
+      const cancelAct = h.writes.at(-1)?.value.queue.at(-1)?.action
+      expect(cancelAct).toEqual({ kind: 'hollywood-switch-cancel' })
+    })
+
+    // Restart… sends restart with person: 'hollywood', fresh, reason.
+    document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-restart"]')!.click()
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="backlot-hollywood-restart-sheet"]')).not.toBeNull())
+    document.querySelector('[data-testid="backlot-hollywood-restart-mode"] [data-value="fresh"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+    const reasonEl = document.querySelector<HTMLInputElement>('[data-testid="backlot-hollywood-restart-reason"]')!
+    reasonEl.value = 'reset context'
+    reasonEl.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    document.querySelector<HTMLButtonElement>('[data-testid="backlot-hollywood-restart-submit"]')!.click()
+    await vi.waitFor(() => {
+      const restartAct = h.writes.at(-1)?.value.queue.at(-1)?.action
+      expect(restartAct).toEqual({
+        kind: 'restart',
+        person: 'hollywood',
+        fresh: true,
+        reason: 'reset context',
+      })
+    })
+  }
+  finally {
+    sheet.unmount()
+    h.runtime.stop()
+    document.body.innerHTML = ''
   }
 })

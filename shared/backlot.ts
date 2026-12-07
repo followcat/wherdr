@@ -185,6 +185,7 @@ export interface BacklotRole {
   queue?: BacklotRoleQueue | null
   standby?: boolean
   waiting?: boolean
+  held?: boolean
   can_answer_prompt?: boolean
 }
 
@@ -294,6 +295,7 @@ function parseRole(raw: unknown): BacklotRole | null {
     ...(queue !== undefined && queue !== null ? { queue } : {}),
     ...(typeof o.standby === 'boolean' ? { standby: o.standby } : {}),
     ...(typeof o.waiting === 'boolean' ? { waiting: o.waiting } : {}),
+    ...(typeof o.held === 'boolean' ? { held: o.held } : {}),
     ...(typeof o.can_answer_prompt === 'boolean' ? { can_answer_prompt: o.can_answer_prompt } : {}),
   }
 }

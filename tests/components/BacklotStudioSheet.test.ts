@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { nextTick, ref } from 'vue'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import type {
+  BacklotCatalog,
   BacklotDesign,
   BacklotReqDoc,
   BacklotReqItem,
@@ -11,8 +12,11 @@ import type {
   BacklotRole,
   BacklotStudio,
   BacklotSummary,
+  BacklotTask,
 } from '#shared/backlot'
 import BacklotStudioSheet from '~/backlot/BacklotStudioSheet.vue'
+import MenuSheet from '~/components/MenuSheet.vue'
+import { menuState } from '~/composables/useUi'
 import { createBacklotHostAdapter, type BacklotDocEvent, type BacklotDocName, type BacklotDocTarget, type BacklotDocWriteTarget } from '~/backlot/adapter'
 import { createBacklotReqQueue } from '~/backlot/reqQueue'
 import { createBacklotStore } from '~/backlot/state'
@@ -21,6 +25,7 @@ import { allSessionsState, herdrState } from '~/composables/useHerdr'
 
 interface FakeServerState {
   summary: BacklotSummary
+  catalog: BacklotCatalog | null
   summaryVersion: number
   reqQueue: BacklotReqItem[]
   reqVersion: number
@@ -32,9 +37,10 @@ interface FakeServerState {
   ackError: string
 }
 
-function createFakeDocHarness(initialSummary: BacklotSummary) {
+function createFakeDocHarness(initialSummary: BacklotSummary, initialCatalog: BacklotCatalog | null = null) {
   const state: FakeServerState = {
     summary: initialSummary,
+    catalog: initialCatalog,
     summaryVersion: 1,
     reqQueue: [],
     reqVersion: 1,
@@ -54,6 +60,7 @@ function createFakeDocHarness(initialSummary: BacklotSummary) {
 
   const readDoc = async (name: BacklotDocName, _target?: BacklotDocTarget) => {
     if (name === 'backlot') return { status: 200 as const, etag: `"${state.summaryVersion}"`, value: state.summary }
+    if (name === 'backlot-cat' && state.catalog) return { status: 200 as const, etag: '"c1"', value: state.catalog }
     if (name === 'plugin.backlot.req') {
       return {
         status: 200 as const,
@@ -174,6 +181,9 @@ afterEach(() => {
   activeRuntime = null
   w?.unmount()
   w = null
+  menuState.open = false
+  menuState.items = []
+  menuState.title = undefined
   openPaneSpy.mockClear()
   routerPushSpy.mockClear()
   allSessionsState.value = { ok: false, workspaces: [], panes: [] }
@@ -187,11 +197,13 @@ async function mountSheet(
     session?: string
     machine?: string
     cards?: BacklotSummary['hollywood']
+    catalog?: BacklotCatalog | null
     useRealOpenPane?: boolean
     provideViaInjection?: boolean
+    withMenu?: boolean
   } = {},
 ) {
-  const harness = createFakeDocHarness(summaryOf([s], opts.cards ?? null))
+  const harness = createFakeDocHarness(summaryOf([s], opts.cards ?? null), opts.catalog ?? null)
   const readDesignDoc = vi.fn(async () => ({
     ok: true,
     file: 'design/v1.md',
@@ -212,18 +224,23 @@ async function mountSheet(
         }
       : openPaneSpy,
   })
-  const store = createBacklotStore(adapter, { enabled: ref(true) })
+  const includeCatalog = Boolean(opts.catalog)
+  const store = createBacklotStore(adapter, { enabled: ref(true), includeCatalog })
   const queue = createBacklotReqQueue(adapter, { ackTimeoutMs: 500, pollIntervalMs: 10 })
   const rt: BacklotRuntime = { adapter, store, queue }
   activeRuntime = rt
   await store.start()
 
   const target = { machine: opts.machine ?? '', ...(opts.session !== undefined ? { session: opts.session } : {}), studioId: s.id }
-  await store.refresh({ machine: target.machine, ...(target.session !== undefined ? { session: target.session } : {}) })
+  await store.refresh({ machine: target.machine, ...(target.session !== undefined ? { session: target.session } : {}) }, { includeCatalog })
   store.openStudioSheet(target)
 
-  w = await mountSuspended(BacklotStudioSheet, {
-    ...(opts.provideViaInjection
+  const SheetHost = opts.withMenu
+    ? { components: { BacklotStudioSheet, MenuSheet }, template: '<div><BacklotStudioSheet /><MenuSheet /></div>' }
+    : BacklotStudioSheet
+
+  w = await mountSuspended(SheetHost, {
+    ...(opts.provideViaInjection || opts.withMenu
       ? { global: { provide: { [BACKLOT_RUNTIME_KEY as symbol]: rt } } }
       : { props: { adapter, store, queue }, global: { provide: { [BACKLOT_RUNTIME_KEY as symbol]: rt } } }),
     attachTo: document.body,
@@ -439,4 +456,195 @@ it('subscribes to adapter.onDoc only while enabled and open, and unsubscribes on
   w = null
   expect(unsubCount).toBe(3)
   expect(activeListeners).toBe(0)
+})
+
+const testCatalog: BacklotCatalog = {
+  schema: 'backlot-catalog/1',
+  updated_ms: 1_700_000_000_000,
+  backlot_version: '0.4.20',
+  runners: [
+    { runner: 'claude', status: 'available', needs_path: false, models: ['sonnet', 'opus'], efforts: ['high', 'medium'] },
+    { runner: 'codex', status: 'available', needs_path: false, models: ['gpt-5.4', 'gpt-5.3-codex'], efforts: ['xhigh', 'high', 'medium'] },
+  ],
+  hollywood_cfg: { configured: true, runner: 'claude', model: 'sonnet', effort: 'high' },
+}
+
+async function clickMenuAction(label: string) {
+  await vi.waitFor(() => {
+    const btns = [...document.querySelectorAll<HTMLButtonElement>('button')]
+      .filter(el => el.textContent?.trim() === label)
+    expect(btns.length).toBeGreaterThan(0)
+  })
+  const btn = [...document.querySelectorAll<HTMLButtonElement>('button')]
+    .find(el => el.textContent?.trim() === label)!
+  btn.click()
+  await nextTick()
+}
+
+it('shows standby/waiting details and gates Role MenuSheet actions including Close strictly on held/reopened seats', async () => {
+  const s = studio({
+    id: 'acme-shop',
+    roles: [
+      role({ role: 'producer', name: 'producer', state: 'live', terminal: 'w1:p0', runner: 'claude', model: 'sonnet', effort: 'high' }),
+      role({ role: 'director', name: 'director', state: 'standby', standby: true, terminal: null, doing: 'Starts when asked' }),
+      role({
+        role: 'actor-t1-c1',
+        name: 'alice',
+        state: 'live',
+        terminal: 'w1:p1',
+        runner: 'claude',
+        model: 'sonnet',
+        effort: 'high',
+        resumable: true,
+        waiting: true,
+        work: 'waiting',
+        queue: { kind: 'wait', reason: 'awaiting CI', detail: 'suite running' },
+      }),
+      role({ role: 'held-seat', name: 'carol', state: 'held', held: true, terminal: null, runner: 'claude', model: 'sonnet', effort: 'high', resumable: false }),
+      role({ role: 'closed-seat', name: 'dave', state: 'closed', terminal: null, runner: 'claude', model: 'sonnet' }),
+    ],
+  })
+  const { harness } = await mountSheet(s, { catalog: testCatalog, withMenu: true })
+
+  // Waiting row displays queue details; standby row dims and cannot open terminal.
+  expect($('[data-testid="backlot-role-actor-t1-c1"]')?.textContent).toContain('awaiting CI')
+  expect($('[data-testid="backlot-role-director"]')?.className).toContain('is-standby')
+
+  // Fixed seat (producer): NO Close.
+  await press('[data-testid="backlot-role-producer"] [data-testid="backlot-role-menu"]')
+  await vi.waitFor(() => expect(menuState.open).toBe(true))
+  expect(menuState.items.map(i => i.label)).toEqual(['Recast…', 'Restart…'])
+  menuState.open = false
+  await nextTick()
+
+  // Standby seat (director): ONLY Recast….
+  await press('[data-testid="backlot-role-director"] [data-testid="backlot-role-menu"]')
+  await vi.waitFor(() => expect(menuState.open).toBe(true))
+  expect(menuState.items.map(i => i.label)).toEqual(['Recast…'])
+  menuState.open = false
+  await nextTick()
+
+  // Normal live task actor (actor-t1-c1): Recast… and Restart…, NO Close!
+  await press('[data-testid="backlot-role-actor-t1-c1"] [data-testid="backlot-role-menu"]')
+  await vi.waitFor(() => expect(menuState.open).toBe(true))
+  expect(menuState.items.map(i => i.label)).toEqual(['Recast…', 'Restart…'])
+
+  // Trigger Restart… from MenuSheet -> defaults to Resume when role.resumable is true; toggle to Fresh start + reason.
+  await clickMenuAction('Restart…')
+  await wait('[data-testid="backlot-restart-sheet"]')
+  expect($('[data-testid="backlot-restart-mode"] [data-state="on"]')?.getAttribute('data-value')).toBe('resume')
+  $('[data-testid="backlot-restart-mode"] [data-value="fresh"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  await nextTick()
+  await type('[data-testid="backlot-restart-reason"]', 'clean workspace')
+  await press('[data-testid="backlot-restart-submit"]')
+  await vi.waitFor(() => expect(harness.writtenReqs.at(-1)?.action).toEqual({
+    kind: 'restart',
+    studio: 'acme-shop',
+    person: 'actor-t1-c1',
+    fresh: true,
+    reason: 'clean workspace',
+  }))
+
+  // Trigger Recast… -> cascading BacklotIdentityPicker submits recast.
+  await press('[data-testid="backlot-role-actor-t1-c1"] [data-testid="backlot-role-menu"]')
+  await clickMenuAction('Recast…')
+  await wait('[data-testid="backlot-recast-sheet"]')
+  $('[data-testid="backlot-recast-runner"] [data-value="codex"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  await nextTick()
+  await press('[data-testid="backlot-recast-submit"]')
+  await vi.waitFor(() => expect(harness.writtenReqs.at(-1)?.action).toEqual({
+    kind: 'recast',
+    studio: 'acme-shop',
+    person: 'actor-t1-c1',
+    runner: 'codex',
+    model: 'gpt-5.4',
+    effort: 'high',
+  }))
+
+  // Held seat: Close is allowed and enqueues close.
+  await press('[data-testid="backlot-role-held-seat"] [data-testid="backlot-role-menu"]')
+  await vi.waitFor(() => expect(menuState.items.map(i => i.label)).toEqual(['Recast…', 'Restart…', 'Close']))
+  await clickMenuAction('Close')
+  await vi.waitFor(() => expect(harness.writtenReqs.at(-1)?.action).toEqual({
+    kind: 'close',
+    studio: 'acme-shop',
+    person: 'held-seat',
+  }))
+
+  // Closed seat: ONLY Reopen.
+  await press('[data-testid="backlot-role-closed-seat"] [data-testid="backlot-role-menu"]')
+  await vi.waitFor(() => expect(menuState.items.map(i => i.label)).toEqual(['Reopen']))
+  await clickMenuAction('Reopen')
+  await vi.waitFor(() => expect(harness.writtenReqs.at(-1)?.action).toEqual({
+    kind: 'reopen',
+    studio: 'acme-shop',
+    person: 'closed-seat',
+  }))
+})
+
+it('handles Task MenuSheet Priority, Pause (required 1-line reason), Resume, and Abandon (required 1-line reason)', async () => {
+  const tasks: BacklotTask[] = [
+    { id: 'T1', title: 'Checkout', status: 'running', priority: 'normal', requirement_version: 2, rework_rounds: 0, rework_cap: 2 },
+    { id: 'T2', title: 'Webhook', status: 'paused', priority: 'high', requirement_version: 2, rework_rounds: 0, rework_cap: 2 },
+    { id: 'T3', title: 'Setup', status: 'accepted', priority: 'normal', requirement_version: 1, rework_rounds: 0, rework_cap: 2 },
+  ]
+  const s = studio({ id: 'acme-shop', tasks })
+  const { harness } = await mountSheet(s, { catalog: testCatalog, withMenu: true })
+
+  // Accepted terminal task offers no mutating task menu trigger.
+  expect($('[data-testid="backlot-task-T3"] [data-testid="backlot-task-menu"]')).toBeNull()
+
+  // Priority… -> high.
+  await press('[data-testid="backlot-task-T1"] [data-testid="backlot-task-menu"]')
+  await vi.waitFor(() => expect(menuState.items.map(i => i.label)).toEqual(['Priority…', 'Pause…', 'Abandon…']))
+  await clickMenuAction('Priority…')
+  await wait('[data-testid="backlot-task-priority-sheet"]')
+  $('[data-testid="backlot-task-priority-choice"] [data-value="high"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  await nextTick()
+  await press('[data-testid="backlot-task-priority-submit"]')
+  await vi.waitFor(() => expect(harness.writtenReqs.at(-1)?.action).toEqual({
+    kind: 'task-priority',
+    studio: 'acme-shop',
+    task: 'T1',
+    level: 'high',
+  }))
+
+  // Pause… requires non-empty 1-line reason.
+  await press('[data-testid="backlot-task-T1"] [data-testid="backlot-task-menu"]')
+  await clickMenuAction('Pause…')
+  await wait('[data-testid="backlot-task-reason-sheet"]')
+  expect($<HTMLButtonElement>('[data-testid="backlot-task-reason-submit"]')?.disabled).toBe(true)
+
+  await type('[data-testid="backlot-task-reason-input"]', 'waiting on API spec')
+  await press('[data-testid="backlot-task-reason-submit"]')
+  await vi.waitFor(() => expect(harness.writtenReqs.at(-1)?.action).toEqual({
+    kind: 'task-pause',
+    studio: 'acme-shop',
+    task: 'T1',
+    reason: 'waiting on API spec',
+  }))
+
+  // Paused task offers Resume -> 1-tap task-resume.
+  await press('[data-testid="backlot-task-T2"] [data-testid="backlot-task-menu"]')
+  await vi.waitFor(() => expect(menuState.items.map(i => i.label)).toEqual(['Priority…', 'Resume', 'Abandon…']))
+  await clickMenuAction('Resume')
+  await vi.waitFor(() => expect(harness.writtenReqs.at(-1)?.action).toEqual({
+    kind: 'task-resume',
+    studio: 'acme-shop',
+    task: 'T2',
+  }))
+
+  // Abandon… requires non-empty 1-line reason.
+  await press('[data-testid="backlot-task-T1"] [data-testid="backlot-task-menu"]')
+  await clickMenuAction('Abandon…')
+  await wait('[data-testid="backlot-task-reason-sheet"]')
+  expect($<HTMLButtonElement>('[data-testid="backlot-task-reason-submit"]')?.disabled).toBe(true)
+  await type('[data-testid="backlot-task-reason-input"]', 'superseded by T4')
+  await press('[data-testid="backlot-task-reason-submit"]')
+  await vi.waitFor(() => expect(harness.writtenReqs.at(-1)?.action).toEqual({
+    kind: 'task-abandon',
+    studio: 'acme-shop',
+    task: 'T1',
+    reason: 'superseded by T4',
+  }))
 })

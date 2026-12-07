@@ -77,6 +77,9 @@ export interface BacklotRuntime {
   cardErrors: Ref<Record<string, string>>
   setupBusy: Ref<boolean>
   setupError: Ref<string>
+  hollywoodOpsBusy: Ref<boolean>
+  hollywoodOpsError: Ref<string>
+  hollywoodSwitchStatus: Ref<Record<string, unknown> | null>
   callSheetOpen: ComputedRef<boolean>
   callSheetBucket: ComputedRef<LotBucketKey | null>
   studioSheetTarget: ComputedRef<BacklotStudioSheetTarget | null>
@@ -90,6 +93,10 @@ export interface BacklotRuntime {
   applyCard: (id: BacklotCardRef) => Promise<boolean>
   cancelCard: (id: BacklotCardRef, reason?: string) => Promise<boolean>
   setupHollywood: (input: { runner: string, model: string, effort?: string }) => Promise<boolean>
+  switchHollywood: (input: { runner: string, model: string, effort?: string, force?: boolean }) => Promise<boolean>
+  cancelHollywoodSwitch: () => Promise<boolean>
+  checkHollywoodSwitchStatus: () => Promise<boolean>
+  restartHollywood: (input: { fresh: boolean, reason?: string }) => Promise<boolean>
   start: () => Promise<void>
   stop: () => void
   setMountPill: (mountPill: (el: HTMLElement) => (() => void) | void) => void
