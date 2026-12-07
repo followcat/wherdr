@@ -1,15 +1,18 @@
 <script setup lang="ts">
-// Opening design decision block, quiet status line, and upgrade banner shared
-// between the studio card (BacklotSection) and studio sheet (BacklotStudioSheet).
-import type { BacklotAction, BacklotMachineView, BacklotStudio } from '#shared/backlot'
-import { backlotActionTarget, designFrozenDoc, designQuietStatus } from '#shared/backlot'
-import { runBacklotAction } from '~/composables/useBacklot'
+// Opening design decision block, quiet status line, and upgrade banner shown in
+// the Principle-1 studio sheet over plugin.backlot.req.
+import type { BacklotReqAction, BacklotStudio } from '#shared/backlot'
+import { designFrozenDoc, designQuietStatus } from '#shared/backlot'
+import type { BacklotEnqueueOptions, BacklotReqOutcome, createBacklotReqQueue } from '~/backlot/reqQueue'
+import { fallbackBacklotRuntime, formatReqOutcome, useInjectedBacklot } from '~/backlot/studioSheetContext'
 
 const props = defineProps<{
-  machine: BacklotMachineView
+  target: { machine?: string, session?: string }
   studio: BacklotStudio
   externalReply?: boolean
   disabled?: boolean
+  queue?: ReturnType<typeof createBacklotReqQueue>
+  enqueue?: (action: BacklotReqAction, options?: BacklotEnqueueOptions) => Promise<BacklotReqOutcome>
 }>()
 
 const emit = defineEmits<{
@@ -18,6 +21,8 @@ const emit = defineEmits<{
   acted: [result: { ok: boolean, text: string }]
 }>()
 
+const injected = useInjectedBacklot()
+const activeQueue = computed(() => props.queue ?? injected?.queue ?? fallbackBacklotRuntime().queue)
 const design = computed(() => props.studio.design ?? null)
 const phase = computed(() => design.value?.phase ?? null)
 const isDecision = computed(() => (phase.value === 'waiting_user' || phase.value === 'suggest_skip') && props.studio.state !== 'finished')
@@ -28,31 +33,36 @@ const locked = computed(() => Boolean(props.disabled || props.studio.needs_upgra
 
 const busy = ref('')
 const feedback = ref<{ ok: boolean, text: string } | null>(null)
-const confirmMode = ref<'approve' | 'skip' | null>(null)
+const confirmMode = ref<'sign' | 'skip' | null>(null)
 const confirmExtra = ref('')
 const replyOpen = ref(false)
 const replyText = ref('')
 
 const confirmPrompt = computed(() => {
-  if (confirmMode.value === 'approve') {
-    return tl(`Sign off in approved mode? This freezes ${frozenDoc.value}.`)
+  if (confirmMode.value === 'sign') {
+    return tl(`Sign off design and freeze ${frozenDoc.value}?`)
   }
   if (confirmMode.value === 'skip') {
-    return tl(`Skip opening design in skipped mode? This closes ${sourceDoc.value} without freezing ${frozenDoc.value}.`)
+    return tl(`Skip opening design and close ${sourceDoc.value} without freezing ${frozenDoc.value}?`)
   }
   return ''
 })
 
-async function run(key: string, action: BacklotAction) {
+async function run(key: string, action: BacklotReqAction) {
   if (locked.value || busy.value) return false
   busy.value = key
   feedback.value = null
+  const opts: BacklotEnqueueOptions = {
+    machine: props.target.machine ?? '',
+    ...(props.target.session !== undefined ? { session: props.target.session } : {}),
+    as: 'user',
+  }
   try {
-    const r = await runBacklotAction(action)
-    const msg = r.ok ? (r.output || t('Done')) : (r.error || t('Failed'))
-    feedback.value = { ok: r.ok, text: msg }
-    emit('acted', { ok: r.ok, text: msg })
-    return r.ok
+    const out = await (props.enqueue ? props.enqueue(action, opts) : activeQueue.value.enqueue(action, opts))
+    const formatted = formatReqOutcome(out, t('Done'), t('Failed'))
+    feedback.value = formatted
+    emit('acted', formatted)
+    return formatted.ok
   } catch (e) {
     const msg = (e as Error).message
     feedback.value = { ok: false, text: msg }
@@ -63,7 +73,7 @@ async function run(key: string, action: BacklotAction) {
   }
 }
 
-function openConfirm(mode: 'approve' | 'skip') {
+function openConfirm(mode: 'sign' | 'skip') {
   if (locked.value) return
   confirmMode.value = mode
   confirmExtra.value = ''
@@ -80,7 +90,6 @@ async function submitConfirm() {
   const extra = confirmExtra.value.trim()
   const ok = await run('design-sign', {
     kind: 'design-sign',
-    ...backlotActionTarget(props.machine),
     studio: props.studio.id,
     skip,
     ...(skip && extra ? { reason: extra } : {}),
@@ -90,9 +99,8 @@ async function submitConfirm() {
 }
 
 async function discuss() {
-  await run('design-open', {
-    kind: 'design-open',
-    ...backlotActionTarget(props.machine),
+  await run('design-start-round', {
+    kind: 'design-start-round',
     studio: props.studio.id,
   })
 }
@@ -112,7 +120,6 @@ async function sendReply() {
   if (!text || locked.value) return
   const ok = await run('reply', {
     kind: 'tell',
-    ...backlotActionTarget(props.machine),
     studio: props.studio.id,
     role: 'producer',
     text,
@@ -123,7 +130,7 @@ async function sendReply() {
   }
 }
 
-watch(() => [props.machine.session, props.machine.machine, props.studio.id, props.studio.design?.phase, props.studio.design?.round], () => {
+watch(() => [props.target.session, props.target.machine, props.studio.id, props.studio.design?.phase, props.studio.design?.round], () => {
   confirmMode.value = null
   confirmExtra.value = ''
   replyOpen.value = false
@@ -169,7 +176,7 @@ watch(() => [props.machine.session, props.machine.machine, props.studio.id, prop
           <button type="button" class="mono-btn bl-btn" :disabled="locked || !!busy" data-testid="backlot-design-reply" @click="onReply">
             <UIcon name="i-lucide-reply" />{{ t('Reply') }}
           </button>
-          <button type="button" class="mono-btn bl-btn" :disabled="locked || !!busy" data-testid="backlot-design-sign" @click="openConfirm('approve')">
+          <button type="button" class="mono-btn bl-btn" :disabled="locked || !!busy" data-testid="backlot-design-sign" @click="openConfirm('sign')">
             <UIcon name="i-lucide-check" />{{ t('Sign off') }}
           </button>
         </template>

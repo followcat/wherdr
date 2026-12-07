@@ -174,22 +174,4 @@ async function reconnect(key: string) {
 .add-summary dd { overflow-wrap: anywhere; }
 .add-confirm .form-error { margin-top: 12px; }
 .add-needs { margin-top: 16px; }
-.extra-hc-sessions { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--line); }
-.hc-session-list { display: grid; gap: 0; margin: 10px 0; padding: 0; list-style: none; border: 1px solid var(--line); }
-.hc-session-row, .hc-session-add {
-  display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 44px; padding: 5px 6px 5px 10px;
-  background: var(--surface); color: var(--text); text-align: left;
-}
-.hc-session-list li + li { border-top: 1px solid var(--line-soft); }
-.hc-session-add { border: 0; font: inherit; cursor: pointer; touch-action: manipulation; }
-.hc-session-text { flex: 1; min-width: 0; display: grid; gap: 1px; }
-.hc-session-text b, .hc-session-text small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hc-session-text small { color: var(--dim); font-size: 10.5px; }
-.hc-session-source { flex: none; }
-.hc-session-remove {
-  flex: none; width: 44px; height: 44px; display: grid; place-items: center; padding: 0; border: 0;
-  background: transparent; color: var(--muted); cursor: pointer; touch-action: manipulation;
-}
-.hc-session-remove:hover { color: var(--danger); }
-.find-sessions { margin-top: 8px; }
 </style>

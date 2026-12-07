@@ -2,14 +2,23 @@
 // Read-only sheet displaying a studio's opening design document (`design/v<N>.md`
 // or `design/v<N>-final.md`) rendered as Markdown with jumpable `## R<r>` and
 // `### §R<r>.<W|D|P|U>` headings at the top.
-import type { BacklotDesignSection, BacklotMachineView, BacklotStudio } from '#shared/backlot'
-import { backlotActionTarget, extractDesignSections } from '#shared/backlot'
-import { fetchBacklotDesignDoc } from '~/composables/useBacklot'
+import type { BacklotDesignSection, BacklotStudio } from '#shared/backlot'
+import { extractDesignSections } from '#shared/backlot'
+import type { BacklotDesignDocQuery, BacklotDesignDocResult, BacklotHostAdapter } from '~/backlot/adapter'
+import { fallbackBacklotRuntime, useInjectedBacklot } from '~/backlot/studioSheetContext'
 import { md } from '~/utils/markdown'
 
-const props = defineProps<{ machine: BacklotMachineView | null, studio: BacklotStudio | null, file: string | null }>()
+const props = defineProps<{
+  target: { machine?: string, session?: string } | null
+  studio: BacklotStudio | null
+  file: string | null
+  adapter?: BacklotHostAdapter
+  readDesignDoc?: (query: BacklotDesignDocQuery) => Promise<BacklotDesignDocResult>
+}>()
 const open = defineModel<boolean>('open', { default: false })
 
+const injected = useInjectedBacklot()
+const activeAdapter = computed(() => props.adapter ?? injected?.adapter ?? fallbackBacklotRuntime().adapter)
 const loading = ref(false)
 const error = ref('')
 const text = ref('')
@@ -22,18 +31,23 @@ const sections = computed<BacklotDesignSection[]>(() => (text.value ? extractDes
 const rendered = computed(() => (text.value ? md(text.value, { doc: true }) : ''))
 
 async function load() {
-  if (!open.value || !props.machine || !props.studio || !props.file) return
+  if (!open.value || !props.target || !props.studio || !props.file) return
   const seq = ++fetchSeq
   loading.value = true
   error.value = ''
   text.value = ''
   truncated.value = false
   try {
-    const r = await fetchBacklotDesignDoc({
-      ...backlotActionTarget(props.machine),
+    const query: BacklotDesignDocQuery = {
+      machine: props.target.machine ?? '',
+      ...(props.target.session !== undefined ? { session: props.target.session } : {}),
       studio: props.studio.id,
       file: props.file,
-    })
+    }
+    const read = props.readDesignDoc
+      ?? activeAdapter.value.readDesignDoc
+      ?? fallbackBacklotRuntime().adapter.readDesignDoc!
+    const r = await read(query)
     if (seq !== fetchSeq) return
     if (r.ok && typeof r.text === 'string') {
       text.value = r.text
@@ -67,11 +81,11 @@ function attachHeadingIds() {
 }
 
 function jumpTo(id: string) {
-  const target = articleEl.value?.querySelector<HTMLElement>(`#${CSS.escape(id)}`)
-  target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  const targetEl = articleEl.value?.querySelector<HTMLElement>(`#${CSS.escape(id)}`)
+  targetEl?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
-watch([open, () => props.machine?.session, () => props.machine?.machine, () => props.studio?.id, () => props.file], () => {
+watch([open, () => props.target?.session, () => props.target?.machine, () => props.studio?.id, () => props.file], () => {
   if (open.value) void load()
   else {
     fetchSeq++

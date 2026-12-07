@@ -24,10 +24,21 @@ import { stateMachines } from '~/utils/homeGrouping'
 import { BAR_ALL, barMachineSelection } from '~/utils/machineBar'
 import { type CountGroup, countsTotal, tabCounts } from '~/utils/projectTabs'
 import { individualAgentRows, individualAgentTitle, isIndividualAgentRow } from '~/utils/homeAgentRows'
+import type { LocationQuery } from 'vue-router'
 import { createStudioRowReuse, isStudioGroup, studioGroupRows, studioRowGroup, withoutBacklotDaemons, type StudioHomeRow } from '~/utils/studioGroups'
 import { boardEntry } from '~/utils/boardEntry'
 import { groupTaskAgents } from '~/utils/taskAgentRow'
 import type { PmOverview } from '#shared/pm/project'
+import { studioQuery } from '#shared/appLinks'
+import { panePath } from '~/composables/useWorkspaces'
+import { createBacklotHostAdapter } from '~/backlot/adapter'
+import { createBacklotReqQueue } from '~/backlot/reqQueue'
+import { createBacklotStore } from '~/backlot/state'
+import { BACKLOT_RUNTIME_KEY, type BacklotRuntime } from '~/backlot/studioSheetContext'
+import BacklotStudioSheet from '~/backlot/BacklotStudioSheet.vue'
+import { subscribeDocEvents } from '~/composables/useHerdr'
+import { flag, syncedRef } from '~/composables/useSyncedSettings'
+import { sessionKeyForName } from '~/utils/sessionTabs'
 const emit = defineEmits<{ search: [] }>()
 onMounted(loadUpdate)
 const homeRoute = useRoute()
@@ -137,6 +148,76 @@ function toggleStudio(group: Extract<StudioHomeRow, { kind: 'studio' }>) {
   saveStudioCollapsed([...next])
 }
 const studioMachineLabel = (group: Extract<StudioHomeRow, { kind: 'studio' }>) => machineName(group.machineKey) || (group.machineKey === '' ? hostLabel.value : '') || group.machineLabel
+
+const homeRouter = useRouter()
+const injectedBacklot = inject(BACKLOT_RUNTIME_KEY, null)
+let fallbackStop: (() => void) | null = null
+const backlot: BacklotRuntime = injectedBacklot ?? (() => {
+  const enabled = syncedRef('backlotEnabled', flag.read(true), flag.write)
+  const adapter = createBacklotHostAdapter({
+    getState: () => ({ allSessions: allSessionsState.value, active: herdrState.value }),
+    subscribeAgents: cb => watch(() => [allSessionsState.value, herdrState.value], () => {
+      cb(adapter.agents(), adapter.machines())
+    }),
+    openPane: async (agentId: string) => {
+      backlot.store.closeStudioSheet()
+      await nextTick()
+      const failure = await homeRouter.push(panePath(agentId))
+      return !failure
+    },
+    onDoc: subscribeDocEvents,
+  })
+  const store = createBacklotStore(adapter, { enabled })
+  const queue = createBacklotReqQueue(adapter)
+  fallbackStop = () => { store.stop() }
+  return { adapter, store, queue }
+})()
+if (!injectedBacklot) {
+  provide(BACKLOT_RUNTIME_KEY, backlot)
+  onMounted(() => { void backlot.store.start() })
+  onBeforeUnmount(() => fallbackStop?.())
+}
+
+const STUDIO_QUERY_KEYS = new Set(['studio', 'studioMachine', 'studioSession'])
+const queryText = (v: unknown) => typeof v === 'string' ? v : ''
+const linkedStudio = computed(() => ({
+  studio: queryText(homeRoute.query.studio),
+  machine: queryText(homeRoute.query.studioMachine),
+  session: queryText(homeRoute.query.studioSession),
+}))
+const withoutStudioQuery = (): LocationQuery => Object.fromEntries(Object.entries(homeRoute.query).filter(([k]) => !STUDIO_QUERY_KEYS.has(k)))
+
+function openStudioRow(group: Extract<StudioHomeRow, { kind: 'studio' }>) {
+  if (group.studioId === 'hollywood') {
+    backlot.store.openCallSheet('Cards')
+    return
+  }
+  const sessionState = allSessionsState.value?.sessions?.length ? allSessionsState.value : herdrState.value
+  const session = sessionKeyForName(sessionState, group.session)
+  backlot.store.openStudioSheet({ machine: group.machineKey, session, studioId: group.studioId })
+  const query: LocationQuery = { ...withoutStudioQuery(), ...studioQuery({ studio: group.studioId, machine: group.machineKey, session }) }
+  const target = { path: desk.value ? homeRoute.path : '/', query }
+  if (homeRouter.resolve(target).fullPath !== homeRoute.fullPath) void homeRouter.push(target)
+}
+
+function clearStudioLink() {
+  if (homeRoute.query.studio === undefined) return
+  const target = { path: homeRoute.path, query: withoutStudioQuery() }
+  const before = homeRouter.resolve(target)
+  if (history.state?.back === before.fullPath) void homeRouter.back()
+  else void homeRouter.replace(target)
+}
+
+watch([linkedStudio, () => homeRoute.path, desk], ([linked]) => {
+  if (!linked.studio) {
+    if (backlot.store.studioSheetTarget.value) backlot.store.closeStudioSheet()
+    return
+  }
+  if (homeRoute.path !== '/' && !desk.value) return
+  const current = backlot.store.studioSheetTarget.value
+  if (current && current.studioId === linked.studio && current.machine === linked.machine && (current.session ?? '') === linked.session) return
+  backlot.store.openStudioSheet({ studioId: linked.studio, machine: linked.machine, session: linked.session })
+}, { immediate: true })
 const rowCountInSection = (row: StudioHomeRow) => isStudioGroup(row) ? row.panes.length : 1
 // Sort menu of the Ready group; sorted other than in the default order, the
 // list can no longer be reordered manually.
@@ -594,7 +675,6 @@ function resetListWidth() {
       <LoginIncidentBanner v-if="st.ok" />
       <OpenNetworkBanner />
       <UpdateBanner v-if="updateBanner" :info="updateBanner" dismissible />
-      <BacklotSection v-if="st.ok" />
 
       <p v-if="machineBarSelection?.length === 0" class="machine-empty">{{ tl('No machines in this group.', 'Aucune machine dans ce groupe.') }}</p>
       <section v-for="g in stateGroups" :key="g.key" class="agent-group state-group" :class="g.key">
@@ -607,7 +687,7 @@ function resetListWidth() {
           <p v-if="g.key === 'ready' && g.lists.length > 1" class="ready-subgroup-label">{{ t(i === 0 ? 'Unread' : 'Read') }}</p>
           <div class="card-list">
             <template v-for="r in cards" :key="r.key">
-              <StudioGroupCard v-if="isStudioGroup(r)" :group="r" :open="studioOpen(r)" :machine-label="studioMachineLabel(r)" @toggle="toggleStudio(r)" />
+              <StudioGroupCard v-if="isStudioGroup(r)" :group="r" :open="studioOpen(r)" :machine-label="studioMachineLabel(r)" @toggle="toggleStudio(r)" @open-studio="openStudioRow(r)" />
               <AgentCard v-else :pane="r.lead" :row="r" :machine-badge="stateCardByKey.get(r.key)?.machine" :agents="stateCardByKey.get(r.key)?.agents" />
             </template>
           </div>
@@ -652,5 +732,6 @@ function resetListWidth() {
         @pointerdown="onListGrab" @dblclick="resetListWidth" @keydown="onListKey"
       />
     </Teleport>
+    <BacklotStudioSheet :adapter="backlot.adapter" :store="backlot.store" :queue="backlot.queue" @closed="clearStudioLink" />
   </section>
 </template>

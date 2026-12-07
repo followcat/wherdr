@@ -58,7 +58,12 @@ class DemoSocket extends EventTarget {
   private events(server: DemoServer) {
     const sendState = () => this.deliver(JSON.stringify(server.state()))
     sendState()
-    this.stop = server.onState(sendState)
+    const stopState = server.onState(sendState)
+    const stopDoc = server.onDoc((ev) => this.deliver(JSON.stringify(ev)))
+    this.stop = () => {
+      stopState()
+      stopDoc()
+    }
     this.receive = (raw) => {
       try {
         const m = JSON.parse(raw)
@@ -158,7 +163,19 @@ class DemoSocket extends EventTarget {
   }
 }
 
-const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+const json = (status: number, body: unknown, headers?: Record<string, string>) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } })
+
+function readHeaders(req: Request | null, init?: RequestInit): Record<string, string> {
+  const out: Record<string, string> = {}
+  const merge = (source?: HeadersInit) => {
+    if (!source) return
+    new Headers(source).forEach((value, key) => { out[key.toLowerCase()] = value })
+  }
+  if (req) merge(req.headers)
+  if (init?.headers) merge(init.headers)
+  return out
+}
 
 // Installs the demo network. `base`: the app's base URL ("/demo/"), the only
 // place real files are fetched from.
@@ -180,12 +197,13 @@ export function installDemoNetwork(base: string, server = new DemoServer()) {
       } else if (raw) {
         return json(403, { error: 'Demo — nothing runs here. Files are not uploaded anywhere.', code: 'demo' })
       }
-      const r = server.handle(method, url.pathname + url.search, body)
+      const r = server.handle(method, url.pathname + url.search, body, readHeaders(req, init))
       // A short delay, like a real round trip on a private network.
       const { promise, resolve } = Promise.withResolvers<void>()
       setTimeout(resolve, 60)
       await promise
-      return json(r.status, r.body)
+      if (r.status === 304 || r.status === 204) return new Response(null, { status: r.status, headers: r.headers })
+      return json(r.status, r.body, r.headers)
     }
     if (url.pathname.startsWith(base)) return realFetch(input, init)
     return json(404, { error: 'Not in the demo' })

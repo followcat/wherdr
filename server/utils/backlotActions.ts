@@ -1,22 +1,16 @@
-// The Studio view's actions run the `backlot` command line on the studio's
-// machine through herdr-core: a validated argv, shell-quoted one by one, in a
+// Design document reads run `backlot report show` on the studio's machine
+// through herdr-core: a validated argv, shell-quoted one by one, in a
 // one-off terminal that leaves no pane behind.
 import { CoreError } from './core'
 import {
-  buildBacklotCommand, buildBacklotReportCommand, validateBacklotAction, validateBacklotDocQuery,
+  buildBacklotReportCommand, validateBacklotDocQuery,
 } from '../../shared/backlot'
 
 type Call = <T>(method: string, params: object, timeout: number) => Promise<T>
 
-export interface BacklotActionDeps {
-  call: Call
-  clearDocs: () => void
-  // How long terminal.run waits for the command (default 8 s).
-  waitMs?: number
-}
-
 export interface BacklotDocDeps {
   call: Call
+  // How long terminal.run waits for the command (default 8 s).
   waitMs?: number
 }
 
@@ -123,14 +117,6 @@ async function execBacklot(
   // A core too old to report `wait` did not necessarily reap the terminal after `rm`.
   if (!r.wait) await deps.call('terminal.rm', { terminal: r.address }, 3000).catch(() => {})
   return { ok: true, output: raw ? stripAnsi(r.output ?? '').trimEnd() : output }
-}
-
-export async function runBacklotAction(deps: BacklotActionDeps, input: unknown): Promise<BacklotActionResult> {
-  const action = validateBacklotAction(input)
-  if (!action) return { ok: false, status: 400, error: 'Invalid action' }
-  const result = await execBacklot(deps, buildBacklotCommand(action), action.machine)
-  if (result.ok) deps.clearDocs()
-  return result
 }
 
 export async function readBacklotDesignDoc(deps: BacklotDocDeps, input: unknown): Promise<BacklotDocResult> {

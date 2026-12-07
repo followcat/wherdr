@@ -2,7 +2,19 @@
 // app's /api/* calls and feeds the live state, from scenario.ts. Nothing here
 // talks to a network or runs a command; agents "answer" with scripted turns.
 import type { ChatItem, HerdrState, Pane, QueuedMessage } from '#shared/types'
-import { designFrozenDoc, validateBacklotAction, validateBacklotDocQuery, type BacklotMachineView } from '../../shared/backlot'
+import {
+  BACKLOT_RES_ACKS_MAX,
+  designFrozenDoc,
+  parseBacklotReqDoc,
+  validateBacklotDocQuery,
+  validateBacklotReqAction,
+  type BacklotCatalog,
+  type BacklotReqAction,
+  type BacklotReqDoc,
+  type BacklotResAck,
+  type BacklotResDoc,
+  type BacklotSummary,
+} from '../../shared/backlot'
 import { applySettingsPatch, cleanSettingsPatch, type SettingsMap } from '../../shared/settings'
 import { applySent, applyToggle, sanitizeChecklist, type ChecklistItem, type ChecklistMark, type ChecklistState } from '../../shared/checklist'
 import * as S from './scenario'
@@ -21,17 +33,37 @@ const DEMO_FILES: Record<string, string> = {
   'src/main.ts': 'import { createApp } from \'vue\'\nimport App from \'./App.vue\'\n\ncreateApp(App).mount(\'#app\')\n',
 }
 
-export interface DemoReply { status: number, body: unknown }
+export interface DemoReply { status: number, body: unknown, headers?: Record<string, string> }
+export interface DemoDocEvent { type: 'doc', session: string, machine: string, name: string, version: number }
 export interface DemoClock {
   now: () => number
   setTimeout: (fn: () => void, ms: number) => unknown
 }
 
+const BACKLOT_DOC_NAMES = new Set(['backlot', 'backlot-cat', 'plugin.backlot.req', 'plugin.backlot.res'])
+
+interface BacklotDocEntry<T> {
+  value: T
+  version: number
+}
+
 interface Chat { items: ChatItem[], v: number }
 type Listener = () => void
 
-const ok = (body: unknown = { ok: true }): DemoReply => ({ status: 200, body })
+const ok = (body: unknown = { ok: true }, headers?: Record<string, string>): DemoReply => ({ status: 200, body, headers })
 const fail = (status: number, error: string, code = 'demo'): DemoReply => ({ status, body: { error, code } })
+const cloneJson = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
+const headerLookup = (headers: Record<string, string>, name: string): string | undefined => {
+  const needle = name.toLowerCase()
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === needle) return value
+  }
+  return undefined
+}
+const etagMatches = (ifNoneMatch: string | undefined, etag: string): boolean => {
+  if (!ifNoneMatch) return false
+  return ifNoneMatch.split(',').some(token => token.trim().replace(/^W\//, '') === etag)
+}
 
 export class DemoServer {
   private panes: Pane[]
@@ -54,8 +86,16 @@ export class DemoServer {
   private checklists: Record<string, ChecklistState> = {}
   private interactive = new Map<string, { cursor: number, details: boolean }>()
   private pm: DemoPm
-  private backlot: BacklotMachineView[]
+  private docListeners = new Set<(ev: DemoDocEvent) => void>()
+  private backlotSummary: BacklotDocEntry<BacklotSummary>
+  private backlotCat: BacklotDocEntry<BacklotCatalog>
+  private backlotReq: BacklotDocEntry<BacklotReqDoc>
+  private backlotRes: BacklotDocEntry<BacklotResDoc>
   private backlotDocs: Record<string, string>
+  private processedReqIds = new Set<string>()
+  private pendingReqs: Array<{ req_id: string, action: unknown }> = []
+  private reqFlushScheduled = false
+  private exchangeSeq = 1
 
   interactiveScreen(id: string): string | null {
     const menu = this.interactive.get(id)
@@ -85,7 +125,10 @@ export class DemoServer {
     const now = clock.now()
     this.panes = S.panes(now)
     this.pm = new DemoPm(clock)
-    this.backlot = S.backlotMachines(now)
+    this.backlotSummary = { value: S.backlotSummaryDoc(now), version: 1 }
+    this.backlotCat = { value: S.backlotCatalogDoc(now), version: 1 }
+    this.backlotReq = { value: { schema: 'backlot-req/1', queue: [] }, version: 1 }
+    this.backlotRes = { value: { schema: 'backlot-res/1', acks: [] }, version: 1 }
     this.backlotDocs = S.backlotDesignDocs()
     for (const [id, items] of Object.entries(S.conversations(now))) this.chats.set(id, { items, v: 1 })
     this.finishCodex()
@@ -104,6 +147,16 @@ export class DemoServer {
   onChat(fn: (pane: string) => void) {
     this.chatListeners.add(fn)
     return () => { this.chatListeners.delete(fn) }
+  }
+
+  onDoc(fn: (ev: DemoDocEvent) => void) {
+    this.docListeners.add(fn)
+    return () => { this.docListeners.delete(fn) }
+  }
+
+  private emitDoc(name: string, version: number) {
+    const ev: DemoDocEvent = { type: 'doc', session: S.STUDIO_SESSION, machine: '', name, version }
+    for (const fn of this.docListeners) fn(ev)
   }
 
   pane(id: string) { return this.panes.find(p => p.id === id) }
@@ -345,7 +398,7 @@ export class DemoServer {
   }
 
   // ---------------------------------------------------------------- HTTP
-  handle(method: string, url: string, body: Record<string, unknown> = {}): DemoReply {
+  handle(method: string, url: string, body: Record<string, unknown> = {}, headers: Record<string, string> = {}): DemoReply {
     const u = new URL(url, 'http://demo.invalid')
     const q = u.searchParams
     const path = u.pathname
@@ -353,6 +406,14 @@ export class DemoServer {
     const now = this.clock.now()
     const pm = method === 'GET' ? this.pm.get(path) : this.pm.post(path, body)
     if (pm) return pm
+    if (path.startsWith('/api/backlot/docs/')) {
+      const name = decodeURIComponent(path.slice('/api/backlot/docs/'.length))
+      return method === 'GET'
+        ? this.handleBacklotDocGet(name, q, headers)
+        : method === 'POST'
+          ? this.handleBacklotDocPost(name, q, body)
+          : { status: 404, body: { error: 'Not found' } }
+    }
     if (method === 'GET') {
       switch (path) {
         case '/api/auth/status': return ok({ enabled: false, unlocked: true, devices: [] })
@@ -371,7 +432,6 @@ export class DemoServer {
         case '/api/settings': return ok({ settings: this.settings })
         case '/api/push/quiet': return ok({})
         case '/api/push/devices': return ok({ devices: [] })
-        case '/api/backlot': return ok({ ok: true, machines: this.backlot })
         case '/api/backlot/doc': {
           const parsed = validateBacklotDocQuery({
             ...(q.get('session') !== null ? { session: q.get('session')! } : {}),
@@ -448,61 +508,169 @@ export class DemoServer {
         this.update(paneId, { label: String(body.label || '') || null })
         return ok()
       }
-      case '/api/backlot/action': {
-        const action = validateBacklotAction(body)
-        if (!action) return fail(400, 'Invalid action')
-        return this.handleBacklotAction(action)
-      }
     }
     return fail(403, DEMO_REFUSAL)
   }
 
-  private handleBacklotAction(action: NonNullable<ReturnType<typeof validateBacklotAction>>): DemoReply {
-    const view = this.backlot.find(m => m.machine === action.machine && (action.session === undefined || (m.session ?? '') === action.session))
-    if (!view) return fail(404, DEMO_REFUSAL)
-    if (action.kind === 'stage-start') { view.stageRunning = true; return ok({ ok: true, output: 'stage started' }) }
+  private resolveBacklotSlot(name: string, q: URLSearchParams): BacklotDocEntry<unknown> | null {
+    if (!name || name.includes('/') || !BACKLOT_DOC_NAMES.has(name)) return null
+    if (this.settings.backlotEnabled === '0') return null
+    const rawSession = q.get('session')
+    const session = rawSession !== null ? rawSession : String(this.settings.backlotSession || '')
+    const machine = q.get('on') ?? ''
+    if (machine !== '' || session !== S.STUDIO_SESSION) return null
+    switch (name) {
+      case 'backlot': return this.backlotSummary
+      case 'backlot-cat': return this.backlotCat
+      case 'plugin.backlot.req': return this.backlotReq
+      case 'plugin.backlot.res': return this.backlotRes
+      default: return null
+    }
+  }
+
+  private handleBacklotDocGet(name: string, q: URLSearchParams, headers: Record<string, string>): DemoReply {
+    const slot = this.resolveBacklotSlot(name, q)
+    if (!slot) return { status: 404, body: { error: 'Not found' } }
+    const etag = `"${slot.version}"`
+    const replyHeaders = { etag, 'cache-control': 'no-store' }
+    if (etagMatches(headerLookup(headers, 'if-none-match'), etag)) {
+      return { status: 304, body: null, headers: replyHeaders }
+    }
+    return ok({ value: cloneJson(slot.value) }, replyHeaders)
+  }
+
+  private handleBacklotDocPost(name: string, q: URLSearchParams, body: Record<string, unknown>): DemoReply {
+    if (name !== 'plugin.backlot.req') return { status: 404, body: { error: 'Not found' } }
+    const slot = this.resolveBacklotSlot(name, q)
+    if (!slot) return { status: 404, body: { error: 'Not found' } }
+    const version = body.version
+    if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) {
+      return { status: 400, body: { error: 'Invalid version' } }
+    }
+    if (version !== this.backlotReq.version) {
+      return { status: 409, body: { error: 'version_conflict' } }
+    }
+    const parsed = parseBacklotReqDoc(body.value)
+    if (!parsed) return { status: 400, body: { error: 'Invalid request document' } }
+    this.backlotReq.version += 1
+    this.backlotReq.value = cloneJson(parsed)
+    for (const item of parsed.queue) {
+      if (this.processedReqIds.has(item.req_id)) continue
+      this.processedReqIds.add(item.req_id)
+      this.pendingReqs.push({ req_id: item.req_id, action: item.action })
+    }
+    const nextEtag = `"${this.backlotReq.version}"`
+    this.emitDoc('plugin.backlot.req', this.backlotReq.version)
+    if (this.pendingReqs.length > 0 && !this.reqFlushScheduled) {
+      this.reqFlushScheduled = true
+      this.clock.setTimeout(() => this.flushBacklotReqs(), 60)
+    }
+    return ok({ version: this.backlotReq.version, etag: nextEtag }, { etag: nextEtag, 'cache-control': 'no-store' })
+  }
+
+  private flushBacklotReqs() {
+    this.reqFlushScheduled = false
+    const batch = this.pendingReqs.splice(0, this.pendingReqs.length)
+    if (!batch.length) return
+    const now = this.clock.now()
+    let summaryChanged = false
+    const acks: BacklotResAck[] = [...this.backlotRes.value.acks]
+    for (const entry of batch) {
+      const validated = validateBacklotReqAction(entry.action)
+      if (!validated.ok) {
+        acks.push({ req_id: entry.req_id, ok: false, ts_ms: now, error: validated.error })
+        continue
+      }
+      const outcome = this.applyBacklotAction(validated.action, now)
+      if (outcome.mutated) summaryChanged = true
+      acks.push({
+        req_id: entry.req_id,
+        ok: outcome.ok,
+        ts_ms: now,
+        ...(outcome.error ? { error: outcome.error } : {}),
+        ...(outcome.result !== undefined ? { result: outcome.result } : {}),
+      })
+    }
+    if (summaryChanged) {
+      this.backlotSummary.value.updated_ms = now
+      this.backlotSummary.version += 1
+      this.emitDoc('backlot', this.backlotSummary.version)
+    }
+    this.backlotRes.value = {
+      schema: 'backlot-res/1',
+      acks: acks.slice(-BACKLOT_RES_ACKS_MAX),
+    }
+    this.backlotRes.version += 1
+    this.emitDoc('plugin.backlot.res', this.backlotRes.version)
+  }
+
+  private applyBacklotAction(action: BacklotReqAction, now: number): { ok: boolean, mutated: boolean, code?: string, error?: string, result?: Record<string, unknown> } {
+    const summary = this.backlotSummary.value
     if (action.kind === 'design-sign') {
-      const s = view.summary.studios.find(x => x.id === action.studio)
-      if (!s?.design) return fail(404, DEMO_REFUSAL)
-      const docFile = action.skip ? '' : designFrozenDoc(s.design)
-      if (!action.skip && docFile && this.backlotDocs[`${s.id}:${s.design.doc_file}`]) {
+      const s = summary.studios.find(x => x.id === action.studio)
+      if (!s?.design) return { ok: false, mutated: false, code: 'not_found', error: 'Studio design not found' }
+      const skip = Boolean(action.skip)
+      const docFile = skip ? '' : designFrozenDoc(s.design)
+      if (!skip && docFile && this.backlotDocs[`${s.id}:${s.design.doc_file}`]) {
         this.backlotDocs[`${s.id}:${docFile}`] = this.backlotDocs[`${s.id}:${s.design.doc_file}`]!
       }
       s.design = {
         ...s.design,
         phase: 'signed',
         waiting_user: false,
-        suggest_skip: action.skip,
+        suggest_skip: skip,
         doc_file: docFile || s.design.doc_file,
         questions: [],
       }
-      s.next = action.skip ? 'plan request — producer' : 'plan request — producer'
-      return ok({ ok: true, output: `design.signed v${s.design.version} r${s.design.round} ${action.skip ? 'skipped' : 'approved'}` })
+      s.next = 'plan request — producer'
+      return { ok: true, mutated: true, result: { ok: true, output: `design.signed v${s.design.version} r${s.design.round} ${skip ? 'skipped' : 'approved'}` } }
     }
-    if (action.kind === 'design-open') {
-      const s = view.summary.studios.find(x => x.id === action.studio)
-      if (!s) return fail(404, DEMO_REFUSAL)
-      const ver = action.req ?? (s.requirement_version || 1)
+    if (action.kind === 'design-start-round') {
+      const s = summary.studios.find(x => x.id === action.studio)
+      if (!s) return { ok: false, mutated: false, code: 'not_found', error: 'Studio not found' }
+      const ver = s.design?.version ?? (s.requirement_version || 1)
+      const round = (s.design?.round ?? 0) + 1
       s.design = {
         version: ver,
-        round: 1,
+        round,
         phase: 'waiting_proposal',
         waiting_user: false,
         suggest_skip: false,
         doc_file: `design/v${ver}.md`,
         questions: [],
       }
-      return ok({ ok: true, output: `design.opened v${ver} r1` })
+      s.next = 'design proposal — writer'
+      return { ok: true, mutated: true, result: { ok: true, output: `design.opened v${ver} r${round}` } }
     }
     if (action.kind === 'tell') {
-      const s = view.summary.studios.find(x => x.id === action.studio)
-      if (s?.design?.phase === 'waiting_user' && action.role === 'producer') {
+      const s = summary.studios.find(x => x.id === action.studio)
+      if (!s) return { ok: false, mutated: false, code: 'not_found', error: 'Studio not found' }
+      s.exchange = [
+        ...(s.exchange ?? []),
+        { seq: this.exchangeSeq++, from: 'user', to: action.role, text: action.text, ts_ms: now, kind: 'tell' },
+      ]
+      if (s.design?.phase === 'waiting_user' && action.role === 'producer') {
         s.design = { ...s.design, phase: 'waiting_proposal', waiting_user: false, round: s.design.round + 1, questions: [] }
-        s.next = `design proposal — writer`
+        s.next = 'design proposal — writer'
       }
-      return ok({ ok: true, output: 'queued' })
+      return { ok: true, mutated: true, result: { ok: true, output: 'queued' } }
     }
-    return ok({ ok: true, output: 'done' })
+    if (action.kind === 'attention-clear') {
+      const s = summary.studios.find(x => x.id === action.studio)
+      if (!s) return { ok: false, mutated: false, code: 'not_found', error: 'Studio not found' }
+      for (const role of s.roles) {
+        if (action.target && role.role !== action.target) continue
+        role.attention = null
+        role.attention_user = false
+        role.attention_seq = null
+        role.attention_detail = null
+        role.waiting = false
+        if (role.work === 'blocked') role.work = 'working'
+      }
+      s.waiting = s.roles.filter(r => r.attention).length
+      return { ok: true, mutated: true, result: { ok: true } }
+    }
+    return { ok: true, mutated: false, result: { ok: true } }
   }
 
   private chatReply(id: string, since: string | null, before: string | null): DemoReply {

@@ -7,10 +7,10 @@ import {
   BACKLOT_REQ_EXPIRY_MS,
   BACKLOT_REQ_QUEUE_MAX,
   BACKLOT_RES_ACKS_MAX,
-  buildBacklotCommand, buildBacklotReportCommand, designQuietStatus,
+  buildBacklotReportCommand, designQuietStatus,
   parseBacklotCatDoc, parseBacklotDoc, parseBacklotReqDoc, parseBacklotResDoc,
   roleVisualState, studioAsksCount, studioVisualState, studioWaitingAttentions,
-  validateBacklotAction, validateBacklotDocQuery, validateBacklotReqAction,
+  validateBacklotDocQuery, validateBacklotReqAction,
   waitingDesign,
 } from '../shared/backlot'
 import {
@@ -21,7 +21,7 @@ import { createBacklotStore } from '../app/backlot/state'
 import type { HerdrState } from '../shared/types'
 import { readBacklotDocs, readPoolBacklotDocs, findBacklotActionEntry, clearBacklotDocs } from '../server/utils/backlotDocs'
 import { sessionIdScope } from '../server/utils/corePool'
-import { BACKLOT_NOT_FOUND, BACKLOT_TIMEOUT, MAX_DESIGN_DOC_CHARS, readBacklotDesignDoc, runBacklotAction } from '../server/utils/backlotActions'
+import { BACKLOT_NOT_FOUND, BACKLOT_TIMEOUT, MAX_DESIGN_DOC_CHARS, readBacklotDesignDoc } from '../server/utils/backlotActions'
 
 const role = (more: Partial<BacklotRole> = {}): BacklotRole => ({ role: 'dev', name: 'alice', state: 'live', ...more })
 const studio = (more: Partial<BacklotStudio> = {}): BacklotStudio => ({
@@ -198,57 +198,7 @@ describe('roleVisualState and studioWaitingAttentions', () => {
   })
 })
 
-describe('validateBacklotAction', () => {
-  it('accepts every kind and builds its argv', () => {
-    const cases = [
-      [{ kind: 'approve', machine: '', studio: 'shop', person: 'alice', decision: 'allow' }, ['approve', '--studio', 'shop', '--person', 'alice', '--decision', 'allow']],
-      [{ kind: 'approve', machine: 'host-b', studio: 'shop', person: 'alice', decision: 'deny' }, ['approve', '--studio', 'shop', '--person', 'alice', '--decision', 'deny']],
-      [{ kind: 'tell', machine: '', studio: 'shop', role: 'dev', text: '  hello  ' }, ['tell', '--studio', 'shop', 'dev', '--text', 'hello', '--as', 'user']],
-      [{ kind: 'tell-hollywood', machine: '', text: 'hello' }, ['tell', 'hollywood', '--text', 'hello']],
-      [{ kind: 'attention-clear', machine: 'host-b', studio: 'shop', seq: 3 }, ['attention', 'clear', '--studio', 'shop', '3']],
-      [{ kind: 'card-apply', machine: '', cardId: 'c12' }, ['card', 'apply', 'c12']],
-      [{ kind: 'card-cancel', machine: 'host-b', cardId: 'c9' }, ['card', 'cancel', 'c9']],
-      [{ kind: 'stage-start', machine: '' }, ['stage', 'start']],
-      [{ kind: 'design-sign', machine: '', studio: 'acme-shop', skip: false, note: '  ship it  ' }, ['design', 'sign', '--studio', 'acme-shop', '--note', 'ship it', '--as', 'user']],
-      [{ kind: 'design-sign', machine: 'host-a', studio: 'acme-shop', skip: true, reason: '  tiny fix  ' }, ['design', 'sign', '--studio', 'acme-shop', '--skip', '--reason', 'tiny fix', '--as', 'user']],
-      [{ kind: 'design-open', machine: '', studio: 'acme-shop' }, ['design', 'open', '--studio', 'acme-shop', '--as', 'user']],
-      [{ kind: 'design-open', machine: 'host-a', studio: 'acme-shop', req: 2 }, ['design', 'open', '--studio', 'acme-shop', '--req', '2', '--as', 'user']],
-    ] as const
-    for (const [input, argv] of cases) {
-      const action = validateBacklotAction(input)!
-      expect(action).not.toBe(null)
-      expect(buildBacklotCommand(action)).toEqual(argv)
-    }
-  })
-
-  it('refuses unknown kinds, shell metacharacters, empty text, invalid cards and sequences', () => {
-    const bad = [
-      null, 'x', {}, { kind: 'nope', machine: '' },
-      { kind: 'tell', machine: '', studio: 'shop', role: 'dev', text: '   ' },
-      { kind: 'tell', machine: '', studio: 'shop; rm -rf /', role: 'dev', text: 'hi' },
-      { kind: 'tell', machine: '', studio: 'shop', role: '../dev', text: 'hi' },
-      { kind: 'tell', machine: 'host-b\nrm', studio: 'shop', role: 'dev', text: 'hi' },
-      { kind: 'tell', machine: '', studio: 'shop', role: 'dev', text: 'x'.repeat(4001) },
-      { kind: 'attention-clear', machine: '', studio: 'shop', seq: 0 },
-      { kind: 'attention-clear', machine: '', studio: 'shop', seq: -1 },
-      { kind: 'attention-clear', machine: '', studio: 'shop', seq: 1.5 },
-      { kind: 'card-apply', machine: '', cardId: 'c-1' },
-      { kind: 'card-apply', machine: '', cardId: 'x1' },
-      { kind: 'approve', machine: '', studio: 'shop', person: 'alice', decision: 'maybe' },
-      { kind: 'stage-start', machine: '$(id)' },
-      { kind: 'design-sign', machine: '', studio: '../bad', skip: false },
-      { kind: 'design-sign', machine: '', studio: 'acme-shop', skip: 'yes' },
-      { kind: 'design-sign', machine: '', studio: 'acme-shop', skip: false, reason: 'cannot reason without skip' },
-      { kind: 'design-sign', machine: '', studio: 'acme-shop', skip: true, reason: '   ' },
-      { kind: 'design-sign', machine: '', studio: 'acme-shop', skip: true, reason: 'x'.repeat(4001) },
-      { kind: 'design-sign', machine: '', studio: 'acme-shop', skip: false, note: 'x'.repeat(4001) },
-      { kind: 'design-open', machine: '', studio: 'acme-shop; id' },
-      { kind: 'design-open', machine: '', studio: 'acme-shop', req: 0 },
-      { kind: 'design-open', machine: '', studio: 'acme-shop', req: -1 },
-    ]
-    for (const input of bad) expect(validateBacklotAction(input)).toBe(null)
-  })
-
+describe('validateBacklotDocQuery and buildBacklotReportCommand', () => {
   it('validates design doc paths strictly and builds report show commands', () => {
     expect(validateBacklotDocQuery({ machine: 'host-a', studio: 'acme-shop', file: 'design/v1.md' })).toEqual({
       machine: 'host-a', studio: 'acme-shop', file: 'design/v1.md',
@@ -275,18 +225,6 @@ describe('validateBacklotAction', () => {
     }
     expect(validateBacklotDocQuery({ machine: '$(id)', studio: 'acme-shop', file: 'design/v1.md' })).toBe(null)
     expect(validateBacklotDocQuery({ machine: '', studio: '../shop', file: 'design/v1.md' })).toBe(null)
-  })
-
-  it('preserves a safe session key when present and rejects malformed session keys', () => {
-    expect(validateBacklotAction({ kind: 'tell-hollywood', session: '', machine: '', text: 'hello' })).toEqual({
-      kind: 'tell-hollywood', session: '', machine: '', text: 'hello',
-    })
-    expect(validateBacklotAction({ kind: 'card-apply', session: 'cafecafecafecafe', machine: '', cardId: 'c1' })).toEqual({
-      kind: 'card-apply', session: 'cafecafecafecafe', machine: '', cardId: 'c1',
-    })
-    for (const session of [123, null, '../bad', 'a; rm -rf /', 'x'.repeat(65)]) {
-      expect(validateBacklotAction({ kind: 'stage-start', session, machine: '' })).toBe(null)
-    }
   })
 })
 
@@ -473,20 +411,20 @@ describe('readBacklotDocs', () => {
     expect(await findBacklotActionEntry(entries, '', secKey, 1000)).toBe(secondary)
     expect(await findBacklotActionEntry(entries, '', '', 1000)).toBe(primary)
 
-    // Executing the routed action sends terminal.run only to the target session entry.
+    // Executing the routed doc lookup sends terminal.run only to the target session entry.
     const routed = (await findBacklotActionEntry(entries, '', secKey, 1000))!
     secondary.call.mockResolvedValueOnce({
-      address: 't9', state: 'finished', exit_code: 0, output: 'ok\n',
+      address: 't9', state: 'finished', exit_code: 0, output: '# Design\n',
       wait: { terminal: 't9', ended: true, exit_code: 0, reason: 'exit', turn: 1, children: [] },
     })
     primary.call.mockClear()
     secondary.call.mockClear()
-    const actionRes = await runBacklotAction(
-      { call: (m, p, t) => routed.call(m, p, t), clearDocs: clearBacklotDocs },
-      { kind: 'tell-hollywood', session: secKey, machine: '', text: 'Ship it' },
+    const docRes = await readBacklotDesignDoc(
+      { call: (m, p, t) => routed.call(m, p, t) },
+      { session: secKey, machine: '', studio: 'shop', file: 'design/v1.md' },
     )
-    expect(actionRes).toEqual({ ok: true, output: 'ok' })
-    expect(secondary.call).toHaveBeenCalledWith('terminal.run', expect.objectContaining({ line: expect.stringContaining("'tell' 'hollywood' '--text' 'Ship it'") }), 30000)
+    expect(docRes).toEqual({ ok: true, file: 'design/v1.md', text: '# Design', truncated: false })
+    expect(secondary.call).toHaveBeenCalledWith('terminal.run', expect.objectContaining({ line: expect.stringContaining("'report' 'show'") }), 30000)
     expect(primary.call).not.toHaveBeenCalled()
 
     // Cold cache after clearBacklotDocs still routes to the right session.
@@ -495,89 +433,6 @@ describe('readBacklotDocs', () => {
 
     // An unknown/stopped session never falls back to primary.
     expect(await findBacklotActionEntry(entries, '', 'facefacefaceface', 2000)).toBeUndefined()
-  })
-})
-
-describe('runBacklotAction', () => {
-  const runner = (result: unknown) => {
-    const calls: { method: string, params: Record<string, unknown> }[] = []
-    const call = vi.fn(async (method: string, params: Record<string, unknown>) => {
-      calls.push({ method, params })
-      return method === 'terminal.run' ? result : {}
-    })
-    return { call, calls, clearDocs: vi.fn() }
-  }
-  // The real herdr-core RunResult with `wait` (tests/fixtures/core-0.1.17.json).
-  const done = (exit: number, output = 'ok\n') => ({
-    address: 'host-b/t9', state: 'finished', exit_code: exit, output,
-    wait: { terminal: 'host-b/t9', ended: true, exit_code: exit, reason: 'exit', turn: 1, children: [] },
-  })
-
-  it('waits for a remote action, reads its RunResult and clears the documents', async () => {
-    const deps = runner(done(0, 'applied c1\n'))
-    const r = await runBacklotAction(deps, { kind: 'card-apply', machine: 'host-b', cardId: 'c1' })
-    expect(r).toEqual({ ok: true, output: 'applied c1' })
-    const run = deps.calls.find(c => c.method === 'terminal.run')!.params
-    expect(run).toMatchObject({ on: 'host-b', wait: true, timeout: 8, rm: true, no_parent: true, no_notify: true, labels: { 'backlot.web_action': '1' } })
-    expect(String(run.line)).toContain(`'card' 'apply' 'c1'`)
-    expect(String(run.line)).toContain('command -v backlot')
-    expect(String(run.line)).toContain('$HOME/.local/bin/backlot')
-    expect(deps.clearDocs).toHaveBeenCalledOnce()
-  })
-
-  it("omits `on` for this machine and quotes a text that tries to break out", async () => {
-    const deps = runner(done(0))
-    await runBacklotAction(deps, { kind: 'tell', machine: '', studio: 'shop', role: 'dev', text: `it's done; id` })
-    const run = deps.calls.find(c => c.method === 'terminal.run')!.params
-    expect(run.on).toBeUndefined()
-    expect(run.wait).toBe(true)
-    expect(String(run.line)).toContain(`'--text' 'it'\\''s done; id'`)
-  })
-
-  it('refuses an invalid action without running anything', async () => {
-    const deps = runner(done(0))
-    await expect(runBacklotAction(deps, { kind: 'tell', machine: '', studio: 'shop', role: 'dev', text: '' })).resolves
-      .toEqual({ ok: false, status: 400, error: 'Invalid action' })
-    expect(deps.calls).toEqual([])
-  })
-
-  it('maps exit 126/127 to a missing backlot', async () => {
-    for (const code of [126, 127]) {
-      const deps = runner(done(code, 'command not found\n'))
-      await expect(runBacklotAction(deps, { kind: 'stage-start', machine: '' })).resolves
-        .toEqual({ ok: false, status: 400, error: BACKLOT_NOT_FOUND, output: 'command not found' })
-      expect(deps.clearDocs).not.toHaveBeenCalled()
-    }
-  })
-
-  it('reports the first output line of a failed command', async () => {
-    const deps = runner(done(2, 'E_BACKLOT: refused\nmore detail\n'))
-    await expect(runBacklotAction(deps, { kind: 'stage-start', machine: '' })).resolves
-      .toEqual({ ok: false, status: 502, error: 'E_BACKLOT: refused', output: 'E_BACKLOT: refused\nmore detail' })
-    expect(deps.clearDocs).not.toHaveBeenCalled()
-  })
-
-  it('kills and removes a command still running when the wait times out', async () => {
-    const deps = runner({
-      address: 't9', state: 'live', exit_code: null, output: null,
-      wait: { terminal: 't9', ended: false, reason: 'timeout', turn: 0, children: [] },
-    })
-    await expect(runBacklotAction({ ...deps, waitMs: 0 }, { kind: 'stage-start', machine: '' })).resolves
-      .toEqual({ ok: false, status: 502, error: BACKLOT_TIMEOUT })
-    const methods = deps.calls.map(c => c.method)
-    expect(methods).toContain('terminal.kill')
-    expect(methods).toContain('terminal.rm')
-    expect(methods.indexOf('terminal.kill')).toBeLessThan(methods.indexOf('terminal.rm'))
-    expect(deps.calls.find(c => c.method === 'terminal.run')!.params.timeout).toBe(1)
-    expect(deps.clearDocs).not.toHaveBeenCalled()
-  })
-
-  it('reads an older RunResult without wait and reaps its terminal', async () => {
-    const deps = runner({ address: 't9', state: 'finished', exit_code: 0, output: 'done\n' })
-    await expect(runBacklotAction(deps, { kind: 'stage-start', machine: '' })).resolves
-      .toEqual({ ok: true, output: 'done' })
-    expect(deps.calls.filter(c => c.method === 'terminal.rm')).toHaveLength(1)
-    expect(deps.clearDocs).toHaveBeenCalledOnce()
   })
 })
 

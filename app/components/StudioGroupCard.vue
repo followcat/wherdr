@@ -1,17 +1,19 @@
 <script setup lang="ts">
 // Collapsible backlot studio row of the Home list: state square, studio id,
 // machine/session tag, waiting badge, chevron; inside, one ordinary AgentCard
-// per role. In W1 the header only folds/unfolds the group.
+// per role. Tapping the header opens the studio sheet (or Hollywood cards);
+// the right chevron toggles inline collapse.
 import type { StudioGroup } from '~/utils/studioGroups'
 import { studioRoleTitle } from '~/utils/studioGroups'
 
 const props = defineProps<{ group: StudioGroup, open: boolean, machineLabel?: string }>()
-const emit = defineEmits<{ toggle: [] }>()
+const emit = defineEmits<{ toggle: [], openStudio: [] }>()
 const status = computed(() => statusKey(props.group.lead))
 const stateText = computed(() => statusLabel(props.group.lead))
 const machine = computed(() => props.machineLabel || props.group.machineLabel)
 const machineTag = computed(() => tl(`[${machine.value} · ${props.group.session}]`))
 const forced = computed(() => props.group.waitingCount > 0)
+const openLabel = computed(() => (props.group.studioId === 'hollywood' ? t('Open Hollywood') : t('Open studio')))
 function toggle() { if (!forced.value) emit('toggle') }
 </script>
 
@@ -19,9 +21,9 @@ function toggle() { if (!forced.value) emit('toggle') }
   <section class="studio-group" :class="[status, { open }]" :data-studio-key="group.key" data-testid="studio-group">
     <div class="studio-group-head">
       <button
-        type="button" class="studio-group-body" :aria-expanded="open" :disabled="forced"
-        :title="forced ? t('Answer the waiting role first') : (open ? t('Collapse studio') : t('Expand studio'))"
-        data-testid="studio-group-body" @click="toggle"
+        type="button" class="studio-group-body"
+        :title="openLabel"
+        data-testid="studio-group-body" @click="emit('openStudio')"
       >
         <span class="card-state" :class="status" :title="stateText" role="img" :aria-label="stateText"><i /></span>
         <span class="studio-group-title" data-testid="studio-group-title">{{ group.title }}</span>
@@ -53,7 +55,6 @@ function toggle() { if (!forced.value) emit('toggle') }
   padding: 4px 0 4px 12px; border: 0; background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer;
   touch-action: manipulation;
 }
-.studio-group-body:disabled { cursor: default; }
 .studio-group-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; font-weight: 600; }
 .studio-group.blocked .studio-group-title { color: var(--rose); }
 .studio-group-machine { flex: none; max-width: 40%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

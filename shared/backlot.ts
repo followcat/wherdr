@@ -231,17 +231,6 @@ export interface BacklotMachineView {
 
 export type BacklotVisualState = 'working' | 'blocked' | 'idle' | 'done' | 'inactive' | 'unknown'
 
-export type BacklotAction =
-  | { kind: 'approve', session?: string, machine: string, studio: string, person: string, decision: 'allow' | 'deny' }
-  | { kind: 'tell', session?: string, machine: string, studio: string, role: string, text: string }
-  | { kind: 'tell-hollywood', session?: string, machine: string, text: string }
-  | { kind: 'attention-clear', session?: string, machine: string, studio: string, seq: number }
-  | { kind: 'card-apply', session?: string, machine: string, cardId: string }
-  | { kind: 'card-cancel', session?: string, machine: string, cardId: string }
-  | { kind: 'stage-start', session?: string, machine: string }
-  | { kind: 'design-sign', session?: string, machine: string, studio: string, skip: boolean, reason?: string, note?: string }
-  | { kind: 'design-open', session?: string, machine: string, studio: string, req?: number }
-
 export interface BacklotDocQuery {
   session?: string
   machine: string
@@ -254,13 +243,6 @@ export interface BacklotDesignSection {
   level: 2 | 3
   label: string
   text: string
-}
-
-export function backlotActionTarget(view: Pick<BacklotMachineView, 'machine' | 'session'>): { machine: string, session?: string } {
-  return {
-    machine: view.machine,
-    ...(view.session !== undefined ? { session: view.session } : {}),
-  }
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
@@ -681,7 +663,6 @@ export function extractDesignSections(markdown: string): BacklotDesignSection[] 
 const SAFE_ID = /^[a-zA-Z0-9._-]{1,64}$/
 const SAFE_MACHINE = /^$|^[a-zA-Z0-9._-]{1,64}$/
 const SAFE_SESSION = /^$|^[a-zA-Z0-9._-]{1,64}$/
-const CARD_ID = /^c\d{1,18}$/
 const MAX_TEXT = 4000
 export const BACKLOT_DESIGN_DOC_RE = /^design\/v[0-9]+(-final)?\.md$/
 
@@ -695,87 +676,6 @@ function parseTarget(input: Record<string, unknown>): { session?: string, machin
   return session !== undefined ? { session, machine } : { machine }
 }
 
-// Every action the Studio view may run, from an untrusted body. Null refuses
-// anything else: no unknown kind, no shell metacharacter, no oversized text.
-export function validateBacklotAction(input: unknown): BacklotAction | null {
-  if (!isObject(input)) return null
-  const target = parseTarget(input)
-  if (!target) return null
-  switch (input.kind) {
-    case 'approve': {
-      const studio = typeof input.studio === 'string' && SAFE_ID.test(input.studio) ? input.studio : null
-      const person = typeof input.person === 'string' && SAFE_ID.test(input.person) ? input.person : null
-      const decision = input.decision === 'allow' || input.decision === 'deny' ? input.decision : null
-      return studio && person && decision ? { kind: 'approve', ...target, studio, person, decision } : null
-    }
-    case 'tell': {
-      const studio = typeof input.studio === 'string' && SAFE_ID.test(input.studio) ? input.studio : null
-      const role = typeof input.role === 'string' && SAFE_ID.test(input.role) ? input.role : null
-      const text = typeof input.text === 'string' ? input.text.trim() : ''
-      return studio && role && text && text.length <= MAX_TEXT ? { kind: 'tell', ...target, studio, role, text } : null
-    }
-    case 'tell-hollywood': {
-      const text = typeof input.text === 'string' ? input.text.trim() : ''
-      return text && text.length <= MAX_TEXT ? { kind: 'tell-hollywood', ...target, text } : null
-    }
-    case 'attention-clear': {
-      const studio = typeof input.studio === 'string' && SAFE_ID.test(input.studio) ? input.studio : null
-      const seq = typeof input.seq === 'number' && Number.isInteger(input.seq) && input.seq > 0 ? input.seq : null
-      return studio && seq !== null ? { kind: 'attention-clear', ...target, studio, seq } : null
-    }
-    case 'card-apply':
-    case 'card-cancel': {
-      const cardId = typeof input.cardId === 'string' && CARD_ID.test(input.cardId) ? input.cardId : null
-      return cardId ? { kind: input.kind, ...target, cardId } : null
-    }
-    case 'stage-start':
-      return { kind: 'stage-start', ...target }
-    case 'design-sign': {
-      const studio = typeof input.studio === 'string' && SAFE_ID.test(input.studio) ? input.studio : null
-      const skip = typeof input.skip === 'boolean' ? input.skip : null
-      if (!studio || skip === null) return null
-      let reason: string | undefined
-      if (input.reason !== undefined) {
-        if (typeof input.reason !== 'string' || !skip) return null
-        reason = input.reason.trim()
-        if (!reason || reason.length > MAX_TEXT) return null
-      }
-      let note: string | undefined
-      if (input.note !== undefined) {
-        if (typeof input.note !== 'string') return null
-        const trimmed = input.note.trim()
-        if (trimmed.length > MAX_TEXT) return null
-        if (trimmed) note = trimmed
-      }
-      return {
-        kind: 'design-sign',
-        ...target,
-        studio,
-        skip,
-        ...(reason !== undefined ? { reason } : {}),
-        ...(note !== undefined ? { note } : {}),
-      }
-    }
-    case 'design-open': {
-      const studio = typeof input.studio === 'string' && SAFE_ID.test(input.studio) ? input.studio : null
-      if (!studio) return null
-      let req: number | undefined
-      if (input.req !== undefined) {
-        if (typeof input.req !== 'number' || !Number.isInteger(input.req) || input.req <= 0) return null
-        req = input.req
-      }
-      return {
-        kind: 'design-open',
-        ...target,
-        studio,
-        ...(req !== undefined ? { req } : {}),
-      }
-    }
-    default:
-      return null
-  }
-}
-
 export function validateBacklotDocQuery(input: unknown): BacklotDocQuery | null {
   if (!isObject(input)) return null
   const machine = input.machine === undefined ? '' : input.machine
@@ -784,30 +684,6 @@ export function validateBacklotDocQuery(input: unknown): BacklotDocQuery | null 
   const studio = typeof input.studio === 'string' && SAFE_ID.test(input.studio) ? input.studio : null
   const file = typeof input.file === 'string' && BACKLOT_DESIGN_DOC_RE.test(input.file) ? input.file : null
   return studio && file ? { ...target, studio, file } : null
-}
-
-// The argv of the `backlot` command, in the order its CLI reads it.
-export function buildBacklotCommand(action: BacklotAction): string[] {
-  switch (action.kind) {
-    case 'approve': return ['approve', '--studio', action.studio, '--person', action.person, '--decision', action.decision]
-    case 'tell': return ['tell', '--studio', action.studio, action.role, '--text', action.text, '--as', 'user']
-    case 'tell-hollywood': return ['tell', 'hollywood', '--text', action.text]
-    case 'attention-clear': return ['attention', 'clear', '--studio', action.studio, String(action.seq)]
-    case 'card-apply': return ['card', 'apply', action.cardId]
-    case 'card-cancel': return ['card', 'cancel', action.cardId]
-    case 'stage-start': return ['stage', 'start']
-    case 'design-sign': return [
-      'design', 'sign', '--studio', action.studio,
-      ...(action.skip ? ['--skip', ...(action.reason ? ['--reason', action.reason] : [])] : []),
-      ...(action.note ? ['--note', action.note] : []),
-      '--as', 'user',
-    ]
-    case 'design-open': return [
-      'design', 'open', '--studio', action.studio,
-      ...(action.req !== undefined ? ['--req', String(action.req)] : []),
-      '--as', 'user',
-    ]
-  }
 }
 
 export function buildBacklotReportCommand(studio: string, file: string): string[] {

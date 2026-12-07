@@ -1,28 +1,79 @@
 <script setup lang="ts">
-// A studio's detail sheet: its open attentions, its cast, its tasks and the
-// Hollywood cards it owns. A live role opens its terminal; every action runs
-// on the studio's machine through /api/backlot/action.
-import type { BacklotAction, BacklotCard, BacklotMachineView, BacklotRole, BacklotStudio, BacklotVisualState } from '#shared/backlot'
-import { backlotActionTarget, roleVisualState, studioVisualState, studioWaitingAttentions } from '#shared/backlot'
-import { runBacklotAction } from '~/composables/useBacklot'
-import { allSessionsState, herdrState } from '~/composables/useHerdr'
-import { panePath } from '~/composables/useWorkspaces'
-import { paneSessionName } from '~/utils/sessionTabs'
+// Principle-1 studio detail sheet mounted over AppSheet (:routed="true") using
+// BacklotHostAdapter + BacklotReqQueue. Zero permission-prompt or terminal-control actions.
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { UIcon } from '#components'
+import type { BacklotCard, BacklotReqAction, BacklotRole, BacklotVisualState } from '../../shared/backlot'
+import { roleVisualState, studioVisualState, studioWaitingAttentions } from '../../shared/backlot'
+import AppSheet from '../components/AppSheet.vue'
+import BacklotDesignDecision from '../components/BacklotDesignDecision.vue'
+import BacklotDesignDocSheet from '../components/BacklotDesignDocSheet.vue'
+import { t, tl } from '../utils/i18n'
+import type { BacklotHostAdapter } from './adapter'
+import type { BacklotEnqueueOptions, BacklotReqOutcome, createBacklotReqQueue } from './reqQueue'
+import type { createBacklotStore } from './state'
+import {
+  fallbackBacklotRuntime,
+  formatReqOutcome,
+  resolveStudioHit,
+  useInjectedBacklot,
+} from './studioSheetContext'
 
-const props = defineProps<{ machine: BacklotMachineView | null, studio: BacklotStudio | null }>()
-const open = defineModel<boolean>('open', { default: false })
+const props = defineProps<{
+  adapter?: BacklotHostAdapter
+  store?: ReturnType<typeof createBacklotStore>
+  queue?: ReturnType<typeof createBacklotReqQueue>
+}>()
+const emit = defineEmits<{ closed: [] }>()
+
+const injected = useInjectedBacklot()
+const fallback = (!injected && !(props.adapter && props.store && props.queue))
+  ? fallbackBacklotRuntime()
+  : null
+const adapter = computed(() => props.adapter ?? injected?.adapter ?? fallback!.adapter)
+const store = computed(() => props.store ?? injected?.store ?? fallback!.store)
+const queue = computed(() => props.queue ?? injected?.queue ?? fallback!.queue)
+
+const target = computed(() => store.value.studioSheetTarget.value)
+const open = computed<boolean>({
+  get: () => Boolean(target.value),
+  set: (v) => {
+    if (!v && target.value) {
+      store.value.closeStudioSheet()
+      emit('closed')
+    }
+  },
+})
+
+const hit = computed(() => (target.value
+  ? resolveStudioHit(store.value.docsByTarget.value, adapter.value.machines(), {
+      studioId: target.value.studioId,
+      machine: target.value.machine,
+      session: target.value.session,
+      strictSession: Boolean(target.value.session),
+    })
+  : null))
+const studio = computed(() => hit.value?.studio ?? null)
+const summary = computed(() => hit.value?.summary ?? null)
+const docTarget = computed(() => ({
+  machine: hit.value?.machine ?? target.value?.machine ?? '',
+  ...((hit.value?.session ?? target.value?.session) !== undefined
+    ? { session: hit.value?.session ?? target.value?.session }
+    : {}),
+}))
+const sheetTitle = computed(() => studio.value?.title || target.value?.studioId || t('Studio'))
 
 const STATE_LABEL: Record<BacklotVisualState, string> = {
   working: 'Working', blocked: 'Blocked', idle: 'Ready', done: 'Done', inactive: 'Closed', unknown: 'Unknown',
 }
-const attentions = computed(() => (props.studio ? studioWaitingAttentions(props.studio) : []))
-const roles = computed(() => props.studio?.roles ?? [])
-const tasks = computed(() => props.studio?.tasks ?? [])
+
+const attentions = computed(() => (studio.value ? studioWaitingAttentions(studio.value) : []))
+const roles = computed(() => studio.value?.roles ?? [])
+const tasks = computed(() => studio.value?.tasks ?? [])
 const cards = computed(() => {
-  const studio = props.studio
-  if (!studio) return []
-  const list = props.machine?.summary.hollywood?.cards ?? []
-  return list.filter(c => c.studio === studio.id || c.studio === studio.title)
+  const s = studio.value
+  if (!s) return []
+  return (summary.value?.hollywood?.cards ?? []).filter(c => c.studio === s.id || c.studio === s.title)
 })
 
 const busy = ref('')
@@ -32,7 +83,7 @@ const tellText = ref('')
 const docFile = ref<string | null>(null)
 const docOpen = ref(false)
 const hasProducer = computed(() => roles.value.some(r => r.role === 'producer'))
-const studioLocked = computed(() => Boolean(props.studio?.needs_upgrade))
+const studioLocked = computed(() => Boolean(studio.value?.needs_upgrade))
 
 function openDoc(file: string) {
   docFile.value = file
@@ -50,70 +101,85 @@ function openProducerReply() {
   })
 }
 
-const sessionPanes = computed(() => {
-  const sk = props.machine?.session
-  if (sk === undefined || !allSessionsState.value.sessions?.length) return herdrState.value.panes
-  const tab = allSessionsState.value.sessions.find(s => s.key === sk)
-  if (!tab) return []
-  return allSessionsState.value.panes.filter(p => paneSessionName(p, allSessionsState.value) === tab.name)
-})
-// A studio's document can be published on a machine reached through the selected
-// session while its roles actually run in another hc session (the backlot one):
-// look in the document's session first (a coreAddress may collide elsewhere),
-// then in every session.
-const allPanes = computed(() => (allSessionsState.value.panes?.length ? allSessionsState.value.panes : herdrState.value.panes))
-const paneOf = (role: BacklotRole) => {
-  const address = role.terminal
-  if (!address) return null
-  const match = (p: { coreAddress?: string, id: string }) => p.coreAddress === address || p.id === address
-  return sessionPanes.value.find(match) ?? allPanes.value.find(match) ?? null
-}
-// Only a role whose terminal is present opens: a role with no terminal, or a
-// closed one, stays read-only.
-const openable = (role: BacklotRole) => roleVisualState(role) !== 'inactive' && paneOf(role) !== null
-function openRole(role: BacklotRole) {
-  if (!openable(role)) return
-  // Go to the pane: the route change drops the ?studio link and closes the sheet,
-  // so its own closing never undoes this navigation with a history back.
-  void navigateTo(panePath(paneOf(role)!.id))
+function roleAgent(role: BacklotRole) {
+  if (!studio.value) return null
+  return adapter.value.resolveRoleAgent(studio.value.id, role, docTarget.value.session ?? null)
 }
 
-async function act(key: string, action: BacklotAction) {
+function canOpenRole(role: BacklotRole) {
+  return roleVisualState(role) !== 'inactive' && roleAgent(role) !== null
+}
+
+async function openRole(role: BacklotRole) {
+  const agent = roleAgent(role)
+  if (!agent || roleVisualState(role) === 'inactive') return
+  store.value.closeStudioSheet()
+  await nextTick()
+  await adapter.value.open(agent.id)
+}
+
+async function runEnqueue(action: BacklotReqAction, opts: BacklotEnqueueOptions = {}): Promise<BacklotReqOutcome> {
+  const merged: BacklotEnqueueOptions = {
+    ...docTarget.value,
+    as: 'user',
+    ...opts,
+  }
+  const outcome = await queue.value.enqueue(action, merged)
+  if (outcome.ok && store.value.enabled.value) {
+    await store.value.refresh({
+      machine: merged.machine ?? '',
+      ...(merged.session !== undefined ? { session: merged.session } : {}),
+    })
+  }
+  return outcome
+}
+
+async function act(key: string, action: BacklotReqAction) {
   busy.value = key
   feedback.value = null
   try {
-    const r = await runBacklotAction(action)
-    feedback.value = { ok: true, text: r.output || t('Done') }
+    const outcome = await runEnqueue(action)
+    feedback.value = formatReqOutcome(outcome, t('Done'), t('Failed'))
+    return outcome.ok
   } catch (e) {
     feedback.value = { ok: false, text: (e as Error).message }
+    return false
   } finally {
     busy.value = ''
   }
 }
-function approve(role: BacklotRole, decision: 'allow' | 'deny') {
-  if (!props.machine || !props.studio || studioLocked.value) return
-  void act(`approve-${role.role}`, { kind: 'approve', ...backlotActionTarget(props.machine), studio: props.studio.id, person: role.name, decision })
-}
+
 function clearAttention(role: BacklotRole) {
-  if (!props.machine || !props.studio || studioLocked.value || role.attention_seq == null) return
-  void act(`clear-${role.role}`, { kind: 'attention-clear', ...backlotActionTarget(props.machine), studio: props.studio.id, seq: role.attention_seq })
+  if (!studio.value || studioLocked.value) return
+  if (!role.role && role.attention_seq == null) return
+  void act(`clear-${role.role}`, {
+    kind: 'attention-clear',
+    studio: studio.value.id,
+    ...(role.role ? { target: role.role } : {}),
+    ...(role.attention_seq != null ? { seq: role.attention_seq } : {}),
+  })
 }
-function tell(role: BacklotRole) {
+
+async function tell(role: BacklotRole) {
   const text = tellText.value.trim()
-  if (!props.machine || !props.studio || studioLocked.value || !text) return
-  const finish = () => { tellRole.value = ''; tellText.value = '' }
-  void act(`tell-${role.role}`, { kind: 'tell', ...backlotActionTarget(props.machine), studio: props.studio.id, role: role.role, text })
-    .then(() => { if (feedback.value?.ok) finish() })
+  if (!studio.value || studioLocked.value || !text) return
+  const ok = await act(`tell-${role.role}`, {
+    kind: 'tell',
+    studio: studio.value.id,
+    role: role.role,
+    text,
+  })
+  if (ok) {
+    tellRole.value = ''
+    tellText.value = ''
+  }
 }
+
 function cardAction(card: BacklotCard, kind: 'card-apply' | 'card-cancel') {
-  if (!props.machine) return
-  void act(`${kind}-${card.id}`, { kind, ...backlotActionTarget(props.machine), cardId: card.id })
+  void act(`${kind}-${card.id}`, { kind, id: card.id })
 }
-function startStage() {
-  if (!props.machine) return
-  void act('stage-start', { kind: 'stage-start', ...backlotActionTarget(props.machine) })
-}
-watch(() => [props.machine?.session, props.machine?.machine, props.studio?.id], () => {
+
+watch(() => [target.value?.machine, target.value?.session, target.value?.studioId], () => {
   busy.value = ''
   feedback.value = null
   tellRole.value = ''
@@ -121,33 +187,58 @@ watch(() => [props.machine?.session, props.machine?.machine, props.studio?.id], 
   docOpen.value = false
   docFile.value = null
 })
+
+watch(() => [target.value?.machine, target.value?.session, store.value.enabled.value] as const, ([m, s, isOn]) => {
+  if (!isOn || !target.value) return
+  if (!hit.value) {
+    void store.value.refresh({
+      machine: m ?? '',
+      ...(s !== undefined ? { session: s } : {}),
+    })
+  }
+}, { immediate: true })
+
+let offDoc: (() => void) | null = null
+watch(adapter, (nextAdapter) => {
+  offDoc?.()
+  offDoc = nextAdapter.onDoc((ev) => {
+    const tVal = target.value
+    if (!tVal || !store.value.enabled.value) return
+    if (ev.name !== 'backlot' && ev.name !== 'backlot-cat') return
+    if ((ev.machine ?? '') !== (tVal.machine ?? '')) return
+    if (tVal.session !== undefined && ev.session !== undefined && ev.session !== tVal.session) return
+    void store.value.refresh({
+      machine: tVal.machine ?? '',
+      ...(tVal.session !== undefined ? { session: tVal.session } : {}),
+    })
+  })
+}, { immediate: true })
+onBeforeUnmount(() => {
+  offDoc?.()
+  offDoc = null
+})
 </script>
 
 <template>
-  <AppSheet v-model:open="open" :title="studio?.title || ''" hide-close routed>
-    <div v-if="machine && studio" class="bls" data-testid="backlot-studio-sheet">
+  <AppSheet v-model:open="open" :title="sheetTitle" wide screen routed>
+    <div v-if="hit && studio" class="bls" data-testid="backlot-studio-sheet">
       <div class="bls-head">
         <span class="card-state" :class="studioVisualState(studio)" :title="t(STATE_LABEL[studioVisualState(studio)])" aria-hidden="true"><i /></span>
         <div class="bls-head-text">
           <p class="bls-head-line">
             <b>{{ t(studio.state === 'finished' ? 'Finished' : 'Live') }}</b>
             <span class="bl-meta">{{ tl(`Requirement r${studio.requirement_version}`) }}</span>
-            <span v-if="machine.machine" class="bl-machine">{{ machine.label }}</span>
+            <span v-if="hit.machine" class="bl-machine">{{ hit.machineLabel }}</span>
           </p>
-          <p class="bls-head-line">
-            <span class="card-state" :class="machine.stageRunning ? 'working' : 'inactive'" aria-hidden="true"><i /></span>
-            <span class="bl-meta">{{ machine.stageRunning ? t('Stage running') : t('Stage not running') }}</span>
-            <button v-if="!machine.stageRunning" type="button" class="mono-btn bl-btn" :disabled="!!busy" data-testid="backlot-sheet-stage-start" @click="startStage">
-              <UIcon name="i-lucide-play" />{{ t('Start stage') }}
-            </button>
-          </p>
+          <p v-if="studio.next" class="bl-meta">{{ studio.next }}</p>
         </div>
       </div>
 
       <p v-if="feedback" :class="feedback.ok ? 'bl-note' : 'bl-error'" :role="feedback.ok ? 'status' : 'alert'" data-testid="backlot-feedback">{{ feedback.text }}</p>
 
       <BacklotDesignDecision
-        :machine="machine" :studio="studio" :external-reply="hasProducer" :disabled="!!busy"
+        :target="docTarget" :studio="studio" :external-reply="hasProducer" :disabled="!!busy"
+        :queue="queue" :enqueue="runEnqueue"
         @read="openDoc" @reply="openProducerReply" @acted="feedback = $event"
       />
 
@@ -161,13 +252,18 @@ watch(() => [props.machine?.session, props.machine?.machine, props.studio?.id], 
             <p v-if="role.attention_detail" class="bl-line">{{ role.attention_detail }}</p>
           </div>
           <div class="bls-actions">
-            <button v-if="role.attention === 'permission prompt'" type="button" class="mono-btn bl-btn" :disabled="studioLocked || !!busy" data-testid="backlot-allow" @click="approve(role, 'allow')">
-              <UIcon name="i-lucide-check" />{{ t('Allow') }}
+            <button
+              v-if="role.can_answer_prompt || role.attention === 'permission prompt'"
+              type="button" class="mono-btn bl-btn" :disabled="!canOpenRole(role)"
+              data-testid="backlot-open-terminal" @click="openRole(role)"
+            >
+              <UIcon name="i-lucide-terminal" />{{ t('Open terminal') }}
             </button>
-            <button v-if="role.attention === 'permission prompt'" type="button" class="mono-btn bl-btn" :disabled="studioLocked || !!busy" data-testid="backlot-deny" @click="approve(role, 'deny')">
-              <UIcon name="i-lucide-ban" />{{ t('Deny') }}
-            </button>
-            <button v-if="role.attention_seq != null" type="button" class="mono-btn bl-btn" :disabled="studioLocked || !!busy" data-testid="backlot-clear" @click="clearAttention(role)">
+            <button
+              v-if="role.attention_seq != null || role.role"
+              type="button" class="mono-btn bl-btn" :disabled="studioLocked || !!busy"
+              data-testid="backlot-clear" @click="clearAttention(role)"
+            >
               <UIcon name="i-lucide-eraser" />{{ t('Clear') }}
             </button>
           </div>
@@ -178,10 +274,15 @@ watch(() => [props.machine?.session, props.machine?.machine, props.studio?.id], 
         <h3 class="bls-title">{{ t('Cast') }}</h3>
         <ul class="bls-list">
           <li v-for="role in roles" :key="role.role" class="bls-role" :data-testid="`backlot-role-${role.role}`">
-            <button type="button" class="bls-role-main" :disabled="!openable(role)" @click="openRole(role)">
+            <button type="button" class="bls-role-main" :disabled="!canOpenRole(role)" @click="openRole(role)">
               <span class="card-state" :class="roleVisualState(role)" aria-hidden="true"><i /></span>
               <span class="bls-role-text">
-                <span class="bls-row-top"><b>{{ role.name }}</b><span class="bl-meta">{{ role.role }}</span></span>
+                <span class="bls-row-top">
+                  <b>{{ role.name }}</b>
+                  <span class="bl-meta">{{ role.role }}</span>
+                  <span v-if="role.standby" class="bl-pill">{{ t('Standby') }}</span>
+                  <span v-else-if="role.waiting" class="bl-pill">{{ t('Waiting') }}</span>
+                </span>
                 <span v-if="role.runner || role.model || role.effort" class="bl-meta">{{ [role.runner, role.model, role.effort].filter(Boolean).join(' · ') }}</span>
                 <span class="bl-meta">{{ t(STATE_LABEL[roleVisualState(role)]) }}<template v-if="role.task"> · {{ role.task }}</template></span>
                 <span v-if="role.failed" class="bl-line error">{{ role.failed }}</span>
@@ -233,7 +334,21 @@ watch(() => [props.machine?.session, props.machine?.machine, props.studio?.id], 
         </ul>
       </section>
     </div>
-    <BacklotDesignDocSheet v-model:open="docOpen" :machine="machine" :studio="studio" :file="docFile" />
+
+    <div v-else-if="target" class="bls" data-testid="backlot-studio-sheet-empty">
+      <p class="bl-meta">
+        {{ !store.enabled.value
+          ? t('Backlot is disabled in Settings.')
+          : store.loading.value
+            ? t('Loading studio…')
+            : (store.lastError.value || t('Studio unavailable.')) }}
+      </p>
+    </div>
+
+    <BacklotDesignDocSheet
+      v-model:open="docOpen" :target="docTarget" :studio="studio" :file="docFile"
+      :adapter="adapter"
+    />
   </AppSheet>
 </template>
 
@@ -244,7 +359,6 @@ watch(() => [props.machine?.session, props.machine?.machine, props.studio?.id], 
 .bls-head-text { display: grid; gap: 4px; flex: 1; min-width: 0; }
 .bls-head-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0; }
 .bls-head-line b { font: 600 16px/1.3 var(--display); }
-.bls-head-line .bl-btn { margin-left: auto; }
 .bl-machine { padding: 2px 5px; border: 1px solid var(--line); color: var(--muted); font: 500 9.5px/1.2 var(--mono); letter-spacing: .1em; text-transform: uppercase; }
 .bl-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 0; color: var(--muted); font: 400 11px/1.35 var(--mono); }
 .bl-meta b { color: var(--text-2); }
@@ -252,10 +366,11 @@ watch(() => [props.machine?.session, props.machine?.machine, props.studio?.id], 
 .bl-line.error, .bl-error { color: var(--blocked); }
 .bl-error, .bl-note { margin: 0; font: 400 12px/1.35 var(--mono); overflow-wrap: anywhere; }
 .bl-note { color: var(--done); }
-.bl-tag { padding: 1px 4px; border: 1px solid var(--blocked); color: var(--blocked); font: 600 9px/1.2 var(--mono); letter-spacing: .12em; }
+.bl-tag, .bl-pill { padding: 1px 4px; border: 1px solid var(--line); color: var(--text-2); font: 600 9px/1.2 var(--mono); letter-spacing: .12em; }
+.bl-tag { border-color: var(--blocked); color: var(--blocked); }
 .bl-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; padding: 0 12px; border: 1px solid var(--line); background: var(--surface); color: var(--text); font: inherit; cursor: pointer; touch-action: manipulation; }
 .bl-btn:hover:not(:disabled) { background: var(--surface-2); }
-.bl-btn:disabled { color: var(--dim); cursor: progress; }
+.bl-btn:disabled { color: var(--dim); cursor: default; }
 .bl-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
 .bls-block { display: grid; gap: 8px; }
 .bls-title { margin: 0; font: 500 10.5px/1 var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--muted); }
@@ -263,7 +378,7 @@ watch(() => [props.machine?.session, props.machine?.machine, props.studio?.id], 
 .bls-att { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: flex-start; padding: 10px 12px; background: var(--surface); }
 .bls-att + .bls-att, .bls-role + .bls-role, .bls-task + .bls-task, .bls-card + .bls-card { border-top: 1px solid var(--line-soft); }
 .bls-att-text { display: grid; gap: 3px; flex: 1 1 12rem; min-width: 0; }
-.bls-row-top { display: flex; align-items: center; gap: 8px; margin: 0; min-width: 0; }
+.bls-row-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; min-width: 0; }
 .bls-row-top b { overflow: hidden; font: 600 14px/1.3 var(--display); text-overflow: ellipsis; white-space: nowrap; }
 .bls-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .bls-role { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 6px 8px 6px 6px; background: var(--surface); }

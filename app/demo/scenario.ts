@@ -4,7 +4,7 @@
 // project's coordinator and task agent run on a second machine, offline. Everything here is fiction, in
 // English, with no real path, machine, person or conversation.
 import type { BackgroundJob, ChatItem, MachineInfo, ModelInfo, OmpToolView, Pane, Quotas, SessionInfo, Tab, Workspace } from '#shared/types'
-import type { BacklotMachineView } from '#shared/backlot'
+import { BACKLOT_WIRE_VERSION, type BacklotCatalog, type BacklotSummary } from '../../shared/backlot'
 import type { TaskAgent } from '#shared/pm/taskAgents'
 
 export const HOME = '/Users/demo'
@@ -336,88 +336,99 @@ export const DEV_SERVER_OUTPUT = [
 
 // Backlot studios for the demo's `studio` hc session, including one invented
 // studio waiting on an opening design decision.
-export function backlotMachines(now: number): BacklotMachineView[] {
-  return [{
-    session: STUDIO_SESSION,
-    machine: '',
-    label: 'demo',
-    stageRunning: true,
-    backlotVersion: '0.4.20',
-    summary: {
-      schema: 'backlot/1',
-      updated_ms: now - 5000,
-      backlot_version: '0.4.20',
-      studios: [
-        {
-          id: 'acme-pay',
-          title: 'Acme Pay',
-          state: 'live',
-          requirement_version: 1,
-          open_reviews: 0,
-          waiting: 0,
-          next: 'design sign-off — user',
-          repo: `${HOME}/code/acme-pay`,
-          tasks_done: 0,
-          tasks_total: 0,
-          tasks: [],
-          roles: [
-            { role: 'producer', name: 'producer', state: 'live', work: 'waiting', doing: 'Waiting on opening design sign-off' },
-            { role: 'director', name: 'director', state: 'live', work: 'waiting' },
-            { role: 'writer', name: 'writer', state: 'live', work: 'waiting' },
+export function backlotSummaryDoc(now: number): BacklotSummary {
+  return {
+    schema: 'backlot/1',
+    updated_ms: now - 5000,
+    backlot_version: BACKLOT_WIRE_VERSION,
+    studios: [
+      {
+        id: 'acme-pay',
+        title: 'Acme Pay',
+        state: 'live',
+        requirement_version: 1,
+        open_reviews: 0,
+        waiting: 0,
+        next: 'design sign-off — user',
+        repo: `${HOME}/code/acme-pay`,
+        tasks_done: 0,
+        tasks_total: 0,
+        tasks: [],
+        roles: [
+          { role: 'producer', name: 'producer', state: 'live', work: 'waiting', doing: 'Waiting on opening design sign-off', standby: false, waiting: true },
+          { role: 'director', name: 'director', state: 'live', work: 'waiting', standby: false, waiting: true },
+          { role: 'writer', name: 'writer', state: 'live', work: 'waiting', standby: false, waiting: true },
+        ],
+        needs_upgrade: false,
+        unknown_kinds: [],
+        design: {
+          version: 1,
+          round: 1,
+          phase: 'waiting_user',
+          waiting_user: true,
+          suggest_skip: false,
+          skip_reason: null,
+          doc_file: 'design/v1.md',
+          summary: 'Split-tender checkout with idempotent payment intents and webhook retries.',
+          questions: [
+            { id: 'Q1', prompt: 'Persist partial authorizations in SQLite or Postgres?', recommendation: 'Postgres row locks with an idempotency key', section_ref: '§R1.W' },
+            { id: 'Q2', prompt: 'Auto-refund remaining capture on webhook timeout?', recommendation: 'Enqueue a compensating refund after 30s', section_ref: '§R1.D' },
           ],
-          needs_upgrade: false,
-          unknown_kinds: [],
-          design: {
-            version: 1,
-            round: 1,
-            phase: 'waiting_user',
-            waiting_user: true,
-            suggest_skip: false,
-            skip_reason: null,
-            doc_file: 'design/v1.md',
-            summary: 'Split-tender checkout with idempotent payment intents and webhook retries.',
-            questions: [
-              { id: 'Q1', prompt: 'Persist partial authorizations in SQLite or Postgres?', recommendation: 'Postgres row locks with an idempotency key', section_ref: '§R1.W' },
-              { id: 'Q2', prompt: 'Auto-refund remaining capture on webhook timeout?', recommendation: 'Enqueue a compensating refund after 30s', section_ref: '§R1.D' },
-            ],
-            waiting_since_ms: now - 300_000,
-          },
+          waiting_since_ms: now - 300_000,
         },
-        {
-          id: 'acme-shop',
-          title: 'Acme shop',
-          state: 'live',
-          requirement_version: 2,
-          open_reviews: 1,
-          waiting: 1,
-          next: 'Review t2 delivery — director',
-          repo: `${HOME}/code/acme-shop`,
-          tasks_done: 1,
-          tasks_total: 2,
-          tasks: [
-            { id: 't1', title: 'Catalog filters', status: 'accepted', priority: 'normal', requirement_version: 2, rework_rounds: 0, rework_cap: 3 },
-            { id: 't2', title: 'Checkout banner', status: 'running', priority: 'high', requirement_version: 2, rework_rounds: 0, rework_cap: 3, actor_role: 'actor-t2-c1', actor_name: 'alice' },
-          ],
-          roles: [
-            { role: 'producer', name: 'producer', terminal: 'demo/studio-producer', state: 'live', work: 'working', doing: 'Drafting the launch plan' },
-            { role: 'actor-t2-c1', name: 'alice', terminal: 'demo/studio-actor', state: 'live', work: 'blocked', task: 't2', attention: 'permission prompt', attention_user: true, attention_seq: 9, attention_detail: 'git status' },
-          ],
-          needs_upgrade: false,
-          unknown_kinds: [],
-          design: {
-            version: 2,
-            round: 1,
-            phase: 'signed',
-            waiting_user: false,
-            suggest_skip: false,
-            doc_file: 'design/v2-final.md',
-            questions: [],
-          },
+      },
+      {
+        id: 'acme-shop',
+        title: 'Acme shop',
+        state: 'live',
+        requirement_version: 2,
+        open_reviews: 1,
+        waiting: 1,
+        next: 'Review t2 delivery — director',
+        repo: `${HOME}/code/acme-shop`,
+        tasks_done: 1,
+        tasks_total: 2,
+        tasks: [
+          { id: 't1', title: 'Catalog filters', status: 'accepted', priority: 'normal', requirement_version: 2, rework_rounds: 0, rework_cap: 3 },
+          { id: 't2', title: 'Checkout banner', status: 'running', priority: 'high', requirement_version: 2, rework_rounds: 0, rework_cap: 3, actor_role: 'actor-t2-c1', actor_name: 'alice' },
+        ],
+        roles: [
+          { role: 'producer', name: 'producer', terminal: 'demo/studio-producer', runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high', state: 'live', work: 'working', doing: 'Drafting the launch plan', standby: false, waiting: false },
+          { role: 'actor-t2-c1', name: 'alice', terminal: 'demo/studio-actor', runner: 'claude', model: 'claude-sonnet-4-5', effort: 'high', state: 'live', work: 'blocked', task: 't2', attention: 'permission prompt', attention_user: true, attention_seq: 9, attention_detail: 'git status', can_answer_prompt: true, standby: false, waiting: true },
+        ],
+        needs_upgrade: false,
+        unknown_kinds: [],
+        design: {
+          version: 2,
+          round: 1,
+          phase: 'signed',
+          waiting_user: false,
+          suggest_skip: false,
+          doc_file: 'design/v2-final.md',
+          questions: [],
         },
-      ],
-      hollywood: null,
-    },
-  }]
+      },
+    ],
+    hollywood: null,
+    accounts: [],
+    agent_skill: null,
+  }
+}
+
+export function backlotCatalogDoc(now: number): BacklotCatalog {
+  return {
+    schema: 'backlot-catalog/1',
+    server_id: 'demo',
+    ts_ms: now - 5000,
+    runners: [
+      { runner: 'claude', status: 'ready', version: '1.0', path: '/usr/local/bin/claude', needs_path: false, models: ['claude-sonnet-4-5', 'claude-opus-4-1'], efforts: ['low', 'medium', 'high'] },
+      { runner: 'codex', status: 'ready', version: '0.1', path: '/usr/local/bin/codex', needs_path: false, models: ['gpt-5-codex'], efforts: ['low', 'medium', 'high'] },
+    ],
+    hollywood_cfg: null,
+    default_cast: null,
+    archived: [],
+    home: HOME,
+  }
 }
 
 export function backlotDesignDocs(): Record<string, string> {

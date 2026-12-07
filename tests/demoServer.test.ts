@@ -197,15 +197,75 @@ describe('demo server', () => {
     expect(scriptFor('codex', 'Merge it', 0).approval).toBe('git push origin HEAD')
   })
 
-  it('serves the demo backlot studio waiting on an opening design decision', () => {
-    const s = new DemoServer(clock())
-    const bl = s.handle('GET', '/api/backlot')
+  it('serves backlot CAS documents, async plugin requests and design docs in demo mode', () => {
+    const c = clock()
+    const s = new DemoServer(c)
+    const events: string[] = []
+    s.onDoc(ev => events.push(`${ev.name}@${ev.version}`))
+
+    const sess = 's0123456789abcdef'
+    expect(s.handle('GET', '/api/backlot').status).toBe(404)
+    expect(s.handle('GET', `/api/backlot/docs/backlot?session=`).status).toBe(404)
+    expect(s.handle('GET', `/api/backlot/docs/unknown?session=${sess}`).status).toBe(404)
+
+    const bl = s.handle('GET', `/api/backlot/docs/backlot?session=${sess}`)
     expect(bl.status).toBe(200)
+    expect(bl.headers).toMatchObject({ etag: '"1"', 'cache-control': 'no-store' })
+    expect((bl.body as { value: { schema: string, studios: Array<{ id: string }> } }).value.studios.map(x => x.id)).toEqual(['acme-pay', 'acme-shop'])
+
+    const notModified = s.handle('GET', `/api/backlot/docs/backlot?session=${sess}`, {}, { 'if-none-match': '"1"' })
+    expect(notModified.status).toBe(304)
+    expect(notModified.body).toBeNull()
+
+    const cat = s.handle('GET', `/api/backlot/docs/backlot-cat?session=${sess}`)
+    expect(cat.status).toBe(200)
+    expect((cat.body as { value: { schema: string, runners: unknown[] } }).value.runners.length).toBeGreaterThan(0)
+
     const doc = s.handle('GET', '/api/backlot/doc?studio=acme-pay&file=design%2Fv1.md')
     expect(doc.status).toBe(200)
     expect((doc.body as { text: string }).text).toContain('### §R1.W')
     expect(s.handle('GET', '/api/backlot/doc?studio=acme-pay&file=../secret.md').status).toBe(400)
-    const sign = s.handle('POST', '/api/backlot/action', { kind: 'design-sign', session: 's0123456789abcdef', machine: '', studio: 'acme-pay', skip: false })
-    expect(sign.status).toBe(200)
+
+    const conflict = s.handle('POST', `/api/backlot/docs/plugin.backlot.req?session=${sess}`, {
+      version: 99,
+      value: { schema: 'backlot-req/1', queue: [] },
+    })
+    expect(conflict).toEqual({ status: 409, body: { error: 'version_conflict' } })
+
+    const post = s.handle('POST', `/api/backlot/docs/plugin.backlot.req?session=${sess}`, {
+      version: 1,
+      value: {
+        schema: 'backlot-req/1',
+        queue: [{
+          req_id: 'r-sign-1',
+          ts_ms: c.now(),
+          confirm_token: null,
+          as: 'user',
+          action: { kind: 'design-sign', studio: 'acme-pay', skip: false },
+        }],
+      },
+    })
+    expect(post.status).toBe(200)
+    expect(post.body).toEqual({ version: 2, etag: '"2"' })
+
+    c.advance(100)
+    expect(events).toEqual(['plugin.backlot.req@2', 'backlot@2', 'plugin.backlot.res@2'])
+
+    const resDoc = s.handle('GET', `/api/backlot/docs/plugin.backlot.res?session=${sess}`)
+    expect((resDoc.body as { value: { acks: Array<{ req_id: string, ok: boolean }> } }).value.acks).toMatchObject([
+      { req_id: 'r-sign-1', ok: true },
+    ])
+
+    const updated = s.handle('GET', `/api/backlot/docs/backlot?session=${sess}`)
+    expect(updated.headers?.etag).toBe('"2"')
+    const pay = (updated.body as { value: { studios: Array<{ id: string, design?: { phase: string, waiting_user: boolean } }> } }).value.studios.find(x => x.id === 'acme-pay')
+    expect(pay?.design).toMatchObject({ phase: 'signed', waiting_user: false })
+
+    const frozen = s.handle('GET', '/api/backlot/doc?studio=acme-pay&file=design%2Fv1-final.md')
+    expect(frozen.status).toBe(200)
+    expect((frozen.body as { text: string }).text).toContain('### §R1.W')
+
+    s.handle('POST', '/api/settings', { settings: { backlotEnabled: '0' } })
+    expect(s.handle('GET', `/api/backlot/docs/backlot?session=${sess}`).status).toBe(404)
   })
 })
