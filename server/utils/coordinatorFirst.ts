@@ -66,7 +66,7 @@ export async function deliverFirst(deps: FirstDeps, key: string, address: string
         // and answered — the session is up.
         if (s === 'idle' || s === 'working' || s === 'done') break
         const screen = s === 'blocked' ? '' : String((await deps.call<{ text?: string }>('terminal.read', { terminal: address, lines: 40 }, 3000).catch(() => null))?.text || '')
-        r = s === 'blocked' || asksTrust(screen) ? 'dialog' : 'skipped
+        r = s === 'blocked' || asksTrust(screen) ? 'dialog' : 'skipped'
       } else {
         const seen: { held?: boolean } = {}
         const sent = await sendFirstMessage(deps, address, texts[i]!, seen).catch(() => 'skipped' as const)
