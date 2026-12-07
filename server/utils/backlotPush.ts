@@ -11,7 +11,7 @@ import { studioLink } from '../../shared/appLinks'
 import { fmt } from '../../shared/message'
 import { DATA_DIR, log } from './env'
 import { readJsonOrMissing, writeJsonAtomic } from './atomicWrite'
-import { readPoolBacklotDocs, type BacklotPoolEntry } from './backlotDocs'
+import { clearBacklotDocs, readPoolBacklotDocs, type BacklotPoolEntry } from './backlotDocs'
 import { pushSend, type PushPayload } from './push'
 
 const STORE_FILE = path.join(DATA_DIR, 'backlot-push.json')
@@ -187,7 +187,10 @@ function startScan(entries: BacklotPoolEntry[], now: number): Promise<number> {
     scanning = null
     const next = trailingScan
     trailingScan = null
-    if (next) scanBacklotPush(next.entries, next.now, true).then(next.resolve, next.reject)
+    if (next) {
+      clearBacklotDocs()
+      scanBacklotPush(next.entries, next.now, true).then(next.resolve, next.reject)
+    }
   }
   run.then(settled, settled)
   return run

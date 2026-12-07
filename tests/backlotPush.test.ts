@@ -269,8 +269,8 @@ describe('scanBacklotPush scheduling', () => {
     const first = backlotPush.scanBacklotPush([entry], start, true)
     await firstStarted
     await clearDocs()
-    const second = backlotPush.scanBacklotPush([entry], start + 5000, true)
-    const third = backlotPush.scanBacklotPush([entry], start + 5100, true)
+    const second = backlotPush.scanBacklotPush([entry], start + 100, true)
+    const third = backlotPush.scanBacklotPush([entry], start + 200, true)
     try {
       expect(second).not.toBe(first)
       expect(third).toBe(second)
