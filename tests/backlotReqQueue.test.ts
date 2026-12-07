@@ -4,14 +4,14 @@ import type { BacklotReqDoc, BacklotResDoc } from '../shared/backlot'
 import { createBacklotHostAdapter, emitBacklotDocEvent, type BacklotDocReadResult, type BacklotDocWriteResult } from '../app/backlot/adapter'
 import {
   canonicalJson, computeConfirmToken, createBacklotReqQueue, createReqId,
-  extractDryRunConfirmToken, isReqExpired, requiresConfirmToken,
+  extractDryRunConfirmToken, isReqExpired, requiresConfirmToken, versionFromEtag,
 } from '../app/backlot/reqQueue'
 
-function makeMemoryDocs(initial: { req?: BacklotReqDoc, reqVersion?: string, res?: BacklotResDoc, resVersion?: string } = {}) {
+function makeMemoryDocs(initial: { req?: BacklotReqDoc, reqVersion?: number, res?: BacklotResDoc, resVersion?: number } = {}) {
   let reqDoc: BacklotReqDoc = initial.req ?? { schema: 'backlot-req/1', queue: [] }
-  let reqVersion = initial.reqVersion ?? '1'
+  let reqVersion = initial.reqVersion ?? 1
   let resDoc: BacklotResDoc = initial.res ?? { schema: 'backlot-res/1', acks: [] }
-  let resVersion = initial.resVersion ?? '1'
+  let resVersion = initial.resVersion ?? 1
 
   const readDoc = vi.fn(async (name: string, target?: { etag?: string | null }): Promise<BacklotDocReadResult> => {
     if (name === 'plugin.backlot.req') {
@@ -27,12 +27,12 @@ function makeMemoryDocs(initial: { req?: BacklotReqDoc, reqVersion?: string, res
     return { status: 404, etag: null }
   })
 
-  const writeDoc = vi.fn(async (_name: 'plugin.backlot.req', value: BacklotReqDoc, target: { version: string | number }): Promise<BacklotDocWriteResult> => {
-    if (String(target.version) !== reqVersion) {
+  const writeDoc = vi.fn(async (_name: 'plugin.backlot.req', value: BacklotReqDoc, target: { version: number }): Promise<BacklotDocWriteResult> => {
+    if (target.version !== reqVersion) {
       return { ok: false, status: 409, error: 'version_conflict' }
     }
     reqDoc = structuredClone(value)
-    reqVersion = String(Number(reqVersion) + 1)
+    reqVersion = reqVersion + 1
     return { ok: true, status: 200, version: reqVersion, etag: `"${reqVersion}"` }
   })
 
@@ -103,7 +103,7 @@ describe('reqQueue', () => {
   it('retries up to 3x on HTTP 409 CAS conflict and succeeds on the 4th attempt', async () => {
     const docs = makeMemoryDocs()
     let conflicts = 3
-    const writeDoc = vi.fn(async (name: 'plugin.backlot.req', value: BacklotReqDoc, target: { version: string | number }) => {
+    const writeDoc = vi.fn(async (name: 'plugin.backlot.req', value: BacklotReqDoc, target: { version: number }) => {
       if (conflicts > 0) {
         conflicts--
         return { ok: false as const, status: 409 as const, error: 'version_conflict' as const }
@@ -150,7 +150,7 @@ describe('reqQueue', () => {
     expect(stale).toMatchObject({ ok: false, code: 'expired', error: 'request expired' })
     expect(docs.writeDoc).not.toHaveBeenCalled()
 
-    const writeDoc = vi.fn(async (name: 'plugin.backlot.req', value: BacklotReqDoc, target: { version: string | number }) => {
+    const writeDoc = vi.fn(async (name: 'plugin.backlot.req', value: BacklotReqDoc, target: { version: number }) => {
       const wr = await docs.writeDoc(name, value, target)
       const added = value.queue.at(-1)!
       queueMicrotask(() => docs.pushAck({ req_id: added.req_id, ts_ms: now + 10, ok: false, error: 'request expired' }))
@@ -210,5 +210,56 @@ describe('reqQueue', () => {
     const missingToken = await queue.enqueue({ kind: 'studio-delete', studio: 'shop', dry_run: false })
     expect(missingToken).toMatchObject({ ok: false, code: 'confirm_required', error: 'confirm this from a dry run first' })
     expect(docs.writeDoc).not.toHaveBeenCalled()
+  })
+
+  it('uses safe-integer CAS versions from ETags and isolates primary empty-string session events', async () => {
+    expect(versionFromEtag(null)).toBe(0)
+    expect(versionFromEtag('"5"')).toBe(5)
+    expect(versionFromEtag('W/"12"')).toBe(12)
+    expect(versionFromEtag('"not-a-number"')).toBe(0)
+    expect(versionFromEtag('-3')).toBe(0)
+
+    const secKey = 'cafecafecafecafe'
+    let currentVersion = 0
+    const writeDoc = vi.fn(async (_name: 'plugin.backlot.req', _value: BacklotReqDoc, target: { version: number }): Promise<BacklotDocWriteResult> => {
+      currentVersion = target.version + 1
+      return { ok: true, status: 200, version: currentVersion, etag: `"${currentVersion}"` }
+    })
+    let ackedReqId = ''
+    let ackReady = false
+    let readResCount = 0
+    const readDoc = vi.fn(async (name: string): Promise<BacklotDocReadResult> => {
+      if (name === 'plugin.backlot.req') return { status: 404, etag: null }
+      readResCount++
+      if (ackReady && ackedReqId) {
+        return {
+          status: 200,
+          etag: '"1"',
+          value: { schema: 'backlot-res/1', acks: [{ req_id: ackedReqId, ts_ms: 1732500000010, ok: true, result: { ok: 1 } }] },
+        }
+      }
+      return { status: 404, etag: null }
+    })
+
+    const adapter = createBacklotHostAdapter({ readDoc, writeDoc })
+    const queue = createBacklotReqQueue(adapter, { session: secKey, now: () => 1732500000000, ackTimeoutMs: 500 })
+    const pending = queue.enqueue({ kind: 'version' })
+    await vi.waitFor(() => expect(writeDoc).toHaveBeenCalledTimes(1))
+    expect(writeDoc.mock.calls[0]?.[2]).toEqual({ session: secKey, version: 0 })
+    ackedReqId = writeDoc.mock.calls[0]![1].queue[0]!.req_id
+    await vi.waitFor(() => expect(readResCount).toBe(1))
+    ackReady = true
+
+    // Primary session event (session: '') must not match a secondary session queue
+    emitBacklotDocEvent({ type: 'doc', session: '', machine: '', name: 'plugin.backlot.res', version: 1 })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(readResCount).toBe(1)
+
+    // Matching secondary session event triggers ack read cleanly
+    emitBacklotDocEvent({ type: 'doc', session: secKey, machine: '', name: 'plugin.backlot.res', version: 1 })
+    const res = await pending
+    expect(res).toMatchObject({ ok: true, result: { ok: 1 } })
+    expect(readResCount).toBe(2)
   })
 })

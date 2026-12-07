@@ -73,12 +73,14 @@ export function createReqId(now = Date.now()): string {
   return `req_${ts36}_${rand}`
 }
 
-export function versionFromEtag(etag: string | null | undefined): string {
-  if (!etag) return '0'
+export function versionFromEtag(etag: string | null | undefined): number {
+  if (!etag) return 0
   let clean = etag.trim()
   if (clean.startsWith('W/')) clean = clean.slice(2).trim()
   if (clean.startsWith('"') && clean.endsWith('"') && clean.length >= 2) clean = clean.slice(1, -1)
-  return clean || '0'
+  if (!/^\d+$/.test(clean)) return 0
+  const parsed = Number(clean)
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0
 }
 
 export function isReqExpired(tsMs: number, nowMs = Date.now(), windowMs = BACKLOT_REQ_EXPIRY_MS): boolean {
@@ -135,7 +137,7 @@ export function withConfirmToken<T extends BacklotReqAction>(action: T, dryRunRe
 function eventMatchesTarget(ev: BacklotDocEvent, machine?: string, session?: string): boolean {
   if (ev.name !== 'plugin.backlot.res') return false
   if (machine && ev.machine && ev.machine !== machine) return false
-  if (session && ev.session && ev.session !== session) return false
+  if (session !== undefined && ev.session !== undefined && ev.session !== session) return false
   return true
 }
 
@@ -315,7 +317,7 @@ export function createBacklotReqQueue(adapter: BacklotHostAdapter, config: Backl
             schema: 'backlot-req/1',
             queue: [...existingQueue, item],
           }
-          const version = current.status === 200 ? versionFromEtag(current.etag) : '0'
+          const version = current.status === 200 ? versionFromEtag(current.etag) : 0
           const writeRes = await adapter.writeDoc('plugin.backlot.req', nextDoc, { ...target, version })
           if (writeRes.ok) {
             return null

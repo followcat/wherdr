@@ -121,6 +121,7 @@ export interface BacklotStudio {
   error?: string | null
   next?: string | null
   repo?: string | null
+  machine?: string | null
   ready_to_finish?: boolean
   tasks_done?: number
   tasks_total?: number
@@ -469,6 +470,7 @@ function parseStudio(raw: unknown): BacklotStudio | null {
     ...(exchange.length ? { exchange } : {}),
     ...(outwardCards.length ? { outward_cards: outwardCards } : {}),
     ...(typeof o.finish_confirm === 'boolean' ? { finish_confirm: o.finish_confirm } : {}),
+    ...(o.machine !== undefined ? { machine: optStr(o.machine) } : {}),
   }
 }
 
@@ -596,7 +598,7 @@ export function roleVisualState(role: BacklotRole): BacklotVisualState {
     return 'idle'
   }
   if (role.state === 'finished' || role.state === 'done') return 'done'
-  if (role.state === 'lost' || role.state === 'closed') return 'inactive'
+  if (role.state === 'lost' || role.state === 'closed' || role.state === 'paused') return 'inactive'
   return 'unknown'
 }
 

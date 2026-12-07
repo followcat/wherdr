@@ -181,7 +181,7 @@ export function createBacklotStore(adapter: BacklotHostAdapter, options: Backlot
   function handleDocEvent(ev: BacklotDocEvent): void {
     if (!enabled.value) return
     if (ev.name !== 'backlot' && ev.name !== 'backlot-cat') return
-    if (session.value !== undefined && ev.session && ev.session !== session.value) return
+    if (session.value !== undefined && ev.session !== undefined && ev.session !== session.value) return
     const target: BacklotStoreTarget = {
       machine: ev.machine || machine.value,
       ...(session.value !== undefined ? { session: session.value } : {}),

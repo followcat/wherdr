@@ -13,7 +13,7 @@ import {
   waitingDesign,
 } from '../shared/backlot'
 import {
-  createBacklotHostAdapter, emitBacklotDocEvent, resolveRoleAgentFromState,
+  buildBacklotDocUrl, createBacklotHostAdapter, emitBacklotDocEvent, resolveRoleAgentFromState,
   type BacklotDocEvent, type BacklotDocReadResult, type BacklotDocWriteResult,
 } from '../app/backlot/adapter'
 import { createBacklotStore } from '../app/backlot/state'
@@ -813,14 +813,31 @@ describe('BacklotHostAdapter and cross-session resolveRoleAgent (#43)', () => {
     // Pane without labels in another session falls back cleanly by terminal address
     const crossSession = resolveRoleAgentFromState(allSessions, active, 'shop', { role: 'qa', terminal: 't2' }, secKey)
     expect(crossSession?.id).toBe(`s${secKey}~w1:p2`)
+
+    // Primary docSession '' never picks secondary s<key>~ panes in step 1 even without sessions metadata or with colliding session/address
+    const collidingWithoutSessions: HerdrState = {
+      ok: true,
+      session: 'default',
+      workspaces: [],
+      panes: [
+        { ...allSessions.panes[1]!, session: 'default' },
+        allSessions.panes[0]!,
+      ],
+    }
+    expect(resolveRoleAgentFromState(collidingWithoutSessions, null, 'other-studio', { role: 'qa', terminal: 't1' }, '')?.id).toBe('w1:p1')
+    expect(resolveRoleAgentFromState(collidingWithoutSessions, null, 'shop', { role: 'dev', terminal: 't99' }, secKey)?.id).toBe(`s${secKey}~w1:p1`)
   })
 
-  it('forwards /api/backlot/docs requests with ?session and ?on and dispatches doc events', async () => {
+  it('forwards /api/backlot/docs requests with ?session and ?on, validates open() against allSessions, and dispatches doc events', async () => {
+    expect(buildBacklotDocUrl('backlot', { session: '' })).toBe('/api/backlot/docs/backlot?session=')
+    expect(buildBacklotDocUrl('backlot', {})).toBe('/api/backlot/docs/backlot')
+
     const fetchMock = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response(null, { status: 304, headers: { etag: '"5"' } }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ version: '6', etag: '"6"' }), { status: 200, headers: { 'content-type': 'application/json' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ version: 6, etag: '"6"' }), { status: 200, headers: { 'content-type': 'application/json' } }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'version_conflict' }), { status: 409, headers: { 'content-type': 'application/json' } }))
 
+    const secKey = 'cafecafecafecafe'
     const opened: string[] = []
     const adapter = createBacklotHostAdapter({
       fetch: fetchMock,
@@ -829,8 +846,16 @@ describe('BacklotHostAdapter and cross-session resolveRoleAgent (#43)', () => {
         allSessions: {
           ok: true,
           workspaces: [],
-          panes: [{ id: 'w1:p9', coreAddress: 't9', status: 'working', agent: 'claude', workspace: 'w1', tab: 'w1:t1', labels: { 'backlot.studio': 'shop', 'backlot.role': 'producer' } }],
+          panes: [
+            { id: 'w1:p9', coreAddress: 't9', status: 'working', agent: 'claude', workspace: 'w1', tab: 'w1:t1', labels: { 'backlot.studio': 'shop', 'backlot.role': 'producer' } },
+            { id: `s${secKey}~w1:p1`, coreAddress: 't1', session: 'acme-shop', status: 'working', agent: 'claude', workspace: `s${secKey}~w1`, tab: `s${secKey}~w1:t1`, labels: { 'backlot.studio': 'shop', 'backlot.role': 'dev' } },
+          ],
           machines: [{ key: 'host-b', label: 'host-b', local: false, status: 'online' }],
+        },
+        active: {
+          ok: true,
+          workspaces: [],
+          panes: [{ id: 'w1:p9', coreAddress: 't9', status: 'working', agent: 'claude', workspace: 'w1', tab: 'w1:t1', labels: { 'backlot.studio': 'shop', 'backlot.role': 'producer' } }],
         },
       }),
     })
@@ -838,7 +863,9 @@ describe('BacklotHostAdapter and cross-session resolveRoleAgent (#43)', () => {
     const resolved = adapter.resolveRoleAgent('shop', { role: 'producer', terminal: 't9' })
     expect(resolved?.id).toBe('w1:p9')
     expect(await adapter.open(resolved!.id)).toBe(true)
-    expect(opened).toEqual(['w1:p9'])
+    expect(await adapter.open(`s${secKey}~w1:p1`)).toBe(true)
+    expect(await adapter.open('missing-pane')).toBe(false)
+    expect(opened).toEqual(['w1:p9', `s${secKey}~w1:p1`])
     expect(adapter.machines().map(m => m.id)).toEqual(['host-b'])
     expect('coreAddress' in (adapter.agents()[0] as Record<string, unknown>)).toBe(false)
 
@@ -846,11 +873,16 @@ describe('BacklotHostAdapter and cross-session resolveRoleAgent (#43)', () => {
     expect(r304).toEqual({ status: 304, etag: '"5"' })
     expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/backlot/docs/backlot?session=cafe&on=host-b')
 
-    const w200 = await adapter.writeDoc('plugin.backlot.req', { schema: 'backlot-req/1', queue: [] }, { session: 'cafe', machine: 'host-b', version: '5' })
-    expect(w200).toEqual({ ok: true, status: 200, version: '6', etag: '"6"' })
+    const w200 = await adapter.writeDoc('plugin.backlot.req', { schema: 'backlot-req/1', queue: [] }, { session: 'cafe', machine: 'host-b', version: 5 })
+    expect(w200).toEqual({ ok: true, status: 200, version: 6, etag: '"6"' })
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({ value: { schema: 'backlot-req/1', queue: [] }, version: 5 })
 
-    const w409 = await adapter.writeDoc('plugin.backlot.req', { schema: 'backlot-req/1', queue: [] }, { version: '5' })
+    const w409 = await adapter.writeDoc('plugin.backlot.req', { schema: 'backlot-req/1', queue: [] }, { version: 5 })
     expect(w409).toEqual({ ok: false, status: 409, error: 'version_conflict' })
+
+    const wBad = await adapter.writeDoc('plugin.backlot.req', { schema: 'backlot-req/1', queue: [] }, { version: -1 })
+    expect(wBad).toEqual({ ok: false, status: 400, error: 'invalid_version' })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
 
     const events: BacklotDocEvent[] = []
     const off = adapter.onDoc(ev => events.push(ev))
@@ -949,6 +981,48 @@ describe('event-driven backlot store', () => {
     store.closeStudioSheet()
     expect(store.studioSheetTarget.value).toBeNull()
 
+    store.stop()
+  })
+
+  it('ignores primary session empty-string doc events when pinned to a secondary sessionKey and tolerates 0.6.31+ summary fields', async () => {
+    const secKey = 'cafecafecafecafe'
+    const enabled = ref(true)
+    const session = ref<string | undefined>(secKey)
+    let etag = '"1"'
+    const readDoc = vi.fn(async () => ({
+      status: 200 as const,
+      etag,
+      value: {
+        schema: 'backlot/1',
+        updated_ms: etag === '"1"' ? 100 : 200,
+        studios: [{
+          id: 'shop',
+          title: 'Shop',
+          state: 'live',
+          requirement_version: 1,
+          open_reviews: 0,
+          waiting: 0,
+          machine: 'host-b',
+          roles: [{ role: 'dev', name: 'alice', state: 'paused' }],
+        }],
+        hollywood: null,
+      },
+    }))
+
+    const adapter = createBacklotHostAdapter({ readDoc })
+    const store = createBacklotStore(adapter, { enabled, session })
+    await store.start()
+    expect(readDoc).toHaveBeenCalledTimes(1)
+    expect(store.summary.value?.studios[0]?.machine).toBe('host-b')
+    expect(roleVisualState(store.summary.value!.studios[0]!.roles[0]!)).toBe('inactive')
+
+    etag = '"2"'
+    emitBacklotDocEvent({ type: 'doc', session: '', machine: '', name: 'backlot', version: 2 })
+    await Promise.resolve()
+    expect(readDoc).toHaveBeenCalledTimes(1)
+
+    emitBacklotDocEvent({ type: 'doc', session: secKey, machine: '', name: 'backlot', version: 3 })
+    await vi.waitFor(() => expect(readDoc).toHaveBeenCalledTimes(2))
     store.stop()
   })
 })

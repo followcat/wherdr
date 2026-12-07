@@ -30,11 +30,11 @@ export type BacklotDocReadResult =
 export interface BacklotDocWriteTarget {
   machine?: string
   session?: string
-  version: string | number
+  version: number
 }
 
 export type BacklotDocWriteResult =
-  | { ok: true, status: 200, version: string, etag: string }
+  | { ok: true, status: 200, version: number, etag: string }
   | { ok: false, status: 409, error: 'version_conflict' }
   | { ok: false, status: number, error: string }
 
@@ -169,13 +169,21 @@ function sessionScopedPanes(
 ): Pane[] {
   const refState = allSessions?.sessions?.length ? allSessions : active
   const tab = refState?.sessions?.find(s => s.key === docSession || s.name === docSession)
-  if (tab) return panes.filter(p => paneSessionName(p, refState) === tab.name)
+  const isSecondaryId = (id: string) => /^s[0-9a-f]+~/.test(id)
+  if (tab) {
+    if (tab.primary) {
+      return panes.filter(p => !isSecondaryId(p.id) && paneSessionName(p, refState) === tab.name)
+    }
+    const prefix = tab.key ? `s${tab.key}~` : ''
+    return panes.filter(p => (prefix && p.id.startsWith(prefix)) || paneSessionName(p, refState) === tab.name)
+  }
   if (docSession === '') {
     const primaryTab = refState?.sessions?.find(s => s.primary)
     const targetName = primaryTab?.name ?? refState?.session ?? 'default'
-    return panes.filter(p => paneSessionName(p, refState) === targetName)
+    return panes.filter(p => !isSecondaryId(p.id) && paneSessionName(p, refState) === targetName)
   }
-  return panes.filter(p => p.session === docSession || paneSessionName(p, refState) === docSession)
+  const prefix = `s${docSession}~`
+  return panes.filter(p => p.id.startsWith(prefix) || p.session === docSession || paneSessionName(p, refState) === docSession)
 }
 
 function matchPane(panes: readonly Pane[], studio: string, role: Pick<BacklotRole, 'role' | 'terminal'>): Pane | null {
@@ -254,21 +262,26 @@ async function defaultWriteDoc(
   value: BacklotReqDoc,
   target: BacklotDocWriteTarget,
 ): Promise<BacklotDocWriteResult> {
+  if (typeof target.version !== 'number' || !Number.isSafeInteger(target.version) || target.version < 0) {
+    return { ok: false, status: 400, error: 'invalid_version' }
+  }
   const res = await fetchImpl(buildBacklotDocUrl(name, target), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     credentials: 'same-origin',
     body: JSON.stringify({ value, version: target.version }),
   })
-  const body = await res.json().catch(() => null) as { version?: string | number, etag?: string, error?: string, message?: string } | null
+  const body = await res.json().catch(() => null) as { version?: unknown, etag?: unknown, error?: string, message?: string } | null
   if (res.status === 409) {
     return { ok: false, status: 409, error: 'version_conflict' }
   }
   if (!res.ok) {
     return { ok: false, status: res.status, error: body?.error || body?.message || `HTTP ${res.status}` }
   }
-  const version = String(body?.version ?? '')
-  const etag = body?.etag ?? (version ? `"${version}"` : '')
+  const version = typeof body?.version === 'number' && Number.isSafeInteger(body.version) && body.version >= 0
+    ? body.version
+    : 0
+  const etag = typeof body?.etag === 'string' && body.etag ? body.etag : `"${version}"`
   return { ok: true, status: 200, version, etag }
 }
 
@@ -352,6 +365,9 @@ export function createBacklotHostAdapter(deps: BacklotHostDeps = {}): BacklotHos
       return resolveRoleAgentFromState(allSessions, active, studio, role, docSession)
     },
     open(agentId) {
+      if (!agentId || typeof agentId !== 'string') return Promise.resolve(false)
+      const { allSessions } = stateSnapshot()
+      if (!allSessions.panes.some(p => p.id === agentId)) return Promise.resolve(false)
       return deps.openPane ? deps.openPane(agentId) : Promise.resolve(false)
     },
     sheet: deps.sheet ?? { open: pluginSheets.open, close: pluginSheets.closeActive },
