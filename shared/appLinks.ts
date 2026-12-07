@@ -6,7 +6,7 @@
 import { PROJECT_TABS, type ProjectTab } from './pm/places'
 
 // Settings sections, by their ?section= key (SettingsView.vue reads it).
-export const SETTINGS_SECTIONS = ['appearance', 'conversation', 'terminal', 'agents', 'machines', 'projects', 'plugins', 'phone', 'notifications', 'security', 'shortcuts', 'about'] as const
+export const SETTINGS_SECTIONS = ['appearance', 'conversation', 'terminal', 'agents', 'machines', 'projects', 'backlot', 'plugins', 'phone', 'notifications', 'security', 'shortcuts', 'about'] as const
 export type SettingsSection = typeof SETTINGS_SECTIONS[number]
 // Old section ids still linked from elsewhere: ?section=pacing opens Agents,
 // pointing at its Pace group (a target of shared/uiTargets.ts).

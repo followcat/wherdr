@@ -3,6 +3,7 @@
 // (agent, settings), windows, lock screen, network banner.
 import { en, fr } from '@nuxt/ui/locale'
 import { isConversationPath } from '~/utils/settingsPanel'
+import BacklotCallSheet from '~/backlot/BacklotCallSheet.vue'
 
 setToaster(useToast())
 const route = useRoute()
@@ -122,6 +123,7 @@ onUnmounted(() => {
     <NotesPanel />
     <TaskSheetHost />
     <PluginSheetHost />
+    <BacklotCallSheet />
     <!-- Tasks to review: Home's card, the board's To review, a #/review link. -->
     <ReviewSheet v-if="reviewOpen" @closed="showReview(false)" />
     <NewAgentSheet />

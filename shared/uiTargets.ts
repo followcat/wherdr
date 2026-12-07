@@ -26,6 +26,7 @@ export const UI_TARGETS = {
   'machines.add': { link: '#/settings?section=machines', label: 'Machines › Add machine' },
   'phone.setup': { link: '#/settings?section=phone', label: 'Phone › Use it on your phone' },
   'projects.setup': { link: '#/settings?section=projects', label: 'Projects › Add project' },
+  'backlot.enabled': { link: '#/settings?section=backlot', label: 'Backlot › Backlot studios' },
   // A project's sheet (project: true): the link names the project too.
   'project.machines': { link: '#/settings?section=projects&tab=general', label: 'Project › Machines', project: true },
   'project.instructions': { link: '#/settings?section=projects&tab=general', label: 'Project › Workspace instructions files', project: true },
