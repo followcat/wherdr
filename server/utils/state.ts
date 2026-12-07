@@ -39,6 +39,8 @@ import { chatOut } from './chatOut'
 import { coreFilesMachine } from './coreFilesMachine'
 import { createShellFs } from './fsx'
 import { onSubmittingChange } from './submitting'
+import { loadSettings, onSettingsChange } from './settings'
+import type { CoreEvent } from '../../shared/coreEvents'
 
 const fsp = fs.promises
 let discoveredSockets: string[] = []
@@ -90,13 +92,60 @@ const corePreviewsFor = (entry: CoreEntry) => {
   return previews
 }
 
+// Backlot push is event-driven: one priming scan when enabled, then only core
+// `doc` events for the `backlot` document. Explicit off reads nothing.
+let backlotPushEnabled = false
+let backlotSettingsSeq = 0
+async function refreshBacklotPushGate() {
+  const seq = ++backlotSettingsSeq
+  if (stopped) return
+  const settings = await loadSettings().catch(() => null)
+  if (stopped || seq !== backlotSettingsSeq) return
+  backlotPushEnabled = settings ? settings.backlotEnabled !== '0' : false
+  if (backlotPushEnabled) void scanBacklotPush(corePool.entries(), Date.now(), true).catch(e => log('backlot notification:', e instanceof Error ? e.message : e))
+}
+
+function watchBacklotSettings() {
+  void refreshBacklotPushGate()
+  return onSettingsChange((changed) => {
+    if ('backlotEnabled' in changed) void refreshBacklotPushGate()
+  })
+}
+
+function handleCoreEvent(entry: CoreEntry, event: CoreEvent) {
+  if (event.type !== 'doc') return
+  const data: Record<string, unknown> = event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : {}
+  const name = typeof data.name === 'string' ? data.name : ''
+  const version = typeof data.version === 'number' && Number.isSafeInteger(data.version) && data.version >= 0 ? data.version : null
+  if (!name || version === null) return
+  const machine = typeof (event as CoreEvent & { machine?: unknown }).machine === 'string' ? (event as CoreEvent & { machine?: string }).machine! : ''
+  const msg = JSON.stringify({ type: 'doc', session: entry.sessionKey, machine, name, version })
+  for (const c of eventClients.values()) {
+    try { c.send(msg) }
+    catch { /* client gone */ }
+  }
+  if (name === 'backlot' && backlotPushEnabled) {
+    queueMicrotask(() => {
+      if (backlotPushEnabled) void scanBacklotPush(corePool.entries(), Date.now(), true).catch(e => log('backlot notification:', e instanceof Error ? e.message : e))
+    })
+  }
+}
+
 export const corePool = createCorePool({
   ...configuredSockets(),
   hostLabel: localMachineLabel,
   settleMs: NOTIFY_SETTLE_MS,
   enrich: enrichEntryState,
   onAlert: (entry, machineKey, address, kind) => { notifyCorePane(entry, machineKey, address, kind).catch(e => log('notification:', e.message)) },
-  onChange: (entry) => { gateForEntry(entry).schedule() },
+  onEvent: (entry, event) => { handleCoreEvent(entry, event) },
+  onChange: (entry, what) => {
+    if (what === 'snapshot' && backlotPushEnabled) {
+      queueMicrotask(() => {
+        if (backlotPushEnabled) void scanBacklotPush(corePool.entries(), Date.now(), true).catch(e => log('backlot notification:', e instanceof Error ? e.message : e))
+      })
+    }
+    gateForEntry(entry).schedule()
+  },
   onStatus: (entry) => { gateForEntry(entry).schedule() },
 })
 
@@ -366,10 +415,7 @@ async function pollEntry(entry: CoreEntry, publish = true) {
   const tracker = entryPollTimers.get(entry.endpoint)
   if (tracker) tracker.last = Date.now()
   await entry.poll()
-  if (publish) {
-    publishMergedState()
-    void scanBacklotPush(corePool.entries()).catch(e => log('backlot notification:', e instanceof Error ? e.message : e))
-  }
+  if (publish) publishMergedState()
 }
 
 function publishMergedState() {
@@ -495,7 +541,7 @@ export function startPolling() {
   // A send to Claude starts or ends: its "Sending…" changes on every open page now.
   onSubmittingChange(() => wakeCorePoll())
   stopSettingsWatch?.()
-  stopSettingsWatch = null
+  stopSettingsWatch = watchBacklotSettings()
   corePool.start()
   for (const e of corePool.entries()) startEntryLoop(e)
   void scanLocalSessions()
@@ -506,6 +552,8 @@ export function startPolling() {
 
 export function stopPolling() {
   stopped = true
+  backlotSettingsSeq += 1
+  backlotPushEnabled = false
   stopSettingsWatch?.()
   stopSettingsWatch = null
   corePool.stop()

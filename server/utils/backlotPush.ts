@@ -11,7 +11,7 @@ import { studioLink } from '../../shared/appLinks'
 import { fmt } from '../../shared/message'
 import { DATA_DIR, log } from './env'
 import { readJsonOrMissing, writeJsonAtomic } from './atomicWrite'
-import { readPoolBacklotDocs, type BacklotPoolEntry } from './backlotDocs'
+import { clearBacklotDocs, readPoolBacklotDocs, type BacklotPoolEntry } from './backlotDocs'
 import { pushSend, type PushPayload } from './push'
 
 const STORE_FILE = path.join(DATA_DIR, 'backlot-push.json')
@@ -166,17 +166,54 @@ export function createBacklotPushWatcher({ file = STORE_FILE, send = pushSend, v
 const watcher = createBacklotPushWatcher()
 let scanStarted = -Infinity
 let scanning: Promise<number> | null = null
+type TrailingScan = {
+  entries: BacklotPoolEntry[]
+  now: number
+  promise: Promise<number>
+  resolve: (sent: number) => void
+  reject: (error: unknown) => void
+}
+let trailingScan: TrailingScan | null = null
 
-// A scan of the pool, throttled to the existing core poll rhythm (about the
-// same interval as the backlot document cache, so events still make it fresh).
-export function scanBacklotPush(entries: BacklotPoolEntry[], now = Date.now(), force = false): Promise<number> {
-  if (!force && now - scanStarted < SCAN_MS) return Promise.resolve(0)
-  if (scanning) return scanning
+function startScan(entries: BacklotPoolEntry[], now: number): Promise<number> {
   scanStarted = now
-  scanning = (async () => {
+  const run = (async () => {
     const docs = await readPoolBacklotDocs(entries, now)
     if (!docs.ok) return 0
     return watcher.scan(docs.views)
-  })().finally(() => { scanning = null })
-  return scanning
+  })()
+  scanning = run
+  const settled = () => {
+    scanning = null
+    const next = trailingScan
+    trailingScan = null
+    if (next) {
+      clearBacklotDocs()
+      scanBacklotPush(next.entries, next.now, true).then(next.resolve, next.reject)
+    }
+  }
+  run.then(settled, settled)
+  return run
+}
+
+// A scan of the pool, throttled to the existing core poll rhythm (about the
+// same interval as the backlot document cache, so events still make it fresh).
+// A forced scan during one already running arms one trailing rescan, coalescing
+// every event that arrives before the current scan settles.
+export function scanBacklotPush(entries: BacklotPoolEntry[], now = Date.now(), force = false): Promise<number> {
+  if (!force && now - scanStarted < SCAN_MS) return Promise.resolve(0)
+  if (scanning) {
+    if (!force) return scanning
+    if (!trailingScan) {
+      let resolve!: (sent: number) => void
+      let reject!: (error: unknown) => void
+      const promise = new Promise<number>((res, rej) => { resolve = res; reject = rej })
+      trailingScan = { entries, now, promise, resolve, reject }
+    } else {
+      trailingScan.entries = entries
+      trailingScan.now = now
+    }
+    return trailingScan.promise
+  }
+  return startScan(entries, now)
 }

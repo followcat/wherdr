@@ -1,8 +1,9 @@
 import type { H3Event } from 'h3'
-import { createError, defineEventHandler, getHeader, getRouterParam, setResponseHeader, setResponseStatus } from 'h3'
-import { coreCall, CoreError } from '../../../../utils/core'
+import { defineEventHandler, getHeader, getQuery, getRouterParam, setResponseHeader, setResponseStatus } from 'h3'
 import { communityPluginsOn, listClientPlugins } from '../../../../utils/clientPlugins'
+import { coreDocUnavailable, readCoreDoc, resolveCoreDocTarget, sendDocRead } from '../../../../utils/coreDocIo'
 import { docsRefusal } from '../../../../utils/pluginDocs'
+import { corePool, corePrimary } from '../../../../utils/state'
 import { PLUGIN_STATE_HEADER } from '../../../../../shared/clientPlugins'
 
 // One identical refusal for every rejected request: same status, body and
@@ -15,16 +16,9 @@ function refuse(event: H3Event) {
   return NOT_FOUND
 }
 
-// Only the name the page asked for; `on` never reaches core.
-const matchesEtag = (header: string | undefined, etag: string) => Boolean(header) && header!
-  .split(',')
-  .some((part) => {
-    const value = part.trim()
-    return value === '*' || value === etag || value === `W/${etag}`
-  })
-
 // GET /api/client-plugins/[id]/docs/[name]: a core document declared by an
-// installed plugin's manifest, read on this session only (HC_SOCKET), no `on`.
+// installed plugin's manifest. Primary by default; an optional session key
+// selects another followed hc session, never another machine.
 export default defineEventHandler(async (event) => {
   const id = String(getRouterParam(event, 'id') ?? '').replace(/@[0-9a-f]{0,40}$/, '')
   const name = String(getRouterParam(event, 'name') ?? '')
@@ -34,21 +28,17 @@ export default defineEventHandler(async (event) => {
   const community = await communityPluginsOn(plugins.length)
   if (docsRefusal({ community, plugins, id, name, state })) return refuse(event)
 
-  const endpoint = process.env.HC_SOCKET
-  if (!endpoint) throw createError({ statusCode: 503, statusMessage: 'herdr-core documents are unavailable' })
+  corePrimary()
+  const entries = corePool.entries()
+  if (!entries.length) throw coreDocUnavailable(null)
+  const q = getQuery(event)
+  const target = resolveCoreDocTarget(entries, { session: q.session })
+  if (!target) return refuse(event)
 
-  const read = await coreCall<{ value?: unknown, version?: unknown }>(endpoint, 'doc.get', { name }).catch((error) => {
-    const kind = error instanceof CoreError ? error.kind : 'unavailable'
-    throw createError({ statusCode: 503, statusMessage: kind === 'unsupported_generation' ? 'Update herdr-core to read documents' : 'herdr-core documents are unavailable' })
-  })
-
-  const version = typeof read?.version === 'number' && Number.isFinite(read.version) ? read.version : 0
-  const etag = `"${version}"`
-  setResponseHeader(event, 'cache-control', 'no-store')
-  setResponseHeader(event, 'etag', etag)
-  if (matchesEtag(getHeader(event, 'if-none-match'), etag)) {
-    setResponseStatus(event, 304)
-    return ''
+  try {
+    const read = await readCoreDoc((method, params, timeout) => target.entry.call(method, params, timeout), name, target.on)
+    return sendDocRead(event, read)
+  } catch (error) {
+    throw coreDocUnavailable(error)
   }
-  return { value: read?.value ?? null }
 })
