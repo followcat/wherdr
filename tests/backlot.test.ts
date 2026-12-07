@@ -1,10 +1,23 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { BacklotDesign, BacklotMachineView, BacklotRole, BacklotStudio } from '../shared/backlot'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ref } from 'vue'
+import type { BacklotDesign, BacklotMachineView, BacklotReqAction, BacklotRole, BacklotStudio } from '../shared/backlot'
 import {
-  buildBacklotCommand, buildBacklotReportCommand, designQuietStatus, parseBacklotDoc, roleVisualState,
-  studioAsksCount, studioVisualState, studioWaitingAttentions, validateBacklotAction, validateBacklotDocQuery,
+  BACKLOT_REQ_ACK_TIMEOUT_MS,
+  BACKLOT_REQ_CAS_RETRIES,
+  BACKLOT_REQ_EXPIRY_MS,
+  BACKLOT_REQ_QUEUE_MAX,
+  buildBacklotCommand, buildBacklotReportCommand, designQuietStatus,
+  parseBacklotCatDoc, parseBacklotDoc, parseBacklotReqDoc, parseBacklotResDoc,
+  roleVisualState, studioAsksCount, studioVisualState, studioWaitingAttentions,
+  validateBacklotAction, validateBacklotDocQuery, validateBacklotReqAction,
   waitingDesign,
 } from '../shared/backlot'
+import {
+  createBacklotHostAdapter, emitBacklotDocEvent, resolveRoleAgentFromState,
+  type BacklotDocEvent, type BacklotDocReadResult, type BacklotDocWriteResult,
+} from '../app/backlot/adapter'
+import { createBacklotStore } from '../app/backlot/state'
+import type { HerdrState } from '../shared/types'
 import { readBacklotDocs, readPoolBacklotDocs, findBacklotActionEntry, clearBacklotDocs } from '../server/utils/backlotDocs'
 import { sessionIdScope } from '../server/utils/corePool'
 import { BACKLOT_NOT_FOUND, BACKLOT_TIMEOUT, MAX_DESIGN_DOC_CHARS, readBacklotDesignDoc, runBacklotAction } from '../server/utils/backlotActions'
@@ -605,5 +618,337 @@ describe('readBacklotDesignDoc', () => {
     const res = await readBacklotDesignDoc(deps, { machine: '', studio: 'acme-shop', file: '../secrets.md' })
     expect(res).toEqual({ ok: false, status: 400, error: 'Invalid design document request' })
     expect(deps.calls).toEqual([])
+  })
+})
+
+describe('backlot 0.6.28 wire schemas', () => {
+  it('parses additive 0.6.28 fields on backlot/1 while omitting empty optional blocks', () => {
+    const parsed = parseBacklotDoc({
+      schema: 'backlot/1',
+      updated_ms: 1732500000000,
+      backlot_version: '0.6.28',
+      accounts: [
+        {
+          id: 'claude:alice',
+          runner: 'claude',
+          source: 'env',
+          active: 2,
+          working: 1,
+          max_active: 4,
+          room: 2,
+          queued: 0,
+          stalled: 0,
+          window: 'short',
+          roles: [{ studio: 'shop', role: 'producer', model: 'sonnet', active: true, working: true, held: false, stalled: false }],
+        },
+      ],
+      agent_skill: {
+        version: '0.6.28',
+        rows: [{ agent: 'claude', dir: '/home/user/.claude/skills/backlot', state: 'current' }],
+      },
+      studios: [
+        {
+          id: 'shop',
+          title: 'Acme shop',
+          state: 'live',
+          requirement_version: 2,
+          open_reviews: 0,
+          waiting: 1,
+          needs_upgrade: false,
+          finish_confirm: false,
+          exchange: [{ seq: 4, from: 'user', to: 'producer', text: 'Focus on checkout', ts_ms: 1732500000000 }],
+          design: {
+            version: 2,
+            round: 1,
+            phase: 'waiting_user',
+            waiting_user: true,
+            suggest_skip: false,
+            doc_file: 'design/v2.md',
+            questions: [],
+            proposed_checks: [{ name: 'unit', run: 'npm test', expect: 'pass', min_matches: 1, timeout_s: 60 }],
+          },
+          roles: [{
+            role: 'producer',
+            name: 'alice',
+            state: 'live',
+            account: 'claude:alice',
+            standby: false,
+            waiting: true,
+            can_answer_prompt: false,
+            queue: { kind: 'WaitingQuiet', reason: 'waiting for quiet' },
+          }],
+        },
+      ],
+      hollywood: {
+        state: 'live',
+        account: 'claude:alice',
+        work: 'waiting',
+        pending: 1,
+        doing: 'reviewing studios',
+        attention_user: false,
+        headline_seq: 9,
+        exchange: [{ seq: 9, kind: 'report', text: 'Shop design awaiting sign-off', ts_ms: 1732500000000 }],
+        cards: [],
+      },
+    })!
+
+    expect(parsed.accounts).toHaveLength(1)
+    expect(parsed.accounts?.[0]?.id).toBe('claude:alice')
+    expect(parsed.agent_skill?.rows[0]?.state).toBe('current')
+    expect(parsed.studios[0]?.design?.proposed_checks?.[0]?.name).toBe('unit')
+    expect(parsed.studios[0]?.roles[0]?.account).toBe('claude:alice')
+    expect(parsed.studios[0]?.roles[0]?.queue).toEqual({ kind: 'WaitingQuiet', reason: 'waiting for quiet' })
+    expect(parsed.hollywood?.headline_seq).toBe(9)
+    expect(parsed.hollywood?.exchange?.[0]?.kind).toBe('report')
+  })
+
+  it('parses backlot-catalog/1, backlot-req/1, and backlot-res/1 documents', () => {
+    const cat = parseBacklotCatDoc({
+      schema: 'backlot-catalog/1',
+      server_id: 'core-1',
+      ts_ms: 1732500000000,
+      runners: [{ runner: 'claude', status: 'found', version: '1.0', path: '/usr/bin/claude', needs_path: false, models: ['sonnet'], efforts: ['high'] }],
+      hollywood_cfg: { configured: true, runner: 'claude', model: 'sonnet', effort: 'high' },
+      default_cast: { producer: { runner: 'claude' }, candidates: [{ id: 'dev' }], limits: { claude: 3 } },
+      archived: [{ name: 'acme-shop-20261125T000000Z', stamp: '20261125T000000Z', studio: 'acme-shop', repo: '/home/user/acme-shop', requirement: 'v1', last_ms: 1732490000000 }],
+      home: '/home/user',
+    })
+    expect(cat?.server_id).toBe('core-1')
+    expect(cat?.runners[0]?.models).toEqual(['sonnet'])
+    expect(cat?.archived[0]?.studio).toBe('acme-shop')
+    expect(parseBacklotCatDoc({ schema: 'wrong/1' })).toBeNull()
+
+    const req = parseBacklotReqDoc({
+      schema: 'backlot-req/1',
+      queue: [{ req_id: 'req_m5_abc123', ts_ms: 1732500000000, action: { kind: 'design-start-round', studio: 'acme-shop' }, confirm_token: null }],
+    })
+    expect(req?.queue).toHaveLength(1)
+    expect(req?.queue[0]?.action.kind).toBe('design-start-round')
+    expect(parseBacklotReqDoc({ schema: 'backlot-req/1', queue: [{ req_id: 'bad', ts_ms: 1, action: { kind: 'approve', studio: 'acme-shop' }, confirm_token: null }] })?.queue).toEqual([])
+
+    const res = parseBacklotResDoc({
+      schema: 'backlot-res/1',
+      acks: [{ req_id: 'req_m5_abc123', ts_ms: 1732500000100, ok: true, result: { round: 1 } }],
+    })
+    expect(res?.acks[0]?.ok).toBe(true)
+    expect(res?.acks[0]?.result).toEqual({ round: 1 })
+  })
+
+  it('rejects approve and dead 0.6.28 verbs while validating live B1a, B1b, skill.*, and read actions', () => {
+    expect(BACKLOT_REQ_QUEUE_MAX).toBe(32)
+    expect(BACKLOT_REQ_EXPIRY_MS).toBe(60_000)
+    expect(BACKLOT_REQ_ACK_TIMEOUT_MS).toBe(15_000)
+    expect(BACKLOT_REQ_CAS_RETRIES).toBe(3)
+
+    expect(validateBacklotReqAction({ kind: 'approve', studio: 'shop', person: 'alice', decision: 'allow' }).ok).toBe(false)
+    expect(validateBacklotReqAction({ kind: 'hollywood-show' }).ok).toBe(false)
+    expect(validateBacklotReqAction({ kind: 'server-stop' }).ok).toBe(false)
+    expect(validateBacklotReqAction({ kind: 'design-open', studio: 'shop' }).ok).toBe(false)
+    expect(validateBacklotReqAction({ kind: 'exec', command: 'rm -rf /' }).ok).toBe(false)
+
+    const validActions: BacklotReqAction[] = [
+      { kind: 'tell', studio: 'shop', role: 'producer', text: 'Status update?' },
+      { kind: 'tell-hollywood', text: 'Check shop', answers: [4] },
+      { kind: 'card-apply', id: 'c1' },
+      { kind: 'card-cancel', id: 2, reason: 'Superseded' },
+      { kind: 'attention-clear', studio: 'shop', target: 'producer' },
+      { kind: 'recast', studio: 'shop', person: 'dev', runner: 'claude', model: 'sonnet', effort: 'high' },
+      { kind: 'restart', person: 'hollywood', fresh: true },
+      { kind: 'task-priority', studio: 'shop', task: 't6', level: 'high' },
+      { kind: 'design-sign', studio: 'shop', skip: false },
+      { kind: 'design-start-round', studio: 'shop' },
+      { kind: 'studio-new', id: 'shop', title: 'Acme shop', repo: '/home/user/acme-shop', cast: '[roles]\nproducer = "alice"\n', dry_run: true },
+      { kind: 'studio-finish', studio: 'shop' },
+      { kind: 'studio-prune', studio: 'shop', dry_run: true },
+      { kind: 'studio-delete', studio: 'shop', dry_run: true },
+      { kind: 'studio-restore', archived: 'acme-shop-20261125T000000Z', dry_run: true },
+      { kind: 'repos' },
+      { kind: 'runners' },
+      { kind: 'version' },
+      { kind: 'skill.install', agents: ['claude'], force: true },
+      { kind: 'skill.uninstall', agents: ['claude'] },
+      { kind: 'read', view: { of: 'hollywood-show', seq: 9 } },
+      { kind: 'read', view: { of: 'report-show', studio: 'shop', file: 'design/v1.md' }, offset: 0 },
+      { kind: 'read', view: { of: 'records', studio: 'shop', json: true, kind: 'task' } },
+    ]
+    for (const action of validActions) {
+      expect(validateBacklotReqAction(action).ok).toBe(true)
+    }
+  })
+})
+
+describe('BacklotHostAdapter and cross-session resolveRoleAgent (#43)', () => {
+  it('resolves role panes by backlot labels first, then coreAddress in docSession across sessions without leaking internal fields', () => {
+    const secKey = 'cafecafecafecafe'
+    const allSessions: HerdrState = {
+      ok: true,
+      session: 'default',
+      workspaces: [],
+      sessions: [
+        { key: '', name: 'default', primary: true, status: 'online' },
+        { key: secKey, name: 'acme-shop', primary: false, status: 'online' },
+      ],
+      panes: [
+        { id: 'w1:p1', coreAddress: 't1', session: 'default', status: 'idle', agent: 'claude', workspace: 'w1', tab: 'w1:t1', labels: undefined },
+        { id: `s${secKey}~w1:p1`, coreAddress: 't1', session: 'acme-shop', status: 'working', agent: 'claude', workspace: `s${secKey}~w1`, tab: `s${secKey}~w1:t1`, labels: { 'backlot.studio': 'shop', 'backlot.role': 'dev' } },
+        { id: `s${secKey}~w1:p2`, coreAddress: 't2', session: 'acme-shop', status: 'idle', agent: 'claude', workspace: `s${secKey}~w1`, tab: `s${secKey}~w1:t1` },
+      ],
+    }
+    const active: HerdrState = {
+      ok: true,
+      session: 'default',
+      workspaces: [],
+      panes: [allSessions.panes[0]!],
+    }
+
+    const byLabel = resolveRoleAgentFromState(allSessions, active, 'shop', { role: 'dev', terminal: 'stale-addr' }, secKey)
+    expect(byLabel?.id).toBe(`s${secKey}~w1:p1`)
+    expect('session' in (byLabel as Record<string, unknown>)).toBe(false)
+    expect('coreAddress' in (byLabel as Record<string, unknown>)).toBe(false)
+
+    // Colliding coreAddress t1 resolves cleanly within docSession acme-shop rather than default's w1:p1
+    const bySessionFallback = resolveRoleAgentFromState(allSessions, active, 'other-studio', { role: 'qa', terminal: 't1' }, secKey)
+    expect(bySessionFallback?.id).toBe(`s${secKey}~w1:p1`)
+
+    // Pane without labels in another session falls back cleanly by terminal address
+    const crossSession = resolveRoleAgentFromState(allSessions, active, 'shop', { role: 'qa', terminal: 't2' }, secKey)
+    expect(crossSession?.id).toBe(`s${secKey}~w1:p2`)
+  })
+
+  it('forwards /api/backlot/docs requests with ?session and ?on and dispatches doc events', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 304, headers: { etag: '"5"' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ version: '6', etag: '"6"' }), { status: 200, headers: { 'content-type': 'application/json' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'version_conflict' }), { status: 409, headers: { 'content-type': 'application/json' } }))
+
+    const opened: string[] = []
+    const adapter = createBacklotHostAdapter({
+      fetch: fetchMock,
+      openPane: async (id) => { opened.push(id); return true },
+      getState: () => ({
+        allSessions: {
+          ok: true,
+          workspaces: [],
+          panes: [{ id: 'w1:p9', coreAddress: 't9', status: 'working', agent: 'claude', workspace: 'w1', tab: 'w1:t1', labels: { 'backlot.studio': 'shop', 'backlot.role': 'producer' } }],
+          machines: [{ key: 'host-b', label: 'host-b', local: false, status: 'online' }],
+        },
+      }),
+    })
+
+    const resolved = adapter.resolveRoleAgent('shop', { role: 'producer', terminal: 't9' })
+    expect(resolved?.id).toBe('w1:p9')
+    expect(await adapter.open(resolved!.id)).toBe(true)
+    expect(opened).toEqual(['w1:p9'])
+    expect(adapter.machines().map(m => m.id)).toEqual(['host-b'])
+    expect('coreAddress' in (adapter.agents()[0] as Record<string, unknown>)).toBe(false)
+
+    const r304 = await adapter.readDoc('backlot', { session: 'cafe', machine: 'host-b', etag: '"5"' })
+    expect(r304).toEqual({ status: 304, etag: '"5"' })
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/backlot/docs/backlot?session=cafe&on=host-b')
+
+    const w200 = await adapter.writeDoc('plugin.backlot.req', { schema: 'backlot-req/1', queue: [] }, { session: 'cafe', machine: 'host-b', version: '5' })
+    expect(w200).toEqual({ ok: true, status: 200, version: '6', etag: '"6"' })
+
+    const w409 = await adapter.writeDoc('plugin.backlot.req', { schema: 'backlot-req/1', queue: [] }, { version: '5' })
+    expect(w409).toEqual({ ok: false, status: 409, error: 'version_conflict' })
+
+    const events: BacklotDocEvent[] = []
+    const off = adapter.onDoc(ev => events.push(ev))
+    emitBacklotDocEvent({ type: 'doc', session: 'cafe', machine: '', name: 'backlot', version: 7 })
+    expect(events).toHaveLength(1)
+    off()
+    emitBacklotDocEvent({ type: 'doc', session: 'cafe', machine: '', name: 'backlot', version: 8 })
+    expect(events).toHaveLength(1)
+  })
+})
+
+describe('event-driven backlot store', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('performs zero reads and zero listeners when backlotEnabled is false', async () => {
+    const enabled = ref(false)
+    const intervalSpy = vi.spyOn(globalThis, 'setInterval')
+    const readDoc = vi.fn<() => Promise<BacklotDocReadResult>>()
+    const onDocListeners = new Set<(ev: BacklotDocEvent) => void>()
+
+    const adapter = createBacklotHostAdapter({
+      readDoc,
+      onDoc: (cb) => { onDocListeners.add(cb); return () => { onDocListeners.delete(cb) } },
+    })
+
+    const store = createBacklotStore(adapter, { enabled })
+    await store.start()
+    await store.refresh()
+    await store.wake()
+
+    expect(readDoc).not.toHaveBeenCalled()
+    expect(onDocListeners.size).toBe(0)
+    expect(intervalSpy).not.toHaveBeenCalled()
+
+    readDoc.mockResolvedValueOnce({
+      status: 200,
+      etag: '"1"',
+      value: { schema: 'backlot/1', updated_ms: 100, studios: [], hollywood: null },
+    })
+    enabled.value = true
+    await vi.waitFor(() => expect(readDoc).toHaveBeenCalledTimes(1))
+    expect(onDocListeners.size).toBe(1)
+    expect(store.summary.value?.schema).toBe('backlot/1')
+
+    enabled.value = false
+    await vi.waitFor(() => expect(onDocListeners.size).toBe(0))
+    await store.refresh()
+    expect(readDoc).toHaveBeenCalledTimes(1)
+    store.stop()
+  })
+
+  it('keeps cached doc on ETag 304, reacts to onDoc events without polling, and toggles disjoint sheet signals', async () => {
+    const enabled = ref(true)
+    const intervalSpy = vi.spyOn(globalThis, 'setInterval')
+    let etag = '"1"'
+    const readDoc = vi.fn(async (name, target) => {
+      if (name === 'backlot' && target?.etag === etag) {
+        return { status: 304 as const, etag }
+      }
+      if (name === 'backlot') {
+        return {
+          status: 200 as const,
+          etag,
+          value: { schema: 'backlot/1', updated_ms: etag === '"1"' ? 100 : 200, studios: [], hollywood: null },
+        }
+      }
+      return { status: 404 as const, etag: null }
+    })
+
+    const adapter = createBacklotHostAdapter({ readDoc })
+    const store = createBacklotStore(adapter, { enabled })
+    await store.start()
+
+    const firstSummary = store.summary.value
+    expect(firstSummary?.updated_ms).toBe(100)
+
+    await store.refresh()
+    expect(readDoc).toHaveBeenLastCalledWith('backlot', expect.objectContaining({ etag: '"1"' }))
+    expect(store.summary.value).toBe(firstSummary)
+
+    etag = '"2"'
+    emitBacklotDocEvent({ type: 'doc', session: '', machine: '', name: 'backlot', version: 2 })
+    await vi.waitFor(() => expect(store.summary.value?.updated_ms).toBe(200))
+    expect(intervalSpy).not.toHaveBeenCalled()
+
+    store.openCallSheet('Cards')
+    expect(store.callSheetOpen.value).toBe(true)
+    expect(store.callSheetBucket.value).toBe('Cards')
+    store.closeCallSheet()
+    expect(store.callSheetOpen.value).toBe(false)
+
+    store.openStudioSheet({ machine: 'host-a', studioId: 'shop', design: true })
+    expect(store.studioSheetTarget.value).toEqual({ machine: 'host-a', studioId: 'shop', design: true })
+    store.closeStudioSheet()
+    expect(store.studioSheetTarget.value).toBeNull()
+
+    store.stop()
   })
 })
