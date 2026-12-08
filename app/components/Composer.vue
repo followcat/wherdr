@@ -602,8 +602,8 @@ async function pasteFromClipboard() {
 }
 
 // ------------------------------------------------------------ "/" list
-// "/" at the start of the field lists what the agent offers after it, commands and skills (omp
-// and Claude Code say what they have: composables/useSlashCommands.ts), narrowing as the word
+// "/" at the start of the field lists what the agent offers after it, commands and skills (omp,
+// Claude Code and pi say what they have: composables/useSlashCommands.ts), narrowing as the word
 // grows. Up and Down move, Tab and Enter complete the highlighted one (a tap does too), Escape
 // closes the list. For another agent, a message that goes on past its first word, or while
 // there is no answer, the field is as it always was.
@@ -668,6 +668,9 @@ const SLASH: Record<string, [string, string][]> = {
     ['/model', 'Change model'], ['/review', 'Code review'], ['/diff', 'View diff']],
   omp: [['/compact', 'Summarize context'], ['/new', 'New conversation'], ['/plan', 'Plan mode'],
     ['/model', 'Change model'], ['/fast', 'Priority service tier']],
+  // Omit /model here because pi's selector can change the global default model; /model stays in "/" autocomplete.
+  pi: [['/compact', 'Summarize context'], ['/new', 'New conversation'], ['/session', 'Session info'],
+    ['/tree', 'Session tree'], ['/reload', 'Reload resources']],
   // Antigravity CLI: its panels and model picker open the interactive terminal.
   agy: [['/compact', 'Summarize context'], ['/clear', 'New conversation'], ['/context', 'Context usage'],
     ['/usage', 'Plan usage'], ['/model', 'Change model'], ['/diff', 'View diff']],

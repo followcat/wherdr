@@ -16,7 +16,7 @@ Claude Code, Codex, Devin, Command Code, Antigravity, Hermes Agent and Pi termin
   row or of its end-of-turn line (`✓ 27 s · 1 action … 21:39`), with the day for an earlier one (*Yesterday 21:39*, then a short
   date); hover or tap it for the full date and time. Reading a conversation never
   touches the terminal, so it never resizes it. A command the agent proposes (shell code block,
-  or inline `! command`) can be copied without its prompt, and, with Claude Code, Codex or omp,
+  or inline `! command`) can be copied without its prompt, and, with Claude Code, Codex, omp or Pi,
   run in the agent's shell mode with **▷ Run** (shown on every such block, after a confirmation).
   The button then says *Running…*, and *Ran at 16:42* once it has finished; it stays a button, to
   run the command again. The run shows at once in the conversation as omp shows its actions: a
@@ -268,11 +268,11 @@ Claude Code, Codex, Devin, Command Code, Antigravity, Hermes Agent and Pi termin
   never its file path, also when the message was sent again (**Send now**, **Retry**) or waited
   in the agent's queue.
   Slash commands typed in the field (`/compact`, `/clear`…) are sent as text; **+** also lists
-  the common ones of Claude Code, Codex, omp and Antigravity. Typing `/` at the start of an omp or
-  Claude Code field lists the commands and skills that agent has, so that a skill is found without
+  the common ones of Claude Code, Codex, omp, Pi and Antigravity. Typing `/` at the start of an omp,
+  Claude Code or Pi field lists the commands, skills and prompts that agent has, so that a skill is found without
   knowing its name (`/ret` offers `/skill:retro`): the list narrows as you type, `↑` `↓` move, `Tab`
   or `Enter` complete the highlighted one, `Esc` closes it, a tap picks on a phone, and **+** opens it
-  too. It is read from the agent itself, on the pane's own machine and in its folder, followed by a short fixed list of the commands the agent keeps to its screen (`/new`, `/resume`, `/permissions`…; the agent's own entry wins). A command that opens a panel or a
+  too. It is read from the agent itself, on the pane's own machine and in its folder (offline RPC for Pi), followed by a short fixed list of the commands the agent keeps to its screen (`/new`, `/resume`, `/permissions`…; the agent's own entry wins). A command that opens a panel or a
   picker (`/context`, `/model`…) shows the interactive terminal over the conversation, once two screen
   reads in a row agree. It opens at the pane's current size and only takes control (and fits the
   terminal to this screen) on your first key, text or tap; a failed screen read leaves it open, and a

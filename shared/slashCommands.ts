@@ -1,10 +1,10 @@
 // The slash commands and skills of an agent, as the composer's "/" list shows them
-// (GET /api/commands, server/utils/agentCommands.ts). Only omp and Claude Code can say
+// (GET /api/commands, server/utils/agentCommands.ts). Only omp, Claude Code and pi can say
 // what they have; every other agent keeps the plain field.
 // The agents that can say what they have. A Codex source (its saved prompts, typed
 // "/prompts:<name>") would join here and in server/utils/agentCommands.ts: `name` is always what
 // follows the "/", so it needs no change of shape.
-export type SlashAgent = 'omp' | 'claude'
+export type SlashAgent = 'omp' | 'claude' | 'pi'
 export type SlashKind = 'command' | 'skill' | 'prompt'
 
 export interface SlashCommand {
@@ -25,4 +25,4 @@ export interface SlashList {
   error?: 'not_installed' | 'unreachable' | 'unavailable'
 }
 
-export const hasSlashList = (agent: string | null | undefined): agent is SlashAgent => agent === 'omp' || agent === 'claude'
+export const hasSlashList = (agent: string | null | undefined): agent is SlashAgent => agent === 'omp' || agent === 'claude' || agent === 'pi'

@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } fro
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { createAgentCommands, parseClaudeCommands, parseOmpCommands } from '../server/utils/agentCommands'
+import { createAgentCommands, parseClaudeCommands, parseOmpCommands, parsePiCommands } from '../server/utils/agentCommands'
+import { BUILTIN_COMMANDS, withBuiltins } from '../server/utils/agentBuiltins'
 import { CoreError } from '../server/utils/core'
 import { HerdrError } from '../server/utils/herdr'
 import type { Pane } from '../shared/types'
@@ -46,6 +47,26 @@ const claudeOutput = jsonl(
   { type: 'control_response', response: { subtype: 'success', request_id: 'cmds', response: { commands: CLAUDE_COMMANDS, agents: [] } } },
   { type: 'system', subtype: 'hook_response', outcome: 'cancelled' },
 )
+
+const PI_COMMANDS = [
+  { name: 'deploy', description: 'Ship  the **branch**', source: 'extension', sourceInfo: { path: '/home/user/.pi/agent/extensions/deploy.ts', source: 'local', scope: 'user', origin: 'top-level' } },
+  { name: 'fix-tests', description: 'Fix failing tests', source: 'prompt', sourceInfo: { path: '/home/user/acme-shop/.pi/prompts/fix-tests.md', source: 'local', scope: 'project', origin: 'top-level' } },
+  { name: 'skill:release-notes', description: 'Draft release notes', source: 'skill', sourceInfo: { path: '/home/user/.pi/agent/skills/release-notes/SKILL.md', source: 'local', scope: 'user', origin: 'top-level' } },
+  { name: 'no-desc', source: 'extension' },
+  { name: 'two words', description: 'invalid', source: 'extension' },
+  { name: '/etc/passwd', description: 'invalid', source: 'prompt' },
+  { name: 'deploy', description: 'duplicate', source: 'extension' },
+]
+const piOutput = jsonl(
+  { type: 'extension_ui_request', id: 'ui-1', method: 'setStatus', statusKey: 'x', statusText: 'ok' },
+  { id: 'cmds', type: 'response', command: 'get_commands', success: true, data: { commands: PI_COMMANDS } },
+)
+
+const PI_BUILTINS = [
+  'settings', 'model', 'tree', 'thinking', 'scoped-models', 'export', 'import', 'share', 'bug', 'copy',
+  'name', 'session', 'changelog', 'hotkeys', 'fork', 'clone', 'trust', 'login', 'logout', 'new',
+  'compact', 'resume', 'reload', 'quit', 'debug',
+]
 
 // The hand-kept built-ins (agentBuiltins.ts) that follow the stand-in's own list: /compact is in it.
 const OMP_SCREEN_ONLY = ['clear', 'new', 'resume', 'restart', 'settings', 'help', 'hotkeys', 'exit']
@@ -98,6 +119,32 @@ describe('Claude Code command listing', () => {
   })
 })
 
+describe('pi command listing', () => {
+  it('reads the answer to get_commands', () => {
+    expect(parsePiCommands(piOutput)).toEqual([
+      { name: 'deploy', kind: 'command', desc: 'Ship the branch', hint: undefined, aliases: undefined },
+      { name: 'fix-tests', kind: 'prompt', desc: 'Fix failing tests', hint: undefined, aliases: undefined },
+      { name: 'skill:release-notes', kind: 'skill', desc: 'Draft release notes', hint: undefined, aliases: undefined },
+      { name: 'no-desc', kind: 'command', desc: undefined, hint: undefined, aliases: undefined },
+    ])
+  })
+
+  it('has nothing without an answer to this request, or when pi refused it', () => {
+    expect(parsePiCommands('')).toBeNull()
+    expect(parsePiCommands('not json\n{"type":"extension_ui_request"}\n')).toBeNull()
+    expect(parsePiCommands(jsonl({ id: 'other', type: 'response', command: 'get_commands', success: true, data: { commands: [] } }))).toBeNull()
+    expect(parsePiCommands(jsonl({ id: 'cmds', type: 'response', command: 'get_commands', success: false, error: 'failed' }))).toBeNull()
+    expect(parsePiCommands(jsonl({ id: 'cmds', type: 'response', command: 'get_commands', success: false, data: { commands: [{ name: 'ignored', source: 'prompt' }] } }))).toBeNull()
+    expect(parsePiCommands(jsonl({ id: 'cmds', type: 'response', command: 'get_commands', success: true, data: {} }))).toBeNull()
+  })
+
+  it('keeps long descriptions to a line', () => {
+    const [c] = parsePiCommands(jsonl({ id: 'cmds', type: 'response', command: 'get_commands', success: true, data: { commands: [{ name: 'long', description: 'word '.repeat(200), source: 'prompt' }] } }))!
+    expect(c!.desc!.length).toBeLessThanOrEqual(240)
+    expect(c!.desc!.endsWith('…')).toBe(true)
+  })
+})
+
 interface ExecParams { argv: string[], on?: string, input?: string, timeout: number }
 interface ExecReply { code: number, stdout: string, stderr: string }
 
@@ -111,14 +158,15 @@ function fakeCore() {
   // What the stand-in saw: its folder, arguments, standard input and herdr/Claude environment.
   const ran = (agent: string) => {
     const read = (ext: string) => readFileSync(path.join(home, `${agent}.${ext}`), 'utf8')
-    return { folder: read('folder').trim(), args: read('args').trim(), input: read('input'), env: read('env').trim().split('\n').filter(Boolean) }
+    return { folder: read('folder').trim(), args: read('args').trim(), argv: read('argv').split('\0').slice(0, -1), input: read('input'), env: read('env').trim().split('\n').filter(Boolean) }
   }
   const install = (agent: string, output: string) => {
     writeFileSync(path.join(home, `${agent}.out`), output)
     writeFileSync(path.join(bin, agent), `#!/bin/sh
 pwd > "$HOME/${agent}.folder"
 echo "$*" > "$HOME/${agent}.args"
-env | grep -E '^(HERDR|HC)_|^CLAUDECODE=|^DISABLE_AUTOUPDATER=' | sort > "$HOME/${agent}.env"
+if [ $# -gt 0 ]; then printf '%s\\0' "$@"; fi > "$HOME/${agent}.argv"
+env | grep -E '^(HERDR|HC)_|^CLAUDECODE=|^DISABLE_AUTOUPDATER=|^PI_OFFLINE=' | sort > "$HOME/${agent}.env"
 cat > "$HOME/${agent}.input"
 cat "$HOME/${agent}.out"
 `, { mode: 0o755 })
@@ -155,6 +203,182 @@ function setup(panes: Pane[]) {
 }
 
 describe('what a terminal’s agent offers after "/"', () => {
+  it('asks pi on this machine, in the terminal’s folder, merging all 25 built-in commands', async () => {
+    const project = folder()
+    const { core, commands } = setup([pane('w1:p1', 't1', 'pi', project)])
+    core.install('pi', piOutput)
+    const list = await commands.list('w1:p1')
+    expect(list.agent).toBe('pi')
+    expect(list.error).toBeUndefined()
+    expect(list.commands.map(c => c.name)).toEqual(['deploy', 'fix-tests', 'skill:release-notes', 'no-desc', ...PI_BUILTINS])
+    expect(core.execs()).toHaveLength(1)
+    expect(core.execs()[0]!.params.on).toBeUndefined()
+    expect(core.execs()[0]!.params.argv.slice(-1)).toEqual([project])
+    const ran = core.ran('pi')
+    expect(ran.folder).toBe(project)
+    expect(ran.args).toBe('--mode rpc --no-session --no-extensions --no-mcp')
+    expect(JSON.parse(ran.input)).toEqual({ id: 'cmds', type: 'get_commands' })
+    expect(ran.env).toEqual(['DISABLE_AUTOUPDATER=1', 'PI_OFFLINE=1'])
+  })
+
+  it('exits promptly after receiving the pi get_commands response even if the process keeps stdin open', async () => {
+    const project = folder()
+    const core = fakeCore()
+    writeFileSync(path.join(core.home, '.local/bin/pi'), `#!/bin/sh
+head -n 1 >/dev/null
+printf '%s\\n' '${JSON.stringify({ id: 'cmds', type: 'response', command: 'get_commands', success: true, data: { commands: [{ name: 'fix-tests', description: 'Fix tests', source: 'prompt' }] } })}'
+exec sleep 15
+`, { mode: 0o755 })
+    const commands = createAgentCommands({ call: core.call, pane: id => (id === 'w1:p1' ? pane('w1:p1', 't1', 'pi', project) : undefined) })
+    const t0 = performance.now()
+    const list = await commands.list('w1:p1')
+    expect(performance.now() - t0).toBeLessThan(3000)
+    expect(list.agent).toBe('pi')
+    expect(list.commands.map(c => c.name)).toEqual(['fix-tests', ...PI_BUILTINS])
+  })
+
+  it('forwards pi --agent-dir or PI_CODING_AGENT_DIR and caches separately per agentDir', async () => {
+    const project = folder()
+    const customA = '/tmp/pi-agent-a'
+    const customB = '/tmp/pi-agent-b'
+    const panes = [
+      pane('w1:p1', 't1', 'pi', project),
+      pane('w1:p2', 't2', 'pi', project),
+      pane('w1:p3', 't3', 'pi', project),
+    ]
+    const details: Record<string, object> = {
+      t1: { pid: 100, argv: ['-sh'], foreground: { pid: 101, name: 'pi', argv: ['pi', '--agent-dir', customA] } },
+      t2: { pid: 200, argv: ['sh', '-c', `PI_CODING_AGENT_DIR=${customB} pi`], foreground: null },
+      t3: { pid: 300, argv: ['-sh'], foreground: { pid: 301, name: 'pi', argv: ['pi'] } },
+    }
+    const core = fakeCore()
+    core.install('pi', piOutput)
+    const call = async <T>(method: string, params: object): Promise<T> => {
+      if (method === 'terminal.get') return (details[(params as { terminal: string }).terminal] ?? {}) as T
+      const exec = params as ExecParams
+      if (method === 'machine.exec' && exec.argv[2]?.includes('/proc/$1/environ')) {
+        const pid = exec.argv[4]
+        const out = pid === '301' ? 'PI_CODING_AGENT_DIR=/tmp/pi-agent-c\n' : ''
+        return { code: 0, stdout: Buffer.from(out).toString('base64'), stderr: '' } as T
+      }
+      return await core.call<T>(method, params)
+    }
+    const clock = { at: 1_000_000 }
+    const commands = createAgentCommands({ call, pane: id => panes.find(p => p.id === id), now: () => clock.at })
+
+    await commands.list('w1:p1')
+    expect(core.ran('pi').args).toBe(`--mode rpc --no-session --no-extensions --no-mcp --agent-dir ${customA}`)
+    await commands.list('w1:p1')
+    expect(core.execs()).toHaveLength(1)
+
+    await commands.list('w1:p2')
+    expect(core.ran('pi').args).toBe(`--mode rpc --no-session --no-extensions --no-mcp --agent-dir ${customB}`)
+    expect(core.execs()).toHaveLength(2)
+
+    await commands.list('w1:p3')
+    expect(core.ran('pi').args).toBe('--mode rpc --no-session --no-extensions --no-mcp --agent-dir /tmp/pi-agent-c')
+    expect(core.execs()).toHaveLength(3)
+  })
+
+  it('does not cache transient PI_ENVIRON_SH failures across retry recovery', async () => {
+    const project = folder()
+    const core = fakeCore()
+    let envCode = 255
+    let envOut = ''
+    let execPi = false
+    const call = async <T>(method: string, params: object): Promise<T> => {
+      if (method === 'terminal.get') return { pid: 300, argv: ['-sh'], foreground: { pid: 301, name: 'pi', argv: ['pi'] } } as T
+      const exec = params as ExecParams
+      if (method === 'machine.exec' && exec.argv[2]?.includes('/proc/$1/environ')) {
+        return { code: envCode, stdout: Buffer.from(envOut).toString('base64'), stderr: '' } as T
+      }
+      if (!execPi) return { code: 255, stdout: '', stderr: '' } as T
+      return await core.call<T>(method, params)
+    }
+    const clock = { at: 1_000_000 }
+    const commands = createAgentCommands({ call, pane: id => (id === 'w1:p1' ? pane('w1:p1', 't1', 'pi', project) : undefined), now: () => clock.at })
+
+    expect(await commands.list('w1:p1')).toEqual({ agent: 'pi', commands: [], error: 'unreachable' })
+    clock.at += 11_000
+    envCode = 0
+    envOut = 'PI_CODING_AGENT_DIR=/tmp/pi-agent-recovered\n'
+    execPi = true
+    core.install('pi', piOutput)
+    const recovered = await commands.list('w1:p1')
+    expect(recovered.error).toBeUndefined()
+    expect(core.ran('pi').argv).toEqual(['--mode', 'rpc', '--no-session', '--no-extensions', '--no-mcp', '--agent-dir', '/tmp/pi-agent-recovered'])
+  })
+
+  it('resolves pi agentDir when pi hosts a foreground child shell, ignoring cat notes/pi and keeping unparseable ancestors fail-closed', async () => {
+    const project = folder()
+    const panes = [pane('w1:p1', 't1', 'pi', project), pane('w1:p2', 't2', 'pi', project), pane('w1:p3', 't3', 'pi', project)]
+    const details: Record<string, object> = {
+      t1: { pid: 100, argv: ['-bash'], foreground: { pid: 102, name: 'sh', argv: ['sh', '-c', 'sleep 5'] } },
+      t2: { pid: 200, argv: ['-bash'], foreground: { pid: 202, name: 'sh', argv: ['sh', '-c', 'sleep 5'] } },
+      t3: { pid: 300, argv: ['sh', '-c', 'eval foo; pi'], foreground: null },
+    }
+    const ps = [
+      '  101   100 pi --agent-dir /tmp/pi-child-ok',
+      '  102   101 sh -c sleep 5',
+      '  999   101 cat notes/pi',
+      '  201   200 pi',
+      '  202   201 sh -c sleep 5',
+      '  301   300 pi',
+    ].join('\n')
+    const core = fakeCore()
+    core.install('pi', piOutput)
+    const call = async <T>(method: string, params: object): Promise<T> => {
+      if (method === 'terminal.get') return (details[(params as { terminal: string }).terminal] ?? {}) as T
+      const exec = params as ExecParams
+      if (method === 'machine.exec' && exec.argv[2]?.startsWith('ps -e')) return { code: 0, stdout: Buffer.from(ps).toString('base64'), stderr: '' } as T
+      if (method === 'machine.exec' && exec.argv[2]?.includes('/proc/$1/environ')) {
+        const pid = exec.argv[4]
+        const out = pid === '201' ? 'PI_CODING_AGENT_DIR=/tmp/pi-child-env\n' : pid === '301' ? 'PI_CODING_AGENT_DIR=/tmp/blocked\n' : ''
+        return { code: 0, stdout: Buffer.from(out).toString('base64'), stderr: '' } as T
+      }
+      return await core.call<T>(method, params)
+    }
+    const commands = createAgentCommands({ call, pane: id => panes.find(p => p.id === id) })
+
+    await commands.list('w1:p1')
+    expect(core.ran('pi').argv).toEqual(['--mode', 'rpc', '--no-session', '--no-extensions', '--no-mcp', '--agent-dir', '/tmp/pi-child-ok'])
+    await commands.list('w1:p2')
+    expect(core.ran('pi').argv).toEqual(['--mode', 'rpc', '--no-session', '--no-extensions', '--no-mcp', '--agent-dir', '/tmp/pi-child-env'])
+    await commands.list('w1:p3')
+    expect(core.ran('pi').argv).toEqual(['--mode', 'rpc', '--no-session', '--no-extensions', '--no-mcp'])
+  })
+
+  it('expands ~/agentDir with spaces and shell metacharacters literally and skips non-response id=cmds lines', async () => {
+    const project = folder()
+    const core = fakeCore()
+    core.install('pi', jsonl(
+      { type: 'extension_ui_request', id: 'cmds', method: 'setStatus', statusKey: 'x', statusText: 'ok' },
+      { id: 'cmds', type: 'response', command: 'get_commands', success: true, data: { commands: [{ name: 'fix-tests', source: 'prompt' }] } },
+    ))
+    const call = async <T>(method: string, params: object): Promise<T> => {
+      if (method === 'terminal.get') {
+        return { pid: 100, argv: ['-sh'], foreground: { pid: 101, name: 'pi', argv: ['pi', '--agent-dir', '~/dir with spaces/$(echo pwned)'] } } as T
+      }
+      return await core.call<T>(method, params)
+    }
+    const commands = createAgentCommands({ call, pane: id => (id === 'w1:p1' ? pane('w1:p1', 't1', 'pi', project) : undefined) })
+    const res = await commands.list('w1:p1')
+    expect(res.commands.slice(0, 1).map(c => c.name)).toEqual(['fix-tests'])
+    expect(core.ran('pi').argv).toEqual(['--mode', 'rpc', '--no-session', '--no-extensions', '--no-mcp', '--agent-dir', `${core.home}/dir with spaces/$(echo pwned)`])
+    expect(core.ran('pi').env).toContain('PI_OFFLINE=1')
+  })
+
+  it('includes all 25 pi built-ins without duplicating own commands on failure or clash', async () => {
+    expect(BUILTIN_COMMANDS.pi.map(c => c.name)).toEqual(PI_BUILTINS)
+    const clash = withBuiltins('pi', [{ name: 'compact', kind: 'command', desc: 'Custom compact' }])
+    expect(clash[0]).toEqual({ name: 'compact', kind: 'command', desc: 'Custom compact' })
+    expect(clash.filter(c => c.name === 'compact')).toHaveLength(1)
+    expect(clash).toHaveLength(25)
+
+    const { commands } = setup([pane('w1:p1', 't1', 'pi', '/tmp')])
+    expect(await commands.list('w1:p1')).toEqual({ agent: 'pi', commands: [], error: 'not_installed' })
+  })
+
   it('asks omp on this machine, in the terminal’s folder', async () => {
     const project = folder()
     const { core, commands } = setup([pane('w1:p1', 't1', 'omp', project)])
