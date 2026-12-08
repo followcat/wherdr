@@ -93,7 +93,7 @@ after each reply and have a three-second deadline and a 16 MiB reply limit.
 
 ## Conversations
 
-Claude Code, Codex, Devin and Antigravity terminals open in conversation mode, as in v2, with the same
+Claude Code, Codex, Devin, Command Code, Antigravity, Hermes Agent and Pi terminals open in conversation mode, as in v2, with the same
 conversation view, search, queued messages and quotas. The conversation file is found
 the way v2 does for Herdr panes, from what core gives: `terminal.get` supplies the
 foreground process and pid (Claude Code's `~/.claude/sessions/<pid>.json` names its
@@ -283,6 +283,8 @@ gets sidecars: it opens read-only in place only while Hermes' gateway holds
 `-wal` and `-shm`, otherwise with `immutable=1`. Locally through `node:sqlite`
 (Node 22.13 or later); on another machine the same read runs there through
 Hermes' own Python, without copying the database.
+
+Pi (`pi`, `pi-coding-agent`) is read on `herdr-core` from its tree-branched JSONL sessions under `~/.pi/agent/sessions/<encoded-cwd>/` (or `--agent-dir` / `--session-dir` and `/proc/<pid>/environ` allowlisted exclusively to `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`). Session matching checks the running `pi` process (including `MainThread` and child-shell wrappers) for `--no-session`, `--session`, `--session-id`, and `-c`/`--continue`/`--resume`, never guessing past the creation-time slack. Transcript reads follow the `id`/`parentId` tree to the latest leaf via an incremental branch index so abandoned branches never leak into messages, search, model, or pending tools, and `compaction` / `branch_summary` entries render as conversation notices. Settings, keys, prompts (`auth.json`, `models.json`, `settings.json`, `prompts/`), and `~/.omp/agent/blobs/` are never accessed; live `pi` panes open in Conversation view with a read-only model status badge and serialized prompt input.
 
 Text left unsent in Claude Code's own input box (a draft or paste never submitted, or the
 prompt Claude puts back after an interrupt) shows at the end of the conversation as

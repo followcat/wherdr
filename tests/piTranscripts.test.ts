@@ -2,8 +2,9 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { ChatItem } from '../shared/types'
+import { createChatDelta } from '../server/utils/chatDelta'
 import type { MachineFs } from '../server/utils/fsx'
 import { lastModel, modelFromLine, ompModelFromLine } from '../server/utils/models'
 import {
@@ -101,6 +102,7 @@ describe('piTranscripts', () => {
     const hdr = { type: 'session', version: 3, id: 's1', cwd: CWD }, pad = 'x'.repeat(4200)
     mem.put(f, jl(hdr, msg('m1', null, 'user', 'hi ' + pad), msg('m2', 'm1', 'assistant', [{ type: 'text', text: 'first' }], { model: 'm-a' })), 100)
     const c1 = await rdr.chat({ file: f, session: 's1' })
+    expect(c1.file).toBe('inc.jsonl')
     mem.append(f, jl(msg('m3', 'm2', 'user', 'more'), msg('m4', 'm3', 'assistant', [{ type: 'text', text: 'second' }], { model: 'm-a' })), 200)
     const c2 = await rdr.chat({ file: f, session: 's1' }, { since: c1.token, from: c1.start })
     expect(c2.rewritten).toBeUndefined()
@@ -132,7 +134,7 @@ describe('piTranscripts', () => {
     for (let i = 0; i < MAX_PI_FILES + 2; i++) { const p = `${SDIR}/lru-${i}.jsonl`; mem.put(p, jl(hdr, msg(`x${i}`, null, 'user', 'u'), msg(`y${i}`, `x${i}`, 'assistant', [{ type: 'text', text: 'ok' }], { model: 'm0' }))); tok = (await rdr.chat({ file: p, session: `l${i}` })).token! }
     mem.fail = Object.assign(new Error('EIO'), { code: 'EIO' })
     expect(await rdr.model({ file: `${SDIR}/lru-${MAX_PI_FILES + 1}.jsonl`, session: 'ok' })).toMatchObject({ id: 'm0', effort: null })
-    expect(await rdr.chat({ file: `${SDIR}/lru-${MAX_PI_FILES + 1}.jsonl`, session: 'ok' }, { since: tok })).toMatchObject({ unchanged: true, token: tok })
+    expect(await rdr.chat({ file: `${SDIR}/lru-${MAX_PI_FILES + 1}.jsonl`, session: 'ok' }, { since: tok })).toMatchObject({ unchanged: true, token: tok, file: `lru-${MAX_PI_FILES + 1}.jsonl` })
     await expect(rdr.model({ file: f0, session: 'evicted' })).rejects.toThrow('EIO')
     mem.fail = undefined
   })
@@ -144,14 +146,20 @@ describe('piTranscripts', () => {
     for (let i = 1; i <= 125; i++) { const u = `u${i}`, a = `a${i}`; rows.push(msg(u, prev, 'user', `q${i}`), msg(a, u, 'assistant', [{ type: 'text', text: `r${i}` }])); prev = a }
     mem.put(f, jl(...rows), 100)
     const p1 = await rdr.chat({ file: f, session: 't1' })
+    expect(p1.file).toBe('tree.jsonl')
     expect(p1.start!).toBeGreaterThan(0)
     const p2 = await rdr.chat({ file: f, session: 't1' }, { before: p1.start! })
+    expect(p2.file).toBe('tree.jsonl')
     expect(p2.older).toBe(true)
     expect(p2.start!).toBeLessThan(p1.start!)
     // Branch from earlier parent 'a10' -> prior leaf 'a125' is NOT in activeIds
     mem.append(f, jl({ type: 'branch_summary', id: 'bs1', parentId: 'a10', summary: 'alt' }, msg('b2', 'bs1', 'user', 'fork')), 200)
-    expect((await rdr.chat({ file: f, session: 't1' }, { since: p1.token })).rewritten).toBe(true)
-    expect((await rdr.chat({ file: f, session: 't1' }, { anchor: p1.token, before: p1.start! })).rewritten).toBe(true)
+    const rTail = await rdr.chat({ file: f, session: 't1' }, { since: p1.token })
+    expect(rTail.rewritten).toBe(true)
+    expect(rTail.file).toBe('tree.jsonl')
+    const rBefore = await rdr.chat({ file: f, session: 't1' }, { anchor: p1.token, before: p1.start! })
+    expect(rBefore.rewritten).toBe(true)
+    expect(rBefore.file).toBe('tree.jsonl')
     const forked = await rdr.chat({ file: f, session: 't1' }), fDump = JSON.stringify(forked.items)
     expect(fDump).toContain('r10')
     expect(fDump).toContain('fork')
@@ -231,7 +239,8 @@ describe('piTranscripts', () => {
     const mem = new MemFs(), uuid = '11111111-1111-4111-8111-111111111111', customDir = '/opt/custom-agent'
     const fDef = `${SDIR}/2026-04-12_${uuid}.jsonl`, fCustom = `${customDir}/sessions/${piCwdSlug(CWD)}/s.jsonl`
     const fOther = `${HOME}/.pi/agent/sessions/--other--/2026-04-12_abc19999.jsonl`, fRel = `${CWD}/rel.jsonl`
-    for (const [p, id, mt] of [[fDef, uuid, 10_000], [fCustom, 'c-id', 9_000], [fOther, 'abc19999', 8_000], [fRel, 'rel-id', 9_500]] as const) mem.put(p, jl({ type: 'session', version: 3, id, cwd: CWD }), mt)
+    const fSid = `${SDIR}/2026-04-12T10-00-00-000Z_abc-123.def.jsonl`
+    for (const [p, id, mt] of [[fDef, uuid, 10_000], [fCustom, 'c-id', 9_000], [fOther, 'abc19999', 8_000], [fRel, 'rel-id', 9_500], [fSid, 'abc-123.def', 7_000]] as const) mem.put(p, jl({ type: 'session', version: 3, id, cwd: CWD }), mt)
     for (const sec of [`${HOME}/.pi/agent/auth.json`, `${HOME}/.pi/agent/models.json`, `${HOME}/.pi/agent/settings.json`, `${HOME}/.pi/agent/prompts/p.md`, `${HOME}/.pi/agent/blobs/b1`, `${HOME}/.config/secrets/k`]) mem.put(sec, 'SECRET')
     const base = { id: '%1', agent: 'pi', cwd: CWD, bornAt: 11_000 }
     const cases = [
@@ -239,6 +248,7 @@ describe('piTranscripts', () => {
       { proc: { argv: ['pi', '--session-id', '../bad'] }, expect: null },
       { proc: { argv: ['pi', '--session-id', 'missing-uuid'] }, expect: null }, // zero mtime fallback
       { proc: { argv: ['pi', '--session-id', uuid] }, expect: fDef },
+      { proc: { argv: ['pi', '--session-id', 'abc-123.def'] }, expect: fSid },
       { proc: { argv: ['pi', '--agent-dir', customDir, '--session', 's.jsonl'] }, expect: fCustom },
       { proc: { argv: ['pi', '--session-dir', `~/app`] }, expect: fRel }, // within 2s bornAt slack
       { proc: { argv: ['pi', '--session', 'rel.jsonl'] }, expect: fRel },
@@ -249,6 +259,7 @@ describe('piTranscripts', () => {
       { proc: { argv: ['sh', '-c', 'pi && true'] }, expect: null },
       { proc: { argv: ['sh', '-c', 'pi --no-session'], foreground: { name: 'pi', argv: ['pi'] } }, expect: null },
       { proc: { pid: 42, foreground: { pid: 43, name: 'MainThread', argv: ['node', '/usr/bin/pi', '-c'] } }, expect: fDef },
+      { proc: { foreground_processes: [{ pid: 45, name: 'MainThread', argv: ['node', '/usr/bin/claude'] }, { pid: 100, name: 'pi', argv: ['node', '/usr/bin/pi', '--agent-dir', customDir, '--session', 's.jsonl'] }] }, expect: fCustom },
       { proc: { foreground_processes: [{ pid: 200, name: 'sleep', argv: ['sh', '-c', 'sleep 5'] }, { pid: 100, name: 'pi', argv: ['node', '/usr/bin/pi', '--session-id', uuid] }] }, expect: fDef },
       { proc: { foreground_processes: [{ pid: 201, name: 'npm', argv: ['sh', '-c', 'npm test'] }, { pid: 100, name: 'pi', argv: ['pi'] }] }, expect: fDef },
       { proc: { pid: 100, argv: ['bash', '-c', 'eval "exec pi"'], foreground_processes: [{ pid: 101, name: 'MainThread', argv: ['node', '/usr/bin/pi', '--session-id', uuid] }] }, expect: fDef },
@@ -281,6 +292,8 @@ describe('piTranscripts', () => {
     expect(isValidPiSessionId('a/../b')).toBe(false)
     expect(parsePiArgs(['pi', '--model', 'x', '--session-id=s1', '--', '--no-session'])).toMatchObject({ noSession: false, sessionId: 's1' })
     expect(collectPiProc({ argv: ['pi'], foreground: { name: 'MainThread', argv: ['node', 'bin/pi', '-c'] } }).argv).toEqual(['node', 'bin/pi', '-c'])
+    expect(collectPiProc({ foreground: { pid: 55, name: 'MainThread', argv: ['node', '/usr/bin/claude'] } })).toEqual({ pid: 55, argv: ['node', '/usr/bin/claude'] })
+    expect(collectPiProc({ foreground_processes: [{ pid: 45, name: 'MainThread', argv: ['node', '/usr/bin/claude'] }, { pid: 100, name: 'pi', argv: ['pi', '--session', 's.jsonl'] }] })).toEqual({ pid: 100, argv: ['pi', '--session', 's.jsonl'] })
     expect(collectPiProc({ foreground_processes: [{ pid: 200, name: 'sleep', argv: ['sh', '-c', 'sleep 5'] }, { pid: 100, name: 'pi', argv: ['node', '/usr/bin/pi', '--session-id', 'sid-1'] }] })).toEqual({ pid: 100, argv: ['node', '/usr/bin/pi', '--session-id', 'sid-1'] })
     expect(collectPiProc({ foreground_processes: [{ pid: 101, name: 'pi', argv: ['pi'] }, { pid: 100, name: 'bash', argv: ['bash', '-c', 'eval "exec pi"'] }] })).toEqual({ pid: 101, argv: [], failClosed: true })
     expect(parsePiEnviron('OPENAI_API_KEY=sk\nPI_CODING_AGENT_DIR=/a\n')).toEqual({ PI_CODING_AGENT_DIR: '/a' })
@@ -289,6 +302,8 @@ describe('piTranscripts', () => {
       const p = path.join(dir, 'env')
       writeFileSync(p, Buffer.from('OPENAI_API_KEY=bad\nPI_CODING_AGENT_DIR=spoof\0HOME=/root\0PI_CODING_AGENT_SESSION_DIR=/ok\0'))
       const out = execFileSync('sh', ['-c', PI_ENVIRON_SH.replaceAll('"/proc/$1/environ"', '"$2"'), 'sh', '1', p], { encoding: 'utf8' })
+      expect(out).not.toContain('OPENAI_API_KEY')
+      expect(out).not.toContain('spoof')
       expect(parsePiEnviron(out)).toEqual({ PI_CODING_AGENT_SESSION_DIR: '/ok' })
     } finally { rmSync(dir, { recursive: true, force: true }) }
     const mem = new MemFs(); mem.runOut = 'PI_CODING_AGENT_DIR=/ok2\nSECRET=no\n'
@@ -302,5 +317,94 @@ describe('piTranscripts', () => {
     ])).toEqual([{ call: 'c1', detail: { tool: 'bash', description: 'run test', command: 'npm test' } }])
     expect(pendingPiCalls([JSON.stringify(msg('m1', null, 'assistant', [{ type: 'toolCall', id: 'c1', name: 'bash', arguments: {} }], { stopReason: 'aborted' }))])).toEqual([])
     expect(pendingPiCalls([JSON.stringify(msg('m1', null, 'assistant', [{ type: 'toolCall', id: 'c1', name: 'bash', arguments: {} }])), JSON.stringify({ type: 'compaction', id: 'cp', summary: 'ok' })])).toEqual([])
+  })
+
+  it('expires locCache after PI_LOC_MS so locate refreshes --session-id, /new, and --no-session', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_000_000)
+      const mem = new MemFs()
+      const fA = `${SDIR}/2026-04-12T10-00-00-000Z_sess-a.jsonl`, fB = `${SDIR}/2026-04-12T10-00-05-000Z_sess-b.jsonl`, fNew = `${SDIR}/2026-04-12T10-00-20-000Z_sess-new.jsonl`
+      mem.put(fA, jl({ type: 'session', version: 3, id: 'sess-a', cwd: CWD }, msg('ua', null, 'user', 'alpha')), 1_000_000)
+      mem.put(fB, jl({ type: 'session', version: 3, id: 'sess-b', cwd: CWD }, msg('ub', null, 'user', 'beta')), 1_005_000)
+      let argv = ['node', '/usr/bin/pi', '--session-id', 'sess-a'], procCalls = 0
+      const rdr = createPiTranscripts({
+        fs: mem.api,
+        home: HOME,
+        herdr: async () => { procCalls++; return { process_info: { foreground_processes: [{ pid: 101, name: 'pi', argv }] } } },
+        parse: parseStub,
+      })
+      const pane = { id: '%loc-ttl', agent: 'pi', cwd: CWD, bornAt: 1_000_000 }
+      expect((await rdr.locate(pane))?.file).toBe(fA)
+      expect(procCalls).toBe(1)
+
+      // Within 8s TTL, cached location stays hot without re-probing process_info
+      argv = ['node', '/usr/bin/pi', '--session-id', 'sess-b']
+      vi.advanceTimersByTime(1000)
+      expect((await rdr.locate(pane))?.file).toBe(fA)
+      expect(procCalls).toBe(1)
+
+      // Past 8s PI_LOC_MS TTL, locate re-probes and picks up --session-id switch
+      vi.advanceTimersByTime(7500)
+      expect((await rdr.locate(pane))?.file).toBe(fB)
+      expect(procCalls).toBe(2)
+
+      // /new creates a newer session under plain `pi` argv after TTL expires
+      mem.put(fNew, jl({ type: 'session', version: 3, id: 'sess-new', cwd: CWD }, msg('un', null, 'user', 'fresh')), 1_020_000)
+      argv = ['node', '/usr/bin/pi']
+      vi.advanceTimersByTime(8500)
+      expect((await rdr.locate(pane))?.file).toBe(fNew)
+
+      // --no-session after TTL clears cached file instead of returning stale location
+      argv = ['node', '/usr/bin/pi', '--no-session']
+      vi.advanceTimersByTime(8500)
+      expect(await rdr.locate(pane)).toBeNull()
+    } finally { vi.useRealTimers() }
+  })
+
+  it('catches /tree switch, before pagination, and same-size inode rewrite with ~seq#fp suffixes and avoids chatDelta FP collision', async () => {
+    const mem = new MemFs(), rdr = createPiTranscripts({ fs: mem.api, home: HOME, parse: parseStub }), delta = createChatDelta(), f = `${SDIR}/decorated-tree.jsonl`
+    const hexLeafId = '\u056d\\'.repeat(4)
+    expect(Buffer.from(hexLeafId, 'utf8').toString('base64url')).toBe('1a1c1a1c1a1c1a1c')
+    const rows: unknown[] = [{ type: 'session', version: 3, id: 't-dec', cwd: CWD }]
+    let prev: string | null = null
+    for (let i = 1; i <= 125; i++) { const u = `u${i}`, a = i === 125 ? hexLeafId : `a${i}`; rows.push(msg(u, prev, 'user', `q${i}`), msg(a, u, 'assistant', [{ type: 'text', text: `r${i}` }])); prev = a }
+    mem.put(f, jl(...rows), 100)
+
+    const p1 = await rdr.chat({ file: f, session: 't-dec' })
+    expect(p1.token).toBeTruthy()
+    // 16-hex base64url leafId must not collide with chatDelta FP (n = null keeps token verbatim)
+    expect(delta.sinceOf('p-dec', p1.token!, null)).toBe(p1.token!)
+
+    // Decorate just like server/api/chat.get.ts (~takenBackSeq + #16hex listFp)
+    const sent = delta.reply('p-dec', `${p1.token!}~3`, p1.items!, '', 0, false).token
+    const knownSince = delta.sinceOf('p-dec', sent, p1.items!.length).replace(/~3$/, '')
+    expect(knownSince).toBe(p1.token!)
+
+    // Non-ancestor /tree switch
+    mem.append(f, jl({ type: 'branch_summary', id: 'bs1', parentId: 'a10', summary: 'branch' }, msg('b2', 'bs1', 'user', 'branched-here')), 200)
+    const rKnown = await rdr.chat({ file: f, session: 't-dec' }, { since: knownSince, from: p1.start, anchor: sent })
+    expect(rKnown.rewritten).toBe(true)
+    expect(JSON.stringify(rKnown.items)).toContain('branched-here')
+    expect(JSON.stringify(rKnown.items)).not.toContain('r125')
+
+    // Forgotten delta (since = '') with decorated anchor must still catch switch on both tail and before
+    const rForgot = await rdr.chat({ file: f, session: 't-dec' }, { since: '', from: p1.start, anchor: sent })
+    expect(rForgot.rewritten).toBe(true)
+    const rBefore = await rdr.chat({ file: f, session: 't-dec' }, { anchor: sent, before: p1.start! })
+    expect(rBefore).toMatchObject({ available: true, older: true, rewritten: true, items: [] })
+
+    // Same-size inode replacement bumps rewriteEpoch and triggers rewritten even when since is cleared and size is identical
+    const fixedA = jl({ type: 'session', version: 3, id: 'same', cwd: CWD }, msg('x1', null, 'user', 'aaaa'))
+    const fixedB = jl({ type: 'session', version: 3, id: 'same', cwd: CWD }, msg('x1', null, 'user', 'bbbb'))
+    expect(fixedA.length).toBe(fixedB.length)
+    const fSame = `${SDIR}/same-size.jsonl`
+    mem.put(fSame, fixedA, 100)
+    const s1 = await rdr.chat({ file: fSame, session: 'same' })
+    const sentSame = delta.reply('p-same', `${s1.token!}~1`, s1.items!, '', 0, false).token
+    mem.replace(fSame, fixedB, 200)
+    const s2 = await rdr.chat({ file: fSame, session: 'same' }, { since: '', from: s1.start, anchor: sentSame })
+    expect(s2.rewritten).toBe(true)
+    expect(JSON.stringify(s2.items)).toContain('bbbb')
   })
 })

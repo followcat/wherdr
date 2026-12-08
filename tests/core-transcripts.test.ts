@@ -55,6 +55,9 @@ describe('core terminal details as process information', () => {
   it('lists the foreground program first, then the terminal process', () => {
     expect(processInfo({ pid: 10, argv: ['bash'], foreground: { pid: 12, name: 'claude', argv: ['claude'] } }).process_info.foreground_processes.map(p => p.pid)).toEqual([12, 10])
     expect(processInfo({ pid: 10, argv: ['claude'], foreground: { pid: 10, name: 'claude', argv: ['claude'] } }).process_info.foreground_processes).toHaveLength(1)
+    // Preserve d.argv when pi overrides process.title / comm so argv differs on same pid, or when foreground.pid is absent
+    expect(processInfo({ pid: 10, argv: ['node', '/usr/bin/pi', '--session', 's.jsonl'], foreground: { pid: 10, name: 'pi', argv: ['pi'] } }).process_info.foreground_processes).toHaveLength(2)
+    expect(processInfo({ pid: 10, argv: ['node', '/usr/bin/pi', '-c'], foreground: { name: 'MainThread' } }).process_info.foreground_processes.map(p => p.pid)).toEqual([10])
     expect(processInfo({}).process_info.foreground_processes).toEqual([])
   })
   it('reads the machine of an address', () => {
@@ -67,6 +70,8 @@ describe('agents under a terminal', () => {
   it('finds an agent started by a shell, not other programs', () => {
     const ps = ' 10 1 -bash\n 11 10 /usr/bin/node /x/claude --resume\n 12 11 sleep 5\n 20 1 claude\n 30 10 vim a.txt\n'
     expect(agentDescendants(ps, 10).map(p => p.pid)).toEqual([11])
+    const piPs = ' 10 1 -bash\n 11 10 /usr/bin/node /usr/local/bin/pi --continue\n 12 11 sh -c sleep\n'
+    expect(agentDescendants(piPs, 10).map(p => ({ pid: p.pid, name: p.name }))).toEqual([{ pid: 11, name: 'pi' }])
   })
 })
 
@@ -533,5 +538,115 @@ describe('remote process table', () => {
       await t.locate(panes[0]!)
       expect(psExecs.get('host-a') ?? 0).toBe(2)
     } finally { vi.useRealTimers() }
+  })
+})
+
+describe('pi through core transcripts', () => {
+  it('routes locate, chat, search, model, pendingTool, and latestReply through branched pi tree without tail leakage', async () => {
+    const cwd = '/work/proj'
+    const home = mkdtempSync(path.join(tmpdir(), 'hw-core-pi-'))
+    const slug = `--${cwd.slice(1).replace(/[/\\:]/g, '-')}--`
+    const sdir = path.join(home, '.pi/agent/sessions', slug)
+    mkdirSync(sdir, { recursive: true })
+    const fixtureFile = path.join(sdir, '2026-04-12T10-00-00-000Z_11111111-2222-4333-8444-555555555555.jsonl')
+    const rawFixture = fx('pi-session.jsonl')
+    expect(rawFixture).toContain('SYS_PROMPT_SENTINEL_INTERNAL_ONLY')
+    expect(rawFixture).toContain('COMPACT_SYSTEM_SENTINEL_INTERNAL_ONLY')
+    expect(rawFixture).toContain('Try alternative branch option A.')
+    writeFileSync(fixtureFile, rawFixture)
+
+    // >256 KiB multi-branch file: linear tail holds an abandoned branch; active branch sits earlier
+    const bigSession = '22222222-3333-4444-8555-666666666666'
+    const bigFile = path.join(sdir, `2026-04-12T11-00-00-000Z_${bigSession}.jsonl`)
+    const jl = (...rows: object[]) => rows.map(r => JSON.stringify(r)).join('\n') + '\n'
+    const pad = 'z'.repeat(270 * 1024)
+    writeFileSync(bigFile, jl(
+      { type: 'session', version: 3, id: bigSession, timestamp: '2026-04-12T11:00:00Z', cwd },
+      { type: 'message', id: 'u1', parentId: null, timestamp: '2026-04-12T11:00:01Z', message: { role: 'user', content: 'q1' } },
+      { type: 'message', id: 'a1', parentId: 'u1', timestamp: '2026-04-12T11:00:02Z', message: { role: 'assistant', content: [{ type: 'text', text: 'Active branch reply' }] } },
+      { type: 'message', id: 'ab-u', parentId: 'u1', timestamp: '2026-04-12T11:00:03Z', message: { role: 'user', content: pad } },
+      { type: 'message', id: 'ab-a', parentId: 'ab-u', timestamp: '2026-04-12T11:00:04Z', message: { role: 'assistant', content: [{ type: 'text', text: 'Abandoned tail reply' }] } },
+      { type: 'message', id: 'u2', parentId: 'a1', timestamp: '2026-04-12T11:00:05Z', message: { role: 'user', content: 'follow up' } },
+      { type: 'message', id: 'a2', parentId: 'u2', timestamp: '2026-04-12T11:00:06Z', message: { role: 'assistant', model: 'anthropic/claude-opus-5-5', content: [{ type: 'text', text: 'Final active answer' }] } },
+    ))
+
+    // Open tool call + inline PNG + blocked ~/.omp/agent/blobs sha256 ref
+    const openSession = '33333333-4444-4555-8666-777777777777'
+    const openFile = path.join(sdir, `2026-04-12T12-00-00-000Z_${openSession}.jsonl`)
+    const blobHash = 'a'.repeat(64)
+    mkdirSync(path.join(home, '.omp/agent/blobs'), { recursive: true })
+    writeFileSync(path.join(home, '.omp/agent/blobs', blobHash), 'OMP_BLOB_SECRET')
+    writeFileSync(openFile, jl(
+      { type: 'session', version: 3, id: openSession, timestamp: '2026-04-12T12:00:00Z', cwd },
+      { type: 'message', id: 'u1', parentId: null, timestamp: '2026-04-12T12:00:01Z', message: { role: 'user', content: [{ type: 'text', text: 'check' }, { type: 'image', mimeType: 'image/png', data: `blob:sha256:${blobHash}` }] } },
+      { type: 'message', id: 'a1', parentId: 'u1', timestamp: '2026-04-12T12:00:02Z', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'call-img', name: 'read', arguments: { path: 'shot.png' } }] } },
+      { type: 'message', id: 'tr1', parentId: 'a1', timestamp: '2026-04-12T12:00:03Z', message: { role: 'toolResult', toolCallId: 'call-img', toolName: 'read', content: [{ type: 'image', mimeType: 'image/png', data: Buffer.from('PNG1').toString('base64') }], isError: false } },
+      { type: 'message', id: 'a2', parentId: 'tr1', timestamp: '2026-04-12T12:00:04Z', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'call-open', name: 'bash', arguments: { command: 'sleep 5' } }] } },
+    ))
+
+    const psTable = [
+      ' 500 1 -bash',
+      ` 501 500 /usr/bin/node /usr/local/bin/pi --session-id 11111111-2222-4333-8444-555555555555`,
+      ' 502 501 sh -c make test',
+    ].join('\n') + '\n'
+    const core = fakeCore({
+      // Child shell foreground under pi: pi must appear AFTER child shell and BEFORE ancestor bash
+      t1: { pid: 500, argv: ['bash'], created_ms: Date.now(), foreground: { pid: 502, name: 'sh', argv: ['sh', '-c', 'make test'], cwd } },
+      t2: { pid: 600, argv: ['node', '/usr/local/bin/pi', '--session-id', bigSession], created_ms: Date.now(), foreground: { pid: 600, name: 'MainThread', argv: ['pi'], cwd } },
+      t3: { pid: 700, argv: ['node', '/usr/local/bin/pi', '--session-id', openSession], created_ms: Date.now(), foreground: { pid: 700, name: 'pi', argv: ['pi'], cwd } },
+    })
+    const call: typeof core.call = async (method, params: any) => {
+      if (method === 'machine.exec' && params.argv?.[0] === 'ps') {
+        return { code: 0, stdout: Buffer.from(psTable).toString('base64'), stderr: '' }
+      }
+      return core.call(method, params)
+    }
+    const panes = [pane('pi1', 't1', 'pi', cwd), pane('pi2', 't2', 'pi', cwd), pane('pi3', 't3', 'pi', cwd)]
+    const t = createCoreTranscripts({ call, pane: id => panes.find(p => p.id === id), localHome: home })
+
+    try {
+      const loc1 = await t.locate(panes[0]!)
+      expect(loc1?.file).toBe(fixtureFile)
+      const chat1 = await t.chat(panes[0]!, {})
+      expect(chat1.available).toBe(true)
+      expect(chat1.file).toBe(path.basename(fixtureFile))
+      const dump1 = JSON.stringify(chat1.items)
+      expect(dump1).not.toContain('SYS_PROMPT_SENTINEL_INTERNAL_ONLY')
+      expect(dump1).not.toContain('COMPACT_SYSTEM_SENTINEL_INTERNAL_ONLY')
+      expect(dump1).not.toContain('Try alternative branch option A.')
+      expect(dump1).not.toContain('abandoned')
+      expect(dump1).not.toContain('SENTINEL')
+      expect(chat1.items?.some(i => i.role === 'notice' && i.name === 'compaction')).toBe(true)
+      expect(chat1.items?.some(i => i.role === 'notice' && i.name === 'branch_summary')).toBe(true)
+      expect(chat1.items?.some(i => i.role === 'bash')).toBe(true)
+      expect(await t.model(panes[0]!)).toBeTruthy()
+      expect(await t.pendingTool(panes[0]!)).toEqual([])
+      const srch = await t.search(panes[0]!, 'acme-shop', Date.now() + 5000)
+      expect(srch.kind).toBe('pi')
+      expect(srch.hits.length).toBeGreaterThan(0)
+      expect((await t.search(panes[0]!, 'SYS_PROMPT_SENTINEL_INTERNAL_ONLY', Date.now() + 5000)).hits).toEqual([])
+      expect((await t.search(panes[0]!, 'COMPACT_SYSTEM_SENTINEL_INTERNAL_ONLY', Date.now() + 5000)).hits).toEqual([])
+      expect((await t.search(panes[0]!, 'Try alternative branch option A.', Date.now() + 5000)).hits).toEqual([])
+      expect((await t.search(panes[0]!, 'abandoned', Date.now() + 5000)).hits).toEqual([])
+
+      // >256 KiB branched transcript: latestReply uses active branch, never linear tail
+      const reply = await t.latestReply(panes[1]!)
+      expect(reply?.text).toBe('Final active answer')
+
+      // Open tool call + inline image allowed, omp blob lookup blocked
+      const pending3 = await t.pendingTool(panes[2]!)
+      expect(pending3).toHaveLength(1)
+      expect(pending3[0]?.call).toBe('call-open')
+      const chat3 = await t.chat(panes[2]!, {})
+      const user3 = chat3.items!.find(i => i.role === 'user')!
+      const tool3 = chat3.items!.find(i => i.role === 'tool' && i.images === 1)!
+      expect(await t.image(panes[2]!, chat3.file!, user3.ref!, 0)).toBeNull()
+      const inlineImg = await t.image(panes[2]!, chat3.file!, tool3.ref!, 0)
+      expect(inlineImg?.type).toBe('image/png')
+      expect(inlineImg?.body.toString()).toBe('PNG1')
+    } finally {
+      const { rmSync } = await import('node:fs')
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 })

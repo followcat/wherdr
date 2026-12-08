@@ -739,10 +739,12 @@ const toolIcon = (tool: ChatItem) => (tool.error ? 'i-lucide-circle-x' : isOther
 const groupSuffix = (tool: ChatItem) => `${toolLabel(tool)} · ${tool.text}`
 // omp's calls: a console of the last ones, the earlier ones unfolded on demand.
 const ompRows = (b: { key: string, list: ChatItem[] }) => ompConsoleRows(b.list, isOpen(b.key))
-// omp notes (custom_message shown): [label, icon] per kind.
+// omp and pi notes (custom_message, compaction, branch summary): [label, icon] per kind.
 const NOTICE: Record<string, [string, string]> = {
   'advisor': ['Advisor', 'i-lucide-lightbulb'],
   'async-result': ['Background job done', 'i-lucide-circle-check'],
+  'branch_summary': ['Branch summary', 'i-lucide-git-branch'],
+  'compaction': ['Conversation compacted', 'i-lucide-archive'],
   'irc:incoming': ['Agent message', 'i-lucide-message-square'],
   'launch-completion': ['Process', 'i-lucide-cpu'],
   'lsp-late-diagnostic': ['Diagnostics', 'i-lucide-triangle-alert'],
@@ -2218,11 +2220,11 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
                 <MsgStamp v-if="b.ts" :ts="b.ts" />
               </div>
 
-              <!-- omp: a console, "OMP · N ACTIONS · Σ time", one line per call. -->
-              <div v-else-if="b.k === 'tools' && isOmpGroup(b.list)" class="tools omp-console" :class="{ live: b.live }">
+              <!-- omp / pi: a console, "OMP · N ACTIONS · Σ time" (or "PI" for pi), one line per call. -->
+              <div v-else-if="b.k === 'tools' && isOmpGroup(b.list)" class="tools omp-console" :class="{ live: b.live }" :data-agent="pane.agent || undefined">
                 <span class="fx-ring omp-ring" aria-hidden="true"><span class="fx-spin" /></span>
                 <div class="omp-console-head">
-                  <span class="omp-console-title">omp</span>
+                  <span class="omp-console-title">{{ pane.agent === 'pi' ? 'pi' : 'omp' }}</span>
                   <span>{{ b.list.length }} {{ t('actions') }}</span>
                   <span v-if="ompTotalMs(b.list)" class="omp-console-total">Σ {{ ompWall(ompTotalMs(b.list)) }}</span>
                 </div>

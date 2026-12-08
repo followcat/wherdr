@@ -51,6 +51,8 @@ describe('conversation rendering', () => {
       expect(message.element.textContent).toBe('Clean the build folder.')
       expect(message.isVisible()).toBe(true)
       expect(w.find('.tools.omp-console.live').isVisible()).toBe(true)
+      expect(w.find('.tools.omp-console').attributes('data-agent')).toBe('omp')
+      expect(w.find('.tools.omp-console .omp-console-title').text()).toBe('omp')
       expect(w.find('.omp-console .omp-tool-cmd').text()).toBe('rm -rf build')
       expect(w.findAll('.turn-end')).toHaveLength(0)
     } finally { w.unmount() }
@@ -189,6 +191,21 @@ describe('conversation rendering', () => {
       expect(last.text()).toBe(fmtTime(now))
       await last.trigger('click')
       expect(last.text()).toBe(fmtDateTime(now))
+    } finally { w.unmount() }
+  })
+
+  it('labels pi action consoles pi with data-agent="pi" while keeping omp', async () => {
+    const piPane: Pane = { ...pane, id: 'w1:pi1', agent: 'pi', status: 'idle' }
+    herdrState.value = { ok: true, workspaces: [], panes: [piPane] }
+    items = [
+      { role: 'tool', text: '', ts: '2026-01-01T00:00:00Z', omp: { title: 'read', target: 'hello.txt', out: 'ok' } },
+      { role: 'assistant', text: 'Read hello.txt.', ts: '2026-01-01T00:00:01Z' },
+    ]
+    const w = await mountSuspended(ChatView, { props: { pane: piPane, localQueued: [] } })
+    try {
+      await expect.poll(() => w.find('.tools.omp-console .omp-console-title').text()).toBe('pi')
+      expect(w.find('.tools.omp-console').attributes('data-agent')).toBe('pi')
+      expect(w.find('.omp-console .omp-tool-cmd').text()).toContain('hello.txt')
     } finally { w.unmount() }
   })
 })

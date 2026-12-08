@@ -41,7 +41,7 @@ describe('terminal fallback after native recognition', () => {
     expect(confirmedInput(text)).toBe(true)
     expect(classifyScreen({ text, agent })).toBe('input')
   })
-  it.each(['pi', 'gemini', 'opencode', 'kimi', null])('does not infer a menu from an unsupported agent %s', agent => {
+  it.each(['gemini', 'opencode', 'kimi', null])('does not infer a menu from an unsupported agent %s', agent => {
     expect(classifyScreen({ text: 'A normal reply without a known input marker', agent })).toBe('unknown')
   })
   it.each([
@@ -55,6 +55,47 @@ describe('terminal fallback after native recognition', () => {
   })
   it('never reads the Antigravity trust picker as the input field', () => {
     expect(confirmedInput(fx('agy-trust.txt'), 'agy')).toBe(false)
+  })
+  it.each([
+    { label: 'idle empty', status: 'idle', body: [], stats: '1.5%/128k (auto)  err-model' },
+    { label: 'error with idle footer', status: 'blocked', body: [], stats: '1.5%/128k (auto)  err-model' },
+    {
+      label: 'scrolled draft',
+      status: 'idle',
+      top: '─── ↑ 2 more ───────────────────────────',
+      bottom: '─── ↓ 3 more ───────────────────────────',
+      body: Array.from({ length: 30 }, (_, i) => `  draft line ${i}`),
+      stats: '↑3.0k ↓681 R2.0k $0.002 ?/1.1M (auto)  example-fast • medium',
+    },
+  ])('keeps pi $label at the message field', ({ status, top, bottom, body, stats }) => {
+    const rule = '────────────────────────────────────────'
+    const text = [top ?? rule, ...body, bottom ?? rule, '/home/user/acme-shop', stats].join('\n')
+    expect(confirmedInput(text, 'pi')).toBe(true)
+    expect(classifyScreen({ text, agent: 'pi', status })).toBe('input')
+  })
+  it.each([
+    {
+      label: 'model selector',
+      inner: ['  anthropic/claude-sonnet', '→ openai/gpt-4o', '  Enter to select · Ctrl+P to set as default · Esc to cancel'],
+    },
+    {
+      label: 'settings selector',
+      inner: ['  Thinking level   medium', '  enter/space to change · esc to cancel'],
+    },
+    {
+      label: 'session selector',
+      inner: ['  tab scope · re:<pattern> regex · "phrase" exact', '  › previous session'],
+    },
+    {
+      label: 'tree selector',
+      above: ['  Session Tree', '  ↑↓ navigate · enter jump', '────────────────────────────────────────'],
+      inner: ['  ├─ • [user] hello'],
+    },
+  ])('opens terminal overlay for pi $label', ({ above, inner }) => {
+    const rule = '────────────────────────────────────────'
+    const text = [...(above ?? []), rule, ...inner, rule, '/tmp/workdir', '?/1.1M (auto)  model • medium'].join('\n')
+    expect(confirmedInput(text, 'pi')).toBe(false)
+    expect(classifyScreen({ text, agent: 'pi', status: 'idle' })).toBe('terminal')
   })
   it.each(['devin-idle-quota.txt', 'devin-status-plain.txt', 'devin-idle-edits.txt', 'devin-idle-narrow.txt'])(
     'confirms the Devin field in %s whatever its footer says', name => {

@@ -34,10 +34,26 @@ export function usesTerminalException(o: { text: string, agent?: string | null, 
   return o.agent === 'codex' && o.status !== 'unknown' && o.status !== 'working' && terminalException(o.text)
 }
 
+const PI_STATS = /(?:\d+(?:\.\d+)?%|\?)\/(?:[\d.]+[kM]?|0)\b|\(auto\)|↑\d+(?:\.\d+)?[kM]?\s+↓\d+/
+const PI_SELECTOR_HINT = /\b(?:enter|esc|escape)\b[^\n]*\b(?:select|open|back|cancel|confirm|close|collapse|save|submit|change|finish|skip setup)\b|\btab\s+scope\b|\bsort\s+·\s+[^\n]*\bnamed\b|\bspace\s+(?:toggle|cycle)\b|^\s*↑↓\s+navigate\b/im
+
+function confirmedPiInput(lines: string[]): boolean {
+  const bottom = lines.findLastIndex(l => /^\s*─{3,}/.test(l))
+  const footer = bottom >= 1 ? lines.slice(bottom + 1) : []
+  if (footer.length < 2 || footer.length > 10 || !footer[0]?.trim() || !footer.slice(1).some(l => PI_STATS.test(l))) return false
+  const top = lines.findLastIndex((l, i) => i < bottom && /^\s*─{3,}/.test(l))
+  if (top < 0) return false
+  if (PI_SELECTOR_HINT.test(lines.slice(top + 1, bottom).join('\n'))) return false
+  // `/tree` puts its banner above an inner divider rather than inside the bottom rules.
+  if (/^\s*Session Tree\b/m.test(lines.slice(Math.max(0, top - 6), top).join('\n'))) return false
+  return true
+}
+
 // Search the full field, including long drafts and wrapped status bars. Native
 // recognition runs first, so a recognized menu cursor never becomes a field.
 export function confirmedInput(text: string, agent?: string | null): boolean {
   const lines = text.trimEnd().split('\n')
+  if (agent === 'pi') return confirmedPiInput(lines)
   const at = lines.findLastIndex(l => /^\s*[❯›](?:\s|$)/.test(l) || /^!(?:\s|$)/.test(l) || /^╰─(?:\s|$)/.test(l)
     || (agent === 'devin' && /^\s*❭(?:\s|$)/.test(l)) || (agent === 'agy' && /^\s*>(?:\s|$)/.test(l)))
   if (at < 0) return false

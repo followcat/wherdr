@@ -15,18 +15,19 @@ export function paneAgentKind(raw: Json, entry?: Json | null): string | null {
 }
 
 // Agents whose transcript wherdr reads ("Conversation" view, previews, search).
-export const TRANSCRIPT_AGENTS = ['claude', 'codex', 'omp', 'devin', 'cmd', 'agy', 'hermes'] as const
+export const TRANSCRIPT_AGENTS = ['claude', 'codex', 'omp', 'pi', 'devin', 'cmd', 'agy', 'hermes'] as const
 export type TranscriptAgent = typeof TRANSCRIPT_AGENTS[number]
 export const hasTranscript = (kind: string | null | undefined): kind is TranscriptAgent =>
   (TRANSCRIPT_AGENTS as readonly string[]).includes(kind || '')
 
 // Kind from the transcript path (~/.claude/projects, ~/.codex/sessions,
-// ~/.omp/agent/sessions, ~/.commandcode/projects,
+// ~/.omp/agent/sessions, ~/.pi/agent/sessions, ~/.commandcode/projects,
 // ~/.gemini/antigravity-cli/conversations).
 export function transcriptKind(file: string): TranscriptAgent | null {
   if (/\/\.claude\/projects\//.test(file)) return 'claude'
   if (/\/\.codex\/(?:archived_)?sessions\//.test(file)) return 'codex'
   if (/\/\.omp\/agent\/sessions\//.test(file)) return 'omp'
+  if (/\/\.pi\/agent\/sessions\//.test(file)) return 'pi'
   if (/\/devin\/cli\/transcripts\//.test(file)) return 'devin'
   if (/\/\.commandcode\/projects\//.test(file)) return 'cmd'
   if (/\/\.gemini\/antigravity-cli\/conversations\//.test(file)) return 'agy'

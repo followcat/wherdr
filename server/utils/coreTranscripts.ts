@@ -27,16 +27,21 @@ interface CoreDetail { state?: string, pid?: number, argv?: string[], created_ms
 // The machine part of a core address (`mac/t7` -> `mac`; local ones have none).
 export const machineOfAddress = (address: string | undefined) => (address && address.includes('/') ? address.split('/')[0]! : '')
 
+const sameArgv = (a?: readonly string[], b?: readonly string[]) =>
+  Boolean(a && b && a.length === b.length && a.every((x, i) => x === b[i]))
+
 // Same shape as Herdr's `pane.process_info`, from core's `terminal.get`: the foreground
 // program first, then the terminal's own process (an agent started by a shell is the former).
 export function processInfo(d: CoreDetail) {
   const procs: CoreProcess[] = []
-  if (d.foreground && typeof d.foreground.pid === 'number') procs.push({ pid: d.foreground.pid, name: d.foreground.name, argv: d.foreground.argv, argvExact: true })
-  if (typeof d.pid === 'number' && d.pid !== d.foreground?.pid) procs.push({ pid: d.pid, name: d.argv?.[0], argv: d.argv, argvExact: true })
+  const fg = d.foreground
+  if (fg && typeof fg.pid === 'number') procs.push({ pid: fg.pid, name: fg.name, argv: fg.argv, argvExact: true })
+  const addRoot = typeof d.pid === 'number' && (!fg?.pid || d.pid !== fg.pid || (Boolean(d.argv?.length) && !sameArgv(d.argv, fg.argv)))
+  if (addRoot) procs.push({ pid: d.pid, name: d.argv?.[0], argv: d.argv, argvExact: true })
   return { process_info: { foreground_processes: procs } }
 }
 
-const AGENT_PROGRAMS = new Set(['claude', 'codex', 'omp', 'devin', 'agy', 'antigravity', 'antigravity-cli', 'hermes'])
+const AGENT_PROGRAMS = new Set(['claude', 'codex', 'omp', 'pi', 'devin', 'agy', 'antigravity', 'antigravity-cli', 'hermes'])
 const baseName = (s: string | undefined) => (s || '').split('/').pop() || ''
 // Programs under the terminal's process, from `ps -e -o pid=,ppid=,args=`: an agent started by a
 // shell, or hosted by a helper, is not the foreground process of the terminal.
@@ -156,11 +161,20 @@ export function createCoreTranscripts(deps: CoreTranscriptDeps) {
     const d = await detail(address)
     const info = processInfo(d)
     const procs = info.process_info.foreground_processes
-    const psTable = () => cachedPs(machineOfAddress(address))
-    if (!procs.some(p => AGENT_PROGRAMS.has(baseName(p.argv?.[0] || p.name))) && typeof d.pid === 'number') {
-      procs.unshift(...agentDescendants(await psTable(), d.pid))
-    }
     const names = (p: CoreProcess) => [baseName(p.name), ...(p.argv?.slice(0, 2).map(baseName) || [])]
+    const psTable = () => cachedPs(machineOfAddress(address))
+    if (!procs.some(p => names(p).some(n => AGENT_PROGRAMS.has(n))) && typeof d.pid === 'number') {
+      const ps = await psTable()
+      const desc = agentDescendants(ps, d.pid)
+      if (desc.length) {
+        const fgPid = d.foreground && typeof d.foreground.pid === 'number' && d.foreground.pid !== d.pid ? d.foreground.pid : null
+        const underFg = fgPid ? new Set(agentDescendants(ps, fgPid).map(p => p.pid)) : null
+        const beforeFg = underFg ? desc.filter(p => underFg.has(p.pid)).reverse() : [...desc].reverse()
+        const afterFg = underFg ? desc.filter(p => !underFg.has(p.pid)).reverse() : []
+        procs.splice(0, 0, ...beforeFg)
+        if (afterFg.length) procs.splice(beforeFg.length + 1, 0, ...afterFg)
+      }
+    }
     const isDevin = (p: CoreProcess) => names(p).includes('devin')
     const devin = procs.filter(p => isDevin(p) && Number.isSafeInteger(p.pid) && p.pid! > 0)
     // Devin 3000.12 runs a launcher (the foreground) and its engine `devin acp`

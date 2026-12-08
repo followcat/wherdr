@@ -1322,6 +1322,7 @@ body.kb #termWrap { overflow: hidden; }
   --omp-color: var(--omp, var(--accent));
   margin: 2px 0 4px; padding: 0 0 5px; gap: 0; border: 1px solid var(--line); background: var(--code-bg);
 }
+.tools.omp-console[data-agent="pi"] { --omp-color: var(--pi, var(--accent)); }
 .tools.omp-console.live { border-color: color-mix(in srgb, var(--omp-color) 55%, var(--line)); }
 .omp-console-head {
   display: flex; gap: 12px; align-items: baseline; padding: 4px 10px; border-bottom: 1px solid var(--line-soft);
@@ -1775,12 +1776,12 @@ body.kb .composer { padding-bottom: 8px; }
    action consoles keep omp's colors. */
 :is(.composer, .omp-run)[data-agent="claude"] { --fx-base: var(--claude); --fx-2: var(--ring-2, var(--accent)); }
 :is(.composer, .omp-run)[data-agent="codex"] { --fx-base: var(--codex); --fx-2: var(--ring-2, var(--accent)); }
-:is(.composer, .omp-run)[data-agent="omp"], .tools.omp-console:not(.omp-run) { --fx-base: var(--omp); --fx-2: var(--ring-2, var(--accent)); }
-:is(.composer, .omp-run)[data-agent="pi"] { --fx-base: var(--pi); --fx-2: var(--ring-2, var(--accent)); }
+:is(.composer, .omp-run)[data-agent="omp"], .tools.omp-console:not(.omp-run):not([data-agent="pi"]) { --fx-base: var(--omp); --fx-2: var(--ring-2, var(--accent)); }
+:is(.composer, .omp-run, .tools.omp-console)[data-agent="pi"] { --fx-base: var(--pi); --fx-2: var(--ring-2, var(--accent)); }
 .tools.omp-run { --omp-color: var(--fx-base); }
 /* omp themes: their accent is the omp magenta's neighbour; glide the cyan / blue instead. */
-:root[data-theme="omp"] :is(.composer[data-agent="omp"], .omp-run[data-agent="omp"], .tools.omp-console:not(.omp-run)) { --fx-2: var(--teal); }
-:root[data-theme="omp"][data-mode="light"] :is(.composer[data-agent="omp"], .omp-run[data-agent="omp"], .tools.omp-console:not(.omp-run)) { --fx-2: var(--blue); }
+:root[data-theme="omp"] :is(.composer[data-agent="omp"], .omp-run[data-agent="omp"], .tools.omp-console:not(.omp-run):not([data-agent="pi"])) { --fx-2: var(--teal); }
+:root[data-theme="omp"][data-mode="light"] :is(.composer[data-agent="omp"], .omp-run[data-agent="omp"], .tools.omp-console:not(.omp-run):not([data-agent="pi"])) { --fx-2: var(--blue); }
 .prompt:focus-within { border-color: transparent; outline: none; }
 /* Both masks are as big as what they show (container units size the square): the square is
    at least as wide as the diagonal, so it covers them whatever its angle. */

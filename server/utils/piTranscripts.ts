@@ -14,8 +14,8 @@ import { type PageOptions, type PageStep, hash12, pageSteps } from './stepPages'
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any
 export const MAX_PI_FILES = 64, MAX_PI_SESSION_BYTES = 24 * 1024 * 1024
-const PI_MISS_MS = 1000, PI_STALE_SLACK = 2000, CHUNK_BYTES = 4 * 1024 * 1024, MAX_PENDING_BODY = 20000
-const PI_ID_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/, LEAF_SUFFIX_RE = /~r(\d+)#([A-Za-z0-9_-]*)$/, VAL_FLAG_RE = /^--?(?:provider|model|api-key|system-prompt|append-system-prompt|name|n|fork|models|tools|t|exclude-tools|xt|thinking|mode|export|extension|e|skill|prompt-template|theme|use-theme)$/
+const PI_MISS_MS = 1000, PI_LOC_MS = 8000, PI_STALE_SLACK = 2000, CHUNK_BYTES = 4 * 1024 * 1024, MAX_PENDING_BODY = 20000
+const PI_ID_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/, LEAF_SUFFIX_RE = /\/\d+\.[0-9a-f]{12}~r(\d+)~l([A-Za-z0-9_-]*)(?=[~#]|$)/, VAL_FLAG_RE = /^--?(?:provider|model|api-key|system-prompt|append-system-prompt|name|n|fork|models|tools|t|exclude-tools|xt|thinking|mode|export|extension|e|skill|prompt-template|theme|use-theme)$/
 const FLAG_FIELD: Record<string, 'agentDir' | 'sessionDir' | 'session' | 'sessionId'> = { '--agent-dir': 'agentDir', '--session-dir': 'sessionDir', '--session': 'session', '--session-id': 'sessionId' }
 const ENV_KEYS = new Set(['PI_CODING_AGENT_DIR', 'PI_CODING_AGENT_SESSION_DIR']), TURN_START = new Set(['user', 'bash', 'system', 'notice', 'job'])
 
@@ -102,7 +102,7 @@ function parseShellPiArgv(argv: readonly string[] | undefined): ShellWrap | null
 /** Select effective pid and launch argv, ignoring child shell processes while failing closed on unparseable ancestor wrappers unless exact flagged pi argv is present. */
 export function collectPiProc(info: PiProcessInfo | null | undefined): { pid: number | null, argv: string[], inlineEnv?: PiEnv, failClosed?: boolean } {
   if (!info) return { pid: null, argv: [] }
-  const isPi = (e: { name?: string, argv?: readonly string[] }) => e.name === 'pi' || e.name === 'MainThread' || isPiArgv(e.argv)
+  const isPi = (e: { name?: string, argv?: readonly string[] }) => e.name === 'pi' || (e.name === 'MainThread' && !e.argv?.length) || isPiArgv(e.argv)
   const rootArgv = Array.isArray(info.argv) ? info.argv.map(String) : []
   const fgs = [...(info.foreground ? [info.foreground] : []), ...(info.foreground_processes || [])]
   const chain: Array<{ pid?: number, name?: string, argv?: readonly string[] }> = [...fgs, ...(rootArgv.length ? [{ pid: info.pid, argv: rootArgv }] : [])]
@@ -211,7 +211,7 @@ function stepsOf(items: ChatItem[]): PageStep[] {
 
 /** Create a bounded 64-file LRU reader and incremental tree indexer for pi transcripts. */
 export function createPiTranscripts(deps: PiTranscriptsDeps) {
-  const fs = deps.fs || localFs, home = deps.home, fileLru = new Map<string, PiIndex>(), locCache = new Map<string, { sig: string, loc: PiLoc }>(), missCache = new Map<string, { sig: string, at: number }>(), modelCache = new Map<string, ModelInfo | null>(), tokenCache = new Map<string, string>()
+  const fs = deps.fs || localFs, home = deps.home, fileLru = new Map<string, PiIndex>(), locCache = new Map<string, { sig: string, loc: PiLoc, at: number }>(), missCache = new Map<string, { sig: string, at: number }>(), modelCache = new Map<string, ModelInfo | null>(), tokenCache = new Map<string, string>()
   const drop = (file: string) => { fileLru.delete(file); modelCache.delete(file); tokenCache.delete(file) }, forget = (paneId: string) => { locCache.delete(paneId); missCache.delete(paneId) }
   const headDigest = async (f: string, n: number) => (n > 0 ? createHash('sha1').update(Buffer.from(await fs.read(f, 0, n))).digest('hex').slice(0, 12) : '')
   const touch = (file: string, idx: PiIndex) => { if (fileLru.has(file)) fileLru.delete(file); else if (fileLru.size >= MAX_PI_FILES) drop(fileLru.keys().next().value!); fileLru.set(file, idx) }
@@ -250,7 +250,7 @@ export function createPiTranscripts(deps: PiTranscriptsDeps) {
         if (!carry.length) carryStart = target.indexedBytes
       }
       if (!shortRead && cursor >= limitSize) {
-        if (target.indexedBytes > 0 && !target.headDigest) { target.headLen = Math.min(target.indexedBytes, 4096); target.headDigest = await headDigest(file, target.headLen) }
+        if (target.indexedBytes > 0 && !target.headDigest) { const len = Math.min(target.indexedBytes, 4096); target.headDigest = await headDigest(file, len); target.headLen = len }
         target.size = st.size; target.mtimeMs = st.mtimeMs; target.complete = true
       }
     } finally {
@@ -274,9 +274,9 @@ export function createPiTranscripts(deps: PiTranscriptsDeps) {
   async function locate(pane: PiPane, fresh = false, opts: PiLocateSource & { usedFiles?: Set<string> } = {}): Promise<PiLoc | null> {
     const fgSig = [...(opts.foreground ? [opts.foreground] : []), ...(opts.proc?.foreground ? [opts.proc.foreground] : []), ...(opts.proc?.foreground_processes ?? [])].map(p => `${p.pid ?? ''}:${p.name ?? ''}:${(p.argv ?? []).join('\0')}`).join('\x02')
     const sig = `${pane.cwd ?? ''}|${pane.agentSession ?? ''}|${pane.bornAt ?? ''}|${opts.pid ?? opts.proc?.pid ?? ''}\x01${(opts.argv ?? opts.proc?.argv ?? []).join('\0')}\x01${fgSig}`
-    if (!fresh) { const miss = missCache.get(pane.id); if (miss && miss.sig === sig && Date.now() - miss.at < PI_MISS_MS) return null; const cached = locCache.get(pane.id); if (cached && cached.sig === sig) return cached.loc }
+    if (!fresh) { const miss = missCache.get(pane.id); if (miss && miss.sig === sig && Date.now() - miss.at < PI_MISS_MS) return null; const cached = locCache.get(pane.id); if (cached && cached.sig === sig && Date.now() - cached.at < PI_LOC_MS) return cached.loc }
     const loc = await locatePiSession({ fs, home, herdr: deps.herdr, ...opts }, pane)
-    if (loc) { missCache.delete(pane.id); locCache.set(pane.id, { sig, loc }) } else { locCache.delete(pane.id); missCache.set(pane.id, { sig, at: Date.now() }) }
+    if (loc) { missCache.delete(pane.id); locCache.set(pane.id, { sig, loc, at: Date.now() }) } else { locCache.delete(pane.id); missCache.set(pane.id, { sig, at: Date.now() }) }
     return loc
   }
   async function readTarget(t: PiLoc | PiPane, opts?: PiLocateSource) {
@@ -284,16 +284,18 @@ export function createPiTranscripts(deps: PiTranscriptsDeps) {
     try { return { loc, b: await buildBranch(loc) } } catch (e) { if (isMissing(e)) { drop(loc.file); if ('id' in t) forget(t.id); return { miss: true as const } } return { loc, err: e } }
   }
   async function chat(target: PiLoc | PiPane, opts: PageOptions & PiLocateSource & { limit?: number } = {}): Promise<ChatResponse> {
+    const fileName = (f: string) => machinePath(home).basename(f)
     const r = await readTarget(target, opts); if ('miss' in r) return { available: false, reason: 'not_found' }
-    if ('err' in r) { if (opts.before == null && opts.since && tokenCache.get(r.loc.file) === opts.since) return { available: true, file: r.loc.file, session: r.loc.session, token: opts.since, unchanged: true }; throw r.err }
+    if ('err' in r) { if (opts.before == null && opts.since && tokenCache.get(r.loc.file) === opts.since) return { available: true, file: fileName(r.loc.file), session: r.loc.session, token: opts.since, unchanged: true }; throw r.err }
     const { loc, b } = r, sent = opts.anchor ?? opts.since, lm = LEAF_SUFFIX_RE.exec(String(sent || '')), leafId = lm?.[2] ? Buffer.from(lm[2], 'base64url').toString('utf8') : null
     const switched = Boolean(lm && (Number(lm[1]) !== b.idx.rewriteEpoch || (leafId && !b.activeIds.has(leafId))))
-    if (switched && opts.before != null) return { available: true, file: loc.file, older: true, items: [], start: 0, rewritten: true }
+    if (switched && opts.before != null) return { available: true, file: fileName(loc.file), older: true, items: [], start: 0, rewritten: true }
     const res = pageSteps(b.steps, { file: loc.file, size: b.idx.indexedBytes, gen: b.gen }, switched ? { ...opts, since: undefined, anchor: undefined, from: null } : opts, opts.limit)
-    if (res.unchanged || opts.before != null) return res.unchanged ? { ...res, session: loc.session, ...(loc.guessed ? { guessed: true } : {}) } : res
-    const token = res.token ? `${res.token}~r${b.idx.rewriteEpoch}#${b.leafId ? Buffer.from(b.leafId).toString('base64url') : ''}` : res.token
+    const file = fileName(loc.file)
+    if (res.unchanged || opts.before != null) return res.unchanged ? { ...res, file, session: loc.session, ...(loc.guessed ? { guessed: true } : {}) } : { ...res, file }
+    const token = res.token ? `${res.token}~r${b.idx.rewriteEpoch}~l${b.leafId ? Buffer.from(b.leafId).toString('base64url') : ''}` : res.token
     if (token) tokenCache.set(loc.file, token)
-    return { ...res, ...(token ? { token } : {}), ...(switched ? { rewritten: true } : {}), session: loc.session, model: b.model, ...(loc.guessed ? { guessed: true } : {}) }
+    return { ...res, file, ...(token ? { token } : {}), ...(switched ? { rewritten: true } : {}), session: loc.session, model: b.model, ...(loc.guessed ? { guessed: true } : {}) }
   }
   async function model(target: PiLoc | PiPane, opts?: PiLocateSource): Promise<ModelInfo | null> { const r = await readTarget(target, opts); if ('miss' in r) return null; if ('err' in r) { if (modelCache.has(r.loc.file)) return modelCache.get(r.loc.file)!; throw r.err } return r.b.model }
   async function pendingTool(target: PiLoc | PiPane, opts?: PiLocateSource): Promise<PendingCall[]> { const r = await readTarget(target, opts); if ('miss' in r) return []; if ('err' in r) throw r.err; return pendingPiCalls(r.b.lines) }

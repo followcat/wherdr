@@ -23,6 +23,7 @@ import { ANCHOR_BYTES, anchorHash, createBoundedReads, MAX_READ_BYTES, PAGE_ITEM
 import { createAgyTranscripts } from './agyTranscripts'
 import { agySession } from './agySessions'
 import { type HermesLoc, createHermesTranscripts, locateHermes } from './hermesTranscripts'
+import { createPiTranscripts } from './piTranscripts'
 import { readParsedJobs } from './claudeJobs'
 
 const PREVIEW_BYTES = 256 * 1024 // card previews read this much first (latestReply)
@@ -795,7 +796,7 @@ function ompToolSummary(args: Json, home: string): string {
 // instructions): `synthetic` or `attribution: 'agent'`. Images are
 // stored separately (`data: "blob:sha256:<hash>"`, see extractImage). `templates`:
 // omp's file commands, whose text it sends instead of "/name args".
-export function parseOmp(lines: Lines, home = '', templates: readonly CommandTemplate[] = [], sessionCwd = ''): Parsed {
+export function parseOmp(lines: Lines, home = '', templates: readonly CommandTemplate[] = [], sessionCwd = '', mode: 'omp' | 'pi' = 'omp'): Parsed {
   const items: Parsed = []
   const tools = new Map<string, { item: ChatItem, name: string, at: number | null }>()
   let previousTs: string | null = null
@@ -818,14 +819,28 @@ export function parseOmp(lines: Lines, home = '', templates: readonly CommandTem
       continue
     }
     if (d.type === 'compaction') {
-      items.push({ role: 'system', text: 'Conversation compacted', ts })
+      const summary = mode === 'pi' && typeof d.summary === 'string' ? d.summary.trim() : ''
+      items.push(summary ? { role: 'notice', name: 'compaction', text: clip(summary), ts } : { role: 'system', text: 'Conversation compacted', ts })
+      continue
+    }
+    if (mode === 'pi' && d.type === 'branch_summary') {
+      const summary = typeof d.summary === 'string' ? d.summary.trim() : ''
+      items.push(summary ? { role: 'notice', name: 'branch_summary', text: clip(summary), ts } : { role: 'system', text: 'Branch summary', ts })
       continue
     }
     // Model switch (the selector, alt+p or /switch): shown like Claude's
     // "/model → …" line. "role": "temporary" only: a "default" change was
     // made from the provider settings panel, not from the conversation.
-    if (d.type === 'model_change' && typeof d.model === 'string' && d.model && d.role === 'temporary') {
+    if (mode === 'omp' && d.type === 'model_change' && typeof d.model === 'string' && d.model && d.role === 'temporary') {
       items.push({ role: 'system', text: `/model → ${ompModelLabel(d.model)}`, ts })
+      continue
+    }
+    if (mode === 'pi' && d.type === 'model_change' && typeof d.modelId === 'string' && d.modelId) {
+      items.push({ role: 'system', text: `/model → ${ompModelLabel(d.modelId)}`, ts })
+      continue
+    }
+    if (mode === 'pi' && d.type === 'thinking_level_change' && typeof d.thinkingLevel === 'string' && d.thinkingLevel) {
+      items.push({ role: 'system', text: `/thinking → ${d.thinkingLevel}`, ts })
       continue
     }
     if (d.type === 'custom_message') {
@@ -1267,7 +1282,7 @@ export function parseCommandCode(lines: Lines, results?: Map<string, CommandCode
 // its "start:length" position (lines.refs): messages with images
 // carry it, to re-read the image on demand (see image()).
 const parseKind = (lines: Lines, kind: string | null, home: string, templates?: readonly CommandTemplate[], cwd = '', cmd?: { results?: Map<string, CommandCodeResult>, updates?: ToolUpdate[] }) =>
-  kind === 'omp' ? parseOmp(lines, home, templates, cwd) : kind === 'codex' ? parseCodex(lines) : kind === 'cmd' ? parseCommandCode(lines, cmd?.results, cmd?.updates) : parseClaude(lines, home)
+  kind === 'omp' || kind === 'pi' ? parseOmp(lines, home, templates, cwd, kind) : kind === 'codex' ? parseCodex(lines) : kind === 'cmd' ? parseCommandCode(lines, cmd?.results, cmd?.updates) : parseClaude(lines, home)
 
 // Complete lines kept from one read to the next (see readTail): their
 // positions, the lines without their base64, and the content hashes of their
@@ -1515,6 +1530,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
   const cmd = createCommandCodeState({ fs })
   const agy = createAgyTranscripts({ home, fs, now })
   const hermes = createHermesTranscripts({ fs })
+  const pi = createPiTranscripts({ home, fs, herdr, parse: (lines, h, cwd) => parseOmp(lines, h, [], cwd, 'pi') })
   // File -> state (size, generation) and when this server first saw it, for
   // whole-second mtimes (see SETTLE_MS); `file|size|gen` -> checksum of the
   // file at first sight (null: could not be taken).
@@ -1885,7 +1901,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
       return l
     }
     const hit = locCache.get(pane.id)
-    if (hit && (hit.loc || !fresh) && Date.now() - hit.at < (hit.loc || pane.agent !== 'omp' ? 8000 : OMP_MISS_MS) && hit.session === pane.agentSession) return hit.loc
+    if (hit && (hit.loc || !fresh) && Date.now() - hit.at < (hit.loc || (pane.agent !== 'omp' && pane.agent !== 'pi') ? 8000 : OMP_MISS_MS) && hit.session === pane.agentSession) return hit.loc
     let loc: Loc | null = null
     let failed = false
     try {
@@ -1907,6 +1923,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
         const h = proc ? await locateHermes(fs, home, proc, screen) : null
         if (h) loc = { file: h.db, session: h.session, ...(h.python ? { python: h.python } : {}) }
       } else if (pane.agent === 'codex') loc = await locateCodexPane(pane)
+      else if (pane.agent === 'pi') loc = await pi.locate(pane, true)
       else if (pane.agentSession) {
         const f = await findSessionFile(pane.agent, pane.agentSession)
         if (f) loc = { file: f, session: pane.agentSession }
@@ -1925,6 +1942,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     }
     locCache.set(pane.id, { at: Date.now(), loc, session: pane.agentSession })
     if (loc) lastLoc.set(pane.id, loc)
+    else if (pane.agent === 'pi') lastLoc.delete(pane.id)
     return loc
   }
 
@@ -2260,6 +2278,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     if (pane.agent === 'devin') return devin.search({ ...pane, agentSession: loc.session }, query, deadline)
     if (pane.agent === 'agy') return agy.search({ ...pane, agentSession: loc.session }, query, deadline)
     if (pane.agent === 'hermes') return hermes.search(hermesLoc(loc), query, deadline)
+    if (pane.agent === 'pi') return pi.search(loc, query, deadline)
     // The transcript path tells the real kind (closed agent mislabeled).
     const kind = transcriptKind(loc.file) || pane.agent
     if (kind === 'cmd') {
@@ -2325,6 +2344,11 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     if (pane.agent === 'hermes') {
       const r = await hermes.chat(hermesLoc(loc), opts)
       for (const item of r.items || []) if (item.role === 'assistant' && item.ref) replyKeys.set(item, `hermes:${r.session}:${item.ref}`)
+      return r
+    }
+    if (pane.agent === 'pi') {
+      const r = await pi.chat(loc, opts)
+      if (!r.available) { locCache.delete(pane.id); lastLoc.delete(pane.id); pi.forget(pane.id) }
       return r
     }
     // The transcript path tells the real kind: a pane whose agent changed while
@@ -2472,7 +2496,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     // Command Code previews come from the guarded chat itself until the
     // short-preview path carries generation evidence.
     if (pane.agent === 'cmd') return null
-    if (pane.agent === 'agy' || pane.agent === 'hermes') return null // A SQLite database, not JSONL.
+    if (pane.agent === 'agy' || pane.agent === 'hermes' || pane.agent === 'pi') return null // SQLite or branched tree, not linear JSONL.
     if (!hasTranscript(pane.agent)) return null
     const loc = await locate(pane)
     if (!loc) return null
@@ -2544,6 +2568,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     catch { return null }
     const img = extractImage(d, index, kind)
     if (!img || !('blob' in img)) return img
+    if (kind !== 'omp' || pane.agent === 'pi') return null
     const blob = path.join(home, '.omp/agent/blobs', img.blob)
     try {
       const { size } = await fs.stat(blob)
@@ -2570,6 +2595,10 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     if (pane.agent === 'hermes') {
       const loc = await locate(pane)
       return loc ? hermes.model(hermesLoc(loc)) : null
+    }
+    if (pane.agent === 'pi') {
+      const loc = await locate(pane)
+      return loc ? pi.model(loc) : null
     }
     if (!pane.agent || !['claude', 'codex', 'omp', 'cmd'].includes(pane.agent)) return null
     const loc = await locate(pane)
@@ -2658,6 +2687,10 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
   const PENDING_WINDOW = 1024 * 1024
   const pendingCache = new Map<string, { file: string, size: number, calls: PendingCall[] }>()
   async function pendingTool(pane: TranscriptPane): Promise<PendingCall[]> {
+    if (pane.agent === 'pi') {
+      const loc = await locate(pane)
+      return loc ? pi.pendingTool(loc) : []
+    }
     if (pane.agent !== 'claude' && pane.agent !== 'codex' && pane.agent !== 'omp') return []
     const loc = await locate(pane)
     if (!loc) return []
@@ -2717,6 +2750,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     // The conversation's kept copy leaves with the pane (agyTranscripts).
     const last = lastLoc.get(paneId)
     if (last) agy.forgetFile(last.file)
+    pi.forget(paneId)
     locCache.delete(paneId)
     lastLoc.delete(paneId)
     selections.delete(paneId)

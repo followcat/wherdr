@@ -128,7 +128,7 @@ describe('pi identity across state, routing, icon, and theme', () => {
     expect(css).toContain('.avatar.pi { color: var(--pi); }')
     expect(css).toContain('.msg-who.pi .iconify { color: var(--pi); }')
     expect(css).toContain('.tw-pi { --tw-color: var(--pi); }')
-    expect(css).toContain(':is(.composer, .omp-run)[data-agent="pi"] { --fx-base: var(--pi); --fx-2: var(--ring-2, var(--accent)); }')
+    expect(css).toContain(':is(.composer, .omp-run, .tools.omp-console)[data-agent="pi"] { --fx-base: var(--pi); --fx-2: var(--ring-2, var(--accent)); }')
     expect(css).toContain('.chat-skel .skel-who.pi { background: color-mix(in srgb, var(--pi) 45%, transparent); }')
     expect(css).toContain('.pill-kind { color: var(--text-2); }')
     expect(themeVars(themeVariant(THEMES[0]!, false))['--pi']).toBe('var(--ochre)')
