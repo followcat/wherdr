@@ -1,26 +1,27 @@
 // Messages that wait on the server while Codex installs or updates itself
-// (Pane.installing), the first message of a new agent included: typed into
-// Codex once it is ready, one at a time. A message stays listed until it was
-// typed: a failed send keeps it for the next try. A timed-out send may have
-// reached Codex, so it is never typed again: it stays listed as failed
-// ('unseen') and the device that sent it puts it back into the message field
-// for the user to check. A first message behind a startup dialog is held but
-// typed by coreCreate.ts (`manual`) until it hands it over. When Codex is gone instead (exited,
-// or stopped by its update) they are dropped here, and the device that sent
-// them puts them back into the message field (app/composables/useOutbox.ts).
-// Never typed into a shell.
+// (Pane.installing), or while a Pi pane is busy for a follow-up send: typed
+// into the agent once it is ready, one at a time. A message stays listed until
+// it was typed: a failed send keeps it for the next try. A timed-out send may
+// have reached the agent, so it is never typed again: it stays listed as
+// failed ('unseen') and the device that sent it puts it back into the message
+// field for the user to check. A first message behind a startup dialog is held
+// but typed by coreCreate.ts (`manual`) until it hands it over. When the agent
+// is gone instead (exited, stopped, or fell back to a shell) they are dropped
+// here, and the device that sent them puts them back into the message field
+// (app/composables/useOutbox.ts). Never typed into a shell.
 // The queue is kept on disk (`store`, DATA_DIR/held.json in state.ts) so that a
 // restart of wherdr resumes it: a message whose send the restart cut is 'unseen'
 // (it may have been typed), and so is one its holder had not handed over yet (the
 // holder may have typed it, and is gone): its device puts it back for the user to check.
-// An 'unseen' one stays listed while that Codex runs, never typed: a device that
+// An 'unseen' one stays listed while that agent runs, never typed: a device that
 // showed it held, even offline meanwhile, puts it back when it next sees it.
 import fs from 'node:fs'
 import type { Pane, QueuedMessage } from '../../shared/types'
 import { writeJsonAtomicSync } from './atomicWrite'
 import { CLIENT_ID } from './delivered'
 
-const ready = (p: Pane) => p.agent === 'codex' && !p.installing && !p.stopped && p.status !== 'working' && p.status !== 'blocked'
+const heldAgent = (p: Pane) => p.agent === 'codex' || p.agent === 'pi'
+const ready = (p: Pane) => heldAgent(p) && !p.installing && !p.stopped && p.status !== 'working' && p.status !== 'blocked'
 // Timed out, or the connection lost during the send (failure() in coreInput.ts): it may have been typed.
 const mayHaveReached = (e: unknown) => (e as { code?: string })?.code === 'timeout' || (e as { unconfirmed?: boolean })?.unconfirmed === true
 
@@ -105,12 +106,12 @@ export function createHeld(send: (p: Pane, q: QueuedMessage) => Promise<unknown>
       save()
     },
     // With each new state: lists the waiting messages on their panes, types the
-    // oldest one into a Codex that is ready, drops those of a Codex that is gone.
+    // oldest one into an agent that is ready, drops those whose agent is gone.
     apply(panes: Pane[]) {
       const before = held.size
       for (const [address, list] of held) {
         const p = panes.find(x => x.coreAddress === address)
-        if (!p || p.agent !== 'codex' || p.stopped) { held.delete(address); continue }
+        if (!p || !heldAgent(p) || p.stopped) { held.delete(address); continue }
         const next = list.find(q => q.state === 'held' && !manual.has(q.id))
         if (next && ready(p) && !sending.has(address)) {
           sending.set(address, next.id)

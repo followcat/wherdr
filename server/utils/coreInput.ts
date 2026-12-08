@@ -158,6 +158,7 @@ export function suppliedClientId(raw: unknown): string | null {
 interface SendOptions {
   beforeSend?: () => Promise<void>
   holdWhileInstalling?: boolean
+  holdWhileWorking?: boolean
   /** Only the held worker can advance its queue entry to a send. */
   held?: QueuedMessage
 }
@@ -191,7 +192,12 @@ export async function coreSend(deps: CoreInputDeps, b: { pane_id?: unknown, text
   }
   if (!text.trim() || isBareBang(text)) throw new HerdrError('empty', 'Empty message')
   if (text.length > MAX_TEXT) throw new HerdrError('too_large', 'Message too large')
-  if (options.holdWhileInstalling && p.installing && deps.held) {
+  const holdPi = Boolean(
+    options.holdWhileWorking &&
+    p.agent === 'pi' &&
+    (p.status === 'working' || p.status === 'blocked' || p.queued?.some(q => q.state === 'held')),
+  )
+  if (!options.held && deps.held && ((options.holdWhileInstalling && p.installing) || holdPi)) {
     if (mem) checkRepeat(mem, terminal, text, b.force, p.queued)
     keepPastes(text, b.pastes)
     const queued = deps.held.hold(p, text, id)
