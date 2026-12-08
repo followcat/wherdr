@@ -11,7 +11,7 @@ export const cleanTitle = (title: string | null | undefined) =>
   maskCreds((title || '').replace(/^[^\p{L}\p{N}~/]+/u, '').trim())
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', 'nu', 'pwsh', 'login', 'tmux', 'screen'])
-const GENERIC_AGENTS = new Set(['claude', 'claude code', 'codex', 'gemini', 'gemini cli', 'opencode', 'kimi', 'agent', 'agy', 'antigravity', ...CMD_GENERIC_TITLES])
+const GENERIC_AGENTS = new Set(['claude', 'claude code', 'codex', 'gemini', 'gemini cli', 'opencode', 'pi', 'kimi', 'agent', 'agy', 'antigravity', ...CMD_GENERIC_TITLES])
 
 const baseName = (dir: string | null | undefined) =>
   (dir || '').replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() || ''

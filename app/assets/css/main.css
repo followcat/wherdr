@@ -196,6 +196,7 @@
   --claude: #d77757;
   --codex: #7a9dff;
   --omp: #c467e0;
+  --pi: var(--ochre);
 
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -396,6 +397,7 @@ body.short-bottom { --safe-bottom: 0px; }
 .global-search-role.claude { color: var(--claude); }
 .global-search-role.codex { color: var(--codex); }
 .global-search-role.omp { color: var(--omp); }
+.global-search-role.pi { color: var(--pi); }
 .global-search-note { display: flex; align-items: center; gap: 10px; margin: 18px 16px; font: 400 12px/1.4 var(--mono); color: var(--muted); }
 .global-search-note .bad { color: var(--rose); }
 .global-search-note > span { display: inline-flex; align-items: center; gap: 10px; }
@@ -779,6 +781,7 @@ body.short-bottom { --safe-bottom: 0px; }
 .avatar.claude { color: var(--claude); }
 .avatar.codex { color: var(--codex); }
 .avatar.omp { color: var(--omp); }
+.avatar.pi { color: var(--pi); }
 .avatar.gemini { color: var(--blue); }
 .avatar.opencode { color: var(--green); }
 .avatar.kimi { color: var(--mauve); }
@@ -1140,6 +1143,7 @@ body.kb #termWrap { overflow: hidden; }
 .msg-who.claude .iconify { color: var(--claude); }
 .msg-who.codex .iconify { color: var(--codex); }
 .msg-who.omp .iconify { color: var(--omp); }
+.msg-who.pi .iconify { color: var(--pi); }
 
 /* Reply: polished markdown. */
 .md { font-size: 15.5px; line-height: 1.6; color: var(--text); overflow-wrap: anywhere; }
@@ -1271,10 +1275,11 @@ body.kb #termWrap { overflow: hidden; }
   pointer-events: none;
 }
 .md-body .tw-trail > .tw-front::before { opacity: .4; }
-/* Color of the cipher effect per agent: Claude orange, Codex blue, omp magenta, accent otherwise. */
+/* Color of the cipher effect per agent: Claude orange, Codex blue, omp magenta, pi ochre, accent otherwise. */
 .tw-claude { --tw-color: var(--claude); }
 .tw-codex { --tw-color: var(--codex); }
 .tw-omp { --tw-color: var(--omp); }
+.tw-pi { --tw-color: var(--pi); }
 .md-body blockquote { margin: 0 0 .75em; padding: 2px 0 2px 14px; border-left: 2px solid var(--mauve); color: var(--text-3); }
 .md-body table { border-collapse: collapse; display: block; overflow-x: auto; font-size: 13.5px; margin: 0 0 .9em; max-width: 100%; }
 .md-body th, .md-body td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
@@ -1771,6 +1776,7 @@ body.kb .composer { padding-bottom: 8px; }
 :is(.composer, .omp-run)[data-agent="claude"] { --fx-base: var(--claude); --fx-2: var(--ring-2, var(--accent)); }
 :is(.composer, .omp-run)[data-agent="codex"] { --fx-base: var(--codex); --fx-2: var(--ring-2, var(--accent)); }
 :is(.composer, .omp-run)[data-agent="omp"], .tools.omp-console:not(.omp-run) { --fx-base: var(--omp); --fx-2: var(--ring-2, var(--accent)); }
+:is(.composer, .omp-run)[data-agent="pi"] { --fx-base: var(--pi); --fx-2: var(--ring-2, var(--accent)); }
 .tools.omp-run { --omp-color: var(--fx-base); }
 /* omp themes: their accent is the omp magenta's neighbour; glide the cyan / blue instead. */
 :root[data-theme="omp"] :is(.composer[data-agent="omp"], .omp-run[data-agent="omp"], .tools.omp-console:not(.omp-run)) { --fx-2: var(--teal); }
@@ -3599,6 +3605,7 @@ button.msg-ref:is(:hover, :focus-visible) { border-color: color-mix(in srgb, var
 .chat-skel .skel-who.claude { background: color-mix(in srgb, var(--claude) 45%, transparent); }
 .chat-skel .skel-who.codex { background: color-mix(in srgb, var(--codex) 45%, transparent); }
 .chat-skel .skel-who.omp { background: color-mix(in srgb, var(--omp) 45%, transparent); }
+.chat-skel .skel-who.pi { background: color-mix(in srgb, var(--pi) 45%, transparent); }
 .chat-skel .skel-tool { display: flex; align-items: center; gap: 10px; width: min(60%, 360px); padding: 7px 10px; border: 1px solid var(--line-soft); }
 .chat-skel .skel-tool span { flex: none; width: 12px; height: 12px; border: 1px solid var(--line); }
 .chat-skel .skel-tool .skel { margin: 0; }
