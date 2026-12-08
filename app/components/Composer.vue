@@ -151,6 +151,7 @@ const readOnly = computed(() => Boolean(props.pane?.stopped || props.pane?.promp
 // Offline, no Stop: UChatPromptSubmit ignores `disabled` in "streaming" mode.
 // omp running the user's "!" / "$" command stays idle: Stop cancels the command.
 const shellRun = computed(() => Boolean(props.pane && props.pane.agent === 'omp' && props.pane.ompShell && props.pane.status !== 'working'))
+const piBusy = computed(() => Boolean(props.pane && props.pane.agent === 'pi' && (props.pane.status === 'working' || props.pane.status === 'blocked')))
 // Right after Send the button stays Send (inert) a moment: a double tap must
 // not stop the agent the message just reached.
 const SEND_GUARD_MS = 1500
@@ -206,7 +207,13 @@ function onKeydown(e: KeyboardEvent) {
     useSuggestion()
     return
   }
-  if (enterSends.value && e.key === 'Enter' && !e.shiftKey && !imeComposing(e) && !text.value.trim()) {
+  if (piBusy.value && viaPrompt(props.pane) && !readOnly.value && e.key === 'Enter' && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && !imeComposing(e)) {
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    if (canSend.value) submit({ followUp: true })
+    return
+  }
+  if (enterSends.value && e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !imeComposing(e) && !text.value.trim()) {
     // Nothing to send (no Stop, no attachment; UChatPrompt's own submit-on-enter
     // is off then): Enter goes on to a "Your turn" card (useCardKeys on
     // document); onEmptyEnter drops the newline otherwise.
@@ -216,7 +223,7 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 function onEmptyEnter(e: KeyboardEvent) {
-  if (e.defaultPrevented || e.target !== ta.value || e.key !== 'Enter' || e.shiftKey || imeComposing(e) || !enterSends.value || typedText.value.trim()) return
+  if (e.defaultPrevented || e.target !== ta.value || e.key !== 'Enter' || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || imeComposing(e) || !enterSends.value || typedText.value.trim()) return
   e.preventDefault()
 }
 onMounted(() => window.addEventListener('keydown', onEmptyEnter))
@@ -269,7 +276,8 @@ const hint = computed(() => desk.value && !stopMode.value)
 
 // A task's agent told something: if it waited on a question, its task leaves Tasks to review at once (POST /api/pm/answer).
 const answered = (p?: Pane) => { if (p?.task && p.coreAddress) api('/api/pm/answer', { id: p.task, terminal: p.coreAddress }).then(taskChanged, () => {}) }
-async function submit() {
+async function submit(opts?: { followUp?: boolean } | Event) {
+  const followUp = Boolean(opts && 'followUp' in opts && opts.followUp)
   if (readOnly.value) return toast(t('Sending unavailable offline'), true)
   if (stopMode.value) return interrupt()
   if (attachments.value.some(a => a.error)) return toast(t('Remove the attachment that failed'), true)
@@ -309,7 +317,7 @@ async function submit() {
     rememberPastes(pastes)
     haptic()
     emit('sent', null)
-    outboxSend(p, props.paneId, msg).then(() => { if (block) checklist.confirmSent(block.marks); emit('sent', null); answered(p) }, (err: Error) => toast(err.message, true))
+    outboxSend(p, props.paneId, msg, followUp).then(() => { if (block) checklist.confirmSent(block.marks); emit('sent', null); answered(p) }, (err: Error) => toast(err.message, true))
     return
   }
   sending.value = true
@@ -331,7 +339,7 @@ async function submit() {
     let queued: QueuedMessage | null = null
     if (prompt && free >= 0) {
       if (!(await choose(props.paneId, free, prompt.options[free]!.label, prompt.identity, { text: msg, question: prompt.question }))) return giveBack()
-    } else queued = await sendMessage(p, props.paneId, msg)
+    } else queued = await sendMessage(p, props.paneId, msg, undefined, undefined, false, followUp)
     if (block) checklist.confirmSent(block.marks)
     rememberSent(typed)
     for (const a of atts) releaseAtt(a, true)
@@ -686,6 +694,7 @@ function openPlus() {
   ]
   if (p.agent) {
     items.push({ kind: 'separator' })
+    if (piBusy.value && viaPrompt(p)) items.push({ label: t('Queue follow-up'), icon: 'i-lucide-list-plus', desc: t('Send after the current turn finishes'), kbds: ['alt', 'enter'], disabled: !canSend.value, run: () => submit({ followUp: true }) })
     items.push({ kind: 'command', cmd: 'esc', desc: t('Interrupt agent'), run: () => props.sendKeys(['esc']) })
     if (hasSlashList(p.agent) && !text.value) items.push({ kind: 'command', cmd: '/', desc: t('Browse commands and skills'), run: browseSlash })
     for (const [cmd, desc] of SLASH[p.agent] || []) {
@@ -871,6 +880,7 @@ defineExpose({
         <!-- Public marker (docs/plugins.md): plugins append their buttons here, before Send. -->
         <span data-wherdr="composer-actions" class="composer-actions" />
         <span v-if="hint && suggestion" class="prompt-hint"><UKbd value="tab" size="sm" /> {{ t('suggestion') }} <span class="sep">·</span> <UKbd value="enter" size="sm" /> {{ t('send') }}</span>
+        <span v-else-if="hint && pane?.agent === 'pi' && pane.status === 'working'" class="prompt-hint"><UKbd value="enter" size="sm" /> {{ t('steer') }} <span class="sep">·</span> <UKbd value="alt" size="sm" /><UKbd value="enter" size="sm" /> {{ t('follow-up') }} <span class="sep">·</span> <UKbd value="shift" size="sm" /><UKbd value="enter" size="sm" /> {{ t('new line') }}</span>
         <span v-else-if="hint" class="prompt-hint"><UKbd value="enter" size="sm" /> {{ t('send') }} <span class="sep">·</span> <UKbd value="shift" size="sm" /><UKbd value="enter" size="sm" /> {{ t('new line') }}</span>
         <span v-else-if="desk && escStops && stopMode && interrupting !== 'running'" class="prompt-hint" :class="{ armed: escArmed }" data-testid="esc-hint">
           <template v-if="escArmed"><UKbd value="escape" size="sm" /> {{ t('again to stop') }}</template>

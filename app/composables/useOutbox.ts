@@ -4,6 +4,7 @@
 import { reactive, watch } from 'vue'
 import type { ChatItem, Pane, QueuedMessage } from '#shared/types'
 import { type OutboxItem, type RecentSend, SendTimeout, TAB_BEAT_MS, addSending, adoptHeld, beat, chainSend, dropLanded, failLocal, fromSaved, isRepeat, mergeSaved, newOutboxId, prune, recentSends, removedElsewhere, resend, returnHeld, settle, tabOwns, toSave } from '~/utils/outbox'
+import { kindLabel } from '~/utils/format'
 import { tl } from '~/utils/i18n'
 import { sendMessage } from './useActions'
 import { ApiError, herdrState, toast } from './useHerdr'
@@ -160,8 +161,10 @@ export function outboxLanded(paneId: string, items: ChatItem[]) {
 // request fails, "Not confirmed" if its answer was lost (the network, no
 // answer in time), "Already sent at HH:MM" if the server refused it as a
 // repeat (error rethrown).
-function deliver(p: Pane | undefined, paneId: string, id: string, text: string, force = false): Promise<QueuedMessage | null> {
-  const run = chainSend(chains.get(paneId), signal => sendMessage(p, paneId, text, id, signal, force))
+const lastAgent = new Map<string, string>()
+
+function deliver(p: Pane | undefined, paneId: string, id: string, text: string, force = false, followUp = false): Promise<QueuedMessage | null> {
+  const run = chainSend(chains.get(paneId), signal => sendMessage(p, paneId, text, id, signal, force, followUp))
   chains.set(paneId, run)
   return run.then(
     (q) => { update(paneId, l => settle(l, id, q, Date.now())); return q },
@@ -181,10 +184,11 @@ function deliver(p: Pane | undefined, paneId: string, id: string, text: string, 
 }
 
 // A message: its bubble at once ("Sending…"), then the send.
-export function outboxSend(p: Pane | undefined, paneId: string, text: string): Promise<QueuedMessage | null> {
+export function outboxSend(p: Pane | undefined, paneId: string, text: string, followUp = false): Promise<QueuedMessage | null> {
+  if (p?.agent) lastAgent.set(paneId, p.agent)
   const id = newOutboxId()
-  update(paneId, l => addSending(l, id, text, Date.now()))
-  return deliver(p, paneId, id, text)
+  update(paneId, l => addSending(l, id, text, Date.now(), followUp))
+  return deliver(p, paneId, id, text, false, followUp)
 }
 
 // Retry of a message the server never got (or may have: the server never
@@ -192,8 +196,9 @@ export function outboxSend(p: Pane | undefined, paneId: string, text: string): P
 export function outboxRetry(p: Pane | undefined, paneId: string, id: string, force = false): Promise<QueuedMessage | null> {
   const q = outboxFor(paneId).find(x => x.id === id)
   if (!q) return Promise.resolve(null)
+  if (p?.agent) lastAgent.set(paneId, p.agent)
   update(paneId, l => resend(l, id))
-  return deliver(p, paneId, id, q.text, force)
+  return deliver(p, paneId, id, q.text, force, Boolean(q.followUp))
 }
 
 // Cancel of a message the server never got: its text (photo paths included).
@@ -225,6 +230,7 @@ export function outboxPrune(paneId: string, server: QueuedMessage[], delivered?:
 // changes nothing.
 export function outboxSync(paneId: string, p: Pane | undefined, stateOk: boolean) {
   if (!stateOk) return
+  if (p?.agent) lastAgent.set(paneId, p.agent)
   const server = p?.queued || []
   const gone = !p || Boolean(p.stopped)
   const shown = outboxFor(paneId)
@@ -235,12 +241,14 @@ export function outboxSync(paneId: string, p: Pane | undefined, stateOk: boolean
   const { kept, back } = returnHeld(list.filter(q => !elsewhere.has(q.id)), server, gone)
   if (back.length || elsewhere.size) update(paneId, () => kept)
   if (back.length) {
+    const agent = p?.agent || lastAgent.get(paneId)
     for (const text of back) restoreDraft(useDraft(paneId), text, [], true)
     toast(gone
-      ? tl('Codex stopped before your message reached it: it is back in the field')
-      : tl('Codex may not have received your message: it is back in the field, check before sending it again'))
+      ? (agent ? tl(`${kindLabel(agent)} stopped before your message reached it: it is back in the field`) : tl('The agent stopped before your message reached it: it is back in the field'))
+      : (agent ? tl(`${kindLabel(agent)} may not have received your message: it is back in the field, check before sending it again`) : tl('The agent may not have received your message: it is back in the field, check before sending it again')))
   }
   outboxPrune(paneId, server, p?.delivered)
+  if (!outboxFor(paneId).length && !unsure.has(paneId) && !server.some(q => q.state === 'held')) lastAgent.delete(paneId)
 }
 watch(herdrState, (s) => {
   const held = s.ok ? s.panes.filter(p => p.queued?.some(q => q.state === 'held')).map(p => p.id) : []

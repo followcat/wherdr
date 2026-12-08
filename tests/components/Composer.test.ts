@@ -7,9 +7,11 @@ import { createError, readBody } from 'h3'
 import { defineComponent, h, nextTick, ref } from 'vue'
 import { UApp } from '#components'
 import Composer from '~/components/Composer.vue'
-import { eventsOpen } from '~/composables/useHerdr'
-import { outboxFor } from '~/composables/useOutbox'
-import type { Pane } from '#shared/types'
+import { eventsOpen, desk, setToaster } from '~/composables/useHerdr'
+import { useDraft } from '~/composables/useDraft'
+import { outboxFor, outboxRetry, outboxSync } from '~/composables/useOutbox'
+import { menuState } from '~/composables/useUi'
+import type { Pane, QueuedMessage } from '#shared/types'
 
 // An agent kind without a model picker: the test stays on the field and the send button.
 const pane = (id: string, status: Pane['status'] = 'idle'): Pane => ({
@@ -22,14 +24,34 @@ const release = () => pending.shift()?.()
 // The next send once it reached the server (sends of a conversation go one after the other).
 const releaseNext = async () => { await vi.waitFor(() => expect(pending.length).toBeGreaterThan(0)); release() }
 const prompts: string[] = []
+const promptBodies: Record<string, unknown>[] = []
+let promptFail = false
+let nextHeldReply: QueuedMessage | null = null
 // Bubbles of a conversation the server has not answered yet.
 const sendingIn = (paneId: string) => outboxFor(paneId).filter(q => q.state === 'sending')
 registerEndpoint('/api/prompt', {
   method: 'POST',
   handler: async (event) => {
+    if (promptFail) {
+      promptFail = false
+      const body = await readBody<{ text: string } & Record<string, unknown>>(event)
+      prompts.push(body.text)
+      promptBodies.push(body)
+      throw createError({ statusCode: 400, statusMessage: 'prompt refused' })
+    }
+    if (nextHeldReply) {
+      const queued = nextHeldReply
+      nextHeldReply = null
+      const body = await readBody<{ text: string } & Record<string, unknown>>(event)
+      prompts.push(body.text)
+      promptBodies.push(body)
+      return { ok: true, queued }
+    }
     const { promise, resolve } = Promise.withResolvers<{ ok: boolean }>()
     pending.push(() => resolve({ ok: true }))
-    prompts.push((await readBody<{ text: string }>(event)).text)
+    const body = await readBody<{ text: string } & Record<string, unknown>>(event)
+    prompts.push(body.text)
+    promptBodies.push(body)
     return promise
   },
 })
@@ -490,5 +512,204 @@ describe('Composer attachments (AttachTile)', () => {
     await att()[0]!.find('[data-slot="remove"]').trigger('click')
     expect(att()).toHaveLength(0)
     vi.restoreAllMocks()
+  })
+})
+
+describe('Composer pi busy turn & follow-up UX', () => {
+  const toasts: { title?: string }[] = []
+
+  beforeEach(() => {
+    eventsOpen.value = true
+    pending.length = 0
+    promptBodies.length = 0
+    prompts.length = 0
+    promptFail = false
+    nextHeldReply = null
+    toasts.length = 0
+    menuState.open = false
+    menuState.items = []
+    setToaster({ clear: () => {}, add: (t: { title?: string }) => toasts.push(t) } as unknown as Parameters<typeof setToaster>[0])
+  })
+
+  afterEach(() => {
+    eventsOpen.value = false
+    desk.value = false
+    menuState.open = false
+    menuState.items = []
+    setToaster(null as never)
+  })
+
+  it('steers on plain Enter and queues follow_up: true once on Alt+Enter while pi is working or blocked', async () => {
+    const working = pane('pi-busy-1', 'working')
+    const w = await mountSuspended(Composer, { props: { pane: working, paneId: working.id, sendKeys: async () => {} } })
+    const field = w.find('textarea')
+
+    await field.setValue('Course correct now')
+    await field.trigger('keydown', { key: 'Enter' })
+    await releaseNext()
+    await vi.waitFor(() => expect(promptBodies).toHaveLength(1))
+    expect(promptBodies[0]).toMatchObject({ text: 'Course correct now' })
+    expect('follow_up' in promptBodies[0]!).toBe(false)
+
+    // Empty Alt+Enter while working sends nothing and triggers no interrupt.
+    await field.trigger('keydown', { key: 'Enter', altKey: true })
+    await flushPromises()
+    expect(promptBodies).toHaveLength(1)
+
+    await field.setValue('Then summarize')
+    await field.trigger('keydown', { key: 'Enter', altKey: true })
+    await releaseNext()
+    await flushPromises()
+    expect(pending).toHaveLength(0)
+    expect(toasts).toEqual([])
+    await vi.waitFor(() => expect(promptBodies).toHaveLength(2))
+    expect(promptBodies[1]).toMatchObject({ text: 'Then summarize', follow_up: true })
+    w.unmount()
+
+    // Also works when pi is blocked without a structured prompt, and ignores when blocked with one.
+    const blk = pane('pi-busy-2', 'blocked')
+    const w2 = await mountSuspended(Composer, { props: { pane: blk, paneId: blk.id, sendKeys: async () => {} } })
+    await w2.find('textarea').setValue('After permission')
+    await w2.find('textarea').trigger('keydown', { key: 'Enter', altKey: true })
+    await releaseNext()
+    await vi.waitFor(() => expect(promptBodies).toHaveLength(3))
+    expect(promptBodies[2]).toMatchObject({ text: 'After permission', follow_up: true })
+    w2.unmount()
+
+    const askBlk: Pane = { ...pane('pi-busy-3', 'blocked'), prompt: { identity: 'id1', question: 'Confirm?', cursor: 0, options: [{ label: 'Yes', hint: null }] } }
+    const w3 = await mountSuspended(Composer, { props: { pane: askBlk, paneId: askBlk.id, sendKeys: async () => {} } })
+    await w3.find('textarea').setValue('Not a follow-up')
+    await w3.find('textarea').trigger('keydown', { key: 'Enter', altKey: true })
+    await flushPromises()
+    expect(promptBodies).toHaveLength(3)
+    w3.unmount()
+  })
+
+  it('offers Queue follow-up in the + menu only when pi is busy via /api/prompt', async () => {
+    const idleW = await mountSuspended(Composer, { props: { pane: pane('pi-plus-idle', 'idle'), paneId: 'pi-plus-idle', sendKeys: async () => {} } })
+    await idleW.find('[aria-label="Photo, file, paste, commands"]').trigger('click')
+    expect(menuState.items.some(i => i.label === 'Queue follow-up')).toBe(false)
+    idleW.unmount()
+
+    const codexW = await mountSuspended(Composer, { props: { pane: { ...pane('codex-plus', 'working'), agent: 'codex' }, paneId: 'codex-plus', sendKeys: async () => {} } })
+    await codexW.find('[aria-label="Photo, file, paste, commands"]').trigger('click')
+    expect(menuState.items.some(i => i.label === 'Queue follow-up')).toBe(false)
+    codexW.unmount()
+
+    const blkW = await mountSuspended(Composer, { props: { pane: pane('pi-plus-blk', 'blocked'), paneId: 'pi-plus-blk', sendKeys: async () => {} } })
+    await blkW.find('[aria-label="Photo, file, paste, commands"]').trigger('click')
+    expect(menuState.items.some(i => i.label === 'Queue follow-up')).toBe(true)
+    blkW.unmount()
+
+    const askBlkPane: Pane = { ...pane('pi-plus-ask', 'blocked'), prompt: { identity: 'id2', question: 'Confirm?', cursor: 0, options: [{ label: 'Yes', hint: null }] } }
+    const askBlkW = await mountSuspended(Composer, { props: { pane: askBlkPane, paneId: askBlkPane.id, sendKeys: async () => {} } })
+    await askBlkW.find('[aria-label="Photo, file, paste, commands"]').trigger('click')
+    expect(menuState.items.some(i => i.label === 'Queue follow-up')).toBe(false)
+    askBlkW.unmount()
+
+    const busyW = await mountSuspended(Composer, { props: { pane: pane('pi-plus-work', 'working'), paneId: 'pi-plus-work', sendKeys: async () => {} } })
+    await busyW.find('[aria-label="Photo, file, paste, commands"]').trigger('click')
+    const disabledItem = menuState.items.find(i => i.label === 'Queue follow-up')
+    expect(disabledItem).toMatchObject({ label: 'Queue follow-up', icon: 'i-lucide-list-plus', kbds: ['alt', 'enter'], disabled: true })
+
+    await busyW.find('textarea').setValue('Check coverage next')
+    await busyW.find('[aria-label="Photo, file, paste, commands"]').trigger('click')
+    const enabledItem = menuState.items.find(i => i.label === 'Queue follow-up')
+    expect(enabledItem?.disabled).toBe(false)
+    expect(menuState.items.filter(i => i.kind === 'command').map(i => i.cmd)).toEqual(['esc', '/compact', '/new', '/session', '/tree', '/reload'])
+
+    enabledItem!.run!()
+    await releaseNext()
+    await vi.waitFor(() => expect(promptBodies).toHaveLength(1))
+    expect(promptBodies[0]).toMatchObject({ text: 'Check coverage next', follow_up: true })
+    busyW.unmount()
+  })
+
+  it('shows the desktop steer / follow-up / new line hint when typing into working pi', async () => {
+    desk.value = true
+    const w = await mountSuspended(Composer, { props: { pane: pane('pi-hint', 'working'), paneId: 'pi-hint', sendKeys: async () => {}, escStops: true } })
+    expect(w.find('[data-testid="esc-hint"]').exists()).toBe(true)
+
+    await w.find('textarea').setValue('Steer me')
+    await nextTick()
+    const hintText = w.find('.prompt-hint').text()
+    expect(hintText).toContain('steer')
+    expect(hintText).toContain('follow-up')
+    expect(hintText).toContain('new line')
+
+    await w.setProps({ pane: pane('pi-hint', 'idle') })
+    await nextTick()
+    const idleHint = w.find('.prompt-hint').text()
+    expect(idleHint).toContain('send')
+    expect(idleHint).not.toContain('steer')
+    w.unmount()
+  })
+
+  it('preserves follow_up: true on outboxRetry after a failed queued follow-up', async () => {
+    const p = pane('pi-retry', 'working')
+    const w = await mountSuspended(Composer, { props: { pane: p, paneId: p.id, sendKeys: async () => {} } })
+    promptFail = true
+    await w.find('textarea').setValue('Retry follow-up')
+    await w.find('textarea').trigger('keydown', { key: 'Enter', altKey: true })
+    await vi.waitFor(() => expect(outboxFor('pi-retry')).toMatchObject([{ text: 'Retry follow-up', state: 'failed', local: true, followUp: true }]))
+
+    const failed = outboxFor('pi-retry')
+    const retry = outboxRetry(p, p.id, failed[0]!.id)
+    await releaseNext()
+    await retry
+    await vi.waitFor(() => expect(promptBodies).toHaveLength(2))
+    expect(promptBodies[1]).toMatchObject({ text: 'Retry follow-up', follow_up: true })
+    w.unmount()
+  })
+
+  it('formats held-return and unseen toasts with the last known agent and neutral fallback when unknown', async () => {
+    const piPane = pane('pi-gone', 'working')
+    nextHeldReply = { id: 'h-pi', text: 'Next step for pi', state: 'held' }
+    const w1 = await mountSuspended(Composer, { props: { pane: piPane, paneId: piPane.id, sendKeys: async () => {} } })
+    await w1.find('textarea').setValue('Next step for pi')
+    await w1.find('textarea').trigger('keydown', { key: 'Enter', altKey: true })
+    await vi.waitFor(() => expect(outboxFor(piPane.id)).toMatchObject([{ text: 'Next step for pi', state: 'held' }]))
+    outboxSync(piPane.id, undefined, true)
+    expect(useDraft(piPane.id).text).toBe('Next step for pi')
+    expect(toasts.at(-1)?.title).toBe('Pi stopped before your message reached it: it is back in the field')
+    w1.unmount()
+
+    const piUnseen = pane('pi-unseen', 'working')
+    nextHeldReply = { id: 'h-unseen', text: 'Maybe unseen', state: 'held' }
+    const w2 = await mountSuspended(Composer, { props: { pane: piUnseen, paneId: piUnseen.id, sendKeys: async () => {} } })
+    await w2.find('textarea').setValue('Maybe unseen')
+    await w2.find('textarea').trigger('keydown', { key: 'Enter', altKey: true })
+    await vi.waitFor(() => expect(outboxFor(piUnseen.id)).toMatchObject([{ text: 'Maybe unseen', state: 'held' }]))
+    const heldId = outboxFor(piUnseen.id)[0]!.id
+    const unseenPane = { ...piUnseen, status: 'idle' as const, queued: [{ id: heldId, text: 'Maybe unseen', state: 'failed' as const, reason: 'unseen' as const }] }
+    outboxSync(piUnseen.id, unseenPane, true)
+    expect(toasts.at(-1)?.title).toBe('Pi may not have received your message: it is back in the field, check before sending it again')
+    const countAfterUnseen = toasts.length
+    outboxSync(piUnseen.id, unseenPane, true)
+    expect(outboxFor(piUnseen.id)).toEqual([])
+    expect(toasts).toHaveLength(countAfterUnseen)
+    w2.unmount()
+
+    const codexPane: Pane = { ...pane('codex-gone', 'working'), agent: 'codex' }
+    outboxSync(codexPane.id, { ...codexPane, queued: [{ id: 'h-cdx', text: 'Codex follow', state: 'held' }] }, true)
+    outboxSync(codexPane.id, { ...codexPane, stopped: true, queued: [] }, true)
+    expect(toasts.at(-1)?.title).toBe('Codex stopped before your message reached it: it is back in the field')
+
+    const unknownGone: Pane = { ...pane('unk-gone', 'working'), agent: '' }
+    outboxSync(unknownGone.id, { ...unknownGone, queued: [{ id: 'h-unk', text: 'Lost owner', state: 'held' }] }, true)
+    outboxSync(unknownGone.id, undefined, true)
+    expect(toasts.at(-1)?.title).toBe('The agent stopped before your message reached it: it is back in the field')
+    expect(toasts.at(-1)?.title).not.toContain('Shell')
+
+    const unknownUnseen: Pane = { ...pane('unk-unseen', 'idle'), agent: '' }
+    outboxSync(unknownUnseen.id, { ...unknownUnseen, queued: [{ id: 'h-unk2', text: 'Check owner', state: 'held' }] }, true)
+    const unkUnseenPane = { ...unknownUnseen, queued: [{ id: 'h-unk2', text: 'Check owner', state: 'failed' as const, reason: 'unseen' as const }] }
+    outboxSync(unknownUnseen.id, unkUnseenPane, true)
+    expect(toasts.at(-1)?.title).toBe('The agent may not have received your message: it is back in the field, check before sending it again')
+    expect(toasts.at(-1)?.title).not.toContain('Shell')
+    const countAfterUnk = toasts.length
+    outboxSync(unknownUnseen.id, unkUnseenPane, true)
+    expect(outboxFor(unknownUnseen.id)).toEqual([])
+    expect(toasts).toHaveLength(countAfterUnk)
   })
 })

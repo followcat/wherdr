@@ -312,4 +312,21 @@ describe('outbox: Not confirmed, Already sent, delivered ids', () => {
     expect(prune(box, [], T0 + 1000 + SETTLED_MS, T0 + 1000 + SETTLED_MS)).toEqual([])
     expect(prune(failed(), [], T0 + 1000, 0, ['w-b'])).toEqual(failed())
   })
+
+  it('preserves followUp across local failures, retries, and reloads without adding it to plain sends', () => {
+    const plain = addSending([], 'w-p', 'plain', T0)
+    expect('followUp' in plain[0]!).toBe(false)
+    expect('followUp' in failLocal(plain, 'w-p')[0]!).toBe(false)
+
+    const sending = addSending([], 'w-f', 'follow-up', T0, true)
+    expect(sending).toEqual([{ id: 'w-f', text: 'follow-up', at: T0, state: 'sending', followUp: true }])
+    const failedOnce = failLocal(sending, 'w-f')
+    expect(failedOnce).toEqual([expect.objectContaining({ id: 'w-f', state: 'failed', local: true, followUp: true })])
+    const retried = resend(failedOnce, 'w-f')
+    expect(retried).toEqual([{ id: 'w-f', text: 'follow-up', at: T0, state: 'sending', followUp: true }])
+    const restored = fromSaved(JSON.parse(JSON.stringify({ p1: toSave(failedOnce) })))
+    expect(restored.boxes.p1).toEqual([expect.objectContaining({ id: 'w-f', state: 'failed', local: true, followUp: true })])
+    const settled = settle(retried, 'w-f', { id: 'w-f', text: 'follow-up', at: T0 + 500, state: 'held', reason: 'busy' }, T0 + 500)
+    expect('followUp' in settled[0]!).toBe(false)
+  })
 })

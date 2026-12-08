@@ -244,7 +244,10 @@ Claude Code, Codex, Devin, Command Code, Antigravity, Hermes Agent and Pi termin
   HH:MM** with **Send anyway** / **Cancel**, see [Conversations on hc](core.md#conversations); a message sent while
   wherdr types a wake or another of its own messages into the agent waits for it, then goes;
   while Codex installs or updates itself, a message waits as **Queued · sent when Codex is ready**,
-  and comes back into the field if Codex exits instead, see [Codex updates](quotas.md#codex-updates)), attach or paste
+  and comes back into the field if Codex exits instead, see [Codex updates](quotas.md#codex-updates);
+  while Pi works, **Enter** sends right away to steer the turn, whereas **Alt+Enter** (or
+  **Queue follow-up** in **+**) holds the message in wherdr until the turn ends and returns it to
+  the field if Pi stops before it arrives or delivery cannot be confirmed), attach or paste
   photos and the files the agent can read (Claude Code: PDFs, notebooks, text and code of any
   extension; Codex: notebooks, text and code), up to **8 MB per file** (core's `terminal.put`).
   Above the field, every attachment is the same square tile (about 96 px on the phone, 120 px on

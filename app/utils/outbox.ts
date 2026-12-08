@@ -23,6 +23,9 @@ export interface OutboxItem extends Omit<QueuedMessage, 'state'> {
   // Refused: the same message was sent there at this time ("Already sent at
   // HH:MM", Send anyway / Cancel).
   repeatAt?: number
+  // Explicitly queued as a follow-up (`pi` while busy): preserved across
+  // Retry and reload while still local.
+  followUp?: boolean
 }
 
 // A record the server no longer lists (the agent took the message) stays
@@ -43,8 +46,8 @@ export const LOCAL_MAX_MS = 24 * 3600_000
 let seq = 0
 export const newOutboxId = () => `w-${Date.now().toString(36)}${(seq++ % 1296).toString(36).padStart(2, '0')}${Math.random().toString(36).slice(2, 6)}`
 
-export function addSending(list: OutboxItem[], id: string, text: string, at: number): OutboxItem[] {
-  return [...list, { id, text, at, state: 'sending' }]
+export function addSending(list: OutboxItem[], id: string, text: string, at: number, followUp = false): OutboxItem[] {
+  return [...list, { id, text, at, state: 'sending', ...(followUp ? { followUp: true } : {}) }]
 }
 
 // The server answered: its record replaces the bubble (same id; the time of
@@ -59,13 +62,14 @@ export function settle(list: OutboxItem[], id: string, server: QueuedMessage | n
 // The request failed: the bubble stays, "Not sent" (or `why`: "Not
 // confirmed", "Already sent"), with Retry / Cancel.
 export function failLocal(list: OutboxItem[], id: string, why: Pick<OutboxItem, 'lost' | 'repeatAt'> = {}): OutboxItem[] {
-  return list.map(q => (q.id === id ? { id: q.id, text: q.text, at: q.at, state: 'failed', local: true, ...kept(why) } : q))
+  return list.map(q => (q.id === id ? { id: q.id, text: q.text, at: q.at, state: 'failed', local: true, ...keptFollowUp(q), ...kept(why) } : q))
 }
 const kept = (q: Pick<OutboxItem, 'lost' | 'repeatAt'>) => ({ ...(q.lost ? { lost: true } : {}), ...(typeof q.repeatAt === 'number' ? { repeatAt: q.repeatAt } : {}) })
+const keptFollowUp = (q: Pick<OutboxItem, 'followUp'>) => (q.followUp ? { followUp: true } : {})
 
 // Retry of a message the server never got: sending again, same bubble.
 export function resend(list: OutboxItem[], id: string): OutboxItem[] {
-  return list.map(q => (q.id === id ? { id: q.id, text: q.text, at: q.at, state: 'sending' } : q))
+  return list.map(q => (q.id === id ? { id: q.id, text: q.text, at: q.at, state: 'sending', ...keptFollowUp(q) } : q))
 }
 
 // A new server state: the records it lists win (shown from its state from now
@@ -113,7 +117,7 @@ export function prune(list: OutboxItem[], server: QueuedMessage[], now: number, 
 export type SavedOutbox = Record<string, OutboxItem[]>
 export function toSave(list: OutboxItem[], tab?: string): OutboxItem[] {
   return list.filter(q => q.local || q.state === 'sending' || q.state === 'held')
-    .map(q => q.state === 'held' && !q.local ? { id: q.id, text: q.text, at: q.at, state: 'held' as const } : ({ id: q.id, text: q.text, at: q.at, state: 'failed' as const, local: true, ...kept(q), ...(q.unsure || q.state === 'sending' ? { unsure: true, ...(tab ? { tab } : {}) } : {}) }))
+    .map(q => q.state === 'held' && !q.local ? { id: q.id, text: q.text, at: q.at, state: 'held' as const } : ({ id: q.id, text: q.text, at: q.at, state: 'failed' as const, local: true, ...keptFollowUp(q), ...kept(q), ...(q.unsure || q.state === 'sending' ? { unsure: true, ...(tab ? { tab } : {}) } : {}) }))
 }
 const isHeld = (q: OutboxItem) => q.state === 'held' && !q.local
 export function fromSaved(raw: unknown, mine: (q: OutboxItem) => boolean = () => true): { boxes: SavedOutbox, back: SavedOutbox } {
@@ -123,7 +127,7 @@ export function fromSaved(raw: unknown, mine: (q: OutboxItem) => boolean = () =>
     const ok = savedItems(list)
     const still = ok.filter(q => !q.unsure).map(q => isHeld(q)
       ? { id: q.id, text: q.text, at: q.at, state: 'held' as const }
-      : { id: q.id, text: q.text, at: q.at, state: 'failed' as const, local: true, ...kept(q) })
+      : { id: q.id, text: q.text, at: q.at, state: 'failed' as const, local: true, ...keptFollowUp(q), ...kept(q) })
     // Another live tab's: left alone, neither restored nor removed here.
     const lost = ok.filter(q => q.unsure && mine(q)).map(q => ({ id: q.id, text: q.text, at: q.at, unsure: true }))
     if (still.length) boxes[paneId] = still
