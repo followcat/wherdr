@@ -523,6 +523,12 @@ export interface QuotaWindow {
 // credits (Codex): `balance` null when Codex gives no number.
 export interface QuotaCredits { unlimited: boolean, balance: number | null }
 export interface Quota { five: QuotaWindow | null, week: QuotaWindow | null, at: number, limited?: { resetsAt: number | null }, credits?: QuotaCredits }
+// Antigravity (`agy usage --json`) quota group: Gemini Models, Claude and GPT models…
+export interface AgyQuotaGroup extends Quota {
+  id: string
+  label: string
+  name: string
+}
 // Quotas of an account and machines using it (key '' = local, displayed name).
 // `key`: stable account key (shared/quotaAccount.ts), `name`: the user's name for it.
 export interface AccountQuota extends Quota { machines: { key: string, label: string }[], key: string, name?: string }
@@ -533,6 +539,8 @@ export interface Quotas {
   // Most recent reading, across all machines.
   claude: Quota | null
   codex: Quota | null
+  // Antigravity account quota groups (Gemini Models, Claude and GPT models).
+  agy?: AgyQuotaGroup[]
   // Only present when the online machines do not use the same account
   // Claude: one block per account (at least two, or one alongside machines
   // on API billing, which have no quota block).

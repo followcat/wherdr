@@ -42,6 +42,7 @@ import { fmt } from '../../shared/message'
 import { type KnownWeek, type WeekReading, codexWeekWindow } from '../../shared/codexStatus'
 import { limitState, STALE_MS } from '../../shared/quotaLimit'
 import { decodeCodexLimits, mayRefresh, noteAsked, runCodexLimits } from './codexLimitsRead'
+import { createAgyQuotaReader } from './agyQuotas'
 
 // What a quota reading needs of a machine (core's machines, coreQuotaMachines.ts).
 export type QuotaMachine = Pick<Machine, 'key' | 'label' | 'local' | 'status' | 'home' | 'fs' | 'exec'>
@@ -53,6 +54,7 @@ const coreMachineKeys = async () => coreQuotaMachineKeys((await import('./coreAd
 const TTL = 30000
 let cache: { at: number, q: Quotas } | null = null
 let readVersion = 0
+const agyQuotas = createAgyQuotaReader({ onUpdate: () => { cache = null } })
 
 type Json = Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -900,29 +902,33 @@ export async function readQuotas(force = false): Promise<Quotas> {
   // An online machine whose home could not be read counts as a failed read.
   const online = all.filter(m => m.local || m.status === 'online')
   const dismissed = readDismissed()
-  const readings = await Promise.all(online.map(async (m) => {
-    const [claudeRead, codexRead] = await Promise.all([
-      m.home ? readMachineClaude(m) : null,
-      m.home ? readCodexMachine(m.fs, m.home, codexMemo(m.key)).catch(() => null) : null,
-    ])
-    const claude = lastGoodRead(claudeGood, m.key, claudeRead, version)
-    const { q: read, seen: codexSeen } = lastGoodRead(codexGood, m.key, codexRead, version) ?? { q: null, seen: true }
-    const native = codexRead ? boundRefresh(m, codexRead) : keptRefresh(m)
-    const rolled = standing(read, native)
-    if (codexRead) void refreshCodex(m, codexRead, Date.now())
-    const kept = { claude: !claudeRead, codex: !codexRead }
-    const week = rolled?.week ? { used: rolled.week.used, resetsAt: rolled.week.resetsAt, at: rolled.at, account: rolled.account } : null
-    const known = knownWeek ? await knownWeek(m.key, week).catch(() => null) : null
-    const codex = rolled && (rolled === native ? rolled : applyCodexKnown(rolled, known, Date.now()))
-    // Every machine read gets its state (Settings lists them all); a failed
-    // read gets none, so it never looks "not set up".
-    const state = claude?.setup
-    const setup: ClaudeSetup | null = state
-      ? { key: m.key, state, installable: await canInstall(m), ...(dismissed.has(m.key) ? { dismissed: true } : {}) }
-      : null
-    return { key: m.key, label: m.label, claude: claude?.q || null, codex, codexSeen, codexNative: !!native && rolled === native, setup, kept }
-  }))
-  const q = mergeQuotas(readings, await readAccountNames())
+  const [readings, agy] = await Promise.all([
+    Promise.all(online.map(async (m) => {
+      const [claudeRead, codexRead] = await Promise.all([
+        m.home ? readMachineClaude(m) : null,
+        m.home ? readCodexMachine(m.fs, m.home, codexMemo(m.key)).catch(() => null) : null,
+      ])
+      const claude = lastGoodRead(claudeGood, m.key, claudeRead, version)
+      const { q: read, seen: codexSeen } = lastGoodRead(codexGood, m.key, codexRead, version) ?? { q: null, seen: true }
+      const native = codexRead ? boundRefresh(m, codexRead) : keptRefresh(m)
+      const rolled = standing(read, native)
+      if (codexRead) void refreshCodex(m, codexRead, Date.now())
+      const kept = { claude: !claudeRead, codex: !codexRead }
+      const week = rolled?.week ? { used: rolled.week.used, resetsAt: rolled.week.resetsAt, at: rolled.at, account: rolled.account } : null
+      const known = knownWeek ? await knownWeek(m.key, week).catch(() => null) : null
+      const codex = rolled && (rolled === native ? rolled : applyCodexKnown(rolled, known, Date.now()))
+      // Every machine read gets its state (Settings lists them all); a failed
+      // read gets none, so it never looks "not set up".
+      const state = claude?.setup
+      const setup: ClaudeSetup | null = state
+        ? { key: m.key, state, installable: await canInstall(m), ...(dismissed.has(m.key) ? { dismissed: true } : {}) }
+        : null
+      return { key: m.key, label: m.label, claude: claude?.q || null, codex, codexSeen, codexNative: !!native && rolled === native, setup, kept }
+    })),
+    agyQuotas.read(online, force).catch(() => null),
+  ])
+  const merged = mergeQuotas(readings, await readAccountNames())
+  const q: Quotas = agy?.length ? { ...merged, agy } : merged
   // A slow older poll must not replace a newer completed snapshot.
   if (version === readVersion) {
     cache = { at: Date.now(), q }
@@ -942,6 +948,7 @@ export async function quotaMachine(key: string): Promise<QuotaMachine | undefine
 export function forgetQuotas() {
   readVersion++
   cache = null
+  agyQuotas.reset()
 }
 
 // ---------------------------------------------------------------- installation

@@ -9,7 +9,8 @@ import { STALE_MS } from '../../shared/quotaLimit'
 import installer from '../../scripts/install-claude-statusline.sh?raw'
 
 // `account`, `name`: the account key and the user's name for it (machine rows).
-export interface QuotaRow { key: string, agent: 'claude' | 'codex', q: Quota, account?: string, name?: string }
+// `groupLabel`, `groupName`: model group badge & full name for Antigravity rows.
+export interface QuotaRow { key: string, agent: 'claude' | 'codex' | 'agy', q: Quota, account?: string, name?: string, groupLabel?: string, groupName?: string }
 
 // Machines whose Claude Code runs on API billing (usage without quota).
 const claudeApiKeys = (q: Quotas) => (q.claudeSetup || []).filter(s => s.state === 'api').map(s => s.key)
@@ -36,6 +37,12 @@ export function quotaRows(q: Quotas | null, hidden: readonly string[] = []): Quo
   const rows: QuotaRow[] = []
   if (q.claude && !hidden.includes('claude') && !claudeSplit(q)) rows.push({ key: 'claude', agent: 'claude', q: q.claude })
   if (q.codex && !hidden.includes('codex') && !((q.codexAccounts?.length || 0) > 0)) rows.push({ key: 'codex', agent: 'codex', q: q.codex })
+  if (q.agy?.length && !hidden.includes('agy')) {
+    for (const g of q.agy) {
+      const { id, label, name, ...quota } = g
+      rows.push({ key: `agy:${id}`, agent: 'agy', q: quota, groupLabel: label, groupName: name })
+    }
+  }
   return rows
 }
 
@@ -82,9 +89,9 @@ export function quotaBlocks(machines: readonly { key: string, name: string, quot
 }
 
 // A machine bar tab showing one machine: the shared rows and that machine's
-// own rows together, Claude first, then Codex.
+// own rows together, Claude first, then Codex, then Antigravity.
 export function tabQuotaRows(top: readonly QuotaRow[], machine: readonly QuotaRow[]): QuotaRow[] {
-  return (['claude', 'codex'] as const).flatMap(agent => [...top, ...machine].filter(r => r.agent === agent))
+  return (['claude', 'codex', 'agy'] as const).flatMap(agent => [...top, ...machine].filter(r => r.agent === agent))
 }
 
 // Claude quota status line of a machine (key '' = local), as the server read it.

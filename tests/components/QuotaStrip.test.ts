@@ -86,6 +86,27 @@ describe('QuotaStrip', () => {
     expect(cells[0]!.classes()).toContain('quota-wide')
     expect(cells[0]!.find('.quota-label').text()).toBe('Week')
   })
+
+  it('renders Antigravity model group rows with compact labels, new window state, and agy tooltip', async () => {
+    quotaNow.value = now
+    const agyRows: QuotaRow[] = [
+      { key: 'agy:gemini', agent: 'agy', groupLabel: 'Gemini', groupName: 'Gemini Models', q: { five: win(13, 260, 300), week: win(34, 5 * 1440, 10080), at: now - 60_000 } },
+      { key: 'agy:3p', agent: 'agy', groupLabel: 'Cl/GPT', groupName: 'Claude and GPT models', q: { five: { used: 0, resetsAt: null, minutes: 300, fresh: true }, week: win(54, 2 * 1440, 10080), at: now - 60_000 } },
+    ]
+    const w = await mountSuspended(QuotaStrip, { props: { rows: agyRows } })
+    const lines = w.findAll('.quota-row')
+    expect(lines).toHaveLength(2)
+
+    expect(lines[0]!.find('.quota-group').text()).toBe('Gemini')
+    expect(lines[0]!.find('.quota-who').attributes('title')).toContain('Antigravity · Gemini Models')
+    expect(lines[0]!.find('.quota-who small').text()).toBe('1 min')
+    expect(lines[0]!.findAll('.quota-top b').map(b => b.text())).toEqual(['87%', '66%'])
+
+    expect(lines[1]!.find('.quota-group').text()).toBe('Cl/GPT')
+    expect(lines[1]!.find('.quota-who').attributes('title')).toContain('Antigravity · Claude and GPT models')
+    expect(lines[1]!.findAll('.quota-top b').map(b => b.text())).toEqual(['100%', '46%'])
+    expect(lines[1]!.findAll('.quota-reset')[0]!.text()).toBe('new window')
+  })
 })
 
 describe('QuotaStrip with a Codex limit', () => {

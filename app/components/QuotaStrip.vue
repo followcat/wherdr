@@ -29,7 +29,9 @@ const shown = (w: QuotaWindow) => quotaShown(w, now.value, quotaDisplay.value)
 const level = (w: QuotaWindow) => quotaLevel(w, now.value)
 const stale = (r: QuotaRow) => now.value - r.q.at > STALE_MS
 const unknown = (w: QuotaWindow, r: QuotaRow) => windowStale(w, r.q.at, now.value)
-const refreshTip = (r: QuotaRow) => tl(`Last read ${ago(r.q.at)}: send a message to a ${kindLabel(r.agent)} agent to refresh`)
+const refreshTip = (r: QuotaRow) => r.agent === 'agy'
+  ? tl(`Last read ${ago(r.q.at)}: Antigravity quotas refresh automatically every few minutes`)
+  : tl(`Last read ${ago(r.q.at)}: send a message to a ${kindLabel(r.agent)} agent to refresh`)
 // Tooltip of a `?` window: hover on a computer, a tap on a phone.
 const tipOpen = ref<string | null>(null)
 function resetLabel(w: QuotaWindow) {
@@ -81,8 +83,9 @@ function ago(at: number) {
       <p class="quota-api-label">{{ tl('Claude · API usage, no quota', 'Claude · usage API, pas de quota') }}</p>
     </div>
     <div v-for="r in rows" :key="r.key" class="quota-row" :class="{ stale: stale(r), 'quota-api': r.q.limited }">
-      <div class="quota-who" :title="`${kindLabel(r.agent)} · ${t('updated')} ${ago(r.q.at)}`">
+      <div class="quota-who" :title="`${kindLabel(r.agent)}${r.groupName ? ` · ${r.groupName}` : ''} · ${t('updated')} ${ago(r.q.at)}`">
         <AgentAvatar :agent="r.agent" />
+        <span v-if="r.groupLabel" class="quota-group">{{ r.groupLabel }}</span>
         <small><UIcon v-if="stale(r)" name="i-lucide-clock-alert" />{{ agoShort(r.q.at) }}</small>
       </div>
       <p v-if="r.q.limited" class="quota-api-label" :class="{ 'quota-limited': limit(r.q) === 'reached' }" :title="stale(r) ? refreshTip(r) : undefined" data-testid="quota-limited">{{ limitedLabel(r.q) }}</p>
