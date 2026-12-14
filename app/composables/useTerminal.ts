@@ -370,7 +370,9 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
   }
   // DEC Mode 2026 (synchronized output): a program's complete frames reach
   // xterm whole, so a clear-and-repaint swaps in one step (utils/terminalSyncOutput.ts).
-  const syncOutput = createSyncOutput({
+  // Built via a factory because dispose() permanently disables the gate while
+  // AgentView can remount the same controller cold after a parked dispose.
+  const makeSyncOutput = () => createSyncOutput({
     write: (bytes, meta, done) => performWrite(bytes, meta, done),
     onHold: () => {
       // Held back during a covered replay: the gate must not reveal on the
@@ -383,6 +385,7 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
       while (gateHeld > 0) { revealGate.written(); gateHeld-- }
     },
   })
+  let syncOutput = makeSyncOutput()
   // The deep history of this xterm: asked once, when the person scrolls back
   // to the top of what the cold attach delivered (utils/terminalDeepHistory.ts).
   const deep = { asked: false, pending: false, fromBottom: null as number | null }
@@ -615,6 +618,10 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
     // Clear before xterm handles paste, including a one-character paste.
     host.addEventListener('paste', clearVirtualModifiers, true)
     disposed = false
+    // dispose() permanently disables the syncOutput gate; recreate it for the
+    // new xterm so frames on a reopened controller are not silently dropped.
+    syncOutput.dispose()
+    syncOutput = makeSyncOutput()
     webglDropped = false
     webglDroppedAt = null
     twsRetry = 0
@@ -821,6 +828,10 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
     // only once mount() is ready for the caller to connect or show the grid.
     mounting = false
     loading.value = false
+    // If the view unmounted during the bounded font wait, park() detached the
+    // new xterm; finish wiring its listeners above so a later adopt works, but
+    // tell the leaving caller not to connect or focus a detached host.
+    if (parked) return false
     if (focusQueued) focus()
     return true
   }
@@ -1400,7 +1411,19 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
   // from here (not from entering the cross-pane cache), so a controller parked
   // inside its live view is bounded too.
   function park() {
-    if (disposed || parked || !term) return
+    if (disposed || parked) return
+    if (!term) {
+      // Unmounted while a cold mount is still downloading xterm: cancel that
+      // mount so it cannot open into a detached host or leave loading stuck.
+      if (mounting) {
+        mountSeq++
+        mounting = false
+        loading.value = false
+        el?.removeEventListener('paste', clearVirtualModifiers, true)
+        el = null
+      }
+      return
+    }
     parked = true
     el?.removeEventListener('paste', clearVirtualModifiers, true)
     // The xterm element keeps its buffer, addons and pixels: only its host
@@ -1442,7 +1465,9 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
 
   function dispose() {
     el?.removeEventListener('paste', clearVirtualModifiers, true)
+    el = null
     disposed = true
+    mountSeq++
     cancelRepaint()
     cancelFollowSettle()
     const screen = term?.element?.querySelector('.xterm-screen') as HTMLElement | null

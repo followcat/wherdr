@@ -18,6 +18,7 @@ class FakeTerm {
   element = document.createElement('div')
   modes = { mouseTrackingMode: 'none' }
   buffer = { active: { viewportY: 0, baseY: 0, length: 0, cursorY: 0 } }
+  writes: string[] = []
   constructor(init?: Record<string, unknown>) {
     if (init) Object.assign(this.options, init)
     h1.terms.push(this)
@@ -26,7 +27,11 @@ class FakeTerm {
   open(host: HTMLElement) { host.append(this.element) }
   resize(cols: number, rows: number) { this.cols = cols; this.rows = rows }
   focus() { this.textarea.focus() }
-  write(_d: unknown, cb?: () => void) { cb?.() }
+  write(d: unknown, cb?: () => void) {
+    if (d instanceof Uint8Array && d.length) this.writes.push(new TextDecoder().decode(d))
+    else if (typeof d === 'string' && d.length) this.writes.push(d)
+    cb?.()
+  }
   loadAddon() {} dispose() {} refresh() {} clearTextureAtlas() {} reset() {}
   parser = { registerCsiHandler: () => ({ dispose() {} }), registerEscHandler: () => ({ dispose() {} }) }
   attachCustomWheelEventHandler() {} attachCustomKeyEventHandler() {}
@@ -179,4 +184,96 @@ it('still releases the terminal focus when the keyboard closes after a reopen', 
     await nextTick()
     expect(ctl.hasFocus()).toBe(false)
   } finally { ctl.dispose(); wrapper.unmount() }
+})
+
+it('renders frames after a parked controller is disposed and reopened in the same AgentView', async () => {
+  const { ctl, open, wrapper } = setup()
+  try {
+    const first = await open()
+    attach(first)
+    first.receive({ type: 'terminal.frame', encoding: 'ansi', full: true, width: 47, height: 40, bytes: '' })
+    first.receive({ type: 'terminal.frame', encoding: 'ansi', width: 47, height: 40, bytes: btoa('first paint'), credit: 11 })
+    expect(h1.terms[0]!.writes.join('')).toContain('first paint')
+
+    // User switches back to Conversation (park), then the parked controller is
+    // disposed (app backgrounded / idle timeout / socket drop while parked).
+    ctl.park()
+    first.close()
+    expect(ctl.isParked()).toBe(false)
+
+    // User switches back to Terminal on the same AgentView: mount() revives the
+    // controller and must recreate syncOutput instead of silently dropping frames.
+    const second = await open()
+    attach(second)
+    second.receive({ type: 'terminal.frame', encoding: 'ansi', full: true, width: 47, height: 40, bytes: '' })
+    second.receive({ type: 'terminal.frame', encoding: 'ansi', width: 47, height: 40, bytes: btoa('reopened output'), credit: 15 })
+    expect(h1.terms[1]!.writes.join('')).toContain('reopened output')
+  } finally { ctl.dispose(); wrapper.unmount() }
+})
+
+it('renders plain and DEC 2026 frames after page hide disposes a parked controller', async () => {
+  const { ctl, open, wrapper } = setup()
+  try {
+    const first = await open()
+    attach(first)
+    first.receive({ type: 'terminal.frame', encoding: 'ansi', full: true, width: 47, height: 40, bytes: '' })
+    first.receive({ type: 'terminal.frame', encoding: 'ansi', width: 47, height: 40, bytes: btoa('before hide'), credit: 11 })
+    expect(h1.terms[0]!.writes.join('')).toContain('before hide')
+
+    // Phone PWA flow: Terminal -> Conversation (park) -> switch app / lock screen.
+    ctl.park()
+    expect(ctl.isParked()).toBe(true)
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    try {
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(ctl.isParked()).toBe(false)
+      expect(first.readyState).toBe(3)
+    } finally { hidden.mockRestore() }
+
+    // Return to PWA on the same AgentView and tap Terminal again.
+    const second = await open()
+    attach(second)
+    const syncFrame = '\x1b[?2026hhello from agy\x1b[?2026l'
+    second.receive({ type: 'terminal.frame', encoding: 'ansi', full: true, width: 47, height: 40, bytes: '' })
+    second.receive({ type: 'terminal.frame', encoding: 'ansi', width: 47, height: 40, bytes: btoa(syncFrame), credit: syncFrame.length })
+    expect(h1.terms[1]!.writes.join('')).toContain('hello from agy')
+  } finally { ctl.dispose(); wrapper.unmount() }
+})
+
+it('returns false when parked during the cold mount font wait and still adopts on reopen', async () => {
+  let resolveFonts!: () => void
+  const fontPromise = new Promise<void>((resolve) => { resolveFonts = resolve })
+  const origFonts = document.fonts
+  Object.defineProperty(document, 'fonts', {
+    configurable: true,
+    value: { load: () => fontPromise },
+  })
+  const { ctl, open, wrapper } = setup()
+  try {
+    const parent = document.createElement('div')
+    const el = document.createElement('div')
+    parent.append(el)
+    document.body.append(parent)
+    const mounting = ctl.mount(el)
+    // Wait until xterm has opened and mount() is awaiting document.fonts.load.
+    await vi.waitFor(() => expect(h1.terms).toHaveLength(1))
+    ctl.park()
+    expect(ctl.isParked()).toBe(true)
+    resolveFonts()
+    expect(await mounting).toBe(false)
+    expect(ctl.loading.value).toBe(false)
+    expect(ctl.isParked()).toBe(true)
+
+    // Reopening adopts the parked terminal and connects normally.
+    const ws = await open()
+    attach(ws)
+    ws.receive({ type: 'terminal.frame', encoding: 'ansi', full: true, width: 47, height: 40, bytes: '' })
+    ws.receive({ type: 'terminal.frame', encoding: 'ansi', width: 47, height: 40, bytes: btoa('adopted after font wait'), credit: 23 })
+    expect(h1.terms).toHaveLength(1)
+    expect(h1.terms[0]!.writes.join('')).toContain('adopted after font wait')
+  } finally {
+    Object.defineProperty(document, 'fonts', { configurable: true, value: origFonts })
+    ctl.dispose()
+    wrapper.unmount()
+  }
 })
