@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Pane } from '../shared/types'
-import { cleanTitle, maskCreds, meaningfulTitle, paneOwnTitle, paneTitle } from '../shared/paneTitle'
+import { cleanTitle, maskCreds, meaningfulTitle, paneOwnTitle, paneTitle, stripEnvCommandTitle } from '../shared/paneTitle'
 
 const pane = (overrides: Partial<Pane> = {}): Pane => ({
   id: 'w1:p1', workspace: 'w1', tab: 't1', tabLabel: null,
@@ -100,5 +100,30 @@ describe('credentials in names', () => {
   })
   it('cleanTitle masks too, so every title path is covered', () => {
     expect(cleanTitle('PROXY=http://user1:secre7@proxy.local:8080')).toBe('PROXY=http://…@proxy.local:8080')
+  })
+})
+
+describe('env-var launch command titles', () => {
+  it('drops inline env-var command prefixes and agent invocations', () => {
+    for (const title of [
+      'NODE_USE_ENV_PROXY=1 HTTP_PROXY=http://…@10.0.0.1:312',
+      'NODE_USE_ENV_PROXY=1 HTTP_PROXY=http://proxy.local:7890 HTTPS_PROXY=http://proxy.local:7890 =',
+      'NODE_USE_ENV_PROXY=1 HTTP_PROXY=http://proxy.local:7890 HTTPS_PROXY',
+      'NODE_USE_ENV_PROXY=1 agy',
+      'NODE_USE_ENV_PROXY=1 /usr/local/bin/agy --conversation=6b3f7d99-7e80-4610-906d-77db5c76ab04',
+      'env HTTP_PROXY=http://127.0.0.1:7890 claude',
+      'HTTP_PROXY=http://127.0.0.1:7890 zsh',
+    ]) {
+      expect(stripEnvCommandTitle(title, 'agy'), title).toBe('')
+      expect(meaningfulTitle({ agent: 'agy', title, cwd: '/home/user/repo' }), title).toBe('')
+    }
+    expect(paneTitle(pane({ agent: 'agy', name: null, title: 'NODE_USE_ENV_PROXY=1 HTTP_PROXY=http://…@10.0.0.1:312' }))).toBe('Antigravity')
+  })
+
+  it('keeps non-agent commands after env prefixes and normal titles mentioning env vars', () => {
+    expect(stripEnvCommandTitle('FOO=1 htop')).toBe('htop')
+    expect(stripEnvCommandTitle('Fix NODE_USE_ENV_PROXY=1 proxy bug', 'agy')).toBe('Fix NODE_USE_ENV_PROXY=1 proxy bug')
+    expect(stripEnvCommandTitle('postgres://alice:p%40ss@db.acme/app')).toBe('postgres://alice:p%40ss@db.acme/app')
+    expect(meaningfulTitle({ agent: 'agy', title: 'Review Upstream PR and PI', cwd: '/home/user/repo' })).toBe('Review Upstream PR and PI')
   })
 })

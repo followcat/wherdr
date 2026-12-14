@@ -12,14 +12,38 @@ export const cleanTitle = (title: string | null | undefined) =>
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', 'nu', 'pwsh', 'login', 'tmux', 'screen'])
 const GENERIC_AGENTS = new Set(['claude', 'claude code', 'codex', 'gemini', 'gemini cli', 'opencode', 'kimi', 'agent', 'agy', 'antigravity', 'cline', ...CMD_GENERIC_TITLES])
+const ENV_PREFIX = /^(?:env\s+)?[A-Z_][A-Z0-9_]*=\S*/
+const ENV_TOKEN = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*|=)$/
+const TRUNCATED_ENV_KEY = /^[A-Z_][A-Z0-9_]*$/
+const AGENT_BINS = new Set([...GENERIC_AGENTS, 'antigravity-cli', 'devin', 'omp', 'hermes', 'pi'])
 
 const baseName = (dir: string | null | undefined) =>
   (dir || '').replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() || ''
 
+// Shell preexec OSC titles for commands launched with inline env vars
+// ("NODE_USE_ENV_PROXY=1 HTTP_PROXY=http://…@host:312", "HTTP_PROXY=… agy")
+// carry no subject: drop the env prefix, and drop the whole title if only
+// env assignments, a truncated env key, or a bare shell/agent command remain.
+export function stripEnvCommandTitle(title: string, agent?: string | null): string {
+  const trimmed = title.trim()
+  if (!ENV_PREFIX.test(trimmed)) return trimmed
+  const tokens = trimmed.split(/\s+/)
+  let i = tokens[0] === 'env' ? 1 : 0
+  let stripped = 0
+  while (i < tokens.length && ENV_TOKEN.test(tokens[i]!)) { i++; stripped++ }
+  if (!stripped) return trimmed
+  const rest = tokens.slice(i)
+  if (!rest.length) return ''
+  if (rest.length === 1 && TRUNCATED_ENV_KEY.test(rest[0]!)) return ''
+  const cmd = baseName(rest[0]).replace(/^-/, '').toLocaleLowerCase()
+  if (SHELLS.has(cmd) || AGENT_BINS.has(cmd) || (agent && cmd === agent.toLocaleLowerCase())) return ''
+  return rest.join(' ')
+}
+
 // Title the program set and that says something: not the shell
 // prompt ("user@host: ~/dir"), not the shell name, not a path nor the folder.
 export function meaningfulTitle(p: Pick<Pane, 'title' | 'cwd' | 'agent'>): string {
-  const title = cleanTitle(p.title).replace(/\s*\|\s*\S+$/, '').trim()
+  const title = stripEnvCommandTitle(cleanTitle(p.title).replace(/\s*\|\s*\S+$/, '').trim(), p.agent)
   if (!title || /^\S+@\S+:/.test(title)) return ''
   const low = title.toLocaleLowerCase()
   const first = baseName(low.split(/\s+/)[0]).replace(/^-/, '')

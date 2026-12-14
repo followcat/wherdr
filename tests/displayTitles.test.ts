@@ -36,6 +36,8 @@ describe('titres du space', () => {
     expect(conversationSubtitle({ ...p, title: 'Customer Portal 2' }, w)).toBe('')
     expect(conversationSubtitle({ ...p, title: 'Claude Code' }, w)).toBe('')
     expect(conversationSubtitle({ ...p, title: 'claude' }, w)).toBe('')
+    expect(conversationSubtitle({ ...p, agent: 'agy', title: 'Antigravity' }, w)).toBe('')
+    expect(conversationSubtitle({ ...p, agent: 'agy', title: 'NODE_USE_ENV_PROXY=1 HTTP_PROXY=http://proxy.local:7890 HTTPS_PROXY=http://proxy.local:7890 =' }, w)).toBe('')
   })
   it('hides the generic titles of a Command Code pane, and keeps a real subject', () => {
     const cmd = { ...p, agent: 'cmd', name: 'cmd' }

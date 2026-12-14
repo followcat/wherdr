@@ -1,5 +1,5 @@
 import type { Pane, Workspace } from './types'
-import { cleanTitle, coordinatorTitle, maskCreds, paneTitle } from './paneTitle'
+import { cleanTitle, coordinatorTitle, maskCreds, paneTitle, stripEnvCommandTitle } from './paneTitle'
 import { addressOnly } from './coreInventory'
 import { CMD_GENERIC_TITLES } from './cmdAliases'
 
@@ -26,9 +26,9 @@ export function desktopHeaderTitle(p: Pane, workspace: Workspace | null | undefi
 }
 
 export function conversationSubtitle(p: Pane, workspace?: Workspace | null): string {
-  const title = cleanTitle(p.title).replace(/\s*\|\s*\S+$/, '').trim()
+  const title = stripEnvCommandTitle(cleanTitle(p.title).replace(/\s*\|\s*\S+$/, '').trim(), p.agent)
   if (!title || /^\S+@\S+:/.test(title)) return ''
-  const generic = [p.agent, p.name, 'Claude Code', 'Claude', 'Codex', 'Gemini CLI', 'OpenCode', 'Kimi', ...CMD_GENERIC_TITLES]
+  const generic = [p.agent, p.name, 'Claude Code', 'Claude', 'Codex', 'Gemini CLI', 'OpenCode', 'Kimi', 'Antigravity', ...CMD_GENERIC_TITLES]
   if (generic.some(x => x && x.trim().toLocaleLowerCase() === title.toLocaleLowerCase())) return ''
   if (title.toLocaleLowerCase() === spaceTitle(p, workspace).toLocaleLowerCase()) return ''
   return title

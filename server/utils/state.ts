@@ -22,6 +22,8 @@ import { type CoreTranscripts, createCoreTranscripts } from './coreTranscripts'
 import { createCodexDaemonHistory } from './codexDaemon'
 import { createCodexDaemonRpc } from './codexDaemonRpc'
 import { createCorePreviews } from './corePreview'
+import { createCoreAgyTitles } from './coreAgyTitles'
+import { stripEnvCommandTitle } from '../../shared/paneTitle'
 import { coreScreens } from './coreScreenDeps'
 import { agentNotificationTitle, pushSend } from './push'
 import { scanBacklotPush } from './backlotPush'
@@ -52,6 +54,7 @@ const configuredSockets = () => resolveConfiguredSockets({
 
 const coreTranscriptsMap = new Map<string, CoreTranscripts>()
 const corePreviewsMap = new Map<string, ReturnType<typeof createCorePreviews>>()
+const coreAgyTitlesMap = new Map<string, ReturnType<typeof createCoreAgyTitles>>()
 const coreModelCtlMap = new Map<string, ReturnType<typeof createCoreModelCtl>>()
 const entryPollTimers = new Map<string, { last: number; timer: ReturnType<typeof setTimeout> | null }>()
 const entryPollGates = new Map<string, ReturnType<typeof corePollGate>>()
@@ -90,6 +93,18 @@ const corePreviewsFor = (entry: CoreEntry) => {
     corePreviewsMap.set(entry.endpoint, previews)
   }
   return previews
+}
+
+const coreAgyTitlesFor = (entry: CoreEntry) => {
+  let titles = coreAgyTitlesMap.get(entry.endpoint)
+  if (!titles) {
+    titles = createCoreAgyTitles({
+      resolve: p => transcriptsForEntry(entry).title(p),
+      wake: () => gateForEntry(entry).schedule(),
+    })
+    coreAgyTitlesMap.set(entry.endpoint, titles)
+  }
+  return titles
 }
 
 // Backlot push is event-driven: one priming scan when enabled, then only core
@@ -164,6 +179,7 @@ function syncPoolConfig(cfg = configuredSockets()) {
   const active = new Set(corePool.entries().map(e => e.endpoint))
   for (const ep of coreTranscriptsMap.keys()) if (!active.has(ep)) coreTranscriptsMap.delete(ep)
   for (const ep of corePreviewsMap.keys()) if (!active.has(ep)) corePreviewsMap.delete(ep)
+  for (const ep of coreAgyTitlesMap.keys()) if (!active.has(ep)) coreAgyTitlesMap.delete(ep)
   for (const ep of coreModelCtlMap.keys()) if (!active.has(ep)) coreModelCtlMap.delete(ep)
   for (const [ep, gate] of entryPollGates) if (!active.has(ep)) { gate.cancel(); entryPollGates.delete(ep) }
   for (const [ep, t] of entryPollTimers) if (!active.has(ep)) { if (t.timer) clearTimeout(t.timer); entryPollTimers.delete(ep) }
@@ -398,6 +414,7 @@ async function enrichEntryState(entry: CoreEntry, es: HerdrState) {
     await coreScreens(entry).enrich(es.panes).catch(() => {})
     void transcriptsForEntry(entry).observe(es.panes)
     corePreviewsFor(entry).apply(es.panes)
+    coreAgyTitlesFor(entry).apply(es)
     const ctl = coreModelCtlMap.get(entry.endpoint)
     for (const p of es.panes) {
       // The model picker's own menu may still be the screen: that mark is not
@@ -568,7 +585,7 @@ export function stopPolling() {
 // ---------------------------------------------------------------- notifications
 const AGENT_LABEL: Record<string, string> = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini', opencode: 'OpenCode', cursor: 'Cursor', omp: 'OMP', agy: 'Antigravity' }
 const agentLabel = (k: string | null) => (k && AGENT_LABEL[k]) || (k ? k[0]!.toUpperCase() + k.slice(1) : 'Agent')
-const notificationTitle = (title: string | null) => (title || '').replace(/^[^\p{L}\p{N}]+/u, '').trim()
+const notificationTitle = (title: string | null) => stripEnvCommandTitle((title || '').replace(/^[^\p{L}\p{N}]+/u, '').trim())
 
 const isTaskAgent = async (address: string) => {
   try { const pm = pmStore(); return (await pm.enabled()) && (await pm.runs()).some(r => r.terminal === address && r.state !== 'ended') }

@@ -2833,7 +2833,13 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     claudeAskCache.delete(paneId)
   }
 
-  return { chat, preview, latestReply, image, forget, locate, model, jobs, observe, wasActive: activity.was, search, pendingTool, pendingAsk, pendingClaudeQuestions, current, live,
+  async function title(pane: TranscriptPane): Promise<string | null> {
+    if (pane.agent !== 'agy') return null
+    const loc = await locate(pane)
+    return loc?.session ? agy.title(loc.session) : null
+  }
+
+  return { chat, preview, latestReply, image, forget, locate, model, title, jobs, observe, wasActive: activity.was, search, pendingTool, pendingAsk, pendingClaudeQuestions, current, live,
     // The service's /api/model catalog (opencode only): the drive side of
     // the picker reads it; the session-scoped PATCH is its whitelisted
     // switch (A7). A pane that reselected while the write was in flight

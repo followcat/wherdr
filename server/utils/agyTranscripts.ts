@@ -237,6 +237,26 @@ export function conversationPath(home: string, session: string, honorEnv = true)
   return path.join(agyCliDir(home, honorEnv), 'conversations', `${session}.db`)
 }
 
+// Antigravity keeps conversation titles in cache/conversation_metadata.json as
+// `{ conversations: { "<uuid>": { summary: { Title } } } }`.
+const MAX_METADATA_BYTES = 16 * 1024 * 1024
+const META_STAT_TTL_MS = 10_000
+const META_MISS_TTL_MS = 5_000
+
+export function parseAgyMetadataTitles(text: string): Map<string, string> {
+  const out = new Map<string, string>()
+  let parsed: unknown
+  try { parsed = JSON.parse(text) } catch { return out }
+  const conversations = parsed && typeof parsed === 'object' ? (parsed as { conversations?: unknown }).conversations : null
+  if (!conversations || typeof conversations !== 'object') return out
+  for (const [id, entry] of Object.entries(conversations as Record<string, unknown>)) {
+    const raw = (entry as { summary?: { Title?: unknown, title?: unknown } } | null)?.summary
+    const t = typeof raw?.Title === 'string' ? raw.Title.trim() : typeof raw?.title === 'string' ? raw.title.trim() : ''
+    if (t) out.set(id.toLowerCase(), t)
+  }
+  return out
+}
+
 // ------------------------------------------------------------ protobuf decode
 // The `steps` row's `metadata` column and `step_payload` field 5 carry the same
 // message: { 1: Timestamp created, 3: source, 4: tool call reference on
@@ -1115,5 +1135,67 @@ export function createAgyTranscripts({
     }
   }
 
-  return { chat, image, search, model, pathOf, forgetFile, hasKept }
+  // Conversation title from cache/conversation_metadata.json (works over both
+  // localFs and remote MachineFs, cached per machine by mtime+size), falling
+  // back locally to conversation_summaries.db when both WAL sidecars exist.
+  let metaCache: { id: string, checkedAt: number, titles: Map<string, string> } | null = null
+  let metaMissAt = 0
+  let metaInflight: Promise<Map<string, string>> | null = null
+
+  async function loadMetadataTitles(wantKey: string): Promise<Map<string, string>> {
+    const t = now()
+    if (metaCache) {
+      const ttl = metaCache.titles.has(wantKey) ? META_STAT_TTL_MS : META_MISS_TTL_MS
+      if (t - metaCache.checkedAt < ttl) return metaCache.titles
+    } else if (metaMissAt && t - metaMissAt < META_MISS_TTL_MS) {
+      return new Map()
+    }
+    if (metaInflight) return metaInflight
+    const run = (async () => {
+      const file = path.join(agyCliDir(home, honorEnv), 'cache', 'conversation_metadata.json')
+      const st = await fs.stat(file).catch(() => null)
+      if (!st?.isFile || st.size <= 0 || st.size > MAX_METADATA_BYTES) {
+        metaMissAt = now()
+        return metaCache?.titles ?? new Map()
+      }
+      const id = idOf(st)
+      if (metaCache && metaCache.id === id) {
+        metaCache.checkedAt = now()
+        return metaCache.titles
+      }
+      const text = await fs.readFile(file).catch(() => '')
+      const titles = text ? parseAgyMetadataTitles(text) : (metaCache?.titles ?? new Map())
+      metaCache = { id, checkedAt: now(), titles }
+      metaMissAt = 0
+      return titles
+    })().finally(() => { metaInflight = null })
+    metaInflight = run
+    return run
+  }
+
+  async function localSummaryTitle(session: string): Promise<string | null> {
+    if (!honorEnv || !(await ready())) return null
+    const dbFile = path.join(agyCliDir(home, honorEnv), 'conversation_summaries.db')
+    // Never open a WAL database read-only without both sidecars present:
+    // node:sqlite would otherwise create empty -wal/-shm files beside it.
+    if (!existsSync(dbFile) || !existsSync(`${dbFile}-wal`) || !existsSync(`${dbFile}-shm`)) return null
+    let db: DatabaseSync | null = null
+    try {
+      const Db = await ctor()
+      db = new Db(dbFile, { readOnly: true })
+      const row = db.prepare('SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1').get(session) as { title?: unknown } | undefined
+      return typeof row?.title === 'string' && row.title.trim() ? row.title.trim() : null
+    } catch { return null } finally { db?.close() }
+  }
+
+  async function title(session: string): Promise<string | null> {
+    if (!session || !AGY_SESSION.test(session)) return null
+    const key = session.toLowerCase()
+    const titles = await loadMetadataTitles(key)
+    const fromMeta = titles.get(key)
+    if (fromMeta) return fromMeta
+    return localSummaryTitle(key)
+  }
+
+  return { chat, image, search, model, title, pathOf, forgetFile, hasKept }
 }
