@@ -258,12 +258,13 @@ export function createSyncOutput(hooks: SyncOutputWrites, options: SyncOutputOpt
         // The close marker can be split across chunks. Its first 7 bytes are
         // the shared `\x1b[?2026` prefix, so keep a trailing prefix aside and
         // let the next chunk resolve it (here or as another sequence such as
-        // `\x1b[?2004h`).
+        // `\x1b[?2004h`). Keep the deadline armed from when the frame opened;
+        // trickle chunks must never reset it and freeze a cleared screen.
         const prefix = splitPrefixAt(data, i)
         if (prefix >= 0 && holdLen + (data.length - i) < maxBytes) {
           appendHold(data.subarray(i, prefix), meta)
           tail = data.slice(prefix)
-          armTimer('frame', timeoutMs)
+          if (timerKind !== 'frame') armTimer('frame', timeoutMs)
           return
         }
         appendHold(data.subarray(i), meta)
@@ -271,7 +272,7 @@ export function createSyncOutput(hooks: SyncOutputWrites, options: SyncOutputOpt
           stopTimer()
           mode = 'idle'
           releaseHold(events)
-        } else {
+        } else if (timerKind !== 'frame') {
           armTimer('frame', timeoutMs)
         }
         return

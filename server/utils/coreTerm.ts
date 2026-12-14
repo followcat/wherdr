@@ -20,6 +20,7 @@
 // written the bytes, so the WebSocket queue stays bounded by that window.
 import { CoreError } from './core'
 import { FRAME, openFramed, type FramedCore } from './coreFramed'
+import { createCoreSyncCoalesce, type CoreSyncCoalesce } from './coreSyncCoalesce'
 import type { TermSession, WsLike } from './terminal'
 import { termSendOptions } from './wsCompression'
 import { COLD_HISTORY, clampHistoryLines } from '../../shared/terminalHistory'
@@ -67,6 +68,12 @@ export function openCoreTerm(ws: WsLike, url: URL, deps: CoreTermDeps): TermSess
   const end = (reason: string, code: number, wsReason: string, extra: object = {}) => {
     if (done) return
     done = true
+    coalescer?.dispose()
+    coalescer = null
+    if (core && detaching >= 0) {
+      core.send(detaching, FRAME.CLOSE)
+      detaching = -1
+    }
     send({ type: 'terminal.closed', reason, ...extra })
     ws.close(code, wsReason)
     core?.close()
@@ -83,6 +90,12 @@ export function openCoreTerm(ws: WsLike, url: URL, deps: CoreTermDeps): TermSess
   let control = url.searchParams.get('takeover') !== '0'
   let core: FramedCore | null = null
   let channel = -1
+  // Old channel kept open until a replacement attach succeeds so herdr-core
+  // never bounces the size lease back to another viewer (avoiding a SIGWINCH
+  // loop on agy during deep-history or sync-coalesce re-attaches).
+  let detaching = -1
+  let historyLines = COLD_HISTORY
+  let coalescer: CoreSyncCoalesce | null = null
   let automatic = false
   let done = false
   let outstanding = 0
@@ -91,6 +104,7 @@ export function openCoreTerm(ws: WsLike, url: URL, deps: CoreTermDeps): TermSess
 
   const resize = (s: Size) => {
     if (channel < 0 || !core) return
+    coalescer?.flush()
     const p = Buffer.alloc(4)
     p.writeUInt16LE(s.cols, 0)
     p.writeUInt16LE(s.rows, 2)
@@ -138,6 +152,7 @@ export function openCoreTerm(ws: WsLike, url: URL, deps: CoreTermDeps): TermSess
       const next = { cols: d.cols!, rows: d.rows! }
       if (size && next.cols === size.cols && next.rows === size.rows) continue
       // Another viewer set this size: follow it, and stop imposing ours until we type.
+      coalescer?.flush()
       control = false
       size = next
       send({ type: 'terminal.frame', encoding: 'ansi', width: next.cols, height: next.rows, bytes: '' })
@@ -180,15 +195,43 @@ export function openCoreTerm(ws: WsLike, url: URL, deps: CoreTermDeps): TermSess
       // Bound to its own channel: a frame the core had queued on a channel we
       // already detached never reaches the screen the new attach owns.
       const mine = channel
+      coalescer?.dispose()
+      const streamCoalescer = createCoreSyncCoalesce({
+        onEmit: (bytes, credited) => {
+          if (done || mine !== channel) return
+          const cols = size?.cols ?? at.cols
+          const rows = size?.rows ?? at.rows
+          if (!credited) {
+            outstanding += bytes.length
+            if (outstanding > MAX_OUTSTANDING) return end('The terminal viewer fell behind', 4500, 'backpressure')
+          }
+          send({
+            type: 'terminal.frame',
+            encoding: 'ansi',
+            width: cols,
+            height: rows,
+            bytes: bytes.toString('base64'),
+            ...(credited ? {} : { credit: bytes.length }),
+          })
+        },
+        onCredit: (bytes) => {
+          if (bytes > 0 && core && !done && mine === channel) {
+            core.send(mine, FRAME.CREDIT, u32(bytes))
+          }
+        },
+        onCoalesce: () => {
+          if (!done && mine === channel) void reattach(historyLines)
+        },
+      })
+      coalescer = streamCoalescer
       core.stream(mine, (kind, payload) => {
         if (mine !== channel) return
         if (kind === FRAME.DATA) {
-          const cols = size?.cols ?? at.cols
-          const rows = size?.rows ?? at.rows
-          outstanding += payload.length
-          if (outstanding > MAX_OUTSTANDING) return end('The terminal viewer fell behind', 4500, 'backpressure')
-          send({ type: 'terminal.frame', encoding: 'ansi', width: cols, height: rows, bytes: payload.toString('base64'), credit: payload.length })
+          streamCoalescer.push(payload)
         } else if (kind === FRAME.CLOSE) {
+          streamCoalescer.flush()
+          streamCoalescer.dispose()
+          if (coalescer === streamCoalescer) coalescer = null
           let why = null
           try { why = payload.length ? JSON.parse(payload.toString('utf8')) : null }
           catch { /* reason unreadable */ }
@@ -208,16 +251,20 @@ export function openCoreTerm(ws: WsLike, url: URL, deps: CoreTermDeps): TermSess
     }
   }
 
-  // The deep history, asked from the browser when the reader scrolls back to
-  // the top: detach this viewer's channel and attach again with more lines on
-  // the same framed connection. Control and the size are untouched.
+  // Replace this viewer's channel on the same framed connection (deep history
+  // fetch, or coalescing a giant synchronized repaint into a fresh snapshot).
+  // The old channel stays open on herdr-core until the new attach succeeds so
+  // the size lease never bounces back to another viewer, while `channel = -1`
+  // immediately drops old-channel frames and queues input for the new channel.
   async function reattach(lines: number) {
     // Nothing to swap while the first attach is still on its way: the client
     // cannot ask before it has seen a paint anyway.
     if (!core || done || channel < 0 || attaching) return
     const old = channel
     channel = -1
-    core.send(old, FRAME.CLOSE)
+    detaching = old
+    coalescer?.dispose()
+    coalescer = null
     // The detached channel's unreturned credit dies with it: a late `credit`
     // message must not grant the new channel bytes it never sent.
     outstanding = 0
@@ -231,6 +278,11 @@ export function openCoreTerm(ws: WsLike, url: URL, deps: CoreTermDeps): TermSess
       // The viewer ends: input still queued goes with it, never into a screen
       // nobody will see.
       return end(err.kind === 'not_found' ? closedText(null) : err.message, err.kind === 'not_found' ? 4000 : 4503, 'core unavailable')
+    } finally {
+      if (detaching === old) {
+        detaching = -1
+        core?.send(old, FRAME.CLOSE)
+      }
     }
   }
 
@@ -307,7 +359,10 @@ export function openCoreTerm(ws: WsLike, url: URL, deps: CoreTermDeps): TermSess
         // The deep history, on the socket it already has: see reattach().
         case 'terminal.history': {
           const lines = clampHistoryLines(m.lines)
-          if (lines !== null) void reattach(lines)
+          if (lines !== null) {
+            historyLines = lines
+            void reattach(lines)
+          }
           break
         }
         // Scrolling happens in the browser (history comes with the attach);
@@ -316,6 +371,12 @@ export function openCoreTerm(ws: WsLike, url: URL, deps: CoreTermDeps): TermSess
     },
     onClose() {
       done = true
+      coalescer?.dispose()
+      coalescer = null
+      if (core && detaching >= 0) {
+        core.send(detaching, FRAME.CLOSE)
+        detaching = -1
+      }
       if (core && channel >= 0) core.send(channel, FRAME.CLOSE)
       core?.close()
     },

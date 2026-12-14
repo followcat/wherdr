@@ -412,4 +412,67 @@ describe('terminal history', () => {
     t.sess.onMessage(JSON.stringify({ type: 'take.control' }))
     expect(resizes(t.sent).at(-1)).toEqual([70, 30])
   })
+
+  it('opens the replacement attach before closing the old channel so herdr-core never bounces the size lease', async () => {
+    let release!: () => void
+    const t = setup({ reattachGate: new Promise<void>((resolve) => { release = resolve }) })
+    await tick()
+    t.sess.onMessage(history(MAX_HISTORY))
+    await tick()
+    // The new attach is already in flight while channel 3 still holds the lease.
+    expect(attaches(t.calls)).toHaveLength(2)
+    expect(t.sent.filter(f => f.channel === 3 && f.kind === FRAME.CLOSE)).toHaveLength(0)
+    release()
+    await tick()
+    expect(t.sent.filter(f => f.channel === 3 && f.kind === FRAME.CLOSE)).toHaveLength(1)
+  })
+
+  it('coalesces a giant DEC Mode 2026 flood locally and re-attaches for a compact snapshot', async () => {
+    const t = setup()
+    await tick()
+    const beforeOut = t.out.length
+    const open = Buffer.from('\x1b[?2026h' + 'A'.repeat(16 * 1024))
+    const mid = Buffer.from('B'.repeat(16 * 1024))
+    const close = Buffer.from('C'.repeat(1024) + '\x1b[?2026l')
+    t.streams.get(3)!(FRAME.DATA, open)
+    for (let i = 0; i < 10; i++) t.streams.get(3)!(FRAME.DATA, mid)
+    t.streams.get(3)!(FRAME.DATA, close)
+    await tick()
+    // None of the >128 KiB flood was forwarded to the browser; instead the
+    // relay credited core locally and re-attached for a fresh snapshot.
+    const forwarded = t.out.slice(beforeOut).filter(m => m.type === 'terminal.frame' && m.bytes)
+    expect(forwarded).toEqual([])
+    expect(attaches(t.calls)).toHaveLength(2)
+    expect(attaches(t.calls)[1]!.params).toMatchObject({ cols: 40, rows: 20, history: COLD_HISTORY })
+    expect(t.out.slice(beforeOut)).toContainEqual({ type: 'terminal.frame', encoding: 'ansi', full: true, width: 40, height: 20, bytes: '' })
+    const totalFlood = open.length + 10 * mid.length + close.length
+    const credited = t.sent.filter(f => f.channel === 3 && f.kind === FRAME.CREDIT).reduce((n, f) => n + f.payload.readUInt32LE(0), 0)
+    expect(credited).toBe(totalFlood)
+    // Snapshot on the new channel streams normally.
+    t.streams.get(4)!(FRAME.DATA, Buffer.from('fresh screen'))
+    expect(t.out.at(-1)).toMatchObject({ type: 'terminal.frame', bytes: Buffer.from('fresh screen').toString('base64'), credit: 12 })
+  })
+
+  it('emits a small multi-chunk 2026 frame without double-crediting core', async () => {
+    const t = setup()
+    await tick()
+    const p1 = Buffer.from('\x1b[?2026hhello ')
+    const p2 = Buffer.from('world\x1b[?2026l')
+    t.streams.get(3)!(FRAME.DATA, p1)
+    t.streams.get(3)!(FRAME.DATA, p2)
+    const last = t.out.at(-1)
+    expect(last).toEqual({
+      type: 'terminal.frame',
+      encoding: 'ansi',
+      width: 40,
+      height: 20,
+      bytes: Buffer.concat([p1, p2]).toString('base64'),
+    })
+    // Core was already credited while held; a stray browser credit does nothing.
+    const creditedBefore = t.sent.filter(f => f.channel === 3 && f.kind === FRAME.CREDIT).reduce((n, f) => n + f.payload.readUInt32LE(0), 0)
+    expect(creditedBefore).toBe(p1.length + p2.length)
+    t.sess.onMessage(JSON.stringify({ type: 'credit', bytes: 100 }))
+    const creditedAfter = t.sent.filter(f => f.channel === 3 && f.kind === FRAME.CREDIT).reduce((n, f) => n + f.payload.readUInt32LE(0), 0)
+    expect(creditedAfter).toBe(p1.length + p2.length)
+  })
 })

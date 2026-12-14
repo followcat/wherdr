@@ -124,6 +124,20 @@ describe('createSyncOutput', () => {
     expect(h.out.isHolding()).toBe(false)
   })
 
+  it('does not reset SYNC_OUTPUT_TIMEOUT_MS when trickle chunks keep arriving inside an open frame', () => {
+    vi.useFakeTimers()
+    const h = harness()
+    h.out.push(enc(`${OPEN}first`), meta)
+    vi.advanceTimersByTime(600)
+    h.out.push(enc(' second'), meta)
+    vi.advanceTimersByTime(399)
+    expect(h.writes).toHaveLength(0)
+    vi.advanceTimersByTime(1)
+    // Flushed exactly SYNC_OUTPUT_TIMEOUT_MS after the open marker, not 1000 ms after the last chunk.
+    expect(h.text()).toEqual([`${OPEN}first second`])
+    expect(h.out.isHolding()).toBe(false)
+  })
+
   it('flushes at once past SYNC_OUTPUT_MAX_BYTES so a huge frame cannot freeze the terminal', () => {
     const h = harness({ maxBytes: 32 })
     h.out.push(enc(OPEN), meta)
