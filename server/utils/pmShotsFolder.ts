@@ -15,7 +15,8 @@ import { taskRanOn, tasksDirOn } from './taskFiles'
 
 export interface ShotsFolderDeps { store: Pick<PmStore, 'projects'>, machine?: (key: string) => Promise<Machine> }
 
-async function taskFolder(deps: ShotsFolderDeps, task: Pick<Task, 'id' | 'project' | 'machine' | 'run'>) {
+// The task's folder, on the machine it ran on (pmTaskFiles.ts too).
+export async function taskFolder(deps: ShotsFolderDeps, task: Pick<Task, 'id' | 'project' | 'machine' | 'run'>) {
   const on = taskRanOn(task, projectOf(await deps.store.projects(), task.project))
   const m = await (deps.machine ?? coreFilesMachine)(on ?? '')
   return { m, root: `${tasksDirOn(m)}/${task.id}` }

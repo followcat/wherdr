@@ -43,7 +43,7 @@ export function tasks(now: number): Task[] {
       step: at(4, min(12), {
         yourTurn: { reason: 'user', badge: 'Look at the screenshots, then merge' },
         shots: { work: shots },
-        proofs: { pr: { link: 'https://example.com/acme/acme-web/pull/41' } },
+        proofs: { work: { report: 'Appearance row in Settings: System, Light, Dark, applied before the first paint. Try it on the preview: https://preview.example.com/settings' }, pr: { link: 'https://example.com/acme/acme-web/pull/41' } },
       }),
       branch: 'task/WEB-7', tags: ['ui'],
       tldr: { key: 'demo', at: min(12), text: 'Settings has a new **Appearance** row: System (default), Light, Dark.\n\n- The choice is saved and applied before the first paint: no flash on reload.\n- Reviewed: no findings. Tests pass (48/48).\n\nLook at the three screenshots, then **Merge**.' },

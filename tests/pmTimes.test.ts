@@ -64,3 +64,28 @@ it('a task done before marks existed: its total from its first run, no step time
   expect(cardTime({ phase: 'todo' }, 0)).toBeUndefined()
   expect([spent(30_000), spent(60 * MIN), spent(26 * 60 * MIN)]).toEqual(['<1 min', '1 h', '1 d 2 h'])
 })
+
+it('marks why a task waits for the user and how it ended: landed, marked done or abandoned', () => {
+  const t = replay([
+    [0, { step: state('work') }],
+    [5, { state: 'waiting', waitKind: 'question' }],
+    [6, { state: 'waiting', waitKind: 'question', tags: ['x'] }], // the same wait: no new mark
+    [8, { state: 'waiting', waitKind: 'permission' }], // another cause: the first wait ends, a second begins
+    [9, { state: 'working', waitKind: undefined }],
+    [20, { step: state('merge', { yourTurn: { reason: 'user', badge: 'Merge' } }) }],
+    [30, { step: state('merge', { yourTurn: { reason: 'action', badge: 'Merge', error: 'x' } }) }],
+    [40, { step: state('merge', { yourTurn: { reason: 'action', badge: 'Merge', error: 'x' }, done: true }) }],
+  ])
+  expect(t.marks!.map(m => [m.at / MIN, m.you ? m.cause : m.done ? m.end : undefined])).toEqual([[0, undefined], [5, 'question'], [8, 'permission'], [9, undefined], [20, 'review'], [30, 'action'], [40, 'landed']])
+  // Two marks of one wait make the same time as one.
+  expect(timesOf(t, plan, [], 60 * MIN).waited).toBe(4 * MIN + 20 * MIN)
+  const end = (more: Partial<StepState>) => replay([[0, { step: state('merge') }], [1, { step: state('merge', { done: true, ...more }) }]]).marks!.at(-1)!.end
+  expect([end({ markedDone: true }), end({ abandoned: true })]).toEqual(['marked', 'abandoned'])
+})
+
+it('a wait marked before causes existed keeps its mark, so an upgrade begins no second wait', () => {
+  const old = withMark({ ...base, state: 'waiting', step: state('work') }, [{ at: 0, step: ix('work') }, { at: 1, step: ix('work'), you: true }], 5)
+  expect(old.marks).toHaveLength(2)
+  // A later cause is told as before.
+  expect(withMark({ ...base, state: 'waiting', waitKind: 'auth', step: state('work') }, [{ at: 0, step: ix('work') }, { at: 1, step: ix('work'), you: true, cause: 'question' }], 9).marks!.at(-1)).toMatchObject({ at: 9, cause: 'auth' })
+})

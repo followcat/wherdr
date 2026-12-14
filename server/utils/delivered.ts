@@ -12,6 +12,7 @@
 //   "Not sent" records, also for a conversation never opened again.
 // - A new message with the same text as a delivered one (Cancel then Send, a
 //   second device) is refused with its time, unless sent anyway (`repeatChecked`).
+// - A message taken back by a Stop (back in the app's field) is forgotten.
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -77,6 +78,13 @@ export function createDelivered(store?: DeliveredStore, now = Date.now) {
     drop(id: string) {
       const before = fresh().length
       list = list.filter(r => !(r.id === id && r.state === 'sending'))
+      if (list.length !== before) store?.save(list)
+    },
+    // Taken back by a Stop (coreInterrupt): no longer typed into the agent,
+    // so sending that text again is no repeat.
+    forget(terminal: string, text: string) {
+      const before = fresh().length
+      list = list.filter(r => r.state === 'sending' || r.terminal !== terminal || !matchesDeliveryText(r, text))
       if (list.length !== before) store?.save(list)
     },
     // All of them: a device back after many sends still drops its records.

@@ -40,6 +40,15 @@ describe('first messages of coordinators', () => {
     expect(log.filter(l => l[0] === 'A')).toEqual([['A', 'first message sent (2 messages)']])
   })
 
+  it('a shell herdr-core kept across its restart while the message waited gets nothing (WHR-689)', async () => {
+    const f = fake({ K: 0 })
+    const call = f.deps.call as (m: string, p: { terminal: string }) => Promise<unknown>
+    const deps = { ...f.deps, call: (async (m: string, p: { terminal: string }) => (m === 'terminal.get' ? { state: 'live', reason: 'stopped_by_restart', status: null } : call(m, p))) as never }
+    expect(await deliverFirst(deps, 'K', 'K', ['hello'])).toBe('failed')
+    expect(f.sent).toEqual([])
+    expect(f.recs.get('K')!.undelivered).toMatchObject({ texts: ['hello'] })
+  })
+
   it('a failure is logged and kept on its record; Send again delivers it', async () => {
     const f = fake({}, ['D'])
     expect(await deliverFirst(f.deps, 'D', 'D', ['hello'])).toBe('failed')

@@ -220,6 +220,8 @@ export interface Pane {
   restart?: { phase: 'stopping' | 'updating' | 'starting' | 'failed', agent: string, error?: string, update?: string }
   // Codex exited after updating itself; its terminal is a shell (shared/codexLaunch.ts).
   stopped?: { reason: 'update' }
+  // Kept across a herdr-core restart, its program gone: a bare shell (shared/coreInventory.ts lostToRestart).
+  lostToRestart?: true
   // Codex installing or updating itself: messages wait on the server (server/utils/coreHeld.ts).
   installing?: boolean
   // Codex just left this pane and its screen is not checked yet (update or

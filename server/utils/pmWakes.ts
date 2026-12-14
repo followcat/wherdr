@@ -26,6 +26,7 @@ import { HerdrError } from './herdr'
 import { projectOf, shownKey, showIds } from '../../shared/pm/projectKey'
 import { coordinatorKey, handledBy } from '../../shared/pm/workspace'
 import { typingInto } from './terminalTurns'
+import { noticeLines } from './pmReply'
 
 export interface WakeDeps extends CoreAdminDeps { store: PmStore, notify?: (title: string, body: string, project: string) => Promise<unknown> }
 const newId = () => randomUUID().replace(/-/g, '').slice(0, 8)
@@ -187,11 +188,14 @@ export async function wakeTick(deps: WakeDeps, now = Date.now()) {
       await noteTurn(store, key, 'wake', undefined, r.deliver.reasons.some(x => x.includes(LOOK_REASON)))
       // Other coordinators' actions on this project since its last wake (reach.ts), said once.
       const visits = c?.visits ?? [], last = visits.at(-1)?.at ?? 0
-      const told = visits.length ? { ...r.deliver, reasons: [...r.deliver.reasons, `Other coordinators acted on your project since your last wake (each action is in its task's or the project's log): ${visits.map(v => `${v.by}: ${v.what}`).join('; ')}.`] } : r.deliver
+      // The user's direct replies to its tasks' agents not said yet (pmReply.ts): up to ten, each once.
+      const { lines: user, ids } = noticeLines(await store.replies(key)), said = new Set(ids)
+      const told = visits.length || user.length ? { ...r.deliver, reasons: [...r.deliver.reasons, ...user, ...(visits.length ? [`Other coordinators acted on your project since your last wake (each action is in its task's or the project's log): ${visits.map(v => `${v.by}: ${v.what}`).join('; ')}.`] : [])] } : r.deliver
       try {
         await deps.call('terminal.send', { terminal: c!.terminal, text: showIds(projects, wakeText(told, key !== MAIN && !!c?.autopilot?.on)) }, 30000)
-        const fresh = last && await store.coordinator(key)
-        if (fresh) await store.saveCoordinator({ ...fresh, visits: fresh.visits?.filter(v => v.at > last) })
+        // Sent: drops what it said, as it is now (a reply recorded meanwhile stays).
+        if (last) await store.updateCoordinator(key, f => ({ ...f, visits: f.visits?.filter(v => v.at > last) }))
+        if (said.size) await store.updateReplies(key, list => list.filter(e => !said.has(e.id)))
       }
       catch { r.changed.splice(r.changed.indexOf(r.deliver), 1, { ...r.deliver, deliveredAt: undefined, tries: r.deliver.tries - 1 }) }
     }

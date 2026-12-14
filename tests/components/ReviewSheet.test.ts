@@ -113,6 +113,41 @@ it('counts what waits on Home and reviews it one by one: Approve, Reject, the ot
   w.unmount()
 })
 
+it('shows what to review below the TL;DR of a task to approve, once: one PR link, no screenshots chip above the gallery', async () => {
+  const preview = 'https://example.com/preview/4'
+  cards = [
+    card('HO-1', 'home', { links: [{ label: 'PR', url: 'https://example.com/o/r/pull/4' }, { label: 'Preview', url: preview }] }),
+    card('HO-2', 'home', { yourTurn: 'Read the notes, then pick', userLabel: 'Pick', links: [{ label: 'Notes', url: 'https://example.com/notes' }], plan: [plan[0], { id: 'pick', holder: 'user', ends: 'user' }] as Card['plan'], state: { at: 1, started: true, proofs: {}, rounds: {}, yourTurn: { reason: 'user', badge: 'Read the notes, then pick' } } }),
+  ]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-1')
+  const blocks = () => [...sheet()!.querySelectorAll('[data-testid="task-review"]')]
+  const labels = () => [...blocks()[0]!.querySelectorAll('.tr-label')].map(l => l.textContent)
+  expect(labels()).toEqual(['Preview'])
+  expect(sheet()!.querySelectorAll('a[href="https://example.com/o/r/pull/4"]')).toHaveLength(1)
+  expect(q('todo-tldr')!.compareDocumentPosition(blocks()[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(blocks()[0]!.compareDocumentPosition(q('task-shots')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  q('review-next')!.click()
+  await expect.poll(shown).toBe('HO-2')
+  // Another step of the user's: TaskTodo's, under its line.
+  expect(labels()).toEqual(['Notes'])
+  expect(q('task-badge')!.compareDocumentPosition(blocks()[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  w.unmount()
+})
+
+it('shows what to review on an agent\'s question too: its report\'s address and its screenshots chip, no gallery there', async () => {
+  cards = [card('HO-1', 'home', { yourTurn: 'Which port?', asks: { kind: 'question', text: 'Which port?' }, links: [], workReports: [{ at: 1, text: 'Ready on https://preview.example.test/home' }] as Card['workReports'] })]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-1')
+  expect(q('review-question')).not.toBeNull()
+  expect(q('task-shots')).toBeNull()
+  const rows = [...sheet()!.querySelectorAll('[data-testid="task-review-row"]')].map(r => [r.getAttribute('data-kind'), r.querySelector('.tr-label')!.textContent])
+  expect(rows).toEqual([['shots', 'Screenshots (1)'], ['url', 'preview.example.test/home']])
+  w.unmount()
+})
+
 it('follows the group tab by default, and keeps the filter picked', async () => {
   coordinators.value = [{ project: 'home', name: 'Home', machines: ['laptop'] }, { project: 'work', name: 'Work', machines: ['office'] }]
   machineGroups.value = [{ id: '*group:personal', name: 'Personal', machines: ['laptop'] }, { id: '*group:work', name: 'Work', machines: ['office'] }]

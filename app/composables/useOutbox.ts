@@ -209,6 +209,13 @@ export function outboxAdd(paneId: string, q: QueuedMessage) {
   update(paneId, l => [...l.filter(x => x.id !== q.id), { ...q, settledAt: Date.now() }])
 }
 
+// A Stop took this message back into the field (Composer.interrupt): its
+// sent bubble goes, never shown twice nor "Sending…" for good.
+export function outboxTakenBack(paneId: string, text: string) {
+  const gone = (q: OutboxItem) => q.settledAt !== undefined && !q.local && q.state !== 'held' && q.text.trim() === text.trim()
+  if (outboxFor(paneId).some(gone)) update(paneId, l => l.filter(q => !gone(q)))
+}
+
 export function outboxPrune(paneId: string, server: QueuedMessage[], delivered?: string[]) {
   if (boxes.has(paneId)) update(paneId, l => prune(l, server, Date.now(), reads.get(paneId) ?? 0, delivered))
 }

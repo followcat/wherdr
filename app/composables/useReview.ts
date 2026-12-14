@@ -3,6 +3,7 @@
 // tab, All, a project (`p:KEY`) or a machine group (its id); null until the
 // user picks (then Follow once machine groups exist, else All).
 import { waitsOnYou, type Card } from '#shared/pm/board'
+import type { SummaryCard } from '#shared/pm/boardSummary'
 import { syncedRef } from './useSyncedSettings'
 
 export const REVIEW_FOLLOW = 'follow'
@@ -13,6 +14,8 @@ export const showReview = (v = true) => { reviewOpen.value = v }
 // Home's card and the coordinators' rows do (waitsOnYou): not what the user snoozed or dismissed, nor
 // a task whose agent works.
 export const reviewWaits = (c: Card) => waitsOnYou(c, taskAgentWorking)
+// The same rule on the board's summary card, which says needsPerson itself.
+export const reviewWaitsSummary = (c: SummaryCard) => !!c.yourTurn && !c.state?.done && !c.hidden && (!taskAgentWorking(c.id) || !!c.needsPerson)
 export const reviewFilter = syncedRef<string | null>('reviewFilter', raw => raw || null, v => v || null)
 
 // The filter as it applies: a group or project removed since it was picked falls back to the default.

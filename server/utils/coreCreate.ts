@@ -6,6 +6,7 @@ import { posix as px } from 'node:path'
 import { CoreError } from './core'
 import { asksTrust } from './coreScreen'
 import { HerdrError } from './herdr'
+import { programRuns } from '../../shared/coreInventory'
 import { failure } from './coreInput'
 import { AGENT_KINDS, RESUME_ARGS } from './env'
 import { HERDR_AGENT_KINDS, agentBinary, availableAgentKinds, binaryKind } from '../../shared/launchableAgents'
@@ -176,7 +177,8 @@ export async function sendFirstMessage(deps: CoreAdminDeps, address: string, tex
     const t = await deps.call<CoreFacts & { status?: string | { state?: string, msg?: string } | null }>('terminal.get', { terminal: address }, 3000).catch(() => null)
     const state = typeof t?.status === 'string' ? t.status : t?.status?.state
     if (!t && ++misses < READ_MISSES) { await new Promise(r => setTimeout(r, step)); continue }
-    if (!t || t.state === 'finished') return 'skipped'
+    // A shell herdr-core kept across its restart runs no agent: never typed into.
+    if (!t || !programRuns(t)) return 'skipped'
     misses = 0
     if (codexInstalling(t.title, typeof t.status === 'object' ? t.status?.msg : null)) return 'installing'
     if (state === 'blocked') { if (seen) seen.held = true; return 'dialog' }

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createPmStore } from '../server/utils/pmStore'
 import { startTask, type PmLaunchDeps } from '../server/utils/pmLaunch'
 import { resumeTask, stopTask } from '../server/utils/pmStop'
-import { archivedStep, doneTurnRepair, handoverText, removeRefusal, resumeRefusal, stopRefusal, stoppedTask } from '../shared/pm/stop'
+import { archivedStep, doneTurnRepair, handoverText, removeRefusal, resumeRefusal, stepShapeRepair, stopRefusal, stoppedTask } from '../shared/pm/stop'
 import { chainState, dueText } from '../shared/pm/advance'
 import { decisionsOf } from '../shared/pm/decisions'
 import { canStart, canStop, cardOf } from '../shared/pm/board'
@@ -144,6 +144,17 @@ describe('an archived task', () => {
     expect(doneTurnRepair(old)?.step?.yourTurn).toBeUndefined()
     expect(doneTurnRepair(archived)).toBeUndefined()
     expect(doneTurnRepair(refused)).toBeUndefined()
+  })
+})
+
+describe('an incomplete stored step', () => {
+  it('gets empty proofs and rounds once', () => {
+    const partial = working({ step: { done: true, abandoned: true } as unknown as Task['step'] })
+    const fixed = stepShapeRepair(partial)!
+    expect(fixed.step).toEqual({ done: true, abandoned: true, proofs: {}, rounds: {} })
+    expect(stepShapeRepair(fixed)).toBeUndefined()
+    expect(stepShapeRepair(working({ step: initialState() }))).toBeUndefined()
+    expect(stepShapeRepair(working({ step: undefined }))).toBeUndefined()
   })
 })
 

@@ -6,7 +6,11 @@ import { createPmStore } from '../server/utils/pmStore'
 import { archiveDone, board, cardById, unarchiveTask } from '../server/utils/pmBoard'
 import { issueToken, runCommand } from '../server/utils/pmCoordinator'
 import { updateProject } from '../server/utils/pmProject'
-import { common } from '../shared/pm/examples'
+import { repairDoneTasks } from '../server/utils/pmStop'
+import { toHandle } from '../shared/pm/board'
+import { common, wherdr } from '../shared/pm/examples'
+import { taskHistory } from '../shared/pm/history'
+import { initialState, planSteps } from '../shared/pm/steps'
 import type { CoreAdminDeps } from '../server/utils/coreCreate'
 
 const DAY = 86_400_000
@@ -86,6 +90,37 @@ describe('auto-archive', () => {
     expect((await board(store)).cards.find(c => c.id === t.id)?.phase).toBe('done')
     await expect(unarchiveTask(store, t.id)).rejects.toThrow('not archived')
   })
+})
+
+it('repairs an incomplete stored step at load, so the board and pending review stay readable', async () => {
+  await store.saveWorkflow('CO', wherdr)
+  const old = await store.addTask({ project: 'CO', title: 'Earlier change', type: 'visual' })
+  const pending = await store.addTask({ project: 'CO', title: 'Pending review', type: 'visual' })
+  const plan = planSteps(wherdr, pending)
+  const archiveLog = { at: old.createdAt, by: 'user', text: 'archived; its worktree goes, its branch stays' }
+  const oldLink = { label: 'Notes', url: 'https://example.com/notes' }
+  // An incomplete stored record: its step has no proofs nor rounds maps.
+  await fs.writeFile(path.join(store.files.tasks, `${old.id}.json`), JSON.stringify({
+    ...old, state: 'working', step: { done: true, abandoned: true }, log: [archiveLog], links: [oldLink],
+  }))
+  const pr = 'https://github.com/example/demo/pull/1'
+  await store.saveTask({ ...pending, state: 'working', step: {
+    ...initialState(), at: plan.findIndex(p => p.id === 'merge'), started: true,
+    yourTurn: { reason: 'user', badge: 'Look at the screenshots, then merge' }, proofs: { pr: { link: pr } },
+  } })
+
+  await repairDoneTasks(store)
+  const { cards } = await board(store)
+  expect(cards.find(c => c.id === old.id)).toMatchObject({
+    phase: 'done', state: { done: true, abandoned: true }, links: [oldLink], log: [archiveLog],
+    plan: expect.arrayContaining([expect.objectContaining({ id: 'review' })]),
+  })
+  expect(cards.find(c => c.id === pending.id)?.links).toEqual([{ label: 'PR', url: pr }])
+  expect(toHandle(cards)).toMatchObject([{ id: pending.id, title: pending.title, label: 'Accept' }])
+
+  const card = (await cardById(store, [], old.id)).card!
+  expect(card.links).toEqual([oldLink])
+  expect(taskHistory(card.log, card.plan, card.state, true)).toEqual([{ at: archiveLog.at, who: 'user', label: '', text: archiveLog.text }])
 })
 
 it('pm list leaves archived tasks out; --archived lists only them', async () => {

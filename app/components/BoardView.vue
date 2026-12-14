@@ -1,19 +1,27 @@
 <script setup lang="ts">
 // The board: Your turn first, then the columns of the project's template
 // (To do / Working / Done for all projects, with the step on the card). A
-// card's indicator is the live state of the agent holding its step.
-import { canCheckGithub } from '#shared/pm/ghCheck'
-import { turnText } from '#shared/pm/refusal'
+// card's indicator is the live state of the agent holding its step. The lanes read
+// the board's summary (boardSummary.ts); a card's sheet reads its whole card on its own.
 import { featureCard, featureView, withFeatures } from '#shared/pm/featureCard'
-import { asker, boardLanes, boardTags, branchLine, canStart, canStop, cardStatus, linkLabel, mainLink, mergeGoesNow, mergeStuck, mergeWaits, needsPerson, statusText, waitsFor, type Board, type BoardMachine, type Card } from '#shared/pm/board'
+import { asker, boardLanes, boardTags, canStart, canStop, linkLabel, mainLink, statusText, waitsFor, type BoardMachine, type Card } from '#shared/pm/board'
+import type { BoardSummary, SummaryCard } from '#shared/pm/boardSummary'
 import type { Task } from '#shared/pm/run'
 import { RESUMES } from '#shared/pm/stop'
 import { cardTime } from '#shared/pm/times'
 import { shownTaskId, storedTaskId } from '#shared/pm/projectKey'
 import type { Pane } from '#shared/types'
 import { projectOption } from '~/utils/projectOption'
+import type { FunctionalComponent } from 'vue'
 
-const data = ref<Board | null>(null)
+// Two summary reads: the active cards first (every lane but Done), so they paint at once, then the
+// done ones, in a read of their own once those painted. Archived tasks are only counted.
+// The last summary is kept (useBoard): going back to the board paints it at once, then reads again.
+const { active, done } = useBoard()
+const data = computed(() => {
+  const a = active.value, ids = new Set(a?.cards.map(c => c.id))
+  return a && { ...a, cards: [...a.cards, ...done.value.filter(c => !ids.has(c.id))] } // a card that just left Done once
+})
 const error = ref('')
 // The filters, also from an in-app link (/board?project=CO&tag=ui,
 // shared/appLinks.ts), read again when the board is already open.
@@ -44,30 +52,45 @@ const open = ref<string | null>(typeof route.query.task === 'string' ? route.que
 // Also when the board is already open (the sidebar's Tasks to handle).
 watch(() => route.query.task, (id) => { if (typeof id === 'string') open.value = id })
 
+let reading = 0 // board reads in flight
+let stored: { active?: BoardSummary, done?: SummaryCard[] } = {} // what this view stored last
 async function load() {
-  try { data.value = await api<Board>('/api/pm/board'); error.value = ''; loadCoordinators()}
+  reading++
+  if (open.value) readCard(open.value) // its sheet's card, read again with the lanes
+  try {
+    active.value = await api<BoardSummary>('/api/pm/board?view=summary&cards=active'); error.value = ''; loadCoordinators()
+    await nextTick()
+    const d = (await api<BoardSummary>('/api/pm/board?view=summary&cards=done')).cards
+    // An unchanged read (304) returns the same objects: nothing to store again.
+    if (active.value !== stored.active || d !== stored.done) storeBoard(stored = { active: active.value!, done: d })
+    done.value = d
+  }
   catch (e) { error.value = (e as Error).message }
+  finally { reading-- }
 }
 let timer: ReturnType<typeof setInterval> | undefined
-onMounted(() => { load(); timer = setInterval(load, 10_000) })
+// A poll tick skips while a read is still in flight: a slow link never runs two at once.
+onMounted(() => { load(); timer = setInterval(() => { if (!reading) load() }, 10_000) })
 onBeforeUnmount(() => clearInterval(timer))
 watch(taskSheetTick, load) // an action in a task's sheet, also read by Tasks to handle
 
 // An agent asking a question or a permission puts its card in Your turn too.
-const waitsForYou = (c: Card) => { const p = paneOf(c); return !!p && hasAgent(c) && statusKey(p) === 'blocked' }
+type Lite = Pick<Card, 'holder' | 'terminal' | 'yourTurn'> & { state?: { done?: boolean }, updating?: true }
+const waitsForYou = (c: Lite) => { const p = paneOf(c); return !!p && hasAgent(c) && statusKey(p) === 'blocked' }
+const agentTurn = <C extends Lite>(c: C): C => (!c.yourTurn && waitsForYou(c) ? { ...c, yourTurn: tl('Answer the agent', 'Réponds à l’agent'), updating: undefined } : c)
 const fullCards = computed(() => (data.value?.cards ?? [])
   .filter(c => shownProject(c.project) && (!tag.value || c.tags.includes(tag.value)))
-  .map(c => (!c.yourTurn && waitsForYou(c) ? { ...c, yourTurn: tl('Answer the agent', 'Réponds à l’agent') } : c)))
+  .map(agentTurn))
 // Its agent works (the user replied to it, or it redoes something): the card shows it working with its
 // agent, not Your turn, until it is idle again, unless it needs a person (needsPerson). Only what the
 // lanes show: the task keeps its step, and its sheet keeps the full card (fullCards).
 const shownCards = computed(() => fullCards.value
-  .map(c => (c.yourTurn && !c.hidden && taskAgentWorking(c.id) && !needsPerson(c) ? { ...c, yourTurn: undefined } : c)))
+  .map(c => (c.yourTurn && !c.hidden && taskAgentWorking(c.id) && !c.needsPerson ? { ...c, yourTurn: undefined } : c)))
 // Each feature placed by its sub-tasks; with a workspace picked, its sub-tasks
 // fold into its card unless the switch shows them in their columns too.
 const unfold = ref(false)
 const cards = computed(() => withFeatures(shownCards.value, !!workspace.value && !unfold.value))
-const featureOf = (c: Card) => featureView(c, shownCards.value)
+const featureOf = (c: SummaryCard) => featureView(c, shownCards.value)
 const tagPick = noneModel(tag)
 const projectItems = computed(() => [{ label: tl('Follow machine tab'), value: BOARD_FOLLOW }, { label: tl('All projects', 'Tous les projets'), value: BOARD_ALL }, ...(data.value?.projects ?? []).map(p => projectOption(p))])
 const tagItems = computed(() => [{ label: tl('Tags', 'Étiquettes'), value: NONE }, ...tags.value.map(x => ({ label: x, value: x }))])
@@ -77,7 +100,9 @@ const coordinator = computed(() => (project.value ? coordinators.value.find(c =>
 // The project's Machines view (its sheet, General tab); with several projects, the list.
 const machinesLink = computed(() => (project.value ? `/settings?section=projects&project=${encodeURIComponent(project.value)}&tab=general&target=project.machines` : '/settings?section=projects'))
 const columns = computed(() => (project.value && !workspace.value ? data.value?.projects.find(p => p.key === project.value)?.columns ?? [] : null))
-const lanes = computed(() => boardLanes(cards.value, columns.value))
+// Your turn's call, as turnText words it (the server's when it differs from yourTurn).
+const turnOf = (c: SummaryCard) => c.yourTurn && (c.turn ?? c.yourTurn)
+const lanes = computed(() => boardLanes(cards.value, columns.value, c => (!!turnOf(c) || c.mergeStuck !== undefined) && !c.updating))
 // Before the first read: lanes of shapes, not empty lanes counting 0 (nor the
 // default lanes before a project's own columns); none for a short read.
 const skeleton = useDelayedFlag(computed(() => !data.value && !error.value))
@@ -85,17 +110,17 @@ const PHASE_LABEL: Record<string, string> = { 'your-turn': 'Your turn', 'todo': 
 const laneLabel = (id: string) => (columns.value && id !== 'your-turn' ? id : t(PHASE_LABEL[id]!))
 // Where its PR and merge stand, one line: 'PR open · waiting for checks (smoke)', 'merged 14:05'.
 // The card's branch line, only for a task that goes elsewhere than its project's working branch.
-const baseOf = (c: Card) => data.value?.projects.find(p => p.key === c.project)?.base
-const branchOf = (c: Card) => { const b = baseOf(c), l = branchLine(c, b); return b && l && l.base !== b ? l : undefined }
-const statusOf = (c: Card) => { const s = cardStatus(c); return s && { ...s, text: statusText(s, at => fmtWhen(new Date(at).toISOString())) } }
-const showStep = (c: Card, lane: string) => c.step && (!columns.value || lane === 'your-turn')
+const baseOf = (c: Pick<Card, 'project'>) => data.value?.projects.find(p => p.key === c.project)?.base
+const branchOf = (c: SummaryCard) => { const b = baseOf(c), l = c.line; return b && l && l.base !== b ? l : undefined }
+const statusOf = (c: SummaryCard) => { const s = c.status; return s && { ...s, text: statusText(s, at => fmtWhen(new Date(at).toISOString())) } }
+const showStep = (c: SummaryCard, lane: string) => c.step && (!columns.value || lane === 'your-turn')
 // '12 min in review' while it works (the step in it), '42 min' from start to done.
-const timeOf = (c: Card) => cardTime(c, Date.now())
+const timeOf = (c: SummaryCard) => cardTime(c, Date.now())
 
 // The holder's pane, by its herdr-core address; none for holder: none.
-const hasAgent = (c: Card) => c.holder !== 'none' && !c.state?.done
-const paneOf = (c: Card): Pane | undefined => (c.terminal ? herdrState.value?.panes.find(p => p.coreAddress === c.terminal) : undefined)
-const live = (c: Card) => {
+const hasAgent = (c: Lite) => c.holder !== 'none' && !c.state?.done
+const paneOf = (c: Pick<Card, 'terminal'>): Pane | undefined => (c.terminal ? herdrState.value?.panes.find(p => p.coreAddress === c.terminal) : undefined)
+const live = (c: SummaryCard) => {
   const p = paneOf(c)
   return p ? { key: statusKey(p), label: `${t(c.holder === 'reviewer' ? 'Reviewer' : 'Worker')}: ${statusLabel(p)}` } : { key: 'inactive', label: tl('No agent running', 'Aucun agent lancé') }
 }
@@ -108,32 +133,32 @@ const live = (c: Card) => {
 const stopping = ref(false)
 const checking = ref(false)
 const cardMenu = useRowMenu()
-const tap = (c: Card) => { if (cardMenu.swallowClick()) return; const p = askingPane(c); if (p) navigateTo(panePath(p.id)); else show(c.id) }
+const tap = (c: SummaryCard) => { if (cardMenu.swallowClick()) return; const p = askingPane(c); if (p) navigateTo(panePath(p.id)); else show(c.id) }
 // A tap goes where the user acts: the conversation of the agent that asks (a
 // question, a permission) when it is on screen here; else the task's sheet, on
 // its To do tab when it waits for the user. The sheet stays in the menu.
-const askingPane = (c: Card) => (c.yourTurn && (asker(c) || waitsForYou(c)) ? paneOf(c) : undefined)
+const askingPane = (c: SummaryCard) => (c.yourTurn && (asker(c) || waitsForYou(c)) ? paneOf(c) : undefined)
 const reporting = ref(false)
 const show = (id: string, stop = false, check = false, report = false) => { stopping.value = stop; checking.value = check; reporting.value = report; open.value = id }
 const act = (fn: () => Promise<unknown>) => fn().then(load, (e: Error) => { error.value = e.message })
-const menuOf = (c: Card): MenuItem[] => (c.kind === 'feature' ? [] : [
+const menuOf = (c: SummaryCard): MenuItem[] => (c.kind === 'feature' ? [] : [
   ...(askingPane(c) ? [{ label: c.holder === 'reviewer' ? tl('Open the reviewer', 'Ouvrir le relecteur') : tl('Open the agent', 'Ouvrir l’agent'), icon: 'i-lucide-terminal', run: () => navigateTo(panePath(askingPane(c)!.id)) }] : []),
   { label: askingPane(c) ? tl('Open the task') : tl('Open', 'Ouvrir'), icon: 'i-lucide-panel-right-open', run: () => show(c.id) },
   ...(canStart(c) && !waiting(c).length ? [{ label: c.sameFiles ? tl('Start anyway') : tl('Start', 'Lancer'), icon: 'i-lucide-play', run: () => act(() => startTaskApi(c.id, undefined, c.sameFiles ? true : undefined)) }] : []),
   ...(canStart(c) && !waiting(c).length && machinesOf(c) ? [{ label: tl('Start on…'), icon: 'i-lucide-server', run: () => openMenu(startOn(c), tl('Start on')) }] : []),
   ...(c.yourTurn && !c.state?.done && !c.report ? [{ label: tl('Report a problem…'), icon: 'i-lucide-flag', run: () => show(c.id, false, false, true) }] : []),
   ...(canStop(c) ? [{ label: tl('Stop…', 'Arrêter…'), icon: 'i-lucide-square', danger: true, run: () => show(c.id, true) }] : []),
-  ...(canCheckGithub(c) ? [{ label: tl('Check on GitHub'), icon: 'i-lucide-refresh-cw', run: () => show(c.id, false, true) }] : []),
+  ...(c.checkable ? [{ label: tl('Check on GitHub'), icon: 'i-lucide-refresh-cw', run: () => show(c.id, false, true) }] : []),
   ...(c.stopped ? RESUMES.map(how => ({ label: tl(...RESUME_LABEL[how]), danger: how === 'archive', run: () => act(() => resumeTaskApi(c.id, how)) })) : []),
   ...(c.removable ? [{ label: tl('Delete…', 'Supprimer…'), icon: 'i-lucide-trash-2', danger: true, run: () => act(() => removeTaskApi(c.id)) }] : []),
 ])
 // A project that allows other machines: Start on one of them (Start alone: its own).
-const machinesOf = (c: Card) => data.value?.projects.find(p => p.key === c.project)?.machines
+const machinesOf = (c: Pick<Card, 'project'>) => data.value?.projects.find(p => p.key === c.project)?.machines
 const machineNote = (m: BoardMachine, home: boolean) => (!m.online ? tl('Offline') : home ? tl('The project\'s own machine') : m.unready ? `${tl('Not ready')}: ${m.unready}` : m.unready === '' ? tl('Ready') : tl('Checked when the task starts'))
-const startOn = (c: Card): MenuItem[] => (machinesOf(c) ?? []).map((m, i) => ({
+const startOn = (c: SummaryCard): MenuItem[] => (machinesOf(c) ?? []).map((m, i) => ({
   label: m.label, desc: machineNote(m, i === 0), disabled: !m.online, run: () => act(() => startTaskApi(c.id, m.key, c.sameFiles ? true : undefined)),
 }))
-const waiting = (c: Card) => (c.phase === 'todo' ? waitsFor(c, data.value?.cards ?? []) : [])
+const waiting = (c: Pick<Card, 'phase' | 'after'>) => (c.phase === 'todo' ? waitsFor(c, data.value?.cards ?? []) : [])
 
 // Add a task: the board's project preselected; the board is read again at
 // once; a refused Start now is said on the board, the task stays added.
@@ -145,24 +170,41 @@ function added(task: Task, refused?: string) {
 }
 // By any key its project had, in any case (a link may name a former key: /board?task=WHR-5 after WHR became WD).
 const openId = computed(() => storedTaskId(data.value?.projects ?? [], open.value) ?? open.value)
-const isOpen = (c: Card) => c.id === openId.value
-// The sheet's card: whole, with its Your turn even while its agent works (its actions, Report a problem).
-const onBoard = computed(() => {
-  const c = fullCards.value.find(isOpen)
-  return (c?.kind === 'feature' ? featureCard(c, fullCards.value) : c) ?? data.value?.cards.find(isOpen) ?? null
+// The sheet's card, read on its own when it opens (GET /api/pm/archived?id=, any task: archived, or
+// not among the shown cards): whole, with its Your turn even while its agent works (its actions, Report a problem).
+const whole = useArchivedCard(() => open.value, () => true)
+watch(open, (id) => { if (id) readCard(id) }) // again on each opening; the last card shows meanwhile
+const selected = computed(() => {
+  const c = whole.value && agentTurn(whole.value)
+  return c?.kind === 'feature' ? featureCard(c, fullCards.value) : c
 })
-// An archived task (the archived sheet, a link /board?task=ID): not among the board's cards, read on its own.
-const archived = useArchivedCard(() => open.value, () => !!data.value && !onBoard.value)
-const selected = computed(() => onBoard.value ?? archived.value)
 // The Done column's footer: how many tasks of the shown projects are archived; it opens their list.
 const doneLane = computed(() => (columns.value ? columns.value.at(-1) : 'done'))
 const shownKeys = computed(() => (data.value?.projects ?? []).map(p => p.key).filter(shownProject))
 const archivedCount = computed(() => shownKeys.value.reduce((n, k) => n + (data.value?.archived?.[k] ?? 0), 0))
 const archiveOpen = ref(false)
+// Done draws its 20 newest cards (the server sends them newest first); its N more button the rest.
+const DONE_SHOWN = 20
+const doneAll = ref(false)
+const laneCards = (l: { id: string, cards: SummaryCard[] }) => (l.id === doneLane.value && !doneAll.value ? l.cards.slice(0, DONE_SHOWN) : l.cards)
+// A card's menus (UContextMenu, UDropdownMenu) mount only on the card the pointer or focus is on:
+// none for every card up front. On a touch screen the long press opens the sheet (useRowMenu): none at all.
+const armed = ref<string | null>(null)
+const UContextMenu = resolveComponent('UContextMenu')
+const Plain: FunctionalComponent = (_, { slots }) => slots.default?.()
+Plain.inheritAttrs = false
+const menuShell = (id: string) => (!sheetMenus.value && armed.value === id ? UContextMenu : Plain)
+// Arming redraws the card inside its menu: a keyboard focus moves to the redrawn button.
+function arm(id: string, e?: FocusEvent) {
+  if (armed.value === id) return
+  armed.value = id
+  const wrap = e?.currentTarget as HTMLElement | undefined, testid = (e?.target as HTMLElement | undefined)?.dataset?.testid
+  if (wrap && testid && !sheetMenus.value) nextTick(() => wrap.querySelector<HTMLElement>(`[data-testid="${testid}"]`)?.focus())
+}
 const openArchived = (c: Card) => { keepArchivedCard(c); show(c.id) }
 // To review: what Tasks to review lists under its own filter (useReview.ts); the button opens it.
 const reviewKnown = (v: string) => (v.startsWith('p:') ? known(v.slice(2)) : machineGroups.value.some(g => g.id === v))
-const toReview = computed(() => { const pick = reviewPick(reviewKnown); return (data.value?.cards ?? []).filter(c => reviewWaits(c) && reviewShows(pick, c.project)).length })
+const toReview = computed(() => { const pick = reviewPick(reviewKnown); return (data.value?.cards ?? []).filter(c => reviewWaitsSummary(c) && reviewShows(pick, c.project)).length })
 </script>
 
 <template>
@@ -195,9 +237,9 @@ const toReview = computed(() => { const pick = reviewPick(reviewKnown); return (
     <div v-else-if="data" class="board-lanes">
       <section v-for="l in lanes" :key="l.id" class="board-lane" :class="{ mine: l.id === 'your-turn' }" :data-lane="l.id" data-testid="board-lane">
         <h2 class="mono-label">{{ laneLabel(l.id) }} <span>{{ l.cards.length }}</span></h2>
-        <div v-for="c in l.cards" :key="c.id" class="board-card-wrap" :class="{ 'has-menu': menuOf(c).length > 1 }">
+        <div v-for="c in laneCards(l)" :key="c.id" class="board-card-wrap" :class="{ 'has-menu': menuOf(c).length > 1 }" @pointerenter="arm(c.id)" @focusin="arm(c.id, $event)">
         <FeatureCard v-if="c.kind === 'feature'" :card="c" :view="featureOf(c)" @open="show" />
-        <UContextMenu v-else :disabled="sheetMenus" :items="cardMenu.dropdown(() => menuOf(c))" :press-open-delay="700" :ui="{ content: 'hw-dropdown' }" @update:open="cardMenu.opened">
+        <component :is="menuShell(c.id)" v-else :disabled="sheetMenus" :items="cardMenu.dropdown(() => menuOf(c))" :press-open-delay="700" :ui="{ content: 'hw-dropdown' }" @update:open="cardMenu.opened">
         <button type="button" class="board-card" data-testid="board-card" :data-task="c.id" v-on="cardMenu.on(() => menuOf(c), c.title)" @click="tap(c)">
           <span class="board-card-head">
             <span v-if="hasAgent(c)" class="card-state" :class="live(c).key" role="img" :aria-label="live(c).label" :title="live(c).label" data-testid="holder-state"><i /></span>
@@ -207,10 +249,10 @@ const toReview = computed(() => { const pick = reviewPick(reviewKnown); return (
           <small v-if="statusOf(c)" class="board-status" :class="statusOf(c)!.tone" :title="statusOf(c)!.text" data-testid="board-status">{{ statusOf(c)!.text }}</small>
           <BranchLine v-if="branchOf(c)" :line="branchOf(c)!" compact />
           <!-- A merge stuck on its worker (even in Your turn): no spinner, the sheet's Start the worker. -->
-          <span v-if="mergeStuck(c)" class="board-badge" :title="tl(mergeStuck(c)!)" data-testid="board-merge-stuck"><UIcon name="i-lucide-triangle-alert" aria-hidden="true" />{{ tl('Merge waits for its worker') }}</span>
-          <span v-else-if="turnText(c)" class="board-badge" data-testid="board-badge">{{ turnText(c) }}</span>
+          <span v-if="c.mergeStuck" class="board-badge" :title="tl(c.mergeStuck)" data-testid="board-merge-stuck"><UIcon name="i-lucide-triangle-alert" aria-hidden="true" />{{ tl('Merge waits for its worker') }}</span>
+          <span v-else-if="turnOf(c)" class="board-badge" data-testid="board-badge">{{ turnOf(c) }}</span>
           <!-- An accepted merge on its way: Merging until it ends, what it waits for on the status line above (none while its checks are red). -->
-          <span v-else-if="mergeGoesNow(c)" class="board-badge board-merging" role="status" :aria-label="`${tl('Merging')}: ${mergeWaits(c)}`" data-testid="board-merging"><UIcon name="i-lucide-loader-circle" class="spin" aria-hidden="true" />{{ tl('Merging') }}</span>
+          <span v-else-if="c.merging" class="board-badge board-merging" role="status" :aria-label="`${tl('Merging')}: ${c.merging}`" data-testid="board-merging"><UIcon name="i-lucide-loader-circle" class="spin" aria-hidden="true" />{{ tl('Merging') }}</span>
           <small v-if="c.report" class="board-status wait" :title="c.report.text" data-testid="board-report">{{ tl('Problem reported') }} {{ fmtTime(c.report.at) }}</small>
           <small v-else-if="c.parked?.room" class="muted" :title="c.parked.need" data-testid="board-parked">{{ tl(`Paused: waiting for room on ${c.parked.room}`) }}</small>
           <small v-else-if="c.parked" class="muted" :title="c.parked.need" data-testid="board-parked">{{ tl('Waits for', 'Attend') }} {{ shownTaskId(data?.projects ?? [], c.parked.on) }}: {{ c.parked.need }}</small>
@@ -223,14 +265,18 @@ const toReview = computed(() => { const pick = reviewPick(reviewKnown); return (
             <a v-if="mainLink(c)" :href="mainLink(c)!.url" target="_blank" rel="noopener" class="board-chip" data-testid="board-link" @click.stop>{{ linkLabel(mainLink(c)!) }}</a>
           </span>
         </button>
-        </UContextMenu>
+        </component>
         <template v-if="menuOf(c).length > 1">
-        <UDropdownMenu v-if="!sheetMenus" :items="toDropdown(menuOf(c))" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'hw-dropdown' }">
+        <UDropdownMenu v-if="!sheetMenus && armed === c.id" :items="toDropdown(menuOf(c))" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'hw-dropdown' }">
           <UButton icon="i-lucide-ellipsis" color="neutral" variant="ghost" size="lg" class="icon-btn board-card-menu" :aria-label="tl('Task menu', 'Menu de la tâche')" data-testid="card-menu" />
         </UDropdownMenu>
-        <UButton v-else icon="i-lucide-ellipsis" color="neutral" variant="ghost" size="lg" class="icon-btn board-card-menu" :aria-label="tl('Task menu', 'Menu de la tâche')" data-testid="card-menu" @click="openMenu(menuOf(c), c.title)" />
+        <UButton v-else-if="sheetMenus" icon="i-lucide-ellipsis" color="neutral" variant="ghost" size="lg" class="icon-btn board-card-menu" :aria-label="tl('Task menu', 'Menu de la tâche')" data-testid="card-menu" @click="openMenu(menuOf(c), c.title)" />
+        <UButton v-else icon="i-lucide-ellipsis" color="neutral" variant="ghost" size="lg" class="icon-btn board-card-menu" :aria-label="tl('Task menu', 'Menu de la tâche')" data-testid="card-menu" />
         </template>
         </div>
+        <button v-if="l.id === doneLane && !doneAll && l.cards.length > DONE_SHOWN" type="button" class="board-archived muted" data-testid="board-done-more" @click="doneAll = true">
+          {{ l.cards.length - DONE_SHOWN }} {{ tl('more') }} · <span>{{ tl('show') }}</span>
+        </button>
         <button v-if="l.id === doneLane && archivedCount" type="button" class="board-archived muted" data-testid="board-archived" @click="archiveOpen = true">
           {{ archivedCount }} {{ tl('archived') }} · <span>{{ tl('show') }}</span>
         </button>

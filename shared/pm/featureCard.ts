@@ -2,6 +2,10 @@
 // with its sub-tasks as chips, its progress, its merge order and what waits.
 // Its lane comes from its sub-tasks, as featureState does from the tasks.
 import type { Card, Phase } from './board'
+import type { StepState } from './steps'
+
+// What a feature's card reads of its sub-tasks: a whole card or the board's summary card.
+type Sub = Pick<Card, 'id' | 'shown' | 'color' | 'step' | 'phase' | 'yourTurn' | 'stopped' | 'feature' | 'after' | 'mergeAfter' | 'kind' | 'closed'> & { asks?: unknown, state?: Partial<Pick<StepState, 'abandoned' | 'markedDone'>> }
 
 // closed: marked done where it stood (Mark done): finished, not merged.
 export type ChipState = 'todo' | 'working' | 'waiting' | 'done' | 'closed' | 'abandoned'
@@ -12,14 +16,14 @@ export interface FeatureView {
   waits: { shown: string, on: string[] }[] // an open sub-task and the tasks it still waits for (after, mergeAfter)
 }
 
-export const chipState = (c: Card): ChipState => (c.state?.abandoned ? 'abandoned' : c.state?.markedDone ? 'closed' : c.phase === 'done' ? 'done'
+export const chipState = (c: Sub): ChipState => (c.state?.abandoned ? 'abandoned' : c.state?.markedDone ? 'closed' : c.phase === 'done' ? 'done'
   : c.yourTurn || c.stopped || c.asks ? 'waiting' : c.phase === 'working' ? 'working' : 'todo')
 const open = (s: ChipState) => s !== 'done' && s !== 'closed' && s !== 'abandoned'
 
-export function featureView(f: Pick<Card, 'id'>, cards: Card[]): FeatureView {
+export function featureView(f: Pick<Card, 'id'>, cards: Sub[]): FeatureView {
   // In start order: each after the sub-tasks it waits for (after, then mergeAfter).
   const all = cards.filter(c => c.feature === f.id)
-  const depth = (c: Card, seen: string[] = []): number => Math.max(0, ...[...c.after ?? [], ...c.mergeAfter ?? []]
+  const depth = (c: Sub, seen: string[] = []): number => Math.max(0, ...[...c.after ?? [], ...c.mergeAfter ?? []]
     .map(id => all.find(x => x.id === id)).filter(x => !!x && !seen.includes(x.id)).map(x => 1 + depth(x!, [...seen, c.id])))
   const subs = all.map(c => ({ c, d: depth(c) })).sort((a, b) => a.d - b.d).map(x => x.c)
   const shown = (id: string) => cards.find(c => c.id === id)?.shown ?? id
@@ -33,9 +37,9 @@ export function featureView(f: Pick<Card, 'id'>, cards: Card[]): FeatureView {
 
 // The feature's card placed by its sub-tasks: Done once closed, Your turn while
 // an open one waits for the user, Working once one started or ended, else To do.
-export function featureCard(f: Card, cards: Card[]): Card {
+export function featureCard<C extends Sub>(f: C, cards: Sub[]): C {
   const subs = cards.filter(c => c.feature === f.id), states = subs.map(chipState)
-  if (f.closed) return { ...f, phase: 'done' as Phase }
+  if (f.closed) return { ...f, phase: 'done' as Phase } as C
   const turn = subs.find((_, i) => states[i] === 'waiting')
   const phase: Phase = states.some(s => s !== 'todo') ? 'working' : 'todo'
   return { ...f, phase, ...(turn ? { yourTurn: `${turn.shown}: ${turn.yourTurn ?? 'waits for you'}` } : {}) }
@@ -43,7 +47,7 @@ export function featureCard(f: Card, cards: Card[]): Card {
 
 // The board's cards with each feature placed by its sub-tasks; folded, the
 // sub-tasks of a shown feature leave the columns (their chips are on its card).
-export function withFeatures(cards: Card[], fold: boolean): Card[] {
+export function withFeatures<C extends Sub>(cards: C[], fold: boolean): C[] {
   const features = new Set(cards.filter(c => c.kind === 'feature').map(c => c.id))
   return cards.filter(c => !fold || !c.feature || !features.has(c.feature)).map(c => (c.kind === 'feature' ? featureCard(c, cards) : c))
 }

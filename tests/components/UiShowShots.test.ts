@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import UiShowShots from '~/components/UiShowShots.vue'
 
-registerEndpoint('/api/pm/board', () => ({ projects: [], cards: [{ id: 'WEB-3', plan: [{ id: 'work' }], state: {} }] }))
+registerEndpoint('/api/pm/archived', () => ({ card: { id: 'WEB-3', plan: [{ id: 'work' }], state: {} } }))
 registerEndpoint('/api/pm/shots-folder', () => ({ files: ['home.png', 'phone/home.png'], cut: false }))
 
 it('shows the folder\'s images as a gallery, loaded one by one', async () => {

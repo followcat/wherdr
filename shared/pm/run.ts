@@ -19,6 +19,8 @@ import type { Recovery } from './incident'
 import type { Parked } from './park'
 import { uiGuide } from './uiGuide'
 import type { StateEvent } from './onState'
+import type { RepliedMark } from './elsewhere'
+import type { ReleaseIdle } from './releaseIdle'
 
 // Who made a task: the user (the board, their turn), the coordinator in a
 // wake, an automation, a mission.
@@ -98,6 +100,7 @@ export interface Task {
   tldrHeld?: true // a new one waits for the pace of the Claude account
   question?: string // its agent's last message while it waits on a question, whole (Markdown)
   questionTldr?: TaskTldr // that question in a few plain lines, per question (summary.ts)
+  replied?: RepliedMark // the user answered its agent from its conversation (pmReply.ts): its sheet says so until the engine accepts the agent's report, verdict or question, which drop it; never moves the task
   recovery?: Recovery // its agent gone with an incident: the engine resumes it (recovery.ts)
   archived?: number // when the engine archived it, done for its project's delay: off the board (archive.ts)
   unarchived?: number // when the user brought it back to Done: its delay runs again from then
@@ -146,6 +149,7 @@ export interface Run {
   endedBy?: 'exit' | 'lost' | 'stopped' | 'released' // released: idle while its task waited for the user (release.ts)
   startedAt: number
   endedAt?: number // when the engine released it (release.ts)
+  idleLimit?: ReleaseIdle // the limit it was released at (release.ts); absent: the default 10 minutes
   peakMb?: number // the most its worktree's processes took, sampled each tick (peaks.ts)
   session?: string // Claude's conversation id, pinned at launch (Codex's, once found to take it up again): a resume takes it up again
   context?: ContextFolder[] // the read-only context folders it was given (context.ts): cleanup keeps them while its task is not done

@@ -1,6 +1,6 @@
 // The board's data, and the user's button on a step that waits for them.
 import { boardColumns, cardOf, shownTexts, type Board, type BoardMachine, type BoardProject, type Card } from '../../shared/pm/board'
-import { SUMMARY_VERSION, summaryCard, summaryProject, type BoardSummary } from '../../shared/pm/boardSummary'
+import { SUMMARY_VERSION, summaryCard, summaryProject, type BoardSummary, type SummaryCards } from '../../shared/pm/boardSummary'
 import { initialState, onEvent, planSteps, reviewedCommit, reworkSince, waitsToMerge, type StepEvent } from '../../shared/pm/steps'
 import { endsMerged, taskGuards, type ActionResult } from '../../shared/pm/actions'
 import type { MergeBy, Template } from '../../shared/pm/workflow'
@@ -108,7 +108,8 @@ export async function board(store: PmStore, known: MachineInfo[] = []): Promise<
 // what only a sheet needs (boardSummary.ts), in the board's own order, the same cards the full board lists:
 // the projects are chosen before any card is built, so a small filter costs a small share of the board.
 // A name that is no project of this wherdr is refused, never read as an empty project.
-export async function boardSummary(store: PmStore, known: MachineInfo[] = [], names?: string[]): Promise<BoardSummary> {
+// part: only the active cards (no done one is built) or only the done ones; archived tasks are only counted.
+export async function boardSummary(store: PmStore, known: MachineInfo[] = [], names?: string[], part?: SummaryCards): Promise<BoardSummary> {
   const projects = await store.projects()
   const chosen = names ? names.map((n) => {
     const p = projectOf(projects, n)
@@ -125,7 +126,7 @@ export async function boardSummary(store: PmStore, known: MachineInfo[] = [], na
   return {
     v: SUMMARY_VERSION, readAt,
     projects: projects.filter(p => keys.has(p.key)).map(p => summaryProject(boardProject(p, templates.get(p.key), known))),
-    cards: (await listedCards(store, boardTasks(all), known)).map(c => summaryCard(c, on)),
+    cards: (await listedCards(store, boardTasks(all).filter(t => !part || (part === 'done') === !!t.step?.done), known)).map(c => summaryCard(c, on)),
     archived: archivedPer(all),
   }
 }

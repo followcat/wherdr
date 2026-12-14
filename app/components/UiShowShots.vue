@@ -4,27 +4,20 @@
 // by side, toggled on a phone); a task with none, the images of its folder's
 // shots/ as a plain gallery, loaded one by one. "Open task" for the rest; approving goes
 // through the task sheet or the agent's `ui action step` button.
-import type { Board } from '#shared/pm/board'
-import { storedTaskId } from '#shared/pm/projectKey'
 import { folderShotUrl, shotMode } from '#shared/pm/shots'
 
 const props = defineProps<{ task: string }>()
-const board = ref<Board | null>(null)
-const failed = ref(false)
-const load = () => api<Board>('/api/pm/board').then((b) => { board.value = b; failed.value = false }, () => { failed.value = true })
-onMounted(load)
-watch(taskSheetTick, load)
-const card = computed(() => {
-  const b = board.value, id = b && storedTaskId(b.projects, props.task)
-  return b?.cards.find(c => c.id === (id ?? props.task)) ?? null
-})
+// Its card read on its own, again after an action in a task's sheet (useArchivedCard); null: unknown or unread.
+const card = useArchivedCard(() => props.task, () => true)
+onMounted(() => readCard(props.task))
+const failed = computed(() => !card.value && cardRead(props.task))
 const steps = computed(() => (card.value?.plan ?? []).filter(s => card.value?.state?.shots?.[s.id]?.length))
 
 // No step has screenshots: the task folder's own (null while not read).
 const folder = ref<{ files: string[], cut: boolean } | null>(null)
 const folderError = ref('')
 const bare = computed(() => (card.value && !steps.value.length ? card.value.id : ''))
-watch([bare, board], ([id]) => {
+watch([bare, card], ([id]) => {
   if (!id) return
   api<{ files: string[], cut: boolean }>(`/api/pm/shots-folder?task=${encodeURIComponent(id)}`)
     .then((r) => { folder.value = r; folderError.value = '' }, (e: Error) => { folderError.value = e.message })

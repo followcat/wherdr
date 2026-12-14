@@ -53,7 +53,7 @@ async function wizard(props: { project?: string, adding?: boolean } = {}) {
 const click = async (id: string) => { $(id)!.click(); await new Promise(r => setTimeout(r, 0)) }
 
 it('three steps; no Back on the first, and Next waits for the step to be done', async () => {
-  overview = { enabled: false, projects: [], templates: [], tasks: [] }
+  overview = { enabled: false, projects: [], templates: [] }
   await wizard()
   await vi.waitFor(() => expect(stepShown()).toBe('enable'))
   expect($('setup-count')!.textContent).toContain('Step 1 of 3')
@@ -71,7 +71,7 @@ it('three steps; no Back on the first, and Next waits for the step to be done', 
 
 it('a project without a workflow: its agent and model picked in step 2, then step 3 starts its coordinator and opens its conversation', async () => {
   appConfig.value = { ...appConfig.value, kinds: ['claude', 'codex'] }
-  overview = { enabled: true, projects: [project('WEB')], templates: [], tasks: [] }
+  overview = { enabled: true, projects: [project('WEB')], templates: [] }
   await wizard()
   await vi.waitFor(() => expect(stepShown()).toBe('coordinator')) // no workflow or guards step
   expect($('setup-count')!.textContent).toContain('Step 3 of 3')
@@ -92,7 +92,7 @@ it('a project without a workflow: its agent and model picked in step 2, then ste
 })
 
 it('a project without a workflow is set up once its coordinator runs; the board button is then gone', async () => {
-  overview = { enabled: true, projects: [project('API'), project('WEB')], templates: [], tasks: [] }
+  overview = { enabled: true, projects: [project('API'), project('WEB')], templates: [] }
   coords = [{ project: 'WEB', terminal: 'host/t1' }]
   // Its pane asking something: step 3, with its answer button; running: done.
   herdrState.value = { ok: true, panes: [coordPane('blocked')], workspaces: [] }
@@ -113,7 +113,7 @@ it('a project without a workflow is set up once its coordinator runs; the board 
 })
 
 it('adding: opens at step 2 on a new project, with no Back, added in place with its color, then shows its visibility', async () => {
-  overview = { enabled: true, projects: [project('WEB', 'vibe')], templates: [], tasks: [] }
+  overview = { enabled: true, projects: [project('WEB', 'vibe')], templates: [] }
   await wizard({ adding: true })
   await vi.waitFor(() => expect($('setup-project-form')).toBeTruthy())
   expect(stepShown()).toBe('project')
@@ -129,7 +129,7 @@ it('adding: opens at step 2 on a new project, with no Back, added in place with 
 })
 
 it('says nothing about a public repository while it is not checked; the board button counts the steps done', async () => {
-  overview = { enabled: true, projects: [project('WEB')], templates: [], tasks: [] }
+  overview = { enabled: true, projects: [project('WEB')], templates: [] }
   await wizard({ project: 'WEB' })
   await vi.waitFor(() => expect(stepShown()).toBe('coordinator'))
   await click('setup-back')

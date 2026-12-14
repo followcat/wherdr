@@ -5,7 +5,7 @@ import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import HomeView from '~/components/HomeView.vue'
 import { herdrState } from '~/composables/useHerdr'
 
-registerEndpoint('/api/pm/overview', () => ({ enabled: true, projects: [], templates: [], tasks: [] }))
+registerEndpoint('/api/pm/overview', () => ({ enabled: true, projects: [], templates: [] }))
 registerEndpoint('/api/pm/coordinators', () => [])
 
 let w: Awaited<ReturnType<typeof mountSuspended>> | null = null

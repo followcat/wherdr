@@ -14,7 +14,7 @@ mockNuxtImport('navigateTo', () => navigate)
 
 let projects: unknown[] = []
 const sent: unknown[] = []
-registerEndpoint('/api/pm/overview', () => ({ enabled: false, projects, templates: [], tasks: [] }))
+registerEndpoint('/api/pm/overview', () => ({ enabled: false, projects, templates: [] }))
 registerEndpoint('/api/pm/coordinators', () => [])
 registerEndpoint('/api/alfred', () => ({ name: 'Alfred', program: 'claude', terminal: 'host/t9' }))
 const record = async (e: H3Event) => { sent.push(await readBody(e)); return {} }

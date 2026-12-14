@@ -11,7 +11,7 @@ import { herdrState } from '~/composables/useHerdr'
 import { taskSheetTick, watchTaskAgents } from '~/composables/useTaskSheet'
 
 const full = `${'Some context. '.repeat(60)}\n\nShould I go on with \`npm test\`?\n\n\`\`\`wherdr\nchoices "Docker started, go on" | "Write it without testing" | "Stop here"\n\`\`\`\n`
-const card = { id: 'HO-1', asks: { kind: 'question', text: '…go on with npm test?', full, tldr: 'The agent needs Docker running to test.' } } as Card
+const card = { id: 'HO-1', plan: [], links: [], asks: { kind: 'question', text: '…go on with npm test?', full, tldr: 'The agent needs Docker running to test.' } } as Card
 
 it('sends a choice or another answer; the whole question renders as Markdown, folded under the summary', async () => {
   const w = await mountSuspended(ReviewQuestion, { props: { card, busy: false } })

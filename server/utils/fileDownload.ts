@@ -7,15 +7,16 @@
 // GET and HEAD (files/download.get.ts, download.head.ts).
 import type { H3Event } from 'h3'
 import { getQuery, getRequestHeader, setResponseHeader, setResponseStatus } from 'h3'
-import { TEXT_BYTES, attachmentHeader, isHtmlPage, isPdf, readFileBytes, readWrittenBytes, videoType } from './files'
+import { TEXT_BYTES, attachmentHeader, isHtmlPage, isPdf, readBytesUnder, readFileBytes, readWrittenBytes, videoType } from './files'
 import { HerdrError } from './herdr'
 import { coreFilesMachine } from './coreFilesMachine'
 import { defineApi } from './http'
 import { findPane } from './state'
 import { chatFilesPolicy } from './chatFiles'
-import { answer, cutOnError, openVideo, openWrittenVideo } from './videoStream'
+import { answer, cutOnError, openVideo, openVideoUnder, openWrittenVideo } from './videoStream'
 import { PAGE_CSP } from './csp'
 import { taskFileElsewhere } from './taskFiles'
+import { taskFileAt } from './pmTaskFiles'
 
 import type { Pane } from '../../shared/types'
 
@@ -27,17 +28,21 @@ async function source(p: Pane, q: Record<string, unknown>) {
   return { m: t?.machine ?? own, path: t?.path ?? q.path }
 }
 
-async function serveVideo(event: H3Event, p: Pane, q: Record<string, unknown>, type: string) {
-  const { m, path } = await source(p, q)
+// `task`: a file of that task's folder (pmTaskFiles.ts), no pane.
+async function serveVideo(event: H3Event, p: Pane | null, q: Record<string, unknown>, type: string) {
+  const task = p ? null : await taskFileAt(q.task, q.path)
+  const { m, path } = task ? { m: task.m, path: task.rel } : await source(p!, q)
   const res = event.node.res
   // The browser drops a request (seek, closed player): the read stops with
   // it, from the start: while the file opens too.
   const closed = new AbortController()
   res.once('close', () => closed.abort())
   if (res.destroyed) closed.abort()
-  const v = q.from === 'chat'
-    ? await openWrittenVideo(m, p.cwd, path, closed.signal, await chatFilesPolicy())
-    : await openVideo(m, p.cwd!, path, closed.signal)
+  const v = task
+    ? await openVideoUnder(m, task.root, task.rel, closed.signal)
+    : q.from === 'chat'
+      ? await openWrittenVideo(m, p!.cwd, path, closed.signal, await chatFilesPolicy())
+      : await openVideo(m, p!.cwd!, path, closed.signal)
   if (closed.signal.aborted) {
     v.close()
     return ''
@@ -72,17 +77,25 @@ async function serveVideo(event: H3Event, p: Pane, q: Record<string, unknown>, t
   }
 }
 
+async function bytesOf(p: Pane | null, q: Record<string, unknown>) {
+  if (!p) {
+    const t = await taskFileAt(q.task, q.path)
+    return readBytesUnder(t.m, t.root, t.rel)
+  }
+  const { m, path } = await source(p, q)
+  return q.from === 'chat'
+    ? readWrittenBytes(m, p.cwd, path, await chatFilesPolicy())
+    : readFileBytes(m, p.cwd!, path)
+}
+
 export const fileDownload = defineApi(async (event) => {
   const q = getQuery(event)
-  const p = findPane(String(q.pane || ''))
-  if (!p) throw new HerdrError('bad_pane', 'Pane not found')
-  if (q.from !== 'chat' && !p.cwd) throw new HerdrError('bad_cwd', 'This agent’s folder is unknown')
+  const p = q.task ? null : findPane(String(q.pane || '')) ?? null
+  if (!q.task && !p) throw new HerdrError('bad_pane', 'Pane not found')
+  if (p && q.from !== 'chat' && !p.cwd) throw new HerdrError('bad_cwd', 'This agent’s folder is unknown')
   const video = q.inline === '1' ? videoType(String(q.path || '')) : undefined
   if (video) return serveVideo(event, p, q, video)
-  const { m, path } = await source(p, q)
-  const f = q.from === 'chat'
-    ? await readWrittenBytes(m, p.cwd, path, await chatFilesPolicy())
-    : await readFileBytes(m, p.cwd!, path)
+  const f = await bytesOf(p, q)
   setResponseHeader(event, 'x-content-type-options', 'nosniff')
   if (q.inline === '1' && isHtmlPage(f.name)) {
     if (f.body.length > TEXT_BYTES) throw new HerdrError('too_large', 'Page too large to preview (256 KB max).')

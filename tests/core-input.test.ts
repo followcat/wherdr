@@ -7,6 +7,7 @@ import { fieldHolds, isBareBang } from '../shared/queuedMatch'
 import { takingTurns } from '../server/utils/terminalTurns'
 import { noteSubmitting, onSubmittingChange, sendingText, sendingTo } from '../server/utils/submitting'
 import { HerdrError } from '../server/utils/herdr'
+import { createDelivered } from '../server/utils/delivered'
 import type { Pane } from '../shared/types'
 
 const pane = (id: string, extra: Partial<Pane> = {}) => ({ id, workspace: 'w1', coreAddress: `m/${id}`, agent: 'claude', ...extra }) as Pane
@@ -574,13 +575,15 @@ describe('core input routes', () => {
       const t = deps((m) => { if (m === 'terminal.keys') { seen.push(last); enters++ } return m === 'terminal.send' ? send : {} })
       t.d.settleMs = 1
       t.d.field = async () => (last = screen(looks++, enters))
-      return { r: await coreSend(t.d, { pane_id: 't1', text: msg }), seen, looks: () => looks }
+      return { r: await coreSend(t.d, { pane_id: 't1', text: msg }).catch((e: unknown) => e), seen, looks: () => looks }
     }
     const dropped = await run({ started: false }, (n, e) => (n === 0 ? null : n < 3 ? path : e < 3 ? tag : null))
     expect(dropped.r).toEqual({ ok: true, started: null })
     expect(dropped.seen).toEqual([tag, tag, tag])
-    // Never taken: at most ten Enters, then the field's own "Not sent".
-    expect((await run({ started: false }, n => (n ? tag : null))).seen).toHaveLength(10)
+    // Never taken: at most ten Enters, then the field's own "Not sent", the send refused as unconfirmed.
+    const never = await run({ started: false }, n => (n ? tag : null))
+    expect(never.seen).toHaveLength(10)
+    expect(never.r).toMatchObject({ code: 'not_submitted', unconfirmed: true })
     // A large photo whose placeholder shows after about 20 s (50 looks, the field empty meanwhile): still submitted, once.
     expect((await run({ started: false }, (n, e) => { if (n > 0 && n < 50) throw new HerdrError('pasting', 'Claude is still pasting'); return n && !e ? tag : null })).seen).toEqual([tag])
   })
@@ -777,6 +780,17 @@ describe('core interrupt: prompt put back by Claude', () => {
     expect(await coreInterrupt(t.d, { pane_id: 't1', restore: true })).toMatchObject({ stopped: true, restored: 'queued message' })
     expect(taken).toEqual(['t1'])
   })
+  it('a message taken back loses its receipt: sent again, it is typed, not refused as already sent (WHR-699)', async () => {
+    const msg = 'x'.repeat(250)
+    const typed: string[] = []
+    const t = deps((m, params) => { if (m === 'terminal.send') typed.push(params.text); return m === 'terminal.interrupt' ? { outcome: 'stopped' } : { started: true } })
+    t.d.delivered = createDelivered()
+    t.d.takeBack = async () => ({ text: msg, lost: 0 })
+    await coreSend(t.d, { pane_id: 't1', text: msg, client_id: 'w-a' })
+    expect(await coreInterrupt(t.d, { pane_id: 't1', restore: true })).toMatchObject({ restored: msg })
+    await coreSend(t.d, { pane_id: 't1', text: msg, client_id: 'w-b' })
+    expect(typed).toEqual([msg, msg])
+  })
   it('does not take anything back without restore, when not stopped, or for another agent', async () => {
     const t = deps(() => ({ outcome: 'timeout' }))
     let n = 0
@@ -788,6 +802,20 @@ describe('core interrupt: prompt put back by Claude', () => {
     ;(u.d.pane('t2') as Pane).agent = 'codex'
     await coreInterrupt(u.d, { pane_id: 't2', restore: true })
     expect(n).toBe(0)
+  })
+})
+
+describe('a message left in Claude\'s input after every Enter (WHR-699)', () => {
+  it('is refused as not submitted, with no receipt: a new send of it is not "already sent"', async () => {
+    const msg = 'y'.repeat(250)
+    let looks = 0
+    const t = deps(m => (m === 'terminal.send' ? { started: false } : {}))
+    t.d.settleMs = 1
+    t.d.field = async () => (looks++ ? msg : null)
+    t.d.delivered = createDelivered()
+    await expect(coreSend(t.d, { pane_id: 't1', text: msg, client_id: 'w-a' })).rejects.toMatchObject({ code: 'not_submitted', unconfirmed: true })
+    expect(t.d.delivered.ids('m/t1')).toEqual([])
+    expect(t.d.delivered.sentAt('m/t1', msg)).toBeUndefined()
   })
 })
 

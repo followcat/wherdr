@@ -180,6 +180,17 @@ function onComposition(e: CompositionEvent) {
   })
 }
 onBeforeUnmount(() => cancelAnimationFrame(kbReleaseFrame))
+// iOS can resume a web app from the background with the field still focused
+// but no keyboard (and the page left panned): taps on it then do nothing.
+// Drop that stale focus so the next tap focuses it again normally.
+function onResume() {
+  if (document.visibilityState !== 'visible' || !coarse.value || kbOpen.value) return
+  if (!ta.value || document.activeElement !== ta.value) return
+  ta.value.blur()
+  window.scrollTo(0, 0)
+}
+onMounted(() => document.addEventListener('visibilitychange', onResume))
+onBeforeUnmount(() => document.removeEventListener('visibilitychange', onResume))
 const fileInput = ref<HTMLInputElement | null>(null)
 const anyFileInput = ref<HTMLInputElement | null>(null)
 const sending = ref(false)
@@ -458,6 +469,7 @@ async function interrupt() {
     // Stopped before any reply: like Claude, the message comes back into the field.
     if (r.restored !== undefined) {
       restoreDraft(draft, r.restored)
+      outboxTakenBack(props.paneId, r.restored)
       focusEnd()
       const back = tl('Stopped: your message is back in the field', 'Arrêté : ton message est revenu dans le champ')
       if (r.lost) toast(back, true, lostPhotosText(r.lost))

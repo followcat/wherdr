@@ -9,6 +9,7 @@
 // (its first message typed or failed), at most startGapMs, so that several Claude
 // sessions starting at once (the v2 import card) do not slow each other past the bound.
 import { HerdrError } from './herdr'
+import { programRuns, type CoreTerminal } from '../../shared/coreInventory'
 import { sendFirstMessage, type CoreAdminDeps } from './coreCreate'
 import { asksTrust } from './coreScreen'
 import type { PmStore } from './pmStore'
@@ -57,9 +58,10 @@ export async function deliverFirst(deps: FirstDeps, key: string, address: string
   let i = 0, why = '', queued = false, toldDialog = false
   while (inArgv || i < texts.length) {
     let r: keyof typeof WHY | 'sent' = 'unreachable'
-    const t = await deps.call<{ state?: string, status?: string | { state?: string } | null }>('terminal.get', { terminal: address }, 3000).catch(() => undefined)
+    const t = await deps.call<CoreTerminal>('terminal.get', { terminal: address }, 3000).catch(() => undefined)
     if (t !== undefined) {
-      if (!t?.state || t.state === 'finished') { why = 'its session ended before it was ready'; break }
+      // Ended, or herdr-core restarted and kept only a shell: nothing is typed into it.
+      if (!programRuns(t)) { why = 'its session ended before it was ready'; break }
       if (inArgv) {
         const s = statusOf(t)
         // done is a rest state (Devin, Antigravity): the argv prompt was taken
@@ -117,8 +119,8 @@ export async function startTurn(deps: Pick<FirstDeps, 'startGapMs'>): Promise<()
 export async function resendFirst(deps: FirstDeps, key: string, restart: () => Promise<unknown>) {
   const rec = await deps.store.coordinator(key)
   if (!rec?.undelivered || rec.undelivered.queued) throw new HerdrError('not_found', 'No first message waits to be sent again')
-  const t = !rec.terminal ? null : await deps.call<{ state?: string }>('terminal.get', { terminal: rec.terminal }, 3000).catch(() => null)
-  if (!rec.terminal || !t?.state || t.state === 'finished') return restart().then(() => ({ restarted: true, queued: rec.undelivered!.texts.length }))
+  const t = !rec.terminal ? null : await deps.call<CoreTerminal>('terminal.get', { terminal: rec.terminal }, 3000).catch(() => null)
+  if (!rec.terminal || !programRuns(t)) return restart().then(() => ({ restarted: true, queued: rec.undelivered!.texts.length }))
   const { undelivered, ...rest } = rec
   await deps.store.saveCoordinator({ ...rest, undelivered: queuedFirst(undelivered.texts) })
   void deliverFirst(deps, key, rec.terminal!, undelivered.texts)
@@ -133,8 +135,8 @@ export async function resumeFirst(deps: CoreAdminDeps & { store: FirstStore & Pi
     if (!q?.queued) continue
     // A lookup that fails (a timeout, its machine briefly unreachable) is no ended session:
     // deliverFirst retries it within its bound, and records the outcome.
-    const t = !rec.terminal ? null : await deps.call<{ state?: string }>('terminal.get', { terminal: rec.terminal }, 3000).catch(() => undefined)
-    if (rec.terminal && (t === undefined || (t?.state && t.state !== 'finished'))) { void deliverFirst(deps, rec.project, rec.terminal, q.texts).catch(() => {}); continue }
+    const t = !rec.terminal ? null : await deps.call<CoreTerminal>('terminal.get', { terminal: rec.terminal }, 3000).catch(() => undefined)
+    if (rec.terminal && (t === undefined || programRuns(t))) { void deliverFirst(deps, rec.project, rec.terminal, q.texts).catch(() => {}); continue }
     const why = 'its session ended while wherdr restarted'
     await log(deps, rec.project, `first message given up: ${why}`)
     await deps.store.saveCoordinator({ ...rec, undelivered: { texts: q.texts, why, at: Date.now() } })

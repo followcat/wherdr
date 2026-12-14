@@ -5,8 +5,8 @@ import { HerdrError } from './herdr'
 import { startTask, type PmLaunchDeps } from './pmLaunch'
 import { cleanTask } from './pmCleanup'
 import { onEvent } from '../../shared/pm/steps'
-import { archivedStep, doneTurnRepair, handoverText, removeRefusal, resumeRefusal, stopRefusal, stoppedTask, type Resume, type Stopper } from '../../shared/pm/stop'
-import { taskPlan, type Task } from '../../shared/pm/run'
+import { archivedStep, doneTurnRepair, stepShapeRepair, handoverText, removeRefusal, resumeRefusal, stopRefusal, stoppedTask, type Resume, type Stopper } from '../../shared/pm/stop'
+import { taskPlan, type Run, type Task } from '../../shared/pm/run'
 import { killTerminal } from './pmProcs'
 import { roomParked, roomPauseRefusal, roomResumeText } from '../../shared/pm/park'
 import { currentStep } from '../../shared/pm/steps'
@@ -49,22 +49,23 @@ export async function pauseForRoom(deps: PmLaunchDeps, id: string, why: string, 
 
 // Ends the task's agents through herdr-core, one log line each; the worktree,
 // the branch and the files stay. `why`: added to the line ("after 10 minutes idle").
-export async function endAgents(deps: Pick<PmLaunchDeps, 'store' | 'call'>, task: Task, endedBy: 'stopped' | 'released', why = ''): Promise<Task> {
+export async function endAgents(deps: Pick<PmLaunchDeps, 'store' | 'call'>, task: Task, endedBy: 'stopped' | 'released', why = '', extra: Partial<Run> = {}): Promise<Task> {
   const { store } = deps
   let saved = task
   for (const r of (await store.runs()).filter(x => x.task === task.id && x.state !== 'ended')) {
     const err = r.terminal ? await killTerminal(deps, r.terminal).then(() => '', (e: Error) => e.message) : ''
-    await store.saveRun({ ...r, state: 'ended', endedBy, ...(endedBy === 'released' ? { endedAt: Date.now() } : {}) })
+    await store.saveRun({ ...r, state: 'ended', endedBy, ...(endedBy === 'released' ? { endedAt: Date.now() } : {}), ...extra })
     saved = await store.logTask(saved, 'engine', err ? `could not end the ${r.role} (${err}): close its terminal by hand` : `ended the ${r.role} (${r.program} ${r.model})${why}; its worktree stays`)
   }
   return saved
 }
 
-// Once at start: done tasks archived while their step waited for the user
-// leave Your turn.
+// Once at start: a stored step missing its proofs or rounds gets them empty,
+// and done tasks archived while their step waited for the user leave Your turn.
 export async function repairDoneTasks(store: Pick<PmLaunchDeps['store'], 'tasks' | 'saveTask'>) {
   for (const task of await store.tasks()) {
-    const fixed = doneTurnRepair(task)
+    const shaped = stepShapeRepair(task)
+    const fixed = doneTurnRepair(shaped ?? task) ?? shaped
     if (fixed) await store.saveTask(fixed)
   }
 }

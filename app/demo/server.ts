@@ -33,6 +33,13 @@ const DEMO_FILES: Record<string, string> = {
   'README.md': '# acme-web\n\nThe storefront of a made-up shop.\n\n- `npm run dev` starts it.\n- `npm test` runs the tests.\n',
   'src/main.ts': 'import { createApp } from \'vue\'\nimport App from \'./App.vue\'\n\ncreateApp(App).mount(\'#app\')\n',
 }
+// A task's own files (its To review row, FilesView's task source).
+const DEMO_TASK_FILES: Record<string, Record<string, string>> = {
+  'WEB-7': {
+    'notes/contrast.md': '# Contrast check\n\n| Text | Light | Dark |\n|---|---|---|\n| Body | 15.8:1 | 13.1:1 |\n| Muted | 5.2:1 | 4.9:1 |\n\nEvery pair passes WCAG AA.\n',
+    'report.md': '# WEB-7: Dark mode toggle\n\nSettings has an **Appearance** row: System, Light, Dark.\n\n- The choice is saved per device and applied before the first paint.\n- Tests: 48/48.\n\nContrast figures: [notes/contrast.md](notes/contrast.md).\n',
+  },
+}
 
 export interface DemoReply { status: number, body: unknown, headers?: Record<string, string> }
 export interface DemoDocEvent { type: 'doc', session: string, machine: string, name: string, version: number }
@@ -407,7 +414,7 @@ export class DemoServer {
     const path = u.pathname
     const paneId = String(q.get('pane') || body.pane_id || '')
     const now = this.clock.now()
-    const pm = method === 'GET' ? this.pm.get(path) : this.pm.post(path, body)
+    const pm = method === 'GET' ? this.pm.get(path, q) : this.pm.post(path, body)
     if (pm) return pm
     if (path.startsWith('/api/backlot/docs/')) {
       const name = decodeURIComponent(path.slice('/api/backlot/docs/'.length))
@@ -461,8 +468,9 @@ export class DemoServer {
               { name: 'package.json', kind: 'file', size: 412, link: false },
               { name: 'README.md', kind: 'file', size: 88, link: false },
             ] })
+        case '/api/pm/task-files': return ok({ files: Object.keys(DEMO_TASK_FILES[q.get('task') ?? ''] ?? {}).sort() })
         case '/api/files/read': {
-          const text = DEMO_FILES[q.get('path') ?? '']
+          const text = (q.get('task') ? DEMO_TASK_FILES[q.get('task')!] ?? {} : DEMO_FILES)[q.get('path') ?? '']
           return text === undefined ? fail(404, DEMO_REFUSAL) : ok({ path: q.get('path'), size: text.length, kind: 'text', text, truncated: false })
         }
         case '/api/checklist': return ok({ state: this.checklists[String(q.get('pane_id') || '')] ?? {} })

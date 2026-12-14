@@ -4,9 +4,10 @@
 // step and state square; a tap opens its sheet), the merge order line and what
 // still waits. A tap anywhere else opens the feature.
 import type { Card } from '#shared/pm/board'
+import type { SummaryCard } from '#shared/pm/boardSummary'
 import type { ChipState, FeatureView } from '#shared/pm/featureCard'
 
-defineProps<{ card: Card, view: FeatureView }>()
+defineProps<{ card: Card | SummaryCard, view: FeatureView }>() // the board's summary card, or a whole one
 const emit = defineEmits<{ open: [id: string] }>()
 // The state square's look (docs/design.md) and its words.
 const LOOK: Record<ChipState, string> = { todo: 'inactive', working: 'working', waiting: 'blocked', done: 'done', closed: 'done', abandoned: 'unknown' }

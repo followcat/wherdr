@@ -29,6 +29,16 @@ export interface CoreInventory {
   machines: { name: string; state: string }[]
   hidden_finished: number
 }
+// herdr-core's reasons that mean its own stop, a restart or the host shutting down.
+export const RESTART_REASONS = ['stopped_by_restart', 'server_stop', 'host_shutdown', 'holder_lost']
+// A terminal kept across a herdr-core restart ("Keep after restart") comes back
+// live with the restart's reason, its program gone: a bare shell. It counts as
+// stopped: nothing is typed into it, and its agent is started again.
+export const lostToRestart = (t?: { state?: string | null, reason?: string | null } | null) =>
+  !!t?.state && t.state !== 'finished' && !!t.reason && RESTART_REASONS.includes(t.reason)
+// Its program runs: live, and not a shell left by a restart.
+export const programRuns = (t?: { state?: string | null, reason?: string | null } | null) =>
+  !!t?.state && t.state !== 'finished' && !lostToRestart(t)
 export function coreActivity(terminal: CoreTerminal): AgentStatus | 'error' {
   const state = terminal.status?.state
   return state && ['idle', 'working', 'blocked', 'done', 'error'].includes(state) ? state as AgentStatus | 'error' : 'unknown'

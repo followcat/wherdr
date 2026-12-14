@@ -44,7 +44,7 @@ export function loadCoordinators() {
 export interface AlfredView { name: string, program?: AlfredProgram, ran?: AlfredProgram, terminal?: string, v2?: number } // v2: wherdr v2 projects not set up yet
 export const alfred = ref<AlfredView | null>(null)
 export const loadAlfred = () => api<AlfredView>('/api/alfred').then((v) => { alfred.value = v; markHomeLoad('alfred', true) }, () => markHomeLoad('alfred', false))
-export const alfredPane = computed(() => (alfred.value?.terminal ? herdrState.value?.panes.find(p => p.coreAddress === alfred.value!.terminal) : undefined))
+export const alfredPane = computed(() => (alfred.value?.terminal ? herdrState.value?.panes.find(p => p.coreAddress === alfred.value!.terminal && !p.lostToRestart) : undefined))
 
 // The coordinator a pane is, by its herdr-core address.
 export const coordinatorOf = (p?: Pane | null) => (p?.coreAddress ? coordinators.value.find(c => c.terminal === p.coreAddress) : undefined)
@@ -115,9 +115,10 @@ export function paneCoordinatorItems(p?: Pane | null): MenuItem[] {
   const c = coordinatorOf(p)
   return c && !c.main ? [...coordinatorPlaceItems(c), { kind: 'separator' }] : []
 }
-// The pane of a coordinator's kept conversation, while it runs.
-export const coordinatorPane = (c: CoordinatorView) => (c.terminal ? herdrState.value?.panes.find(p => p.coreAddress === c.terminal) : undefined)
-// Its conversation stopped (its terminal ended: its machine restarted, say):
+// The pane of a coordinator's kept conversation, while it runs: a shell kept
+// across a herdr-core restart is none (its program is gone).
+export const coordinatorPane = (c: CoordinatorView) => (c.terminal ? herdrState.value?.panes.find(p => p.coreAddress === c.terminal && !p.lostToRestart) : undefined)
+// Its conversation stopped (its terminal ended, or herdr-core restarted and kept only a shell):
 // it can be resumed. Unknown until herdr-core's panes are read live (ok), and
 // while the offline copy shows: a running one would look stopped.
 export const coordinatorStopped = (c: CoordinatorView) => !!c.terminal && !!c.ran && herdrState.value.ok && !offlineView.value && !coordinatorPane(c)

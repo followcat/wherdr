@@ -7,7 +7,8 @@ import { getQuery } from 'h3'
 import { useRouter } from '#app'
 import TaskSheetHost from '~/components/TaskSheetHost.vue'
 import { initialState } from '#shared/pm/steps'
-import type { Board, Card } from '#shared/pm/board'
+import type { Card } from '#shared/pm/board'
+import type { BoardSummary } from '#shared/pm/boardSummary'
 
 const card: Card = {
   id: 'CO-4', project: 'CO', title: 'Fix login redirect', description: '', column: 'To do', phase: 'todo', step: '', holder: 'none',
@@ -15,7 +16,10 @@ const card: Card = {
 }
 // Started, with a branch and no step naming a target: it goes to the project's working branch.
 const branched: Card = { ...card, id: 'CO-5', title: 'Branched task', phase: 'working', branch: 'task/CO-5', state: { ...initialState(), started: true } }
-registerEndpoint('/api/pm/board', (): Partial<Board> => ({ cards: [card, branched], projects: [{ key: 'CO', base: 'v3', name: 'Company', columns: [], types: [] }] }))
+// The board's summary (the project's working branch), and each card read on its own, archived ones too.
+registerEndpoint('/api/pm/board', (): Partial<BoardSummary> => ({ cards: [], projects: [{ key: 'CO', base: 'v3', name: 'Company', columns: [], types: [] }] }))
+const archivedCard: Card = { ...card, id: 'CO-7', title: 'Old login fix', phase: 'done', archived: 1 }
+registerEndpoint('/api/pm/archived', (e): { card: Card | null } => ({ card: [card, branched, archivedCard].find(c => c.id === getQuery(e).id) ?? null }))
 const sheet = () => document.querySelector('[data-testid="task-sheet"]')
 
 it('opens over the current page and closing returns to it', async () => {
@@ -44,9 +48,8 @@ it('leaves the board to its own sheet', async () => {
   w.unmount()
 })
 
-// WHR-230: the board leaves archived tasks out; a link to one reads its card on its own.
+// WHR-230: a link to an archived task reads its card on its own, as any other.
 it('opens an archived task from a link, with Unarchive', async () => {
-  registerEndpoint('/api/pm/archived', (e): { card: Card | null } => ({ card: getQuery(e).id === 'CO-7' ? { ...card, id: 'CO-7', title: 'Old login fix', phase: 'done', archived: 1 } : null }))
   const w = await mountSuspended(TaskSheetHost, { route: '/settings?section=phone&task=CO-7' })
   await expect.poll(sheet).not.toBeNull()
   expect(document.body.textContent).toContain('Old login fix')

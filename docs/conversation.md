@@ -281,7 +281,9 @@ from the pane's: they count only when the wherdr service has them too.
   terminal to this screen) on your first key, text or tap; a failed screen read leaves it open, and a
   screen already handled in Terminal view does not bring it back on return to Conversation. **Stop** (or `Esc`
   in the empty field) interrupts the agent (right after a send the button stays Send for 1.5 s,
-  so a double tap does not stop it) and says what core observed. When Claude Code
+  so a double tap does not stop it) and says what core observed. Stopped before Claude replied,
+  the message comes back into the field: its *Sending…* bubble goes, and sending it again is
+  not refused as *Already sent*. When Claude Code
   suggests a reply (grayed-out in the empty field), `Tab` takes it on a computer and **Use**,
   inside the field on its right, on a phone. A long pasted text (log, output) becomes a
   tile in the field (*N lines*), sent to the agent as it is and shown as the same tile in the

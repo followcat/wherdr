@@ -47,6 +47,8 @@ test('demo: home, board, task sheet, Tasks to review and Notes', async ({ page }
   await card.click()
   await expect(page.getByTestId('task-sheet')).toContainText('Appearance')
   await shotsLoaded(page)
+  // Under the step's line: the preview the report names, then the task's files; not the PR (in the header) nor the screenshots (the gallery below).
+  await expect(page.getByTestId('task-review-row')).toHaveText([/preview\.example\.com\/settings/, /contrast\.md/, /report\.md/])
   await shot(page, 'task')
   await page.locator('[data-tab="plan"]').click()
   await expect(page.getByTestId('task-plan')).toBeVisible()
@@ -56,6 +58,7 @@ test('demo: home, board, task sheet, Tasks to review and Notes', async ({ page }
   await page.getByTestId('review-open').click()
   await expect(page.getByTestId('review-item')).toHaveAttribute('data-task', 'WEB-7')
   await shotsLoaded(page)
+  await expect(page.getByTestId('task-review-row')).toHaveText([/preview\.example\.com\/settings/, /contrast\.md/, /report\.md/])
   await shot(page, 'review')
   await page.getByTestId('review-approve').click()
   await expect(page.locator('[data-testid="review-item"][data-task="WEB-8"]')).toBeVisible()

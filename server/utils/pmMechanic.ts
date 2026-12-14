@@ -92,14 +92,14 @@ export async function syncWaits(deps: PmLaunchDeps) {
     }
     // What herdr-core says is asked ("approve Bash: npm test"), else the kind.
     const msg = trustAsked.has(run!.id) ? TRUST_WAIT : typeof term.status === 'object' ? term.status?.msg?.trim().slice(0, 300) : undefined
-    // A question carries its text, for the board and the coordinator's wake.
+    // A question carries its text, for the board and the coordinator's wake; it ends the mark of a direct reply (Task.replied).
     // A question waiting from before its whole message was kept: read once more.
     const asked = kind === 'question' && (task.state === 'working' || (task.waitKind === 'question' && !task.question)) ? await askedQuestion(deps, run!.terminal!) : undefined
     // Each change is made on the task as it is now, and only if a stop, an
     // answer or an archive did not change it during the reads above.
     const set = (change: Partial<Task>) => store.updateTask(task.id, x => (sameWait(x, task) ? { ...x, ...change } : null))
-    if (task.state === 'waiting' && task.waitKind === 'question' && kind === 'question' && asked && !task.question) { await set({ question: asked.full }); continue }
-    if (task.state === 'working' && kind) await set({ state: 'waiting', waiting: (kind === 'permission' && msg) || (asked ? `${WAITS.question}: ${asked.line}` : WAITS[kind]), waitKind: kind, question: asked?.full, waitAt: Date.now() })
+    if (task.state === 'waiting' && task.waitKind === 'question' && kind === 'question' && asked && !task.question) { await set({ question: asked.full, replied: undefined }); continue }
+    if (task.state === 'working' && kind) await set({ state: 'waiting', waiting: (kind === 'permission' && msg) || (asked ? `${WAITS.question}: ${asked.line}` : WAITS[kind]), waitKind: kind, question: asked?.full, waitAt: Date.now(), ...(asked ? { replied: undefined } : {}) })
     else if (!kind) await clearWait(store, task)
   }
 }

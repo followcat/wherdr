@@ -3,13 +3,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { coreRouteAllowed } from '../shared/coreRoutes'
 import { coreState } from '../shared/coreState'
 import { localFs } from '../server/utils/fsx'
 import type { ExecResult, ShellExec } from '../server/utils/fsx'
 import { forgetQuotas, readQuotas } from '../server/utils/quotas'
 import type { QuotaMachine } from '../server/utils/quotas'
+import { codexTranscript } from './codexTranscript'
+import type { TranscriptOptions } from './codexTranscript'
 
 const fixture = vi.hoisted(() => ({ machines: [] as QuotaMachine[], local: false, reads: 0, spawn: vi.fn() }))
 vi.mock('node:child_process', async (original) => ({
@@ -44,14 +46,15 @@ let account: string
 let n = 0
 
 function rollout({ id = account as string | null, used = 77, reset = now - hour,
-  limited = false, empty = false, at = observed, name = 'original' } = {}) {
+  limited = false, empty = false, desktop = false, at = observed, name = 'original' } = {}) {
   const timestamp = new Date(at).toISOString()
   const dir = path.join(home, '.codex/sessions/2026/12/02')
   fs.mkdirSync(dir, { recursive: true })
   const lines = [JSON.stringify({
     type: 'session_meta', timestamp, payload: id ? { creator_account_id: id } : {},
   })]
-  if (!empty) lines.push(JSON.stringify({
+  if (desktop) lines.push(JSON.stringify({ timestamp, payload: { type: 'token_count', info: null, rate_limits: null } }))
+  else if (!empty) lines.push(JSON.stringify({
     timestamp, payload: { rate_limits: {
       primary: { used_percent: used, resets_at: reset / 1000, window_minutes: 300 },
       rate_limit_reached_type: limited ? 'rate_limit_reached' : null,
@@ -60,13 +63,11 @@ function rollout({ id = account as string | null, used = 77, reset = now - hour,
   fs.writeFileSync(path.join(dir, `rollout-${name}.jsonl`), lines.join('\n'))
 }
 
-function reply(id: string | null = account, used: number | null = 3): ExecResult {
-  return { code: 0, stdout: Buffer.from(JSON.stringify({
-    id: 2,
-    result: { ...(id ? { accountId: id } : {}), rateLimits: {
-      primary: { usedPercent: used, windowDurationMins: 300, resetsAt: (now + hour) / 1000 },
-      secondary: null,
-    } },
+// The app-server's answer for the signed-in workspace (`account`), as the
+// script prints it. `o` overrides any part of it.
+function reply(o: Partial<TranscriptOptions> = {}): ExecResult {
+  return { code: 0, stdout: Buffer.from(codexTranscript({
+    codexHome: path.join(home, '.codex'), before: { id: account }, resetsAt: (now + hour) / 1000, ...o,
   })) }
 }
 
@@ -85,7 +86,36 @@ function pendingRead() {
   let started!: () => void
   const startedRead = new Promise<void>(resolve => { started = resolve })
   exec.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; started() }))
-  return { startedRead, finish: () => answer(reply()) }
+  return { startedRead, finish: (r = reply()) => answer(r) }
+}
+
+// Follows the machine's file reads, to wait for the scan that ends a held read.
+function trackScans() {
+  const open = new Set<Promise<unknown>>()
+  let calls = 0
+  const spies = (['readdir', 'statMany', 'read', 'stat'] as const).map((method) => {
+    const original = localFs[method] as (...args: unknown[]) => Promise<unknown>
+    return vi.spyOn(localFs, method as never).mockImplementation(((...args: unknown[]) => {
+      calls++
+      const result = original.apply(localFs, args)
+      const done = () => open.delete(result)
+      open.add(result)
+      result.then(done, done)
+      return result
+    }) as never)
+  })
+  return {
+    // The held read has entered its scan, and no read of it is still pending.
+    async idle() {
+      await vi.waitFor(() => expect(calls).toBeGreaterThan(0))
+      // Yield after the reads settle: their continuations start the next ones.
+      do {
+        await Promise.allSettled([...open])
+        await new Promise(resolve => setImmediate(resolve))
+      } while (open.size)
+    },
+    stop: () => spies.forEach(spy => spy.mockRestore()),
+  }
 }
 
 beforeEach(() => {
@@ -178,7 +208,7 @@ it.each([
   expect((await get(undefined as never)).codex).toEqual(result.observation)
   expect(exec).toHaveBeenCalledTimes(1)
   expect(exec.mock.calls[0]?.[2]?.input?.toString()).toContain(
-    '"method":"account/rateLimits/read","id":2,"params":{"excludeResetCreditDetails":true}',
+    '"method":"account/rateLimits/read","id":3,"params":{"excludeResetCreditDetails":true}',
   )
   vi.setSystemTime(now + 30_000)
   expect(await refresh()).toEqual({ outcome: 'current' })
@@ -293,23 +323,119 @@ it('coalesces concurrent explicit requests for the same machine and account', as
   }
 })
 
-it('rejects an unidentified account before asking the CLI', async () => {
-  rollout({ id: null, empty: true })
-  expect(await refresh()).toEqual({ outcome: 'unsupported' })
-  expect((await readQuotas()).codex).toBeNull()
-  expect(exec).not.toHaveBeenCalled()
-})
-
-it.each([null, 'some-other-workspace'])('does not publish a reply with accountId %s', async (id) => {
+it.each([
+  ['no workspace in the limits reply', { quota: null }],
+  ['a quota of another workspace', { quota: 'some-other-workspace' }],
+] as const)('does not publish a reply with %s', async (_label, input) => {
   rollout()
-  exec.mockResolvedValueOnce(reply(id))
+  exec.mockResolvedValueOnce(reply(input))
   expect(await refresh()).toEqual({ outcome: 'unbound' })
   expect((await readQuotas()).codex).toMatchObject({ at: observed, five: { used: 77 } })
 })
 
+const observation = { at: now, five: { used: 3, resetsAt: now + hour, minutes: 300 }, week: null }
+
+it.each([
+  ['an older rollout of this account and a newer Desktop one with no account', true],
+  ['an older rollout of another account', false],
+] as const)('refreshes beside %s, and never shows the older quota', async (_label, desktop) => {
+  rollout({ used: 77 })
+  if (desktop) {
+    rollout({ id: null, desktop: true, at: now - 60_000, name: 'desktop' })
+    expect((await readQuotas()).codex).toBeNull() // passive: the newest conversation has no identity
+  } else exec.mockResolvedValueOnce(reply({ before: { id: 'workspace-b' } }))
+  expect(await refresh()).toEqual({ outcome: 'refreshed', observation })
+  expect((await readQuotas()).codex).toMatchObject({ five: { used: 3 } })
+  expect(exec).toHaveBeenCalledTimes(1)
+})
+
+it('refreshes a machine with no Codex history at all', async () => {
+  expect(await refresh()).toEqual({ outcome: 'refreshed', observation })
+  expect((await readQuotas()).codex).toMatchObject({ five: { used: 3 } })
+})
+
+it.each([
+  ['a conversation of another account', { id: 'later-workspace', used: 21 }, { five: { used: 21 } }],
+  ['a new conversation that names no account', { id: null, desktop: true }, null],
+] as const)('retires an observation when %s begins, for good', async (_label, input, shown) => {
+  const eio = () => vi.spyOn(localFs, 'readdir').mockRejectedValue(Object.assign(new Error('synthetic'), { code: 'EIO' }))
+  rollout({ used: 77 }) // an older reading of another account, cached by the passive scan
+  expect((await readQuotas()).codex).toMatchObject({ five: { used: 77 } })
+  exec.mockResolvedValueOnce(reply({ before: { id: 'workspace-b' }, used: 100, reached: 'rate_limit_reached', resetsAt: (now + 10 * hour) / 1000 }))
+  expect(await refresh()).toMatchObject({ outcome: 'refreshed' })
+  vi.setSystemTime(now + 2 * hour) // the observation is stale: a background read starts, held
+  const pending = pendingRead()
+  await readQuotas(true)
+  await pending.startedRead
+  rollout({ ...input, reset: now + 4 * hour, at: Date.now(), name: 'later' })
+  const read = (await readQuotas(true)).codex
+  if (shown) expect(read).toMatchObject(shown)
+  else expect(read).toBeNull()
+  fs.rmSync(path.join(home, '.codex/sessions/2026/12/02/rollout-later.jsonl'))
+  const scans = trackScans()
+  try {
+    pending.finish() // the answer of the older read, last: it applies to nothing
+    await scans.idle() // it has ended, through its scan
+  } finally {
+    scans.stop()
+  }
+  // A failed scan shows nothing: not the observation, not the older 77 % reading.
+  const scan = eio()
+  try {
+    expect((await readQuotas(true)).codex).toBeNull()
+  } finally {
+    scan.mockRestore()
+  }
+  // And once the scan works again, only the conversation's own reading is left.
+  expect((await readQuotas(true)).codex).toMatchObject({ five: { used: 77 } })
+  expect(exec).toHaveBeenCalledTimes(2)
+})
+
+it.each([
+  ['its reading', undefined],
+  ['a sign-out', { before: { type: null, id: null } }],
+] as const)('rejects the late completion of an older read, %s, whatever the throttle key it ran under', async (_label, late) => {
+  // A background read for workspace A is held; the machine then reads as B
+  // through an explicit refresh (no rollout names A any more: the machine key).
+  rollout({ reset: now + hour, used: 100, limited: true })
+  const pending = pendingRead()
+  expect((await readQuotas()).codex).toMatchObject({ limited: { resetsAt: now + hour } })
+  await pending.startedRead
+  fs.rmSync(path.join(home, '.codex/sessions/2026/12/02/rollout-original.jsonl'))
+  exec.mockResolvedValueOnce(reply({ before: { id: 'workspace-b' }, used: 23 }))
+  expect(await refresh()).toMatchObject({ outcome: 'refreshed', observation: { five: { used: 23 } } })
+  pending.finish(late && reply(late)) // A's answer, last
+  for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve))
+  expect((await readQuotas(true)).codex).toMatchObject({ five: { used: 23 } })
+})
+
+it('lets a confirmed sign-out win over a failed limits request, or a failed scan after it', async () => {
+  expect(await refresh()).toMatchObject({ outcome: 'refreshed' })
+  expect((await readQuotas(true)).codex).toMatchObject({ five: { used: 3 } })
+  vi.setSystemTime(now + 61 * 60_000)
+  exec.mockResolvedValueOnce(reply({ before: { type: null, id: null }, limitsError: true }))
+  expect(await refresh()).toEqual({ outcome: 'unbound' })
+  expect((await readQuotas(true)).codex).toBeNull()
+  // The same with the scan after the read failing too: still unbound, and the observation is gone.
+  vi.setSystemTime(now + 2 * 61 * 60_000)
+  expect(await refresh()).toMatchObject({ outcome: 'refreshed' })
+  vi.setSystemTime(now + 4 * 61 * 60_000)
+  const scan = vi.spyOn(localFs, 'readdir')
+  exec.mockImplementationOnce(async () => {
+    scan.mockRejectedValue(Object.assign(new Error('synthetic'), { code: 'EIO' }))
+    return reply({ before: { type: null, id: null }, limitsError: true })
+  })
+  try {
+    expect(await refresh()).toEqual({ outcome: 'unbound' })
+    expect((await readQuotas(true)).codex).toBeNull()
+  } finally {
+    scan.mockRestore()
+  }
+})
+
 it('does not turn malformed numeric quota into a zero-used observation', async () => {
   rollout({ empty: true })
-  exec.mockResolvedValueOnce(reply(account, null))
+  exec.mockResolvedValueOnce(reply({ used: null }))
   expect(await refresh()).toEqual({ outcome: 'failed' })
   expect((await readQuotas()).codex).toBeNull()
 })

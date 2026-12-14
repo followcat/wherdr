@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // Tasks to review: an agent's question. Its summary by Claude Haiku on top
-// (pmSummary.ts, none while the pace holds it), the agent's whole last message
+// (pmSummary.ts, none while the pace holds it), then what to review (TaskReview: its links
+// and its screenshots chip, no gallery here), the agent's whole last message
 // folded under it (open alone when there is no summary), drawn as in the chat
 // (Markdown, `wherdr` blocks, a `questions` card answered there), last; first the options of its `choices` line
 // as buttons and a field for another answer (its `choices` buttons are not drawn again in the message). Each sends `send` with the text,
@@ -35,6 +36,7 @@ const sentOther = computed(() => !!props.sent && !options.value.includes(props.s
     <p class="mono-label">{{ tl('Its agent asks a question') }}</p>
     <!-- eslint-disable-next-line vue/no-v-html -- HTML sanitized by DOMPurify (utils/markdown.ts) -->
     <div v-if="summary" class="question-tldr md-body" data-testid="review-question-tldr" v-html="summary" />
+    <TaskReview :card="card" />
     <div v-if="options.length" class="question-choices" role="group" :aria-label="tl('Answers')">
       <UButton v-for="o in options" :key="o" size="xl" color="neutral" variant="outline" :class="{ confirmed: sent === o }"
         :icon="sent === o ? 'i-lucide-check' : undefined" :loading="sending(o)" :disabled="busy || (!!sent && sent !== o)" :data-choice="o" data-testid="review-choice" @click="send(o)">{{ o }}</UButton>

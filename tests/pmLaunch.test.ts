@@ -227,7 +227,7 @@ describe('startTask', () => {
     // What the command sends is taken; the browser never sees the key.
     const png = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2])
     await expect(uploadShot(store, 'WEB-1', 'before', png, 'image/png', token)).resolves.toMatchObject({ phase: 'before' })
-    expect(JSON.stringify((await store.overview()).tasks)).not.toContain(token)
+    expect(await store.overview()).not.toHaveProperty('tasks') // the board reads the tasks, never the overview
     expect(JSON.stringify(publicTask((await store.task('WEB-1'))!))).not.toContain(token)
   })
 

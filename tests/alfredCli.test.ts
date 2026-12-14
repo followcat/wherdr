@@ -531,6 +531,9 @@ describe('Alfred and a project\'s workflow and coordinator', () => {
     expect((await store.coordinator('WEB'))!.turn).toMatchObject({ kind: 'wake' })
     expect(sent.at(-1)).toEqual(['terminal.send', { terminal: 't-web', text: 'From Alfred: anything blocked?' }])
     expect(await run(['last', 'WEB'])).toEqual({ project: 'WEB', working: false, from: 'conversation', text: 'Proposed: see the review', at: null })
+    // A shell herdr-core kept across its restart is no running coordinator (WHR-689).
+    panes = [{ id: 'p1', coreAddress: 't-web', status: 'idle', lostToRestart: true }]
+    await expect(run(['last', 'WEB'])).rejects.toThrow('The coordinator of WEB is not running')
   })
 
   it('routes a request to the right coordinator and reports the task it added', async () => {

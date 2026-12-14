@@ -449,7 +449,8 @@ only the answer was lost (the network, no answer in 120 s, a proxy's 502/503/504
 that is not JSON while wherdr restarts), the bubble reads **Not confirmed** with Retry instead of **Not sent**. A new message with uploads or 200 characters or more whose
 text matches one typed there in the last three days is refused: its bubble reads **Already sent
 at HH:MM** with **Send anyway** and **Cancel** (Cancel puts it back in the field). Short repeats
-(*yes*, *continue*) always go.
+(*yes*, *continue*) always go. A message a Stop took back into the field, or one still in
+Claude's box after every Enter, keeps no receipt: sending it again is no repeat.
 A message whose photo still reached Claude as its path is shown as sent, its photo as a
 photo, and leaves one line in the server log (photo count and text size, never the text). This also holds for a
 message sent while Claude works or ends its turn: Enter then puts it in Claude's own queue.

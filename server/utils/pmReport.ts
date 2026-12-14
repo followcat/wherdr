@@ -3,6 +3,7 @@
 // user's own message (started first when it does not run), never to the agent.
 import { REPORT_MAX, reportMessage, reviewLine } from '../../shared/pm/report'
 import { ASKED_COORDINATOR, cardOf, coordinatorWait, mainLink } from '../../shared/pm/board'
+import { programRuns, type CoreTerminal } from '../../shared/coreInventory'
 import { taskPlan } from '../../shared/pm/run'
 import { currentStep, durationMs, initialState } from '../../shared/pm/steps'
 import { shotUrl } from '../../shared/pm/shots'
@@ -81,7 +82,8 @@ export async function withdrawReport(store: PmStore, id: unknown) {
 async function toCoordinator(deps: Deps, project: string, msg: string, said: string, urls: CoordinatorUrls) {
   // A member's task: its workspace's coordinator.
   const key = coordinatorKey(project, await deps.store.projects()), c = await deps.store.coordinator(key)
-  const live = c?.terminal && await deps.call<{ state?: string }>('terminal.get', { terminal: c.terminal }, 3000).then(s => s?.state !== 'finished', () => false)
+  // A shell kept across a herdr-core restart is no coordinator: started again (the shell killed).
+  const live = c?.terminal && await deps.call<CoreTerminal>('terminal.get', { terminal: c.terminal }, 3000).then(programRuns, () => false)
   if (live) await deps.call('terminal.send', { terminal: c!.terminal, text: msg }, 30000)
   else await startCoordinator(deps, key, {}, urls, [msg])
   await noteTurn(deps.store, key, 'user', said)

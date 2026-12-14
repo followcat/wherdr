@@ -464,6 +464,24 @@ export async function readBytesUnder(m: Machine, root: string, rel: string) {
   return bytesAt(m, root, rel)
 }
 
+// A file under `root`, previewed as the file browser does (`rel` shown as is).
+export async function readPreviewUnder(m: Machine, root: string, rel: string) {
+  refuseProtected(m, path.posix.join(root, rel))
+  return previewAt(m, root, rel, rel)
+}
+
+// The files (relative to `root`) of that folder and its subfolders (3 levels),
+// hidden files, symlinks and shots/ left out; none when the folder is missing.
+export const FOLDER_FILES_SCRIPT = `root=$(cd "$1" 2>/dev/null && pwd -P) || exit 0
+cd "$root" || exit 0
+find . -maxdepth 3 -type f ! -path '*/.*' ! -path './shots/*' 2>/dev/null | LC_ALL=C sort | head -n "$2"`
+
+export async function listFilesUnder(m: Machine, root: string, max: number): Promise<string[]> {
+  refuseProtected(m, root)
+  const out = await run(m, FOLDER_FILES_SCRIPT, [root, String(max)])
+  return out.toString('utf8').split('\n').filter(Boolean).map(l => l.replace(/^\.\//, ''))
+}
+
 // Content-Disposition of a download (or of a PDF shown `inline`): an ASCII
 // fallback, then the real name (RFC 6266 / 5987), so accents and spaces survive.
 export function attachmentHeader(name: string, type: 'attachment' | 'inline' = 'attachment'): string {

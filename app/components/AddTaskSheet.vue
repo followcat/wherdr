@@ -11,7 +11,7 @@ import { projectOption } from '~/utils/projectOption'
 const AUTO = 'auto'
 
 const open = defineModel<boolean>('open', { default: false })
-const props = defineProps<{ projects: BoardProject[], cards: Card[], project?: string }>()
+const props = defineProps<{ projects: Pick<BoardProject, 'key' | 'label' | 'color' | 'name' | 'kind' | 'types'>[], cards: Pick<Card, 'id' | 'project' | 'phase' | 'shown' | 'title'>[], project?: string }>()
 const emit = defineEmits<{ added: [task: Task, refused?: string] }>()
 
 const project = ref(props.project ?? '')

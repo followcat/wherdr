@@ -261,6 +261,9 @@ export async function openVideo(m: Machine, cwd: string, rel: unknown, signal?: 
   return openAt(m, root, p, signal)
 }
 
+// A video under `root` (a task's folder, pmTaskFiles.ts).
+export const openVideoUnder = (m: Machine, root: string, rel: string, signal?: AbortSignal) => openAt(m, root, rel, signal)
+
 export async function openWrittenVideo(m: Machine, cwd: string | null | undefined, written: unknown, signal?: AbortSignal, policy?: ChatFilesPolicy) {
   const t = writtenTarget(m, cwd, written, policy)
   return openAt(m, t.root, t.rel, signal, t.show)

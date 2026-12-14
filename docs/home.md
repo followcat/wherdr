@@ -123,8 +123,10 @@ Under Alfred and [Tasks to review](#tasks-to-review), while project management i
 project's key badge in the project's color, then its name: the project's, unless you named it
 in the project's General tab (*[WHR] wherdr*; the tooltip reads *Coordinator of wherdr*)
 ([Project management](project-management.md)). A tap opens its conversation, shown as selected
-while it is open. A coordinator whose terminal ended (its machine restarted, say) stays, marked
-*Stopped*: a tap offers *Resume the conversation* (its last one, with the agent that ran it and
+while it is open. A coordinator whose terminal ended (its machine restarted, say), or that herdr-core kept
+across its restart with *Keep after restart* (a bare shell, its program gone), stays, marked
+*Stopped*; wherdr never types a message into such a shell, and a message for that coordinator
+starts it again (the shell ended): a tap offers *Resume the conversation* (its last one, with the agent that ran it and
 the same options) or *New conversation*. One whose machine is offline keeps its place with a grey square and
 *Offline · mac-mini* (*Reconnecting… · mac-mini* while core reconnects) in place of its last
 state, the conversation header's words, back to normal by itself once the machine is online. One that never started (a workspace just added whose
@@ -177,7 +179,7 @@ global.
 Right under Alfred, above the coordinators, while something waits for you on the tab's projects, one **Tasks to
 review** card with its count: tasks to approve, an agent's question, a failure to try again, a
 decision. Under its title, the ids of the first ones as their project's key badge, in its color, on
-one line (… when they do not all fit). A tap opens them one at a time (a sheet on the phone), with Approve, Reject and each
+one line (… when they do not all fit). A tap opens them one at a time (a sheet on the phone), with what to open ([To review](project-management.md#to-review): its links and screenshots, one tap each), Approve, Reject and each
 item's own answers, and Snooze or Dismiss to hide an item for a while or until something new happens
 ([Tasks to review](project-management.md#tasks-to-review)).
 

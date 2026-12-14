@@ -410,12 +410,12 @@ describe('quotas Codex par compte', () => {
   it('tells a machine without Codex conversations from one waiting for its first limits', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-seen-'))
     try {
-      expect(await readCodexMachine(localFs, home)).toEqual({ q: null, seen: false })
+      expect(await readCodexMachine(localFs, home)).toMatchObject({ q: null, seen: false, files: [] })
       const now = new Date()
       const dir = path.join(home, '.codex/sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'))
       fs.mkdirSync(dir, { recursive: true })
       fs.writeFileSync(path.join(dir, 'rollout-new.jsonl'), JSON.stringify({ timestamp: now.toISOString(), type: 'session_meta', payload: { id: 'x' } }) + '\n')
-      expect(await readCodexMachine(localFs, home)).toEqual({ q: null, seen: true })
+      expect(await readCodexMachine(localFs, home)).toMatchObject({ q: null, seen: true, files: [{ account: null }] })
     } finally { fs.rmSync(home, { recursive: true, force: true }) }
   })
 

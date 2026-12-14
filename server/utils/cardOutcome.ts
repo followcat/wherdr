@@ -1,6 +1,7 @@
 // What the user did with a card in an agent's conversation (Apply, Cancel, a
 // failed apply), told to that agent as a short message so it goes on by itself:
 // typed into its terminal when it runs, else kept for its next start's first message.
+import { programRuns, type CoreTerminal } from '../../shared/coreInventory'
 import { cardNote } from '../../shared/uiActions'
 import type { CoreAdminDeps } from './coreCreate'
 import { noteTurn } from './pmCoordinator'
@@ -12,7 +13,7 @@ export async function tellCardOutcome(deps: Pick<CoreAdminDeps, 'call'> & { stor
   const c = await deps.store.coordinator(key)
   if (!c) return
   const text = cardNote(outcome)
-  const live = !!c.terminal && await deps.call<{ state?: string }>('terminal.get', { terminal: c.terminal }, 3000).then(s => !!s && s.state !== 'finished', () => false)
+  const live = !!c.terminal && await deps.call<CoreTerminal>('terminal.get', { terminal: c.terminal }, 3000).then(programRuns, () => false)
   if (live) {
     try {
       await deps.call('terminal.send', { terminal: c.terminal, text }, 30000)

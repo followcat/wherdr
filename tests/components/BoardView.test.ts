@@ -1,10 +1,11 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { mockNuxtImport, mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
-import { getQuery, readBody } from 'h3'
+import { getQuery, getRequestHeader, readBody, sendNoContent, setResponseHeader } from 'h3'
 import BoardView from '~/components/BoardView.vue'
 import { herdrState } from '~/composables/useHerdr'
 import { answerConfirm, confirmState, menuState } from '~/composables/useUi'
 import { boardColumns, cardOf, type Board } from '#shared/pm/board'
+import { boardTagPart, summaryOf } from '#shared/pm/boardSummary'
 import { archivedMatch } from '#shared/pm/archive'
 import { initialState, planSteps, type StepState } from '#shared/pm/steps'
 import { company, vibe, wherdr } from '#shared/pm/examples'
@@ -16,6 +17,8 @@ import { pick, select, selectLabels, selectValue } from '../helpers/select'
 import { boardProject } from '~/composables/useBoardProject'
 import { machineBarSaved, machineGroups } from '~/composables/useMachineBar'
 import { reviewOpen } from '~/composables/useReview'
+import { taskSheetTick } from '~/composables/useTaskSheet'
+import { forgetBoard } from '~/composables/useBoard'
 
 const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }))
 mockNuxtImport('navigateTo', () => navigate)
@@ -46,7 +49,23 @@ const reset = (co1: Partial<StepState> = {}) => {
   }
 }
 reset()
-registerEndpoint('/api/pm/board', () => board)
+let boardReads = 0
+let hang = false // the board read never answers (a slow link)
+// The board reads its summary (active cards, then done ones); a sheet reads its card by id.
+const boardAsks: string[] = []
+let doneHang = false // the done cards' read never answers
+let unchanged = 0 // reads answered 304: the board tags its answers (ETag), as the server does
+registerEndpoint('/api/pm/board', (e) => {
+  const q = getQuery(e), part = q.cards ? String(q.cards) : undefined
+  boardAsks.push(`${q.view}:${part}`)
+  if (part !== 'done') boardReads++
+  if (hang || (part === 'done' && doneHang)) return new Promise(() => {})
+  // A new read time on every read, as on the server: the tag leaves it out (boardTagPart).
+  const out = summaryOf(board, Date.now(), true, part), tag = `W/"${[...JSON.stringify(boardTagPart(out))].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) | 0, 0)}"`
+  setResponseHeader(e, 'etag', tag)
+  if (getRequestHeader(e, 'if-none-match') === tag) { unchanged++; return sendNoContent(e, 304) }
+  return out
+})
 // Alfred has no autopilot: only a project's coordinator gets the header button.
 // Vibe works on host-a, Company on host-b: the home tabs that show each (projectOnBar).
 registerEndpoint('/api/pm/coordinators', () => [{ project: '_main', name: 'Alfred', main: true }, { project: 'VIB', name: 'Vibe', machines: ['host-a'], autopilot: { on: true, goal: '', events: [], perDay: 1, atOnce: 1 } }, { project: 'CO', name: 'Company', machines: ['host-b'] }])
@@ -67,7 +86,7 @@ const pane = (coreAddress: string, status: Pane['status']) => ({ id: coreAddress
 herdrState.value = { ok: true, workspaces: [], panes: [pane('host-a/t1', 'working'), pane('host-a/t2', 'idle'), pane('host-a/t3', 'working')] }
 
 let mounted: { unmount: () => void } | null = null
-afterEach(() => { mounted?.unmount(); mounted = null; reset(); refuse = ''; posts.length = 0; boardProject.value = null; machineGroups.value = []; machineBarSaved.value = null })
+afterEach(() => { mounted?.unmount(); mounted = null; forgetBoard(); reset(); doneHang = false; boardAsks.length = 0; refuse = ''; posts.length = 0; boardProject.value = null; machineGroups.value = []; machineBarSaved.value = null })
 const mount = async () => {
   const w = await mountSuspended(BoardView)
   mounted = w
@@ -77,6 +96,31 @@ const mount = async () => {
 const lanes = (w: Awaited<ReturnType<typeof mount>>) => w.findAll('[data-testid="board-lane"]').map(l => l.attributes('data-lane'))
 const card = (w: Awaited<ReturnType<typeof mount>>, id: string) => w.find(`[data-task="${id}"]`)
 const laneOf = (w: Awaited<ReturnType<typeof mount>>, id: string) => card(w, id).element.closest('[data-lane]')!.getAttribute('data-lane')
+
+it('going back to the board paints its last cards before the read answers', async () => {
+  (await mount()).unmount()
+  hang = true
+  try {
+    const w = await mountSuspended(BoardView)
+    mounted = w
+    expect(w.findAll('[data-testid="board-card"]')).toHaveLength(3)
+    expect(w.find('[data-testid="board-skeleton"]').exists()).toBe(false)
+  }
+  finally { hang = false }
+})
+
+it('a poll tick skips while the board read is in flight', async () => {
+  hang = true; boardReads = 0
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  try {
+    mounted = await mountSuspended(BoardView)
+    await vi.waitFor(() => expect(boardReads).toBe(1))
+    vi.advanceTimersByTime(30_000)
+    await new Promise(r => setTimeout(r, 50))
+    expect(boardReads).toBe(1)
+  }
+  finally { vi.useRealTimers(); hang = false }
+})
 
 it('shows the columns of a template without review, and of all projects', async () => {
   const w = await mount()
@@ -182,7 +226,7 @@ it('a waiting task whose agent works leaves Your turn and To review, its sheet s
     document.querySelector<HTMLElement>('[data-testid="task-more"] button')!.click()
     await vi.waitFor(() => expect(menuState.items.map(i => ('label' in i ? i.label : ''))).toContain('Report a problem'))
     menuState.open = false
-    w.unmount()
+    w.unmount(); forgetBoard() // a fresh read, not the last cards
     // An agent's question needs a person: it stays in Your turn and counts.
     board.cards[2] = { ...board.cards[2]!, asks: { kind: 'question', text: 'Which one?' } }
     const asked = mounted = await mountSuspended(BoardView)
@@ -415,7 +459,7 @@ it('an accepted merge leaves Your turn, Merging loading with its queue place, un
   expect(laneOf(w, 'CO-2')).not.toBe('your-turn')
   expect(card(w, 'CO-2').get('[data-testid="board-merging"]').text()).toBe('Merging')
   expect(card(w, 'CO-2').get('[data-testid="board-status"]').text()).toBe('Approved, merges by itself · 2nd in merge queue')
-  w.unmount()
+  w.unmount(); forgetBoard() // a fresh read, not the last cards
   board.cards[2] = merge({ done: true })
   w = await mount()
   expect(laneOf(w, 'CO-2')).not.toBe('your-turn')
@@ -423,8 +467,10 @@ it('an accepted merge leaves Your turn, Merging loading with its queue place, un
 })
 
 // The archived tasks the Done column's footer lists, and the searches asked.
-const archived: ReturnType<typeof coTask>[] = [], asked: string[] = []
+const archived: ReturnType<typeof coTask>[] = [], asked: string[] = [], cardReads: string[] = []
 registerEndpoint('/api/pm/archived', (e) => {
+  const id = getQuery(e).id
+  if (id) { cardReads.push(String(id)); return { card: [...board.cards, ...archived].find(c => c.id === id) ?? null } }
   const q = String(getQuery(e).q ?? ''), cards = archived.filter(c => archivedMatch(c, q))
   asked.push(q)
   return { cards, total: cards.length }
@@ -459,12 +505,12 @@ it('a workspace picked: each feature is one card with its sub-tasks as chips, fo
   mounted = w
   await vi.waitFor(() => expect(w.find('[data-testid="feature-card"]').exists()).toBe(true))
   await pick(w, 'board-project', 'WS')
+  await vi.waitFor(() => expect(card(w, 'WS-1').find('[data-testid="feature-progress"]').text()).toBe('1/3 merged')) // PAY-1 comes with the done cards
   // Only the workspace's tasks, the sub-tasks folded into the feature, in Your turn while WEB-1 waits for the user.
   expect(w.findAll('[data-testid="board-card"]')).toHaveLength(0)
   const f = card(w, 'WS-1')
   expect(laneOf(w, 'WS-1')).toBe('your-turn')
   expect(f.find('[data-testid="board-badge"]').text()).toBe('WEB-1: Merge the PR')
-  expect(f.find('[data-testid="feature-progress"]').text()).toBe('1/3 merged')
   expect(f.findAll('[data-testid="feature-chip"]').map(c => c.attributes('data-state'))).toEqual(['done', 'waiting', 'todo'])
   expect(f.findAll('[data-testid="feature-chip"] .project-badge').map(b => b.text())).toEqual(['PAY-1', 'WEB-1', 'MOB-1'])
   expect(f.find('[data-testid="feature-order"]').text()).toBe('Order: The API first: the app calls it')
@@ -477,4 +523,41 @@ it('a workspace picked: each feature is one card with its sub-tasks as chips, fo
   await nextTick()
   expect(w.findAll('[data-testid="board-card"]').map(c => c.attributes('data-task'))).toEqual(['WEB-1', 'MOB-1', 'PAY-1'])
   expect(card(w, 'MOB-1').find('.board-chip').text()).toBe('WS-1')
+})
+
+it('reads the active lanes first, the done cards after, and a card\'s whole data when its sheet opens', async () => {
+  board.cards.push(coTask(task('CO-3', at(4, { done: true }), { title: 'Shipped login' })))
+  doneHang = true
+  const w = await mount() // the three active cards paint while the done ones are still read
+  expect(boardAsks).toEqual(['summary:active', 'summary:done'])
+  expect(card(w, 'CO-3').exists()).toBe(false)
+  cardReads.length = 0
+  await card(w, 'CO-1').trigger('click')
+  await vi.waitFor(() => expect((w.findComponent({ name: 'TaskSheet' }).props('card') as { log: unknown[] }).log).toHaveLength(1))
+  expect(cardReads).toEqual(['CO-1'])
+})
+
+it('Done draws its 20 newest cards, then N more shows the rest', async () => {
+  for (let i = 1; i <= 50; i++) board.cards.push(cardOf(task(`VIB-${100 + i}`, { ...initialState(), started: true, done: true }, { type: 'simple', state: 'done' }), planSteps(vibe, { type: 'simple' }), runs))
+  const w = mounted = await mountSuspended(BoardView)
+  const done = () => w.findAll('[data-lane="done"] [data-testid="board-card"]')
+  await vi.waitFor(() => expect(done()).toHaveLength(20))
+  expect(done()[0]!.attributes('data-task')).toBe('VIB-101') // the server's order: newest first
+  expect(w.find('[data-lane="done"] h2').text()).toBe('Done 50')
+  const more = w.find('[data-testid="board-done-more"]')
+  expect(more.text()).toBe('30 more · show')
+  await more.trigger('click')
+  expect(done()).toHaveLength(50)
+  expect(w.find('[data-testid="board-done-more"]').exists()).toBe(false)
+})
+
+it('a poll answered 304 keeps the board\'s data object as it is', async () => {
+  const w = await mount()
+  await vi.waitFor(() => expect(boardAsks).toContain('summary:done'))
+  const vm = w.vm as unknown as { data: object }, before = vm.data
+  unchanged = 0
+  taskSheetTick.value++ // a read again, as the 10 s poll does
+  await vi.waitFor(() => expect(unchanged).toBe(2)) // active, then done
+  await nextTick()
+  expect(vm.data).toBe(before)
 })

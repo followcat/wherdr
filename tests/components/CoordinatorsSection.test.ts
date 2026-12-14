@@ -86,7 +86,8 @@ it('shows a coordinator whose terminal ended as stopped, and resumes its convers
   w = await mountSuspended(CoordinatorsSection, { attachTo: document.body })
   await vi.waitFor(() => expect(coordinators.value).toHaveLength(1))
   expect(w.findAll('[data-testid="coordinator-row"]')).toHaveLength(0)
-  herdrState.value = { ok: true, workspaces: [], panes: [] }
+  // Its terminal kept across a herdr-core restart, a bare shell now: stopped too (WHR-689).
+  herdrState.value = { ok: true, workspaces: [], panes: [{ ...pane('w:p1', 'host/t1'), lostToRestart: true }] }
   await vi.waitFor(() => expect(w!.findAll('[data-testid="coordinator-row"]')).toHaveLength(1))
   const row = w.find('[data-testid="coordinator-row"]')
   expect(row.text()).toContain('Codex · Stopped')

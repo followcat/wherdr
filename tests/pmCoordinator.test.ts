@@ -24,6 +24,7 @@ import { defaultWorkflow, isDefaultWorkflow, type Template } from '../shared/pm/
 import type { CoreAdminDeps } from '../server/utils/coreCreate'
 import { runNow, wakeCoordinators, wakeTick } from '../server/utils/pmWakes'
 import { askCoordinator } from '../server/utils/pmReport'
+import { lostToRestart, programRuns } from '../shared/coreInventory'
 import { userSendBack } from '../server/utils/pmBoard'
 import { answerQuestion } from '../server/utils/pmAnswer'
 import { cardOf, toHandle } from '../shared/pm/board'
@@ -163,6 +164,12 @@ describe('workspaces (WHR-314)', () => {
     await fs.writeFile(store.files.projects, JSON.stringify(raw))
     token = await issueToken(store, 'WS')
     await noteTurn(store, 'WS', 'user', 'go')
+  })
+
+  it('autopilot show gives each member its own idle release limit', async () => {
+    await store.updateProject('PA', { releaseIdleMinutes: 'never' })
+    await store.updateProject('QA', { releaseIdleMinutes: 90 })
+    expect((await cli(['autopilot', 'show'])).releaseIdle).toEqual({ WS: '10 minutes', PA: 'never', QA: '90 minutes' })
   })
 
   it('reads and acts on its members only, no setting needed', async () => {
@@ -872,6 +879,21 @@ describe('role files', () => {
     screen = ''
   })
 
+  it('starts again a coordinator whose terminal herdr-core kept across its restart (a bare shell), never typing into it (WHR-689)', async () => {
+    const { runs, deps } = fakeCore()
+    await setCoordinatorAgent(store, 'CO', { program: 'claude' })
+    await store.saveCoordinator({ ...(await store.coordinator('CO'))!, terminal: 'host/t2', ran: { program: 'claude' } })
+    const shell = { state: 'live', reason: 'stopped_by_restart' }
+    expect([lostToRestart(shell), programRuns(shell), programRuns({ state: 'live', reason: null })]).toEqual([true, false, true])
+    const call = async (m: string, p: Record<string, unknown>) => (m === 'terminal.get' && p.terminal === 'host/t2' ? shell : (deps as unknown as { call: typeof call }).call(m, p))
+    const task = await store.addTask({ project: 'CO', title: 'Fix', type: 'feature' })
+    await store.saveTask({ ...task, state: 'working', step: state(5, { since: 1, yourTurn: { reason: 'timeout', badge: 'Check deploy: over 90m' } }) })
+    await askCoordinator({ ...deps, call } as typeof deps, task.id, urls)
+    expect(runs.map(r => r.method)).toEqual(['terminal.run', 'terminal.kill'])
+    expect(runs[0]!.line).toMatch(/exec 'claude' .*'Check where CO-1 \(Fix\) stands at its deploy step/)
+    expect(runs[1]).toMatchObject({ terminal: 'host/t2' })
+  })
+
   it('start with the project\'s default agent, remember the agent that ran, and a new conversation replaces the old one', async () => {
     const { runs, deps } = fakeCore()
     // No default set yet: none in the view (the client offers the user's first agent).
@@ -1493,6 +1515,10 @@ describe('commands of lot 10', () => {
     await store.saveCoordinator({ ...(await store.coordinator('CO'))!, autopilot: { on: true, goal: 'Ship', events: [], perDay: 4, atOnce: 2 } })
     await store.saveTask({ ...(await store.addTask({ project: 'CO', title: 'Fix', type: 'feature' })), state: 'working' })
     expect(await cli(['autopilot', 'show'])).toMatchObject({ autopilot: { goal: 'Ship' }, today: { started: 0, perDay: 4, working: 1, atOnce: 2, startLeft: 1 } })
+    expect((await cli(['autopilot', 'show'])).releaseIdle).toBe('10 minutes')
+    await store.updateProject('CO', { releaseIdleMinutes: 'never' })
+    expect((await cli(['autopilot', 'show'])).releaseIdle).toBe('never')
+    await store.updateProject('CO', { releaseIdleMinutes: 10 })
  
     // A machine whose account is ahead of its pace takes nothing, as placement skips it.
     const now = Date.now()

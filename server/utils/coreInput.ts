@@ -586,6 +586,9 @@ async function submitLeftInput(deps: CoreInputDeps, p: Pane, field: (p: Pane) =>
   }
   // Evidence for the next report, no message text.
   if (left || enters > 1) console.warn(`[wherdr] message to ${p.coreAddress}: ${left ? `still in input after ${enters} Enters: ${why()}` : `submitted after ${enters} Enters`}`)
+  // Still in Claude's input: not sent, so no receipt; it may be submitted
+  // later from the field's own Send now, never typed again.
+  if (left) typedNotSubmitted()
   return enters
 }
 
@@ -613,6 +616,8 @@ export async function coreInterrupt(deps: CoreInputDeps, b: { pane_id?: unknown,
     // Claude puts the message it had not sent back into its field: it leaves the
     // conversation and returns to wherdr's field (see interruptRestore.ts).
     const back = stopped && b.restore === true && p.agent === 'claude' && deps.takeBack ? await deps.takeBack(p).catch(() => null) : null
+    // Never processed: its receipt goes, so sending it again is no repeat.
+    if (back) deps.delivered?.forget(p.coreAddress!, back.text)
     return { ok: true, outcome: r.outcome, stopped, background: 0, shell: !p.agent, ...(back ? { restored: back.text, ...(back.lost ? { lost: back.lost } : {}) } : {}) }
   } catch (e) { failure(e) } finally { deps.refresh() }
 }

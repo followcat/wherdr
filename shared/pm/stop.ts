@@ -46,6 +46,13 @@ export const doneTurnRepair = (task: Task): Task | undefined =>
     ? { ...task, state: task.state === 'waiting' ? 'working' : task.state, waiting: undefined, waitKind: undefined, step: { ...task.step, acting: undefined, yourTurn: undefined } }
     : undefined
 
+// A stored step missing its proofs or rounds maps (an incomplete record): the
+// same task with them empty, or undefined when there is nothing to repair.
+export const stepShapeRepair = (task: Task): Task | undefined =>
+  task.step && (!task.step.proofs || !task.step.rounds)
+    ? { ...task, step: { ...task.step, proofs: task.step.proofs ?? {}, rounds: task.step.rounds ?? {} } }
+    : undefined
+
 // Why the task may not be taken up that way, or undefined. The coordinator
 // only continues (its `task start`), and in a wake only its autopilot's tasks.
 export function resumeRefusal(task: Task, how: Resume, by: Stopper, step: PlannedStep | undefined): string | undefined {

@@ -19,6 +19,10 @@
 // still carry the old window; a `/status` read on one of the machine's Codex
 // screens then corrects the gauge, and stays known after that screen is gone
 // (KnownWeek, codexWeekWindow).
+// An explicit refresh (or a stale "limit reached") asks the Codex app-server
+// instead, and its answer names the account itself (codexLimitsRead.ts): a
+// native observation, which needs no conversation to identify the account and
+// holds until a conversation that may belong to another account appears.
 import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -37,7 +41,7 @@ import { coreFailureKind } from './coreTranscripts'
 import { fmt } from '../../shared/message'
 import { type KnownWeek, type WeekReading, codexWeekWindow } from '../../shared/codexStatus'
 import { limitState, STALE_MS } from '../../shared/quotaLimit'
-import { decodeCodexLimits, mayRefresh, runCodexLimits } from './codexLimitsRead'
+import { decodeCodexLimits, mayRefresh, noteAsked, runCodexLimits } from './codexLimitsRead'
 
 // What a quota reading needs of a machine (core's machines, coreQuotaMachines.ts).
 export type QuotaMachine = Pick<Machine, 'key' | 'label' | 'local' | 'status' | 'home' | 'fs' | 'exec'>
@@ -450,20 +454,73 @@ function codexReading(hit: CodexLimits, at: number): Quota | null {
 }
 
 // Both routes use the same throttle and publish to the existing in-memory
-// refresh map. A result belongs to one machine home and one workspace.
-type CodexSnapshot = { q: CodexAccountReading | null, seen: boolean, account?: string }
+// refresh map. A result belongs to one machine home and one account, which the
+// app-server named (a native observation).
+// `files`: the recent conversation files of the scan, with their size and
+// modification time (`sig`) and the account their first line names, if any.
+type CodexFile = { f: string, sig: string, account: string | null }
+type CodexSnapshot = { q: CodexAccountReading | null, seen: boolean, account?: string, files: CodexFile[], at: number }
 type RefreshResult = { outcome: 'refreshed', observation: Quota } |
   { outcome: 'current' | 'throttled' | 'failed' | 'unbound' | 'unsupported' }
 type RefreshTarget = Pick<QuotaMachine, 'key' | 'home' | 'local' | 'label'>
-const refreshed = new Map<string, { target: RefreshTarget, q: CodexAccountReading }>()
+// `files`: the signature of each conversation file when the account was read;
+// `scanAt`: when that scan began (a scan that began earlier proves nothing).
+const refreshed = new Map<string, { target: RefreshTarget, q: CodexAccountReading, files: Map<string, string>, scanAt: number }>()
 const refreshing = new Map<string, { machine: QuotaMachine, result: Promise<RefreshResult> }>()
 const sameTarget = (a: RefreshTarget, b: RefreshTarget) =>
   a.key === b.key && a.home === b.home && a.local === b.local && (a.local || a.label === b.label)
 const available = (m: QuotaMachine) => Boolean(m.home && (m.local || (m.status === 'online' && m.exec)))
 
+// Does a conversation file say anything against `account` since `base`? One of
+// another account that is new or has grown, or one of no known account that is
+// new: a conversation that may belong to another login. An unnamed
+// conversation that was already there carries on under whoever signed in
+// when it was read: its growth says nothing about the account.
+const codexConflict = (files: CodexFile[], base: Map<string, string>, account: string) =>
+  files.some(x => (x.account ? x.account !== account && base.get(x.f) !== x.sig : !base.has(x.f)))
+
+// The native observation of a machine, while no conversation says otherwise.
+// What contradicts it retires it for good (a conversation that may belong to
+// another account, another target for the key): it never comes back when that
+// conversation later leaves the scan. A scan that began before the observation
+// was published can say nothing against it.
 function boundRefresh(m: QuotaMachine, snapshot: CodexSnapshot | null) {
   const previous = refreshed.get(m.key)
-  return previous && sameTarget(previous.target, m) && previous.q.account === snapshot?.account ? previous.q : null
+  if (!previous) return null
+  if (!sameTarget(previous.target, m)) return retire(m.key)
+  if (!snapshot) return null
+  if (snapshot.at < previous.scanAt) return previous.q
+  if (codexConflict(snapshot.files, previous.files, previous.q.account!)) return retire(m.key)
+  return previous.q
+}
+
+// Drops the observation of a machine for good. A read of the machine that
+// began before this moment can no longer apply, and the older reading of its
+// conversations that the observation had replaced is not put back by a failed
+// scan.
+function retire(key: string) {
+  refreshed.delete(key)
+  readApplied.set(key, ++readStarts)
+  forgetPassive(key)
+  return null
+}
+
+// The machine's observation when its scan failed: nothing new says otherwise,
+// so what the last read established holds (the last good reading, as for any
+// failed read), and never the older reading of a superseded account.
+function keptRefresh(m: QuotaMachine) {
+  const previous = refreshed.get(m.key)
+  if (!previous) return null
+  // Another target is known without any scan: the observation is retired.
+  return sameTarget(previous.target, m) ? previous.q : retire(m.key)
+}
+
+// What stands for a machine's account: its native observation, or a
+// conversation's reading of that same account when it is fresher. A reading
+// of another account, or of none, never stands beside an observation.
+function standing(passive: CodexAccountReading | null, native: CodexAccountReading | null) {
+  const p = native && passive?.account !== native.account ? null : passive
+  return !p || (native && native.at > p.at) ? native : p
 }
 
 function needsRefresh(q: Quota | null, now: number, explicit: boolean): boolean {
@@ -475,7 +532,14 @@ function needsRefresh(q: Quota | null, now: number, explicit: boolean): boolean 
     [q.five, q.week].some(w => w?.resetsAt != null && w.resetsAt <= now)
 }
 
-async function fetchCodexQuota(m: QuotaMachine, account: string, signal?: AbortSignal): Promise<RefreshResult> {
+// Reads of one machine apply in the order they began: a read that ends after a
+// later one has applied (published, or found the account unbound) is dropped,
+// whatever throttle key it ran under.
+let readStarts = 0
+const readApplied = new Map<string, number>()
+
+async function fetchCodexQuota(m: QuotaMachine, before: CodexSnapshot, signal?: AbortSignal): Promise<RefreshResult> {
+  const order = ++readStarts
   const out = await runCodexLimits(script => (m.local ? runLocal(script, m.home, 30000) : m.exec!('exec sh -s', [], { input: Buffer.from(script), timeoutMs: 30000 })))
   const at = Date.now()
   signal?.throwIfAborted()
@@ -483,36 +547,62 @@ async function fetchCodexQuota(m: QuotaMachine, account: string, signal?: AbortS
   // cached response for the previous workspace.
   const current = await quotaMachine(m.key)
   const matchingTarget = current && available(current) && sameTarget(m, current)
-  const snapshot = matchingTarget ? await readCodexMachine(current.fs, current.home) : null
+  // A failed scan still lets what the app-server said against the account count.
+  let scanFailed = false
+  const after = matchingTarget ? await readCodexMachine(current.fs, current.home).catch(() => { scanFailed = true; return null }) : null
   signal?.throwIfAborted()
-  if (snapshot?.account !== account) {
+  const superseded = () => (readApplied.get(m.key) ?? 0) > order
+  const unbound = (): RefreshResult => {
+    if (superseded()) return { outcome: 'failed' }
+    readApplied.set(m.key, order)
+    // What this machine's earlier observation said no longer holds, nor does
+    // the older reading of its conversations that it may have replaced.
+    const had = refreshed.delete(m.key)
     forgetQuotas()
+    if (had) forgetPassive(m.key)
     return { outcome: 'unbound' }
   }
-  const reply = decodeCodexLimits(out, at)
-  const hit = reply && lastCodexLimits(reply.line)
+  const read = decodeCodexLimits(out, at, path.posix.join(m.home, '.codex'))
+  if (read.outcome === 'unbound') return unbound()
+  // A quota is published only beside a scan that succeeded after the read.
+  if (!after) return scanFailed ? { outcome: 'failed' } : unbound()
+  const hit = read.outcome === 'ok' && lastCodexLimits(read.line)
   const observation = hit && codexReading(hit, at)
-  if (!observation) return { outcome: 'failed' }
-  if (!reply?.accountId || codexFingerprint(reply.accountId) !== account) return { outcome: 'unbound' }
+  if (read.outcome !== 'ok' || !observation) return { outcome: 'failed' }
+  const account = codexFingerprint(read.accountId)
+  // A conversation of another account that began while the app-server was
+  // asked says the login may have changed under it.
+  const files = new Map(after.files.map(x => [x.f, x.sig]))
+  if (codexConflict(after.files, new Map(before.files.map(x => [x.f, x.sig])), account)) return unbound()
+  if (superseded()) return { outcome: 'failed' }
+  readApplied.set(m.key, order)
   const { key, home, local, label } = m
-  refreshed.set(key, { target: { key, home, local, label }, q: { ...observation, account } })
+  refreshed.set(key, { target: { key, home, local, label }, q: { ...observation, account }, files, scanAt: after.at })
+  noteAsked(account, at)
   forgetQuotas()
+  forgetPassive(key)
   return { outcome: 'refreshed', observation }
 }
 
+// `snapshot`: the scan of the machine's conversations just before. Asked at
+// most once per 15 minutes for an account: its fingerprint once the native
+// observation or a conversation names it, else for the machine alone.
 async function refreshCodex(m: QuotaMachine, snapshot: CodexSnapshot, now: number, explicit = false, signal?: AbortSignal): Promise<RefreshResult> {
-  const account = snapshot.account
-  if (!available(m) || !account) return { outcome: 'unsupported' }
-  const pending = refreshing.get(account)
+  if (!available(m)) return { outcome: 'unsupported' }
+  const native = boundRefresh(m, snapshot)
+  const key = native?.account ?? snapshot.account ?? `machine:${m.key}`
+  const pending = refreshing.get(key)
   if (pending) return sameTarget(m, pending.machine) ? pending.result : { outcome: 'throttled' }
-  const reading = snapshot.q?.account === account ? snapshot.q : null
-  const best = fresher(reading, boundRefresh(m, snapshot))
-  if (!needsRefresh(best, now, explicit)) return { outcome: 'current' }
-  if (!mayRefresh(account, now)) return { outcome: 'throttled' }
-  const result = fetchCodexQuota(m, account, signal)
+  // Without an explicit request, only what an account is known for starts a
+  // read: a conversation's reading of the account it names, or the machine's
+  // observation. A reading no conversation names starts nothing.
+  const reading = explicit || (snapshot.account && snapshot.q?.account === snapshot.account) ? snapshot.q : null
+  if (!needsRefresh(standing(reading, native), now, explicit)) return { outcome: 'current' }
+  if (!mayRefresh(key, now)) return { outcome: 'throttled' }
+  const result = fetchCodexQuota(m, snapshot, signal)
     .catch((): RefreshResult => ({ outcome: 'failed' }))
-    .finally(() => { refreshing.delete(account) })
-  refreshing.set(account, { machine: m, result })
+    .finally(() => { refreshing.delete(key) })
+  refreshing.set(key, { machine: m, result })
   return result
 }
 
@@ -570,6 +660,7 @@ export async function readCodex(fs: MachineFs, home: string): Promise<CodexAccou
 // first conversation, before its first limits) must not show another
 // machine's account as its own.
 export async function readCodexMachine(fs: MachineFs, home: string, memo?: CodexMemo): Promise<CodexSnapshot> {
+  const at = Date.now()
   const root = path.posix.join(home, '.codex/sessions')
   const files: string[] = []
   const now = new Date()
@@ -578,7 +669,7 @@ export async function readCodexMachine(fs: MachineFs, home: string, memo?: Codex
     const dir = path.posix.join(root, String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'))
     for (const n of await ls(fs, dir)) if (n.startsWith('rollout-') && n.endsWith('.jsonl')) files.push(path.posix.join(dir, n))
   }
-  if (!files.length) return { q: null, seen: false }
+  if (!files.length) return { q: null, seen: false, files: [], at }
   const st = await fs.statMany(files)
   const recent = files.map((f, i) => ({ f, s: st[i] })).filter(x => x.s && x.s.isFile)
     .sort((a, b) => b.s!.mtimeMs - a.s!.mtimeMs).slice(0, 6)
@@ -614,18 +705,19 @@ export async function readCodexMachine(fs: MachineFs, home: string, memo?: Codex
     return empty
   }))
   const q = machineCodexQuota(readings)
+  const scanned = recent.map(({ f, s }, i) => ({ f, sig: `${s!.size}:${s!.mtimeMs}`, account: readings[i]!.account }))
   const newest = readings.reduce<(typeof readings)[number] | null>((a, b) => (!a || b.stamp > a.stamp ? b : a), null)
   const account = newest?.headAccount
   const binding = !incomplete && newest && account && !readings.some(r => r.stamp === newest.stamp && r.headAccount !== account)
     ? { account } : {}
-  if (!memo) return { q, seen: true, ...binding }
+  if (!memo) return { q, seen: true, files: scanned, at, ...binding }
   for (const f of memo.files.keys()) if (!recent.some(r => r.f === f)) memo.files.delete(f)
   const identified = readings.reduce<CodexSessionReading | null>((a, b) => (b.account && (!a || b.stamp > a.stamp) ? b : a), null)
   if (identified && identified.stamp >= memo.lastStamp) {
     memo.last = identified.account!
     memo.lastStamp = identified.stamp
   }
-  return { q: q && memo.last ? { ...q, lastAccount: memo.last } : q, seen: true, ...binding }
+  return { q: q && memo.last ? { ...q, lastAccount: memo.last } : q, seen: true, files: scanned, at, ...binding }
 }
 
 // Codex gauge of a machine checked against the latest weekly window known
@@ -793,6 +885,13 @@ export function lastGoodRead<T>(memo: LastGood<T>, key: string, read: T | null, 
 }
 const claudeGood: LastGood<ClaudeMachineReading> = new Map()
 const codexGood: LastGood<{ q: CodexAccountReading | null, seen: boolean }> = new Map()
+// The account the app-server named replaces what the conversations said: a
+// later failed scan must show it (or nothing), never the older conversation
+// reading kept as the last good one. The tombstone is newer than any poll in
+// flight, so a slow poll cannot put the older reading back.
+function forgetPassive(key: string) {
+  codexGood.set(key, { v: { q: null, seen: true }, poll: readVersion })
+}
 
 export async function readQuotas(force = false): Promise<Quotas> {
   if (!force && cache && Date.now() - cache.at < TTL) return cache.q
@@ -808,8 +907,8 @@ export async function readQuotas(force = false): Promise<Quotas> {
     ])
     const claude = lastGoodRead(claudeGood, m.key, claudeRead, version)
     const { q: read, seen: codexSeen } = lastGoodRead(codexGood, m.key, codexRead, version) ?? { q: null, seen: true }
-    const native = boundRefresh(m, codexRead)
-    const rolled = !read || (native && native.at > read.at) ? native : read
+    const native = codexRead ? boundRefresh(m, codexRead) : keptRefresh(m)
+    const rolled = standing(read, native)
     if (codexRead) void refreshCodex(m, codexRead, Date.now())
     const kept = { claude: !claudeRead, codex: !codexRead }
     const week = rolled?.week ? { used: rolled.week.used, resetsAt: rolled.week.resetsAt, at: rolled.at, account: rolled.account } : null

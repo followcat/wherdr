@@ -42,9 +42,9 @@ reading without an account key) keeps a block of its own, titled with the machin
   A **Limit reached** read over an hour ago is no longer stated as fact (the provider may reset
   an account early): the row is muted, not red, and reads **Limit reached 16 h ago · may have
   reset (resets 7:51 PM)**, with how to refresh it on hover. wherdr then asks that machine's Codex
-  for the account's current limits when recent rollout metadata identifies its workspace
+  for the account's current limits when a conversation or an earlier refresh names the account
   (the app-server's `account/rateLimits/read`: no model turn, no quota spent), at most once every
-  15 minutes per account. A matching reply updates the row. Until a fresh
+  15 minutes per account. A reply tied to the signed-in account updates the row. Until a fresh
   reading comes, automatic work is not held by the old limit outright: one agent may start to
   find out; if it hits the limit, the fresh reading holds work again, and until then the wait
   reads **the account hit its limit (last read 16 h ago)**.
@@ -101,30 +101,35 @@ machine's name (at most 255 bytes), or `""` for the local machine. A missing, ma
 key is refused with HTTP 400 and code `bad_machine` before any machine read. The route uses the usual
 network, app-lock and write-origin checks. It attempts a read for that machine
 when its Codex quota is missing, over an hour old, or has an elapsed window or limit. The machine
-needs a readable recent Codex rollout that identifies the workspace, even without any limits.
+needs no Codex conversation.
 
 | Outcome | Meaning |
 | --- | --- |
 | `refreshed` | A matching reply was accepted. `observation` contains the quota in the same shape as a Codex reading from `GET /api/quotas`. The next GET recomputes its snapshot. |
 | `current` | The available reading already covers the current windows. |
 | `throttled` | This account was already asked in the last 15 minutes, or its read is running on another machine. |
-| `unsupported` | The target machine is unavailable for execution, or the recent rollouts cannot identify its workspace. |
-| `unbound` | The reply has no matching workspace identifier, or the target changed during the read. |
+| `unsupported` | The target machine is unavailable for execution. |
+| `unbound` | The reply cannot be tied to the signed-in account (signed out, an API key, another workspace or user, a sign-in change during the read, another Codex folder), or the target changed during the read. |
 | `failed` | The read failed, returned unusable data, or exceeded the 60-second request deadline. |
 
-Concurrent requests for the same machine and workspace share the in-flight read. Explicit and
+Concurrent requests for the same machine and account share the in-flight read. Explicit and
 background reads share the 15-minute throttle, including after failures. The route uses the
-Codex app-server read with reset credit details excluded and starts no model turn. A CLI without
-a supported sign-in or a reply without the required workspace field cannot publish a refresh.
-Failure leaves existing readings at their original times. Missing limits stay unknown.
+Codex app-server read with reset credit details excluded and starts no model turn, and never
+logs in or out. A Codex CLI that reports no workspace routing (0.172.0 does) cannot publish a
+refresh. Failure leaves existing readings at their original times. Missing limits stay unknown.
 
-The RPC's account identifier must match `session_meta.creator_account_id` in the recent rollout
-scan before and after the read. wherdr uses that identifier as a workspace fingerprint and
-requires a matching fingerprint to group a refreshed reading with another machine. The
-observation's `at` is the local receipt time in milliseconds. The RPC supplies no provider sample
-time. The scan covers a limited set of recent files and sees the workspace recorded at thread
-creation. A sign-in change without a new rollout or a switch away and back between scans may
-escape detection. The ordinary 30-second GET cache can briefly retain a reading after a switch.
+The app-server itself ties the reply to the account: wherdr reads the signed-in workspace, then
+the limits, then the workspace again, and publishes only when all three agree, with no sign-in
+change in between. The observation's `at` is the local receipt time in milliseconds; the RPC
+supplies no provider sample time. wherdr uses a short hash of the workspace identifier as the
+account fingerprint to group a refreshed reading with another machine.
+
+A refreshed reading stands until a conversation that may belong to another account begins on that
+machine (a new Desktop conversation included) or an `unbound` read drops it; the next refresh
+replaces it. wherdr does not poll
+the account, so a sign-in change that no new conversation shows, or a switch away and back between
+two reads, may escape detection. The ordinary 30-second GET cache can briefly retain a reading
+after a switch.
 
 ## Pace
 

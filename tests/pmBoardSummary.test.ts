@@ -1,5 +1,5 @@
 // The board's summary view (GET /api/pm/board?view=summary&projects=A,B): the same cards as the full
-// board, in its order, filtered by project, without a sheet's heavy fields.
+// board, in its order, filtered by project and by active or done cards, without a sheet's heavy fields.
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -15,8 +15,9 @@ vi.mock('../server/utils/coreAdminDeps', () => ({ coreAdminDeps: () => ({ machin
 
 const { createPmStore } = await import('../server/utils/pmStore')
 const { board } = await import('../server/utils/pmBoard')
-import { SUMMARY_MAX_PROJECTS, parseBoardQuery, summaryCard, type BoardSummary } from '../shared/pm/boardSummary'
-import type { Board } from '../shared/pm/board'
+import { SUMMARY_MAX_PROJECTS, parseBoardQuery, summaryCard, summaryOf, type BoardSummary } from '../shared/pm/boardSummary'
+import { cardOf, type Board } from '../shared/pm/board'
+import { initialState, planSteps } from '../shared/pm/steps'
 import { company } from '../shared/pm/examples'
 
 const store = createPmStore(path.join(dir, 'board'))
@@ -62,6 +63,7 @@ describe('the query', () => {
     expect(parseBoardQuery({ view: 'summary' })).toEqual({ view: 'summary' })
     expect(parseBoardQuery({ view: 'summary', projects: 'web' })).toEqual({ view: 'summary', projects: ['WEB'] })
     expect(parseBoardQuery({ view: 'summary', projects: 'WEB, api,WEB' })).toEqual({ view: 'summary', projects: ['WEB', 'API'] })
+    expect(parseBoardQuery({ view: 'summary', cards: 'active', projects: 'WEB' })).toEqual({ view: 'summary', projects: ['WEB'], cards: 'active' })
   })
 
   it('refuses what it cannot read, so a typo never reads as no filter', () => {
@@ -71,6 +73,7 @@ describe('the query', () => {
     expect(refused({ projects: 'WEB' })).toMatch(/only with view=summary/) // the full board has no filter
     expect(refused({ view: 'full', projects: 'WEB' })).toMatch(/only with view=summary/)
     expect(refused({ view: 'summary', project: 'WEB' })).toBe('Unknown parameter: project')
+    expect(refused({ view: 'summary', cards: 'all' })).toBe('cards: active or done')
     expect(refused({ view: 'summary', projects: '' })).toMatch(/comma-separated project keys/)
     expect(refused({ view: 'summary', projects: 'WEB,' })).toMatch(/comma-separated project keys/)
     expect(refused({ view: 'summary', projects: 'WEB;API' })).toMatch(/comma-separated project keys/)
@@ -104,4 +107,29 @@ it('answers no query and view=full with the board it always gave', async () => {
   expect(await call({ view: 'full' })).toEqual(legacy)
   expect(await call({ cacheBust: '1' })).toEqual(legacy)
   expect(legacy).not.toHaveProperty('v')
+})
+
+it('splits the cards: the active view has no done card, the done view only the done ones still on the board', async () => {
+  const call = await route()
+  const all = ((await call({ view: 'summary' })) as BoardSummary).cards
+  const active = (await call({ view: 'summary', cards: 'active' })) as BoardSummary
+  const done = (await call({ view: 'summary', cards: 'done' })) as BoardSummary
+  expect(active.cards.length).toBeGreaterThan(0)
+  expect(active.cards.filter(c => c.phase === 'done')).toEqual([])
+  expect(done.cards.map(c => c.phase)).toEqual(['done', 'done', 'done'])
+  expect(ids([...active.cards, ...done.cards])).toEqual(ids(all))
+  expect(active.archived).toEqual({ WEB: 1, API: 1, OPS: 1 }) // archived tasks only counted
+})
+
+it('keeps a done card under 1 KB however long its log, reports and description', () => {
+  const long = 'x'.repeat(2000)
+  const s = summaryOf({ projects: [], cards: Array.from({ length: 50 }, (_, i) => cardOf(
+    { id: `WEB-${i}`, project: 'WEB', title: `Task ${i}`, description: long, type: 'feature', state: 'working', createdAt: 1,
+      step: { ...initialState(), started: true, at: 1, done: true, since: 2 },
+      log: Array.from({ length: 45 }, (_, j) => ({ at: j, by: 'worker', text: long })),
+      workReports: [{ at: 1, step: 'work', text: long }, { at: 2, step: 'work', text: long }] as never,
+      report: { at: 3, text: `${long}\n${long}`, shots: [], block: false } },
+    planSteps(company, { type: 'feature' }), [])) }, 0)
+  expect(s.cards).toHaveLength(50)
+  expect(JSON.stringify(s).length).toBeLessThan(50 * 1024)
 })

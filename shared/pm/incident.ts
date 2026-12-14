@@ -4,6 +4,7 @@
 // 'unknown', said as such.
 import { programName, type Run, type Task } from './run'
 import type { Quota } from '../types'
+import { RESTART_REASONS } from '../coreInventory'
 import { limitState } from '../quotaLimit'
 
 export type Cause = 'offline' | 'restart' | 'killed' | 'out-of-memory' | 'limit' | 'login' | 'unknown'
@@ -56,8 +57,6 @@ export const CAUSE_TEXT: Record<Cause, string> = {
   'unknown': 'unknown: the facts read do not decide',
 }
 
-// herdr-core's reasons that mean its own stop, a restart or the host shutting down.
-const RESTART_REASONS = ['stopped_by_restart', 'server_stop', 'host_shutdown', 'holder_lost']
 const OOM_RE = /out of memory|heap out of memory|oom[- ]?kill|cannot allocate memory/i
 const iso = (t: number) => new Date(t).toISOString()
 

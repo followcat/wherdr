@@ -7,7 +7,8 @@ import { createError, readBody } from 'h3'
 import { defineComponent, h, nextTick, ref } from 'vue'
 import { UApp } from '#components'
 import Composer from '~/components/Composer.vue'
-import { eventsOpen } from '~/composables/useHerdr'
+import { coarse, eventsOpen } from '~/composables/useHerdr'
+import { kbOpen } from '~/composables/useViewport'
 import { outboxFor } from '~/composables/useOutbox'
 import type { Pane } from '#shared/types'
 
@@ -47,11 +48,15 @@ registerEndpoint('/api/input', {
   },
 })
 const interrupts: string[] = []
+// The text Claude put back on the next Stop, if any.
+let restored: string | undefined
 registerEndpoint('/api/interrupt', {
   method: 'POST',
   handler: async (event) => {
     interrupts.push((await readBody<{ pane_id: string }>(event)).pane_id)
-    return { stopped: true, background: 0 }
+    const back = restored
+    restored = undefined
+    return { stopped: true, background: 0, ...(back === undefined ? {} : { restored: back }) }
   },
 })
 
@@ -110,6 +115,22 @@ describe('Composer send', () => {
     await vi.waitFor(() => expect(sendingIn('w1:p1')).toHaveLength(0))
     // herdr-core keeps no record of it: the bubble stays, sent, until the transcript has it (utils/outbox.ts).
     expect(outboxFor('w1:p1')).toMatchObject([{ text: 'Fix the cache' }])
+    w.unmount()
+  })
+
+  it('a Stop that takes the message back: the field holds it again and its bubble goes (WHR-699)', async () => {
+    const { w, field } = await mount('w1:tb')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    await w.find('button.prompt-send').trigger('click')
+    vi.advanceTimersByTime(1500)
+    vi.useRealTimers()
+    release()
+    await vi.waitFor(() => expect(outboxFor('w1:tb')).toMatchObject([{ text: 'Fix the cache', settledAt: expect.any(Number) }]))
+    await w.setProps({ pane: pane('w1:tb', 'working') })
+    restored = 'Fix the cache'
+    await w.find('button.prompt-send').trigger('click')
+    await vi.waitFor(() => expect((field.element as HTMLTextAreaElement).value).toBe('Fix the cache'))
+    expect(outboxFor('w1:tb')).toEqual([])
     w.unmount()
   })
 
@@ -490,5 +511,29 @@ describe('Composer attachments (AttachTile)', () => {
     await att()[0]!.find('[data-slot="remove"]').trigger('click')
     expect(att()).toHaveLength(0)
     vi.restoreAllMocks()
+  })
+})
+
+describe('Composer iOS resume', () => {
+  afterEach(() => { coarse.value = false; kbOpen.value = false; vi.restoreAllMocks() })
+
+  it('drops a focus left without a keyboard when the page comes back, keeps it while the keyboard is open', async () => {
+    coarse.value = true
+    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+    const w = await mountSuspended(Composer, { props: { pane: pane('w1:p9'), paneId: 'w1:p9', sendKeys: async () => {} }, attachTo: document.body })
+    const el = w.find('textarea').element as HTMLTextAreaElement
+    const resume = () => document.dispatchEvent(new Event('visibilitychange'))
+
+    kbOpen.value = true
+    el.focus()
+    resume()
+    expect(document.activeElement).toBe(el)
+
+    kbOpen.value = false
+    el.focus()
+    resume()
+    expect(document.activeElement).not.toBe(el)
+    expect(scroll).toHaveBeenCalledWith(0, 0)
+    w.unmount()
   })
 })

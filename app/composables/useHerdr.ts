@@ -439,12 +439,17 @@ export class ApiError extends Error {
 }
 
 // `json`: an answer that is not JSON fails even with a 2xx status (a send: it may have gone through).
+// A tagged read's last answer (the board's, server/utils/http.ts etag): asked again with its
+// tag, an unchanged one comes back 304 and the very same object is returned, so nothing re-renders.
+const tagged = new Map<string, { tag: string, data: unknown }>()
 export async function api<T = Record<string, unknown>>(path: string, body?: unknown, signal?: AbortSignal, json = false): Promise<T> {
   if (useRuntimeConfig().public.core && !coreRouteAllowed(path, body === undefined ? 'GET' : 'POST')) throw new Error('Unavailable with herdr-core')
+  const last = body === undefined ? tagged.get(path) : undefined
   const opts: RequestInit = body === undefined
-    ? { signal }
+    ? { signal, ...(last ? { headers: { 'if-none-match': last.tag } } : {}) }
     : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal }
   const r = await fetch(path, opts)
+  if (r.status === 304 && last) return last.data as T
   // Aborted mid-body (deadline): a failure, not an empty answer (`{}` from the
   // status check would read as "lock off").
   let raw = false
@@ -458,6 +463,8 @@ export async function api<T = Record<string, unknown>>(path: string, body?: unkn
   // never pieced together from the dictionary's templates.
   if (!r.ok && data.code === 'projects_failed' && data.error) throw new ApiError(String(data.error), r.status, data.code)
   if (!r.ok || (raw && json)) throw Object.assign(new ApiError(t(known || data.error || `HTTP ${r.status}`), r.status, data.code, data.unconfirmed === true, data.at), raw ? { raw } : {})
+  const tag = body === undefined && !raw ? r.headers.get('etag') : null
+  if (tag) tagged.set(path, { tag, data })
   return data as T
 }
 
@@ -772,6 +779,7 @@ export function showLock() {
   cachedAt.value = null
   setOfflineAccess(null)
   clearOffline()
+  forgetBoard()
   paneReuse.clear()
   // Nothing must talk to the server any more until it is unlocked.
   eventProbe.cancel()

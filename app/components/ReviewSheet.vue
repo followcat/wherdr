@@ -2,14 +2,15 @@
 // Tasks to review, one at a time (a sheet on the phone, a window on a computer):
 // what waits for the user on the board (Your turn), under the filter at the top
 // (useReview.ts). A task to approve shows its key, title and project, its TL;DR
-// (TaskTldr), its newest screenshots (TaskShots, the task sheet's viewer), its PR
+// (TaskTldr), what to review under it (TaskReview: its links, no screenshots chip above the
+// gallery, not its PR), its newest screenshots (TaskShots, the task sheet's viewer), its PR
 // and the review's verdict in one line, then Approve (the To do tab's Accept: it
 // leaves the list, the engine merges it in its own order) and Reject (ReviewReject:
 // a note and screenshots back to its worker; it leaves the list too). Anything
 // else that waits (a question, a failure, a decision, another step of the user's)
 // shows its To do tab's answers (TaskTodo, the same actions as the task's sheet,
 // useTaskActions), Try again for a failed action, and Open the task. An agent's
-// question (ReviewQuestion) is answered here; a block its worker could fix has Ask
+// question (ReviewQuestion, with its TaskReview) is answered here; a block its worker could fix has Ask
 // the agent to fix it (TaskTodo, Try again then secondary; Try again first when the failure may be outside the code, none when it is): it leaves with The agent is
 // fixing it, back only once its badge changes (the agent's question, a new failure);: its choices or another answer go
 // to the agent (POST /api/pm/answer), it leaves the list like an approved one;
@@ -269,9 +270,11 @@ function onKey(e: KeyboardEvent) {
           <a v-if="/^https?:\/\//.test(card.needsHuman.url ?? '')" :href="card.needsHuman.url" target="_blank" rel="noopener" data-testid="review-needs-url">{{ card.needsHuman.url }}</a>
         </p>
         <div class="review-scroll">
+        <TaskReplied v-if="card.replied" :replied="card.replied" />
         <template v-if="approves">
           <LookAgainBanner v-if="card.state?.lookAgain" :look="card.state.lookAgain" />
           <TaskTldr :card="card" :worker="notes.worker" :review="notes.review" @comments="answer()">
+            <template #review><TaskReview :card="card" :gallery="!!(shots.length && shotStep)" /></template>
             <ShotsSince v-if="shotStep" :task="card.id" :state="state" :step="shotStep.id" />
             <TaskShots v-if="shots.length && shotStep" :task="card.id" :shots="shots" :mode="shotMode(shotStep)" :head="state?.shotsHead?.[shotStep.id]" />
           </TaskTldr>

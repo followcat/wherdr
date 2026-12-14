@@ -407,3 +407,12 @@ it('shows the close button, and a click closes the sheet', async () => {
   await vi.waitFor(() => expect(w.emitted('closed')).toBeTruthy())
   w.unmount()
 })
+
+it('shows the user\'s direct reply to the agent until it reports again', async () => {
+  const at = new Date(2026, 0, 1, 14, 32).getTime()
+  const w = await mountSuspended(TaskSheet, { props: { card: { ...card, replied: { at, role: 'worker', said: 'use squash' } } }, global: { stubs } })
+  expect(w.get('[data-testid="task-replied"]').text()).toBe('You replied to the agent at 14:32: use squash')
+  await w.setProps({ card })
+  expect(w.find('[data-testid="task-replied"]').exists()).toBe(false)
+  w.unmount()
+})

@@ -4,6 +4,7 @@
 // task like the real engine; nothing runs and nothing leaves the page.
 import { boardColumns, cardOf, toHandle, type Board, type Card } from '../../shared/pm/board'
 import { onEvent, planSteps } from '../../shared/pm/steps'
+import { summaryOf } from '../../shared/pm/boardSummary'
 import { publicTask, taskPlan, type Task } from '../../shared/pm/run'
 import { MAIN, type CoordinatorView } from '../../shared/pm/coordinator'
 import { dismiss, hideOf, show, snooze, snoozeEnd, type Hidden } from '../../shared/pm/reviewHide'
@@ -48,12 +49,13 @@ export class DemoPm {
     ]
   }
 
-  get(path: string): Reply | null {
+  get(path: string, q: URLSearchParams): Reply | null {
     switch (path) {
       case '/api/alfred': return ok({ name: 'Alfred', program: 'claude', ran: 'claude', terminal: P.ALFRED_AT })
       case '/api/pm/coordinators': return ok(this.coordinators())
       case '/api/pm/overview': return ok({ enabled: true, projects: this.projects, templates: [{ id: 'standard', version: 1 }] })
-      case '/api/pm/board': return ok(this.board())
+      case '/api/pm/board': return ok(q.get('view') === 'summary' ? summaryOf(this.board(), this.clock.now(), true, q.get('cards')) : this.board())
+      case '/api/pm/archived': return ok({ card: this.board().cards.find(c => c.id === q.get('id')) ?? null })
       case '/api/pm/handle': return ok(toHandle(this.board().cards))
       case '/api/pm/logins': return ok([])
     }

@@ -96,18 +96,19 @@ async function alfredCommand(deps: Deps, argv: unknown, input: unknown, card?: s
     const own = (await coordinatorsView(store)).find(x => x.project === key)?.agent
     return own && offered.includes(own.program) ? own : { program: defaultProjectProgram(offered) ?? 'claude' }
   }
-  // Its conversation runs: its terminal is a live pane. stopped: it ended (its
-  // machine restarted, say), and `coordinator start --resume` takes it up again.
-  const runState = (terminal?: string) => (!terminal ? { running: false } : deps.panes().some(p => p.coreAddress === terminal) ? { running: true } : { running: false, stopped: true })
+  // Its conversation runs: its terminal is a live pane (a shell kept across a herdr-core
+  // restart is none). stopped: it ended (its machine restarted, say), and `coordinator start --resume` takes it up again.
+  const runState = (terminal?: string) => (!terminal ? { running: false } : deps.panes().some(p => p.coreAddress === terminal && !p.lostToRestart) ? { running: true } : { running: false, stopped: true })
   // Alfred's own turn: from the user's message, or a wake (or too old to know).
   const alfredTurn = async () => {
     const t = (await store.coordinator(MAIN))?.turn
     return t && Date.now() - t.at < TURN_MS ? t : undefined
   }
-  // The project coordinator's terminal, when it runs.
+  // The project coordinator's terminal, when it runs: never a shell kept across a
+  // herdr-core restart (a tell starts it again, the shell ended).
   const coordinatorPane = async (key: string) => {
     const c = await store.coordinator(key)
-    return c?.terminal ? deps.panes().find(p => p.coreAddress === c.terminal) : undefined
+    return c?.terminal ? deps.panes().find(p => p.coreAddress === c.terminal && !p.lostToRestart) : undefined
   }
   // A change: its plan, then (with --apply, or the user's Apply on its card
   // while the plan is the same) the change itself; --propose: the card.

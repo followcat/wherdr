@@ -6,20 +6,41 @@
 import type { PlannedStep } from './steps'
 import type { Run, Task } from './run'
 
-// From `at` on, the task was in step `step` (its index); you: waiting for the user; done: finished.
-export interface Mark { at: number, step: number, you?: true, done?: true }
-const MAX_MARKS = 200
+// From `at` on, the task was in step `step` (its index); you: waiting for the user, and `cause` why;
+// done: finished, and `end` how. A mark written before these existed has neither.
+export interface Mark { at: number, step: number, you?: true, done?: true, cause?: WaitCause, end?: EndOutcome }
+export const MAX_MARKS = 200
+
+// What a task waits on: stopped (by the user or the coordinator), question, permission, auth (what its agent waits
+// for), review (a step that ends with the user), timeout, rounds, action (a failed engine action: the user's turn),
+// waiting (waiting with no kind).
+export type WaitCause = 'stopped' | 'question' | 'permission' | 'auth' | 'review' | 'timeout' | 'rounds' | 'action' | 'waiting'
+// landed: done with what it was for (steps.ts landed); marked: marked done where it stood; abandoned.
+export type EndOutcome = 'landed' | 'marked' | 'abandoned'
 
 export const waitsForUser = (t: Task) => !!t.step?.yourTurn || t.state === 'waiting' || !!t.stopped
+
+// Why the task waits for the user, while it does.
+export function waitCause(t: Task): WaitCause | undefined {
+  if (!waitsForUser(t)) return
+  const r = t.step?.yourTurn?.reason
+  return t.stopped ? 'stopped' : r ? (r === 'user' ? 'review' : r) : (t.waitKind ?? 'waiting')
+}
 
 // The task as the store writes it: `marks` (the ones on disk) and a new mark if its step or turn changed.
 export function withMark(t: Task, marks: Mark[] | undefined, now: number): Task {
   const s = t.step
   const list = marks ?? []
   if (!s?.started) return list.length ? { ...t, marks: list } : t
-  const m: Mark = { at: now, step: s.at, ...(s.done ? { done: true as const } : waitsForUser(t) ? { you: true as const } : {}) }
+  const cause = s.done ? undefined : waitCause(t)
+  const m: Mark = {
+    at: now, step: s.at,
+    ...(s.done ? { done: true as const, end: s.abandoned ? 'abandoned' as const : s.markedDone ? 'marked' as const : 'landed' as const } : cause ? { you: true as const, cause } : {}),
+  }
   const last = list.at(-1)
-  const same = last && last.step === m.step && !!last.you === !!m.you && !!last.done === !!m.done
+  // A new cause is a new mark: the wait it ends and the one it begins are two. (A wait marked before causes
+  // existed keeps its mark, so a task waiting through an upgrade does not begin a second wait.)
+  const same = last && last.step === m.step && !!last.you === !!m.you && !!last.done === !!m.done && (last.cause === m.cause || (!last.cause && !!m.you))
   return { ...t, marks: same || last?.done ? list : [...list, m].slice(-MAX_MARKS) }
 }
 
@@ -69,7 +90,7 @@ export function spent(ms: number): string {
 }
 
 // The card's time: '12 min in review' while it works, '42 min' once done.
-export function cardTime(c: { phase: string, step?: string, state?: { since?: number }, times?: Times }, now: number): string | undefined {
+export function cardTime(c: { phase: string, step?: string, state?: { since?: number }, times?: Pick<Times, 'total'> }, now: number): string | undefined {
   if (c.phase === 'done') return c.times?.total !== undefined ? spent(c.times.total) : undefined
   if (c.phase === 'working' && c.step && c.state?.since !== undefined) return `${spent(now - c.state.since)} in ${c.step}`
 }

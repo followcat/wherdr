@@ -2,6 +2,7 @@ import { userMessageTo } from '../utils/pmCoordinator'
 import { pmStore } from '../utils/pmStore'
 import { userWrote } from '../utils/pmTalk'
 import { coreForPane } from '../utils/state'
+import { replyTarget, sendThenLog, userRepliedTo, type ReplyTarget } from '../utils/pmReply'
 
 // The user's message. To a project coordinator, it also starts a user turn
 // (what --user-said and template edit need), noted before it is sent; to
@@ -16,12 +17,18 @@ export default defineApi(async (_event, b) => {
   const p = deps.pane(String(b.pane_id))
   const text = typeof b.text === 'string' ? b.text : ''
   if (p?.stopped && text.trim()) throw new HerdrError('agent_stopped', 'Codex exited after updating itself: restart it, then send again.')
-  return coreSend(deps, b, {
-    holdWhileInstalling: true,
-    beforeSend: async () => {
-      const onPrimary = p ? coreForPane(p.id)?.primary : false
-      if (onPrimary) userWrote(p?.coreAddress)
-      if (onPrimary && text.trim()) await userMessageTo(pmStore(), p?.coreAddress, text, b.tab).catch(() => {})
+  const onPrimary = p ? coreForPane(p.id)?.primary : false
+  // Typed by this request (not held, not a retry) to a task's agent: its task and coordinators learn it (pmReply.ts).
+  // Its run and the agent's response noted before the send: a report accepted meanwhile keeps the mark off.
+  let target: ReplyTarget | undefined
+  return sendThenLog(
+    beforeSend => coreSend(deps, b, { holdWhileInstalling: true, beforeSend }),
+    async () => {
+      if (!onPrimary) return
+      userWrote(p?.coreAddress)
+      target = await replyTarget(pmStore(), p?.coreAddress, text).catch(() => undefined)
+      if (text.trim()) await userMessageTo(pmStore(), p?.coreAddress, text, b.tab).catch(() => {})
     },
-  })
+    () => onPrimary ? userRepliedTo(pmStore(), p?.coreAddress, text, Date.now(), target ?? null) : Promise.resolve(),
+  )
 })

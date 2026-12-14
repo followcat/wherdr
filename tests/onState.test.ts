@@ -3,7 +3,7 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPmStore } from '../server/utils/pmStore'
 import { issueToken } from '../server/utils/pmCoordinator'
 import { updateProject } from '../server/utils/pmProject'
@@ -26,6 +26,23 @@ describe('stateChanges', () => {
     // Seen before (stateRan): never again.
     expect(stateChanges(task({ step: step() }), task({ step: step({ done: true }), stateRan: { done: 1 } }))).toEqual([])
     expect(stateChanges(task({ step: step() }), task({ step: step({ x: 1 } as Partial<StepState>) }))).toEqual([])
+  })
+
+  it('tells a second wait only when repeating is on, and never a stop or a failed action', () => {
+    const turn = { reason: 'user', badge: 'Review' } as const
+    const working = task({ step: step(), stateRan: { waits: 1 } })
+    const waiting = task({ step: step({ yourTurn: turn }), stateRan: { waits: 1 } })
+    expect(stateChanges(working, waiting)).toEqual([]) // once per task, as ever
+    expect(stateChanges(working, waiting, true)).toEqual(['waits']) // the owner decided, then it waits again
+    expect(stateChanges(waiting, waiting, true)).toEqual([]) // the same wait saved again
+    // Another gate at once (a new step instance, `since`) is another wait; another cause or a renumbered step is the same one.
+    const gate = (x: Partial<StepState>) => task({ step: step({ since: 5, yourTurn: turn, ...x }), stateRan: { waits: 1 } })
+    expect(stateChanges(gate({}), gate({ since: 9, at: 1 }), true)).toEqual(['waits'])
+    expect(stateChanges(gate({}), gate({ yourTurn: { reason: 'timeout', badge: 'Check' } }), true)).toEqual([]) // same wait, another cause
+    expect(stateChanges(gate({}), gate({ at: 1 }), true)).toEqual([])
+    expect(stateChanges(gate({}), gate({ at: 1 }))).toEqual([]) // not opted in
+    expect(stateChanges(working, task({ step: step(), stopped: { by: 'user', why: 'x', at: 1 }, stateRan: { waits: 1, failed: 1 } }), true)).toEqual([])
+    expect(stateChanges(working, task({ step: step({ yourTurn: { reason: 'action', badge: 'Merge' } }), stateRan: { waits: 1, failed: 1 } }), true)).toEqual([])
   })
 })
 
@@ -80,6 +97,76 @@ describe('the On state change command', () => {
     await store.updateTask('CO-1', t => ({ ...t, step: step({ yourTurn: { reason: 'user', badge: 'Review' } }) }))
     await settle()
     expect(told.map(([, s]) => s)).toEqual([['started'], ['waits']])
+  })
+
+  // The owner is waited for, decides (the step goes on), is waited for again; the second wait saved twice.
+  const wait = (since = 1, reason: 'user' | 'timeout' = 'user') => step({ since, yourTurn: { reason, badge: 'Review' } })
+  const twoWaits = async () => {
+    await store.saveTask(task({ step: step() }))
+    await store.updateTask('CO-1', t => ({ ...t, step: wait() }))
+    await store.updateTask('CO-1', t => ({ ...t, step: step() }))
+    await store.updateTask('CO-1', t => ({ ...t, step: wait(2) }))
+    await store.updateTask('CO-1', t => ({ ...t, step: wait(2) }))
+    await settle()
+    return told.map(([, s]) => s.join())
+  }
+
+  it('tells a wait once per task by default: no setting for it, or an existing setting', async () => {
+    await updateProject(store, 'CO', { onStateChange: { command: 'sync', events: ['started', 'waits'] } })
+    expect(await twoWaits()).toEqual(['started', 'waits'])
+  })
+
+  it('with Repeat on, tells each new wait for the owner, never the same one twice, and keeps the setting', async () => {
+    await updateProject(store, 'CO', { onStateChange: { command: 'sync', events: ['waits'], repeatWaits: true } })
+    expect((await store.project('CO'))!.onStateChange).toEqual({ command: 'sync', events: ['waits'], repeatWaits: true })
+    expect(await twoWaits()).toEqual(['started', 'waits', 'waits'])
+    await updateProject(store, 'CO', { onStateChange: { command: 'sync', events: ['waits'], repeatWaits: false } })
+    expect((await store.project('CO'))!.onStateChange).toEqual({ command: 'sync', events: ['waits'] })
+    await expect(updateProject(store, 'CO', { onStateChange: { command: 'sync', events: ['waits'], repeatWaits: 'yes' } })).rejects.toThrow()
+  })
+
+  it('with Repeat on, tells the next gate saved at once, but not a resolved wait saved again from an older copy', async () => {
+    await updateProject(store, 'CO', { onStateChange: { command: 'sync', events: ['waits'], repeatWaits: true } })
+    await store.saveTask(task({ step: step() }))
+    const first = await store.updateTask('CO-1', t => ({ ...t, step: wait(1) }))
+    await store.updateTask('CO-1', t => ({ ...t, step: wait(2) })) // the gate replaced by the next, no state between
+    const decided = await store.updateTask('CO-1', t => ({ ...t, step: step() }))
+    await store.saveTask({ ...first, step: wait(1), marks: first.marks }) // an older copy of the resolved wait
+    await settle()
+    expect(told.map(([, s]) => s.join())).toEqual(['started', 'waits', 'waits'])
+    expect(decided.step!.yourTurn).toBeUndefined()
+  })
+
+  it('with Repeat on, an older copy is not told again even when every write shares one millisecond', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 1_700_000_000_000 })
+    try {
+      await updateProject(store, 'CO', { onStateChange: { command: 'sync', events: ['waits'], repeatWaits: true } })
+      await store.saveTask(task({ step: step() }))
+      const first = await store.updateTask('CO-1', t => ({ ...t, step: wait(1) }))
+      await store.updateTask('CO-1', t => ({ ...t, step: step() })) // the owner decides, same millisecond
+      await store.saveTask({ ...first, step: wait(1) })
+      await settle()
+      expect(told.map(([, s]) => s.join())).toEqual(['started', 'waits'])
+      // The next genuine wait, still the same millisecond, is told.
+      await store.updateTask('CO-1', t => ({ ...t, step: step() }))
+      await store.updateTask('CO-1', t => ({ ...t, step: wait(2) }))
+      await settle()
+      expect(told.map(([, s]) => s.join())).toEqual(['started', 'waits', 'waits'])
+    } finally { vi.useRealTimers() }
+  })
+
+  it('with Repeat on, a wait whose cause changes while it goes on is one wait, and an older copy with the first cause tells nothing', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 1_700_000_000_000 })
+    try {
+      await updateProject(store, 'CO', { onStateChange: { command: 'sync', events: ['waits'], repeatWaits: true } })
+      await store.saveTask(task({ step: step() }))
+      const timedOut = await store.updateTask('CO-1', t => ({ ...t, step: wait(1, 'timeout') }))
+      const asked = await store.updateTask('CO-1', t => ({ ...t, step: wait(1, 'user') })) // a new cause adds a mark (times.ts), not a new wait
+      expect(asked.marks).toEqual([...timedOut.marks!, { at: 1_700_000_000_000, step: 0, you: true, cause: 'review' }])
+      await store.saveTask({ ...timedOut })
+      await settle()
+      expect(told.map(([, s]) => s.join())).toEqual(['started', 'waits'])
+    } finally { vi.useRealTimers() }
   })
 
   it('logs a failure and a timeout, never tried again; no setting runs nothing', async () => {

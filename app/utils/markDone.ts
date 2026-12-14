@@ -1,9 +1,9 @@
 // Mark done's confirmation (the task sheet's and the session pill's): what it does,
 // then the tasks waiting on this one that go once it is done (goesWhenDone), on a
 // base without its work.
-import { goesWhenDone, type Card } from '#shared/pm/board'
+import { goesWhenDone, type Waiter } from '#shared/pm/board'
 
-export function markDoneWaiting(id: string, cards: Card[]): string {
+export function markDoneWaiting(id: string, cards: Waiter[]): string {
   const { start, merge } = goesWhenDone(id, cards)
   const said = [
     start.length ? tl(`${start.join(', ')} will start`) : '',

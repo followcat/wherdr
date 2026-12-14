@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { limitState } from '../shared/quotaLimit'
 import { windowStale } from '../app/utils/quotas'
-import { codexLimitsLine } from '../server/utils/codexLimitsRead'
+import { decodeCodexLimits } from '../server/utils/codexLimitsRead'
 import { lastCodexLimits } from '../server/utils/quotas'
+import { codexTranscript } from './codexTranscript'
 
 const now = Date.UTC(2026, 10, 17, 12)
 const H = 3_600_000
@@ -25,15 +26,22 @@ describe('limitState with the reading\'s age', () => {
 })
 
 describe('Codex app-server limits read', () => {
+  const home = '/home/user/.codex'
+  const line = (out: string) => {
+    const r = decodeCodexLimits(out, now, home)
+    return r.outcome === 'ok' ? r.line : null
+  }
   it('reads as a conversation\'s limits: limited until the full window resets', () => {
-    const answer = JSON.stringify({ id: 2, result: { rateLimits: {
-      primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: now / 1000 + 3600 },
+    const rateLimits = {
+      primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: now / 1000 + 3600 },
       secondary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: now / 1000 + 7200 },
       credits: { hasCredits: false, unlimited: false, balance: '0' }, rateLimitReachedType: 'rate_limit_reached',
-    } } })
-    expect(lastCodexLimits(codexLimitsLine(`{"id":1,"result":{}}\n${answer}\n`, now)!)).toEqual({ limited: { resetsAt: now + 2 * H }, at: now })
-    const open = answer.replace('"usedPercent":100', '"usedPercent":40').replace('"rate_limit_reached"', 'null')
-    expect(lastCodexLimits(codexLimitsLine(open, now)!)).toMatchObject({ rl: { secondary: { used_percent: 40 } }, at: now })
-    expect(codexLimitsLine('', now)).toBeNull()
+    }
+    const out = (rl: object) => codexTranscript({ codexHome: home, before: { id: 'workspace-a' } })
+      .split('\n').map(l => (l.startsWith('{"id":3') ? JSON.stringify({ id: 3, result: { accountId: 'workspace-a', rateLimits: rl } }) : l)).join('\n')
+    expect(lastCodexLimits(line(out(rateLimits))!)).toEqual({ limited: { resetsAt: now + 2 * H }, at: now })
+    const open = { ...rateLimits, secondary: { ...rateLimits.secondary, usedPercent: 40 }, rateLimitReachedType: null }
+    expect(lastCodexLimits(line(out(open))!)).toMatchObject({ rl: { secondary: { used_percent: 40 } }, at: now })
+    expect(line('')).toBeNull()
   })
 })

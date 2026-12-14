@@ -11,12 +11,13 @@ import type { MdView } from '~/utils/filesPrefs'
 // `file`: one file only, a path as written in the conversation (ChatView's
 // Preview), with no folder around it. inFolder: that file is a path relative to
 // the agent's folder, read only there (an agent's `ui show file`). Any file
-// shown can be downloaded.
+// shown can be downloaded. task: with `file`, a file of that task's folder
+// (pmTaskFiles.ts, its To review row): read-only, no pane, nothing outside it.
 // head: with `file`, the id of an element in the window's own header (under
 // its title, the file's name): the file's folder · size, Back and its controls
 // go there, so one file reads as a document under one header. `name` tells the
 // window the name of the file shown (a link followed opens another one).
-const props = defineProps<{ paneId: string, file?: string, inFolder?: boolean, head?: string }>()
+const props = defineProps<{ paneId: string, file?: string, inFolder?: boolean, head?: string, task?: string }>()
 const emit = defineEmits<{ name: [string] }>()
 const written = computed(() => Boolean(props.file) && !props.inFolder)
 const root = ref('')
@@ -75,7 +76,9 @@ const chain = (dir: string) => dir ? dir.split('/').map((_, i, parts) => parts.s
 function pick(n: TreeNode) {
   if (!n.branch) openFile(n.key)
 }
-const fileQuery = (path: string) => `pane=${pane()}&path=${encodeURIComponent(path)}${written.value ? '&from=chat' : ''}`
+const fileQuery = (path: string) => props.task
+  ? `task=${encodeURIComponent(props.task)}&path=${encodeURIComponent(path)}`
+  : `pane=${pane()}&path=${encodeURIComponent(path)}${written.value ? '&from=chat' : ''}`
 // The file asked for last, as asked (a conversation's "~/…" stays so).
 let shown = ''
 function openFile(path: string) {
