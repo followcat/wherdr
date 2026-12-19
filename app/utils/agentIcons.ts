@@ -4,6 +4,7 @@ export const AGENT_ICON: Record<string, string> = {
   claude: 'i-herdr-claude-code',
   codex: 'i-herdr-codex',
   omp: 'i-herdr-omp',
+  pi: 'i-herdr-pi',
   gemini: 'i-lucide-sparkles',
   opencode: 'i-lucide-code-xml',
   kimi: 'i-lucide-moon-star',

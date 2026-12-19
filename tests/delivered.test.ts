@@ -57,6 +57,14 @@ describe('delivered: the server memory of what it typed', () => {
     expect(() => checkRepeat(mem, 'm/t2', 'yes', undefined, [{ id: 'w-y', text: 'yes', at: T0, state: 'failed', reason: 'unseen' }])).not.toThrow()
   })
 
+  it('a Stop forgets only the newest receipt of its text, so an older one still answers its Retry', () => {
+    const mem = createDelivered(memoryStore(), () => T0)
+    mem.record('m/t1', 'w-old', 'yes')
+    mem.record('m/t1', 'w-new', 'yes')
+    mem.forget('m/t1', 'yes')
+    expect(mem.ids('m/t1')).toEqual(['w-old'])
+  })
+
   it('checks only messages with uploads or a long text', () => {
     expect(repeatChecked('yes')).toBe(false)
     expect(repeatChecked('continue')).toBe(false)

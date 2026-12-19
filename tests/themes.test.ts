@@ -18,6 +18,11 @@ describe('theme list', () => {
     expect(css).toContain(':root[data-theme="vesper"]{')
     expect(css).not.toContain(`:root[data-theme="${DEFAULT_THEME}"]{`)
   })
+
+  it('defines the --pi brand variable with var(--ochre)', () => {
+    const css = themesCss()
+    expect(css).toMatch(/--pi:\s*var\(--ochre\)/)
+  })
   it('gives the terminal the light palette in light mode', () => {
     const omp = THEMES.find(t => t.id === 'omp')!
     expect(xtermTheme(themeVariant(omp, true))).toMatchObject({ background: omp.light.bg, foreground: omp.light.text, red: omp.light.rose })

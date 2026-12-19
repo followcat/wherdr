@@ -44,6 +44,22 @@ describe('features: the plan, after and the derived state', () => {
     expect(afterRefusal('PA', ['QA-1'], tasks, projects, 'PA-1', 'mergeAfter')).toBe('PA-1 would wait for itself: a cycle in mergeAfter')
   })
 
+  it('links across the projects its coordinator reaches, never into a cycle', () => {
+    const list = [...projects, { key: 'TV', name: 'TV', machine: 'home', path: '/h/tv', addedAt: 1 }, { key: 'XY', name: 'XY', machine: 'home', path: '/h/xy', addedAt: 1 }] as Project[]
+    const ot = { ...list[3]!, reach: [{ project: 'TV', level: 'read' as const }] }
+    const tasks = [sub('OT-1', { after: 'TV-1' }), sub('TV-1'), sub('XY-1'), sub('PA-1')]
+    // OT's coordinator: a TV task after OT-1, an OT one after TV-1.
+    expect(afterRefusal('TV', ['OT-1'], tasks, list, undefined, 'after', ot)).toBeUndefined()
+    expect(afterRefusal('OT', ['TV-1'], tasks, list, undefined, 'mergeAfter', ot)).toBeUndefined()
+    // Without the setting, or from another coordinator: refused as before.
+    expect(afterRefusal('TV', ['OT-1'], tasks, list)).toMatch(/same project or workspace/)
+    expect(afterRefusal('TV', ['OT-1'], tasks, list, undefined, 'after', list[0])).toMatch(/same project or workspace/)
+    // A project it does not reach: the setting named.
+    expect(afterRefusal('TV', ['XY-1'], tasks, list, undefined, 'after', ot)).toMatch(/XY-1 belongs to project XY, which this coordinator does not reach: .*"Other projects this coordinator may act on".*Settings › Projects › OT › General/)
+    // A cycle through both projects.
+    expect(afterRefusal('TV', ['OT-1'], tasks, list, 'TV-1', 'after', ot)).toBe('TV-1 would wait for itself: a cycle in after')
+  })
+
   it('derives the feature\'s state from its sub-tasks, done once closed', () => {
     const f = { ...sub('WS-1'), feature: undefined, kind: 'feature' as const }
     const done = sub('PA-1', { step: { at: 0, started: true, done: true, proofs: {}, rounds: {} } })

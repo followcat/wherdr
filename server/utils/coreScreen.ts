@@ -104,7 +104,7 @@ export async function withTranscript(deps: TranscriptDeps, p: Pane, choices: Cho
     const asked = completeClaudeAsk(choices, await deps.asked(p).catch(() => []))
     if (asked !== choices) return asked
   }
-  if (!deps.pending || !['claude', 'codex', 'omp'].includes(p.agent || '')) return choices
+  if (!deps.pending || !['claude', 'codex', 'omp', 'pi'].includes(p.agent || '')) return choices
   const call = pickCall(await deps.pending(p).catch(() => []), text, choices)
   return call ? { ...choices, detail: call.detail, identity: callIdentity(call.call) } : choices
 }

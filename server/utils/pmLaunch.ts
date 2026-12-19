@@ -241,13 +241,14 @@ export async function prepareTmp(deps: Pick<CoreAdminDeps, 'call'>, on: string |
 }
 const NOT_FOUND = '127' // the shell found no such program: starting again cannot help
 
-export async function exec(deps: Pick<CoreAdminDeps, 'call'>, on: string | undefined, script: string, args: string[], input?: string, timeout = 60) {
+export const EXEC_TIMEOUT_SECS = 60
+export async function exec(deps: Pick<CoreAdminDeps, 'call'>, on: string | undefined, script: string, args: string[], input?: string, timeout = EXEC_TIMEOUT_SECS) {
   const r = await deps.call<{ code: number | null, stdout: string, stderr?: string, timed_out?: boolean }>('machine.exec', {
     argv: ['sh', '-c', script, 'sh', ...args], ...(on ? { on } : {}), timeout,
     ...(input !== undefined ? { input: Buffer.from(input).toString('base64') } : {}),
   }, (timeout + 10) * 1000)
   const text = (b?: string) => Buffer.from(b || '', 'base64').toString('utf8').trim()
-  return { code: r.timed_out ? null : r.code, out: text(r.stdout), err: text(r.stderr) }
+  return { code: r.timed_out ? null : r.code, out: text(r.stdout), err: text(r.stderr), ...(r.timed_out ? { timedOut: true } : {}) }
 }
 
 // A member task's workspace instructions files, read again at each use (a

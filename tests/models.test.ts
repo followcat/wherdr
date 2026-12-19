@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
-  claudeModelLabel, codexConfigModel, codexModelLabel, lastModel, modelFromLine,
+  claudeModelLabel, codexConfigModel, settingsModel, codexModelLabel, lastModel, modelFromLine,
 } from '../server/utils/models'
 import { createTranscripts, parseLines } from '../server/utils/transcripts'
 import { type MachineFs, localFs } from '../server/utils/fsx'
@@ -78,6 +78,23 @@ describe('model in a Codex rollout', () => {
     const toml = 'model = "gpt-6-sol"\nmodel_reasoning_effort = "medium"\n[profiles.x]\nmodel = "gpt-5.5"\n'
     expect(codexConfigModel(toml)).toEqual({ id: 'gpt-6-sol', label: 'GPT-6-Sol', effort: 'medium', at: null })
     expect(codexConfigModel('[tui]\nmodel = "x"')).toBeNull()
+  })
+  it('reads each Alfred agent\'s default model from its own settings (WHR-729), none when unset or unreadable', () => {
+    expect(settingsModel('claude', ['{"model":"claude-opus-5-5"}'])).toBe('Opus 5.5')
+    expect(settingsModel('claude', ['{"model":"opus"}'])).toBe('Opus')
+    expect(settingsModel('codex', ['model = "gpt-6-sol"\n[profiles.x]\nmodel = "o3"\n'])).toBe('GPT-6-Sol')
+    expect(settingsModel('omp', ['setupVersion: 2\nmodelRoles:\n  smol: x/small-1\n  default: anthropic/claude-sonnet-4-5\ncomposer:\n  shape: box\n'])).toBe('Sonnet 4.5')
+    expect(settingsModel('pi', ['{"defaultProvider":"openai","defaultModel":"gpt-6-sol"}'])).toBe('GPT-6-Sol')
+    // The first file that names one wins (opencode.json, opencode.jsonc, then config.json).
+    expect(settingsModel('opencode', ['', '{"model":"openrouter/z-ai/glm-5.3"}'])).toBe('openrouter/z-ai/glm-5.3')
+    // opencode.jsonc: comments and trailing commas; a URL's // inside a string stays.
+    expect(settingsModel('opencode', ['{\n  // default\n  "$schema": "https://opencode.ai/config.json", /* note */\n  "model": "anthropic/claude-opus-5-5",\n}'])).toBe('Opus 5.5')
+    expect(settingsModel('kimi', ['default_model = "kimi-k3"\n'])).toBe('kimi-k3')
+    expect(settingsModel('gemini', ['{"model":{"name":"gemini-3-pro"}}'])).toBe('gemini-3-pro')
+    expect(settingsModel('qwen', ['{"model":"qwen3-coder"}'])).toBe('qwen3-coder')
+    expect(settingsModel('droid', ['{"model":"claude-opus-5-5"}'])).toBe('Opus 5.5')
+    expect(settingsModel('amp', ['{"amp.model":"x"}'])).toBeNull() // no model setting: its mode picks it
+    expect(settingsModel('claude', ['{"theme":"dark"}', 'not json'])).toBeNull()
   })
 })
 

@@ -1,3 +1,4 @@
+import type { TabsStyle } from './fitTabs'
 // The machine bar at the top of the home list: "All", then each machine, a tap
 // shows that machine only. Settings › Appearance › Machine bar orders its items
 // and takes some off it; a machine taken off the bar still shows under "All".
@@ -58,25 +59,29 @@ export function readBarPick(raw: string | null | undefined): string | null {
   catch { return null }
 }
 
-// Group IDs use the same reserved namespace as All, never a machine key.
+// Group IDs use the same reserved namespace as All, never a machine key. A
+// group of projects (the project tabs) has `projects` in place of `machines`.
 export interface MachineGroup { id: string, name: string, machines: string[] }
-export function readMachineGroups(raw: string | null): MachineGroup[] {
+export interface ProjectGroup { id: string, name: string, projects: string[] }
+function readGroups<F extends 'machines' | 'projects'>(raw: string | null, field: F): ({ id: string, name: string } & Record<F, string[]>)[] {
   try {
     const value = JSON.parse(raw || '[]')
     if (!Array.isArray(value)) return []
     const seen = new Set<string>()
-    return value.filter((g): g is MachineGroup => {
+    return value.filter((g) => {
       if (!g || typeof g.id !== 'string' || !g.id.startsWith('*group:') || seen.has(g.id)
-        || typeof g.name !== 'string' || !g.name.trim() || !Array.isArray(g.machines)) return false
+        || typeof g.name !== 'string' || !g.name.trim() || !Array.isArray(g[field])) return false
       seen.add(g.id)
       return true
-    }).map(g => ({ id: g.id, name: g.name.trim(), machines: [...new Set(g.machines.filter((m): m is string => typeof m === 'string' && !m.startsWith('*')))] }))
+    }).map(g => ({ id: g.id, name: g.name.trim(), [field]: [...new Set((g[field] as unknown[]).filter((m): m is string => typeof m === 'string' && !m.startsWith('*')))] }) as { id: string, name: string } & Record<F, string[]>)
   }
   catch { return [] }
 }
+export const readMachineGroups = (raw: string | null): MachineGroup[] => readGroups(raw, 'machines')
+export const readProjectGroups = (raw: string | null): ProjectGroup[] => readGroups(raw, 'projects')
 
 // New groups go after All, before machines, while explicit positions survive.
-export function groupedBarItems(order: readonly string[], machines: readonly string[], groups: readonly MachineGroup[]): string[] {
+export function groupedBarItems(order: readonly string[], machines: readonly string[], groups: readonly { id: string }[]): string[] {
   const defaults = [BAR_ALL, ...groups.map(g => g.id), ...machines]
   const result = barItems(order, defaults.slice(1))
   const added = groups.map(g => g.id).filter(id => !order.includes(id))
@@ -93,3 +98,11 @@ export function barMachineSelection(pick: string | null, groups: readonly Machin
 // The machine "New" preselects: the tab's first online machine, else the host
 // (''). `only` is the tab's machines in order, null for the all-machines view.
 export const tabMachine = (only: readonly string[] | null, online: (key: string) => boolean) => only?.find(online) ?? ''
+// How the bar shows (utils/fitTabs.ts): Auto (default: the tabs while they
+// fit, else the picker), always a row of tabs, or always one compact picker.
+export type BarStyle = TabsStyle
+export const readBarStyle = (raw: string | null): BarStyle => (raw === 'tabs' || raw === 'picker' ? raw : 'auto')
+// The row's overflow arrows: one only on a side with tabs hidden past it.
+export function barArrows(left: number, width: number, visible: number) {
+  return { left: left > 1, right: left + visible < width - 1 }
+}

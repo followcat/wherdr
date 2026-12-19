@@ -3,7 +3,7 @@ import { BOARD_PATH, BOARD_SETUP_PATH, boardEntry } from '../app/utils/boardEntr
 
 const project = { key: 'demo', name: 'Demo', machine: '', path: '/tmp/demo', base: 'main', template: 'default' }
 
-// Where the home list's Board button leads (the click itself: tests/components/HomeHeader.test.ts).
+// Where the board leads (the board itself: tests/components/BoardView.test.ts).
 describe('boardEntry', () => {
   it('opens Settings › Projects while project management is off or has no project', () => {
     expect(boardEntry({ enabled: false, projects: [] })).toBe(BOARD_SETUP_PATH)

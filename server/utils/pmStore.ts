@@ -15,7 +15,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { UiCard } from '../../shared/uiActions'
-import { cleanProjectInput, isBranch, isGitBranch, machinesOf, isTemplateId, KEY_RE, type PmOverview, type Project, type ProjectUpdate, type TemplateInfo } from '../../shared/pm/project'
+import { allowedMachines, cleanProjectInput, isBranch, isGitBranch, machinesOf, isTemplateId, KEY_RE, type PmOverview, type Project, type ProjectUpdate, type TemplateInfo } from '../../shared/pm/project'
 import { defaultColor, keyClash, projectOf, renamed, showIds, shownKey, storedTaskId } from '../../shared/pm/projectKey'
 import type { RepoVisibility } from '../../shared/pm/visibility'
 import { WEIGHTS, defaultWorkflow, isContextError, isWeight, readContext, startOverFrom, validateTemplate, type Template } from '../../shared/pm/workflow'
@@ -306,11 +306,13 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
     const known = [...await tasks(), ...pending]
     const ids = [...known.filter(t => t.project === p.key).map(t => t.id), ...(await projectLog(p.key)).flatMap(e => (e.task ? [e.task] : []))]
     const n = 1 + Math.max(0, ...ids.map(id => Number(id.slice(p.key.length + 1)) || 0))
+    // Added by a coordinator: also tasks of the projects it reaches (reach.ts).
+    const actor = list.find(x => x.key === str('addedBy'))
     const after = afterIds({ after: str('after') }).map(a => storedTaskId(list, a) ?? a).join(',')
-    const outside = afterRefusal(p.key, afterIds({ after }), known, list)
+    const outside = afterRefusal(p.key, afterIds({ after }), known, list, undefined, 'after', actor)
     if (outside) throw badInput([{ path: 'after', message: outside }])
     const mergeAfter = afterIds({ after: str('mergeAfter') }).map(a => storedTaskId(list, a) ?? a).join(',')
-    const late = afterRefusal(p.key, afterIds({ after: mergeAfter }), known, list)
+    const late = afterRefusal(p.key, afterIds({ after: mergeAfter }), known, list, undefined, 'mergeAfter', actor)
     if (late) throw badInput([{ path: 'mergeAfter', message: late }])
     // A member's sub-task names a feature of its workspace.
     const feature = str('feature') && (storedTaskId(list, str('feature')) ?? str('feature'))
@@ -736,6 +738,20 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
       }
       list[i] = sinkShared(list[i]!)
       await saveProjects(list)
+      return list[i]!
+    }),
+
+    // Make Home (pmHomeMove.ts): another allowed machine becomes the project's own,
+    // its clone the project's folder; the old Home stays allowed, its folder its clone.
+    // A task started before machines were saved (none of its own) stays on the old Home.
+    setHome: (key: unknown, machine: string) => write(async () => {
+      const { list, i } = await findProject(key)
+      const p = list[i]!, old = p.machine, folder = p.clones?.[machine]
+      if (machine === old || !folder || !allowedMachines(p).includes(machine)) throw new HerdrError('bad_input', 'Not one of the project\'s other machines')
+      const { [machine]: _, ...clones } = p.clones ?? {}
+      list[i] = { ...p, machine, path: folder, machines: [machine, ...allowedMachines(p).filter(m => m !== machine)], clones: { ...clones, [old]: p.path } }
+      await saveProjects(list)
+      for (const t of (await tasks()).filter(x => x.project === p.key && x.run && x.machine === undefined)) await writeTask({ ...t, machine: old })
       return list[i]!
     }),
 

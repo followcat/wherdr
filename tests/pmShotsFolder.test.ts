@@ -8,6 +8,7 @@ import { localMachine } from '../server/utils/machines'
 import { readPreviewUnder } from '../server/utils/files'
 import { folderShot, folderShots } from '../server/utils/pmShotsFolder'
 import { taskFileAt, taskFiles } from '../server/utils/pmTaskFiles'
+import { taskFile } from '../shared/pm/taskFiles'
 
 let home = ''
 const task = { id: 'WEB-3', project: 'WEB', run: undefined }
@@ -41,4 +42,9 @@ it('lists the task\'s own files and reads them, nothing outside its folder', asy
   for (const file of ['../../../../outside.png', 'mockups/../../WEB-4/report.md', '/etc/hostname', 'shots/link.png', 'instructions.md', '.env', ''])
     await expect(taskFileAt(task.id, file, fdeps)).rejects.toThrow()
   await expect(taskFileAt('WEB-9', 'report.md', fdeps)).rejects.toThrow('Unknown task')
+})
+
+it('keeps the engine\'s files and shots/ out whatever their case (a case-insensitive disk opens them)', () => {
+  for (const rel of ['INSTRUCTIONS.md', 'Verdict.json', 'SHOTS/x.png', 'Shots/a/b.png']) expect(taskFile(rel)).toBeNull()
+  expect(taskFile('docs/INSTRUCTIONS.md')).toBe('docs/INSTRUCTIONS.md')
 })

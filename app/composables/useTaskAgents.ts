@@ -8,13 +8,16 @@ export const taskAgents = ref<Record<string, TaskAgent>>({})
 // The rows' durations follow this clock, moved on with each read.
 export const taskAgentsNow = ref(Date.now())
 // An unchanged answer leaves the rows as they are.
-export const loadTaskAgents = () => api<Record<string, TaskAgent>>('/api/pm/agents')
-  .then((v) => {
-    const next = v && typeof v === 'object' && !Array.isArray(v) ? v : {}
-    if (JSON.stringify(next) !== JSON.stringify(taskAgents.value)) taskAgents.value = next
-    markHomeLoad('agents', true)
-  }, () => markHomeLoad('agents', false))
-  .finally(() => { taskAgentsNow.value = Date.now() })
+export function loadTaskAgents() {
+  const mark = homeLoadMark('agents')
+  return api<Record<string, TaskAgent>>('/api/pm/agents', undefined, homeReadSignal())
+    .then((v) => {
+      const next = v && typeof v === 'object' && !Array.isArray(v) ? v : {}
+      if (JSON.stringify(next) !== JSON.stringify(taskAgents.value)) taskAgents.value = next
+      mark(true)
+    }, () => mark(false))
+    .finally(() => { taskAgentsNow.value = Date.now() })
+}
 
 // By its address, else by its task and role labels (a re-attached or resumed terminal).
 export const taskAgentOf = (p?: Pane | null) => (p?.coreAddress && taskAgents.value[p.coreAddress])

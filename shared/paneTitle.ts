@@ -11,11 +11,11 @@ export const cleanTitle = (title: string | null | undefined) =>
   maskCreds((title || '').replace(/^[^\p{L}\p{N}~/]+/u, '').trim())
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', 'nu', 'pwsh', 'login', 'tmux', 'screen'])
-const GENERIC_AGENTS = new Set(['claude', 'claude code', 'codex', 'gemini', 'gemini cli', 'opencode', 'kimi', 'agent', 'agy', 'antigravity', 'cline', ...CMD_GENERIC_TITLES])
+const GENERIC_AGENTS = new Set(['claude', 'claude code', 'codex', 'gemini', 'gemini cli', 'opencode', 'pi', 'kimi', 'agent', 'agy', 'antigravity', 'cline', ...CMD_GENERIC_TITLES])
 const ENV_PREFIX = /^(?:env\s+)?[A-Z_][A-Z0-9_]*=\S*/
 const ENV_TOKEN = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*|=)$/
 const TRUNCATED_ENV_KEY = /^[A-Z_][A-Z0-9_]*$/
-const AGENT_BINS = new Set([...GENERIC_AGENTS, 'antigravity-cli', 'devin', 'omp', 'hermes', 'pi'])
+const AGENT_BINS = new Set([...GENERIC_AGENTS, 'antigravity-cli', 'devin', 'omp', 'hermes'])
 
 const baseName = (dir: string | null | undefined) =>
   (dir || '').replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() || ''

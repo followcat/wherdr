@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { createPmStore } from '../server/utils/pmStore'
 import { board, stepAction, userStep } from '../server/utils/pmBoard'
 import { SCRIPT } from '../shared/pm/actions'
@@ -9,10 +9,80 @@ import { company, wherdr } from '../shared/pm/examples'
 import type { Template } from '../shared/pm/workflow'
 import { cardOf, cardStatus, linkLabel, mergeGoesNow, prNow, requiredChecks, shownTexts, statusText } from '../shared/pm/board'
 import { planSteps } from '../shared/pm/steps'
+import { runsNow } from '../shared/pm/advance'
 import type { CoreAdminDeps } from '../server/utils/coreCreate'
 
 let dir = ''
-afterEach(() => fs.rm(dir, { recursive: true, force: true }))
+afterEach(() => {
+  vi.restoreAllMocks()
+  return fs.rm(dir, { recursive: true, force: true })
+})
+
+async function commandWatch() {
+  dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm-watch-'))
+  const store = createPmStore(dir)
+  await store.setEnabled(true)
+  await store.saveTemplate({ id: 'ci', taskTypes: { deploy: { steps: [
+    { id: 'check', ends: 'action', action: { kind: 'pipeline.watch', source: 'command', command: './ci-status', every: '1m', timeout: '3m' } },
+    { id: 'done' },
+  ] } } })
+  await fs.writeFile(store.files.projects, JSON.stringify({ v: 1, projects: [{ key: 'CI', name: 'CI', machine: '', path: '/src/ci', template: 'ci', addedAt: 1 }] }))
+  const task = await store.addTask({ project: 'CI', title: 'Deploy', type: 'deploy' })
+  const from = 1_000_000
+  await store.saveTask({ ...task, state: 'working', step: { at: 0, started: true, acting: true, watch: { from, next: from }, proofs: {}, rounds: {} } })
+  await store.saveRun({ id: 'r1', task: task.id, role: 'worker', program: 'claude', model: 'm', machine: '', worktree: '/w', branch: 'task/CI-1', instructions: '/i', attempt: 1, state: 'running', startedAt: 1 })
+  const clock = vi.spyOn(Date, 'now')
+  return async (elapsed: number, result: { code: number | null, timed_out: boolean } | Error) => {
+    clock.mockReturnValue(from + elapsed)
+    const call = vi.fn(async () => {
+      if (result instanceof Error) throw result
+      return { ...result, stdout: '' }
+    })
+    const deps = { store, call, machines: () => [{ key: '', label: 'here', local: true }] } as unknown as CoreAdminDeps & { store: typeof store }
+    const saved = await stepAction(deps, task.id, 'engine')
+    expect(call).toHaveBeenCalledExactlyOnceWith('machine.exec', expect.objectContaining({ timeout: 60 }), 70_000)
+    const plan = planSteps((await store.workflow('CI'))!, task)
+    return { saved, status: cardStatus(cardOf(saved, plan, [])), runsAt: (ms: number) => runsNow(plan[0], saved.step, from + ms) }
+  }
+}
+
+const cutoff = { code: null, timed_out: true }
+const cutoffText = 'status command hit its 60s limit'
+const retryText = `${cutoffText}; will poll again`
+
+it('logs the status command cutoff and shows it on the task card while polling continues', async () => {
+  const poll = await commandWatch()
+  const { saved, status, runsAt } = await poll(60_000, cutoff)
+  expect(saved.log?.at(-1)?.text).toBe(`check: ${retryText}`)
+  expect(status).toEqual({ text: retryText, tone: 'wait' })
+  expect([runsAt(119_999), runsAt(120_000)]).toEqual([false, true])
+})
+
+it('an explicit pending result clears the previous cutoff warning without logging again', async () => {
+  const poll = await commandWatch()
+  const first = await poll(60_000, cutoff)
+  const pending = await poll(120_000, { code: 2, timed_out: false })
+  expect([first.status?.text, pending.status?.text]).toEqual([retryText, 'watching the pipeline'])
+  expect(pending.saved.log).toEqual(first.saved.log)
+})
+
+it('a command cutoff at the overall deadline records both limits and ends polling', async () => {
+  const poll = await commandWatch()
+  const { saved, status, runsAt } = await poll(180_000, cutoff)
+  expect(saved.log?.at(-1)?.text).toBe(`check: pipeline: still running after 3m. ${cutoffText}`)
+  expect(status).toEqual({ text: `still running after 3m. ${cutoffText}`, tone: 'bad' })
+  expect(runsAt(240_000)).toBe(false)
+})
+
+it.each([
+  ['signal termination', { code: null, timed_out: false }],
+  ['a busy core', new Error('execs are running already')],
+] as const)('%s keeps the ordinary pending status', async (_, result) => {
+  const poll = await commandWatch()
+  const { saved, status } = await poll(60_000, result)
+  expect(status).toEqual({ text: 'watching the pipeline', tone: 'wait' })
+  expect(saved.log ?? []).toEqual([])
+})
 
 // "I merged it" runs the step's git.verify-merged at once; with no worktree to check,
 // the step stays open and the card stays in Your turn, saying why.

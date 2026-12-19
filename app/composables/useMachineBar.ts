@@ -1,8 +1,9 @@
 // Machine bar of the home list (utils/machineBar.ts): its settings and the
 // current choice.
+import type { ComputedRef } from 'vue'
 import { flag, syncedRef } from './useSyncedSettings'
 import { readProjectTabs } from '#shared/settings'
-import { BAR_ALL, groupedBarItems, barMachineSelection, barPick, readBarList, readBarPick, readMachineGroups } from '~/utils/machineBar'
+import { BAR_ALL, type BarStyle, groupedBarItems, readBarStyle, barMachineSelection, barPick, readBarList, readBarPick, readMachineGroups } from '~/utils/machineBar'
 import { projectTabMachines, tabHolds } from '~/utils/projectTabs'
 import { projectCoordinators } from './useCoordinators'
 
@@ -14,6 +15,8 @@ const store = {
 // The bar's settings and the groups follow the user across devices (kept on
 // the server, useSyncedSettings.ts); the item last tapped stays on the device.
 export const machineBarOn = syncedRef('machineBar', flag.read(true), flag.write)
+// Auto (default: tabs while they fit, else the picker), Tabs or Picker.
+export const machineBarStyle = syncedRef('machineBarStyle', readBarStyle, v => v)
 export const machineBarOrder = syncedRef<string[]>('machineBarOrder', readBarList, v => JSON.stringify(v), { deep: true })
 export const machineBarHidden = syncedRef<string[]>('machineBarHidden', readBarList, v => JSON.stringify(v), { deep: true })
 // The item last tapped (BAR_ALL, a group's ID, or a machine's base key).
@@ -46,6 +49,24 @@ export function resetMachineBar() {
   machineBarOrder.value = []
   machineBarHidden.value = []
   machineBarSaved.value = BAR_ALL
+}
+// What Settings › Machine tabs and › Project tabs edit (MachineBarSettings.vue):
+// the same block for both rows of tabs.
+export interface TabBarModel {
+  on: Ref<boolean>, style: Ref<BarStyle>, order: Ref<string[]>, hidden: Ref<string[]>, saved: Ref<string | null>
+  // Its groups: `field` names their list of members (machine base keys, project keys).
+  groups: Ref<({ id: string, name: string } & Partial<Record<'machines' | 'projects', string[]>>)[]>
+  field: 'machines' | 'projects'
+  members: ComputedRef<string[]>
+  items: ComputedRef<{ id: string, shown: boolean }[]>
+  label: (id: string) => string
+  reset: () => void
+}
+export const machineBarModel: TabBarModel = {
+  on: machineBarOn, style: machineBarStyle, order: machineBarOrder, hidden: machineBarHidden, saved: machineBarSaved,
+  groups: machineGroups as TabBarModel['groups'], field: 'machines', members: barMachines, items: machineBarItems,
+  label: id => machineName(machines.value.find(m => (m.baseKey ?? m.key) === id)?.key ?? id) || id || hostLabel.value || 'herdr',
+  reset: resetMachineBar,
 }
 
 // Which home tab shows each project (utils/projectTabs.ts): fixed project key -> group id or '*'.

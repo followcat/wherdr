@@ -372,7 +372,8 @@ describe('startTask', () => {
     let list: unknown[] = []
     deps.call = (async (m: string, p: Record<string, unknown>) => m === 'rpc.discover'
       ? { methods: [{ name: 'terminal.run', params: [{ name: 'keep', description: 'Recover a lost terminal in place using its OSC 7577 resume command, if available, or a shell.' }] }] }
-      : m === 'terminal.list' ? { terminals: list } : call(m, p)) as never
+      : m === 'terminal.list' ? { terminals: list } : m === 'terminal.kill' ? (killed.push(p.terminal as string), {}) : call(m, p)) as never
+    const killed: string[] = []
     await startTask(deps, 'WEB-1')
     const worker = (await store.runs())[0]!
     const env = runs[0]!.env as Record<string, string>
@@ -386,13 +387,37 @@ describe('startTask', () => {
     const [i] = await store.addIncidents([{ at: Date.now(), machine, label: machine, cause: 'restart', evidence: [], tasks: ['WEB-1'], runs: [worker.id] }])
     await store.saveRun({ ...worker, state: 'ended', endedBy: 'lost' })
     await interruptTask(deps, (await store.task('WEB-1'))!, i!)
-    list = [{ address: worker.terminal, labels: { 'wherdr.install': await store.install(), 'wherdr.run': worker.id } }]
+    const kept = { address: worker.terminal, labels: { 'wherdr.install': await store.install(), 'wherdr.run': worker.id } }
+    // Still lost to the restart: herdr-core respawns it shortly; nothing starts meanwhile.
+    list = [{ ...kept, state: 'live', reason: 'server_stop' }]
+    expect((await resumeInterrupted(deps)).resumed).toEqual([])
+    expect(runs).toHaveLength(1)
+    expect((await store.task('WEB-1'))!.recovery).toBeDefined()
+    list = [{ ...kept, state: 'live', reason: null, foreground: { argv: ['/usr/local/bin/claude', '--resume'] }, status: null }]
     expect((await resumeInterrupted(deps)).resumed).toEqual(['WEB-1'])
     expect(runs).toHaveLength(1)
     const back = (await store.task('WEB-1'))!
     expect([back.state, back.run, back.waiting]).toEqual(['working', worker.id, undefined])
     expect((await store.runs())[0]).toMatchObject({ state: 'running', terminal: worker.terminal })
     expect((await resumeInterrupted(deps)).resumed).toEqual([])
+    expect(killed).toEqual([])
+  })
+
+  it('a plain shell herdr-core left where it could not resume the worker is killed, and the worker starts again', async () => {
+    const { store, deps, runs, machine } = await setup()
+    const call = deps.call, killed: string[] = []
+    let list: unknown[] = []
+    deps.call = (async (m: string, p: Record<string, unknown>) => m === 'terminal.list' ? { terminals: list }
+      : m === 'terminal.kill' ? (killed.push(p.terminal as string), {}) : call(m, p)) as never
+    await startTask(deps, 'WEB-1')
+    const worker = (await store.runs())[0]!
+    const [i] = await store.addIncidents([{ at: Date.now(), machine, label: machine, cause: 'restart', evidence: [], tasks: ['WEB-1'], runs: [worker.id] }])
+    await store.saveRun({ ...worker, state: 'ended', endedBy: 'lost' })
+    await interruptTask(deps, (await store.task('WEB-1'))!, i!)
+    list = [{ address: worker.terminal, labels: { 'wherdr.install': await store.install(), 'wherdr.run': worker.id }, state: 'live', reason: null, foreground: { argv: ['bash'] }, status: null }]
+    expect((await resumeInterrupted(deps)).resumed).toEqual(['WEB-1'])
+    expect(killed).toEqual([worker.terminal])
+    expect(runs).toHaveLength(2)
   })
 
   it('agents on the login prompt: one login incident, not a permission; restarted one by one once the credentials file changes', async () => {

@@ -28,13 +28,14 @@ async function start() {
   if ((!d && !c.value) || !how) return
   busy.value = true
   error.value = ''
+  const stay = whileHere()
   try {
     const project = d ? await add(d) : c.value!.project
     // A new project keeps the agent it was started with as its default.
     if (d) await api('/api/pm/coordinator-agent', { project, ...how })
     const p = await launchCoordinator(project, how)
     emit('done')
-    if (p) { haptic(); navigateTo(panePath(p.id)) }
+    if (p) { haptic(); stay(() => navigateTo(panePath(p.id))) }
   } catch (e) { error.value = (e as Error).message }
   finally { busy.value = false }
 }

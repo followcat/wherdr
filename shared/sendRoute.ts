@@ -17,5 +17,5 @@ export function viaPrompt(p: Pick<Pane, 'agent' | 'status' | 'prompt' | 'stopped
   if (!p || !p.agent) return false
   if (p.status !== 'blocked') return true
   if (p.agent === 'omp') return !p.prompt?.typing
-  return !p.prompt && (p.agent === 'claude' || p.agent === 'codex')
+  return !p.prompt && (p.agent === 'claude' || p.agent === 'codex' || p.agent === 'pi')
 }

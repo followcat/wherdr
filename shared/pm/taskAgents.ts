@@ -7,8 +7,9 @@ import type { Run, Task } from './run'
 // dev: the worker on its step; fix: the worker sent back (review, red CI,
 // a failed action, the user); catch-up: the worker merging the base.
 export type AgentRole = 'dev' | 'review' | 'fix' | 'catch-up'
-// reserve: a reviewer kept between rounds, not reviewing now.
-export interface TaskAgent { task: string, shown: string, title: string, role: AgentRole, reserve?: true }
+// reserve: a reviewer kept between rounds, not reviewing now. step: its task's
+// started step (its id: work, review…), for the coordinator row's chips.
+export interface TaskAgent { task: string, shown: string, title: string, role: AgentRole, reserve?: true, step?: string }
 
 // The engine's own sends to the worker during a later step (pmMechanic.ts logs `<move>: <result>`).
 const SENT = /^(catch-up|ci-to-agent): (sent to the agent|started the worker again)/
@@ -37,7 +38,8 @@ export function taskAgents(tasks: Task[], runs: Run[], planOf: (t: Task) => Plan
     const task = byId.get(run.task)
     // A done task whose agents all ended has no row.
     if (!task || (task.step?.done && run.state === 'ended')) continue
-    const agent = { task: task.id, shown: shownOf(task.id), title: task.title, ...agentRole(task, planOf(task), run) }
+    const plan = planOf(task), step = task.step?.started ? plan[task.step.at]?.id : undefined
+    const agent = { task: task.id, shown: shownOf(task.id), title: task.title, ...agentRole(task, plan, run), ...(step ? { step } : {}) }
     out[labelKey(task.id, run.role)] = agent
     if (run.terminal && run.state !== 'ended') out[run.terminal] = agent
   }

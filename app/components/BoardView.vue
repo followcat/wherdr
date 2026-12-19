@@ -6,6 +6,8 @@
 import { featureCard, featureView, withFeatures } from '#shared/pm/featureCard'
 import { asker, boardLanes, boardTags, canStart, canStop, linkLabel, mainLink, statusText, waitsFor, type BoardMachine, type Card } from '#shared/pm/board'
 import type { BoardSummary, SummaryCard } from '#shared/pm/boardSummary'
+import type { PmOverview } from '#shared/pm/project'
+import { BOARD_PATH, BOARD_SETUP_PATH, boardEntry } from '~/utils/boardEntry'
 import type { Task } from '#shared/pm/run'
 import { RESUMES } from '#shared/pm/stop'
 import { cardTime } from '#shared/pm/times'
@@ -71,6 +73,12 @@ async function load() {
 let timer: ReturnType<typeof setInterval> | undefined
 // A poll tick skips while a read is still in flight: a slow link never runs two at once.
 onMounted(() => { load(); timer = setInterval(() => { if (!reading) load() }, 10_000) })
+// The board opens at once (skeletons); with project management off or without a project it
+// goes on to Settings › Projects (boardEntry), only if no newer navigation happened meanwhile.
+onMounted(() => {
+  const stay = whileHere()
+  api<PmOverview>('/api/pm/overview').then((o) => { if (boardEntry(o) !== BOARD_PATH) stay(() => navigateTo(BOARD_SETUP_PATH, { replace: true })) }, () => {})
+})
 onBeforeUnmount(() => clearInterval(timer))
 watch(taskSheetTick, load) // an action in a task's sheet, also read by Tasks to handle
 
@@ -227,7 +235,10 @@ const toReview = computed(() => { const pick = reviewPick(reviewKnown); return (
     <div class="board-body">
     <label v-if="workspace" class="board-unfold muted"><USwitch v-model="unfold" size="lg" data-testid="board-unfold" />{{ tl('Sub-tasks in their columns too') }}</label>
     <p v-if="error" class="error board-note">{{ error }}</p>
-    <p v-else-if="data && !data.cards.length" class="muted board-note">{{ tl('No task yet.', 'Aucune tâche pour l’instant.') }}</p>
+    <template v-else-if="data && !data.cards.length">
+      <p class="muted board-note">{{ tl('No task yet.', 'Aucune tâche pour l’instant.') }}</p>
+      <KeyWord word="task" class="board-word" />
+    </template>
     <div v-if="!data && skeleton" class="board-lanes" role="status" :aria-label="tl('Loading')" aria-busy="true" data-testid="board-skeleton">
       <section v-for="n in 3" :key="n" class="board-lane" aria-hidden="true">
         <h2 class="mono-label"><USkeleton as="i" class="board-skel-title" :style="{ width: `${90 - n * 12}px` }" /></h2>
@@ -246,7 +257,7 @@ const toReview = computed(() => { const pick = reviewPick(reviewKnown); return (
             <b>{{ c.title }}</b>
           </span>
           <small class="mono-label board-card-id"><ProjectBadge :text="c.shown" :color="c.color" copy /><template v-if="c.machine"> · <span data-testid="board-machine">{{ c.machine }}</span></template><template v-if="timeOf(c)"> · <span data-testid="board-time">{{ timeOf(c) }}</span></template><template v-else-if="showStep(c, l.id)"> · {{ c.step }}</template></small>
-          <small v-if="statusOf(c)" class="board-status" :class="statusOf(c)!.tone" :title="statusOf(c)!.text" data-testid="board-status">{{ statusOf(c)!.text }}</small>
+          <small v-if="statusOf(c)" class="board-status" :class="statusOf(c)!.tone" :title="tl(statusOf(c)!.text)" data-testid="board-status">{{ tl(statusOf(c)!.text) }}</small>
           <BranchLine v-if="branchOf(c)" :line="branchOf(c)!" compact />
           <!-- A merge stuck on its worker (even in Your turn): no spinner, the sheet's Start the worker. -->
           <span v-if="c.mergeStuck" class="board-badge" :title="tl(c.mergeStuck)" data-testid="board-merge-stuck"><UIcon name="i-lucide-triangle-alert" aria-hidden="true" />{{ tl('Merge waits for its worker') }}</span>
@@ -256,7 +267,7 @@ const toReview = computed(() => { const pick = reviewPick(reviewKnown); return (
           <small v-if="c.report" class="board-status wait" :title="c.report.text" data-testid="board-report">{{ tl('Problem reported') }} {{ fmtTime(c.report.at) }}</small>
           <small v-else-if="c.parked?.room" class="muted" :title="c.parked.need" data-testid="board-parked">{{ tl(`Paused: waiting for room on ${c.parked.room}`) }}</small>
           <small v-else-if="c.parked" class="muted" :title="c.parked.need" data-testid="board-parked">{{ tl('Waits for', 'Attend') }} {{ shownTaskId(data?.projects ?? [], c.parked.on) }}: {{ c.parked.need }}</small>
-          <small v-else-if="waiting(c).length" class="muted" data-testid="board-waits">{{ tl('Waits for', 'Attend') }} {{ waiting(c).map(id => shownTaskId(data?.projects ?? [], id)).join(', ') }}</small>
+          <small v-else-if="waiting(c).length" class="muted" data-testid="board-waits">{{ tl('Waits for', 'Attend') }} <TaskIds :ids="waiting(c)" :project="c.project" /></small>
           <!-- Stalled, the machine may still fix it: a warning only; after 30 min it is Your turn. -->
           <small v-if="c.stall && !c.yourTurn" class="board-stall" :title="c.stall.reason" data-testid="board-stall"><UIcon name="i-lucide-triangle-alert" aria-hidden="true" />{{ t(c.stall.reason) }}</small>
           <span v-if="c.tags.length || c.links.length" class="board-tags">
@@ -307,6 +318,7 @@ const toReview = computed(() => { const pick = reviewPick(reviewKnown); return (
 }
 .board-top :deep(.board-select) { min-width: 0; flex: 0 1 auto; }
 .board-note { padding: 12px 16px; }
+.board-word { padding: 0 16px 12px; }
 .board-unfold { flex: none; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 16px; border-bottom: 1px solid var(--line); font-size: 13px; cursor: pointer; }
 .board-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; }
 .board-lanes { flex: 1 0 auto; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; padding-bottom: var(--safe-bottom, 0px); }

@@ -137,6 +137,15 @@ describe('settings kept on the server', () => {
     expect(a.sync.pendingKeys).toEqual([])
   })
 
+  it('a renamed key: its copy and its pending change move to the new name and go out (WHR-739)', async () => {
+    const { server, device } = fakeServer()
+    const a = device({ syncedSettingsMigrated: '1', coordinatorsHidden: '["ABC"]', syncedSettingsPending: '{"coordinatorsHidden":"[\\"ABC\\"]"}' })
+    expect([a.data.get('projectBarHidden'), a.data.has('coordinatorsHidden'), a.sync.pendingKeys]).toEqual(['["ABC"]', false, ['projectBarHidden']])
+    await a.sync.load()
+    expect(server.map.projectBarHidden).toBe('["ABC"]')
+    expect(a.data.get('projectBarHidden')).toBe('["ABC"]')
+  })
+
   it('a change not yet sent is not overwritten by an older server value', async () => {
     const { device } = fakeServer({ theme: 'nord' })
     const a = device({ theme: 'nord' })

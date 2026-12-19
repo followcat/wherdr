@@ -36,8 +36,15 @@ const agentItems = computed(() => alfredPrograms.value.map(p => ({ label: kindLa
 // Alfred's program no longer offered on wherdr's machine: said, never replaced silently.
 const unoffered = computed(() => (props.c.main && agent.value && !alfredPrograms.value.includes(agent.value.program) ? agentName(agent.value) : ''))
 const setDefault = (program: string) => act(() => api('/api/pm/coordinator-agent', { project: props.c.project, program }))
-const fresh = () => act(async () => { const p = await launchCoordinator(props.c.project, agent.value); if (props.c.main) await loadAlfred(); if (p) await navigateTo(panePath(p.id)) })
-const resumeStopped = () => act(async () => { const p = await launchCoordinator(props.c.project, 'resume'); if (props.c.main) await loadAlfred(); if (p) await navigateTo(panePath(p.id)) })
+// Its conversation as soon as it started, unless the user went elsewhere meanwhile.
+const launch = (how: Parameters<typeof launchCoordinator>[1]) => act(async () => {
+  const stay = whileHere()
+  const p = await launchCoordinator(props.c.project, how)
+  if (p) stay(() => navigateTo(panePath(p.id)))
+  if (props.c.main) await loadAlfred()
+})
+const fresh = () => launch(agent.value)
+const resumeStopped = () => launch('resume')
 // Alfred: the agent resumed becomes its default, so the warning does not come back.
 const resume = () => {
   resumeCoordinator(props.c.terminal!)

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { gestureAxis, gestureCommits, gestureOffset, gestureTarget, wheelGesture } from '../app/utils/tabGesture'
+import { gestureAxis, gestureCommits, gestureOffset, gestureTarget, swipeBlocked, wheelGesture } from '../app/utils/tabGesture'
+import type { SwipeNode } from '../app/utils/tabGesture'
+import { barArrows } from '../app/utils/machineBar'
 
 describe('home tab gestures', () => {
   it('previews the finger position, reversals and boundary resistance within one page', () => {
@@ -74,5 +76,26 @@ describe('home tab gestures', () => {
     expect(wheel(120, 0, 500, true).step).toBe(0)
     expect(wheel(60, 0, 516, false).step).toBe(-60)
     expect(wheel(60, 0, 800).step).toBe(-60)
+  })
+  it('starts a swipe under the tabs, never on the tabs row, its picker or a sideways scroller', () => {
+    const node = (cls: string, parent: SwipeNode | null, scroll = false): SwipeNode & { cls: string } => ({
+      cls, parentElement: parent, scrollWidth: scroll ? 500 : 100, clientWidth: 100,
+      closest(selector: string) { for (let n: SwipeNode | null = this; n; n = n.parentElement) if (selector.split(', ').includes(`.${(n as { cls: string }).cls}`)) return n; return null },
+    })
+    const overflow = (n: SwipeNode) => ((n as { cls: string }).cls === 'table' ? 'auto' : 'visible')
+    const home = node('home', null)
+    const row = node('machine-bar', node('machine-bar-wrap', home), true)
+    expect(swipeBlocked(node('machine-bar-item', row), overflow)).toBe(true)
+    expect(swipeBlocked(node('machine-bar-picker', home), overflow)).toBe(true)
+    const content = node('home-content', home)
+    expect(swipeBlocked(node('card', content), overflow)).toBe(false)
+    expect(swipeBlocked(node('cell', node('table', content, true)), overflow)).toBe(true)
+    expect(swipeBlocked(null, overflow)).toBe(false)
+  })
+  it('shows an overflow arrow only on a side with tabs hidden', () => {
+    expect(barArrows(0, 300, 300)).toEqual({ left: false, right: false })
+    expect(barArrows(0, 600, 300)).toEqual({ left: false, right: true })
+    expect(barArrows(150, 600, 300)).toEqual({ left: true, right: true })
+    expect(barArrows(300, 600, 300)).toEqual({ left: true, right: false })
   })
 })

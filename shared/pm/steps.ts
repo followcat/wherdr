@@ -40,7 +40,7 @@ export interface StepState {
   fix?: string // what the worker must fix, when an engine action sent the task back to it
   rereview?: Rereview // the PR head moved after the review: only that change is reviewed again
   acting?: boolean // an engine action is running
-  watch?: { from: number, next: number } // pipeline.watch or a merge waiting for CI: since when, and its next look
+  watch?: { from: number, next: number, warning?: string } // pipeline.watch or a merge waiting for CI: when it began, next look, last command cutoff
   mergeWait?: string // its merge action is held for the tasks it merges after (mergeQueue.ts mergeHold): the card's reason
   mergeBy?: 'user' // that held merge was the user's click: it runs as theirs once released
   notify?: string // for the coordinator, once: what a watched pipeline said when it failed
@@ -441,8 +441,13 @@ export function onEvent(plan: PlannedStep[], state: StepState, ev: StepEvent, no
       if (w && ev.later) {
         // Still running: polled again after `every`, until `timeout`, which goes to you.
         const from = state.watch?.from ?? now, limit = w.timeout ?? WATCH.timeout
-        if (now - from < durationMs(limit)) return { state: { ...state, watch: { from, next: now + durationMs(w.every ?? WATCH.every) } }, effects }
-        error = `pipeline: still running after ${limit}`
+        const cutoff = w.source === 'command' ? error : undefined
+        if (now - from < durationMs(limit)) {
+          const warning = cutoff ? `${cutoff}; will poll again` : undefined
+          if (warning) effects.push({ kind: 'log', text: `${step.id}: ${warning}` })
+          return { state: { ...state, watch: { from, next: now + durationMs(w.every ?? WATCH.every), ...(warning ? { warning } : {}) } }, effects }
+        }
+        error = `pipeline: still running after ${limit}${cutoff ? `. ${cutoff}` : ''}`
       }
       // A merge waiting for its checks or for GitHub to show a push: a later pass checks again, up to MERGE_WAIT.
       else if (ev.later && MERGE_KINDS.has(step.action?.kind ?? '')) {

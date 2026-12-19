@@ -402,7 +402,7 @@ export function cardStatus(c: Pick<Card, 'plan' | 'state' | 'stopped' | 'prNow' 
   if (s.agent) return { text: retriesAction(c.plan, s) ? 'the agent is fixing it' : updating ?? 'the agent is updating the PR', tone: 'wait', ...(s.approved ? { approved: s.approved.at } : {}) }
   const kind = c.plan[s.at]?.action?.kind
   const failed = s.yourTurn?.reason === 'action' ? s.yourTurn.error ?? '' : undefined
-  if (kind === 'pipeline.watch' && s.acting) return { text: 'watching the pipeline', tone: 'wait' }
+  if (kind === 'pipeline.watch' && s.acting) return { text: s.watch?.warning ?? 'watching the pipeline', tone: 'wait' }
   if (kind === 'github.pr') return s.acting ? { text: 'opening the PR', tone: 'wait' } : failed !== undefined ? refused(failed) : undefined
   const opened = c.plan.slice(0, s.at).some(p => p.action?.kind === 'github.pr') ? c.prNow : undefined
   // Mergeable on GitHub, but a review is still ahead (or under way): not ready to merge yet.

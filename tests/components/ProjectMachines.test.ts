@@ -11,8 +11,10 @@ import { machineNow, type MachineView } from '#shared/pm/placement'
 import { WEIGHT_DEFAULTS, type Weight } from '#shared/pm/weight'
 import type { MachineInfo } from '#shared/types'
 import { pick, selectLabels } from '../helpers/select'
+import { answerConfirm, confirmState } from '~/composables/useUi'
 
 const posts: [string, Record<string, unknown>][] = []
+registerEndpoint('/api/pm/project-home', { method: 'POST', handler: async (e) => { posts.push(['home', await readBody(e)]); return {} } })
 registerEndpoint('/api/pm/project-update', { method: 'POST', handler: async (e) => { posts.push(['update', await readBody(e)]); return {} } })
 // Laptop is a Mac: its room is macOS's available estimate, by its pressure.
 registerEndpoint('/api/machine/memory', () => ({ machines: [{ key: 'a', mem: { total: 18432, available: 8479, swapTotal: 0, swapFree: 0, pressure: 'normal' } }] }))
@@ -95,4 +97,19 @@ it('shows each machine live: full, paused, offline and free, and where the next 
   live = { machines: [], next: { task: 'WEB-7', title: 'Fix the header', weight: 'heavy', hold: 'Waits for room', why: 'Keep the board busy is off' } }
   await b.setProps({ project: { ...project, paused: [] } })
   await vi.waitFor(() => expect(b.find('[data-testid="pm-next"]').text()).toContain('Next: WEB-7 (heavy) waits: Keep the board busy is off'))
+})
+
+it('offers Make Home on a ready, online machine only, and moves it once confirmed', async () => {
+  herdrState.value = { ok: true, workspaces: [], panes: [], machines: [m('', 'Host'), m('a', 'Laptop'), m('b', 'Builder'), m('c', 'Away', 'offline')] }
+  const project = { key: 'WEB', name: 'Web', machine: '', path: '~/project', machines: ['', 'a', 'b', 'c'], clones: { a: '~/web', b: '~/web', c: '~/web' } } as Project
+  const b = w = await mountSuspended(ProjectMachines, { props: { project, ready: { a: '', b: 'gh: not logged in', c: '' } } })
+  const buttons = () => b.findAll('[data-testid="pm-machine-make-home"]')
+  expect(buttons().map(x => x.attributes('disabled') === undefined)).toEqual([true, false, false])
+  expect(b.findAll('[data-testid="pm-machine-home-why"]').map(x => x.text())).toEqual(['Not ready', 'Offline'])
+  await buttons()[0]!.trigger('click')
+  await vi.waitFor(() => expect(confirmState.open).toBe(true))
+  expect(confirmState.message).toContain('Its coordinator moves there and starts a new session')
+  answerConfirm(true)
+  await vi.waitFor(() => expect(posts).toEqual([['home', { key: 'WEB', machine: 'a' }]]))
+  await vi.waitFor(() => expect(b.emitted('changed')).toHaveLength(1))
 })

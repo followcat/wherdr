@@ -24,10 +24,11 @@ export function newTab(workspaceId: string) {
   newTabChoose(workspaceId)
 }
 async function quickTab(body: Record<string, unknown>) {
+  const stay = whileHere()
   try {
     const r = await api<{ pane_id: string }>('/api/agents', body)
     toast(t('Tab created'))
-    navigateTo(panePath(r.pane_id))
+    stay(() => navigateTo(panePath(r.pane_id)))
   }
   catch (err) { toast((err as Error).message, true) }
 }

@@ -10,7 +10,8 @@ export function taskFile(rel: string): string | null {
   if (!rel || rel.length > 512 || /[\0\\]/.test(rel)) return null
   const parts = rel.split('/')
   if (parts.some(p => !p || p.startsWith('.'))) return null
-  if (parts[0] === 'shots' || (parts.length === 1 && ENGINE.has(rel))) return null
+  // In lower case: a case-insensitive disk (macOS) opens INSTRUCTIONS.md as instructions.md.
+  if (parts[0]?.toLowerCase() === 'shots' || (parts.length === 1 && ENGINE.has(rel.toLowerCase()))) return null
   return rel
 }
 

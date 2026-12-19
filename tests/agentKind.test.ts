@@ -62,3 +62,10 @@ it('recognizes Cline sessions and enables the shared conversation view', async (
   expect(transcriptKind('/home/user/.cline/data/sessions/1700000000123_demoa/1700000000123_demoa.json')).toBe('cline')
   expect(transcriptKind('/home/user/projects/cline-probe/src/cline.ts')).toBeNull()
 })
+
+it('recognizes pi transcript folders and marks pi as a transcript agent', async () => {
+  const { TRANSCRIPT_AGENTS, hasTranscript, transcriptKind } = await import('../shared/agentKind')
+  expect(TRANSCRIPT_AGENTS).toContain('pi')
+  expect(hasTranscript('pi')).toBe(true)
+  expect(transcriptKind('/home/user/.pi/agent/sessions/--work-proj--/2026-01-01T00-00-00-000Z_11111111-2222-4333-8444-555555555555.jsonl')).toBe('pi')
+})

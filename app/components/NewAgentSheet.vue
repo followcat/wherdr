@@ -176,6 +176,7 @@ function afterFirstMessage(r: { pane_id: string, first_message?: string | null, 
 async function launch() {
   launching.value = true
   error.value = null
+  const stay = whileHere()
   try {
     // A new tab is a new terminal labelled for its space (no layout call).
     const sent = prompt.value
@@ -196,7 +197,7 @@ async function launch() {
     newAgentOpen.value = false
     haptic()
     if (beside) splitDone(beside, r, 'right')
-    else navigateTo(panePath(r.pane_id))
+    else stay(() => navigateTo(panePath(r.pane_id)))
     loadConfig()
   } catch (err) {
     error.value = (err as Error).message

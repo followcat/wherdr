@@ -2,13 +2,13 @@
 
 [Documentation](README.md) · [Project](../README.md)
 
-Claude Code, Codex, Devin, Command Code, OpenCode, Antigravity, Cline and Hermes Agent terminals open in conversation mode; any other terminal shows only its
-[terminal](terminal.md). How wherdr finds the conversation file on herdr-core is described in
+Claude Code, Codex, Devin, Command Code, OpenCode, Antigravity, Cline, Hermes Agent and Pi terminals open in conversation mode; any other terminal shows only its
+[terminal](terminal.md). Command Code conversations are Linux-only for now. How wherdr finds the conversation file on herdr-core is described in
 [herdr-core › Conversations](core.md#conversations). Cline's data-folder variables
 (`CLINE_DATA_DIR`, `CLINE_SESSION_DATA_DIR`) are read from wherdr's own environment, never
 from the pane's: they count only when the wherdr service has them too.
 
-- **Conversation view**: the agent's real transcript (Claude Code, Codex, Devin, Command Code, OpenCode, Antigravity, Cline and Hermes Agent), rendered as
+- **Conversation view**: the agent's real transcript (Claude Code, Codex, Devin, Command Code, OpenCode, Antigravity, Cline, Hermes Agent and Pi), rendered as
   Markdown, with grouped tool calls, images (full-screen viewer with pinch / wheel zoom and pan; it closes
   with its cross, Escape, a tap outside the image and, on a phone, a swipe down or the back gesture,
   and closing it leaves the sheet it was opened from open, such as Tasks to review or a task's sheet),
@@ -102,7 +102,7 @@ from the pane's: they count only when the wherdr service has them too.
   - A tab of Settings › Conversation: `#/settings?section=conversation&tab=<tab>`, with `display`,
     `dictation` or `read-aloud`.
   - A project's sheet: `#/settings?section=projects&project=KEY&tab=<tab>`, with `general`,
-    `workflow`, `guards`, `automations` or `autopilot` (the coordinator's autopilot panel).
+    `workflow`, `guards`, `automations`, `webhooks` or `autopilot` (the coordinator's autopilot panel).
 - **Task cards**: an agent shows a task where it stands with a code fence labelled `wherdr`, one
   line `task KEY-12` per task. Each line shows the task's row as in the sidebar's Tasks to
   handle: its key, title, step and what to do, read live from the board (every 15 s, and after

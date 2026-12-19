@@ -28,8 +28,9 @@ export function guardAction(g: ResolvedGuards, a: StepAction, ctx: { branch: str
 export const CODE = { SEND_BACK: 3, NOT_MERGED: 5, NOT_YET: 6 } as const
 
 // A script's run: its answer is on stdout (out), never on stderr (err), which
-// only says why it failed. code null: timed out.
-export interface ShellResult { code: number | null, out: string, err?: string }
+// only says why it failed. A null code means no exit code (e.g. signal or
+// timeout). timedOut is true only for a timeout.
+export interface ShellResult { code: number | null, out: string, err?: string, timedOut?: boolean }
 // Why a run failed: what the script printed, else its stderr.
 export const errorText = (r: ShellResult) => r.out.trim() ? r.out : r.err ?? ''
 // All of it, for the patterns of a transient error.
@@ -360,7 +361,7 @@ export function runsState(all: GhRun[]): { state: 'running' } | { state: 'done',
 }
 
 // pipeline.watch, command: exit 0 done, 1 failed, 2 still running; the output
-// is the proof. Timed out (code null): still running, the step's timeout decides.
+// is the proof. No exit code also leaves the watch pending.
 export function commandState(code: number | null, out: string): ActionResult {
   const tail = out.trim().split('\n').slice(-20).join('\n').slice(-2000)
   if (code === 0) return { ok: true, report: tail || 'done' }

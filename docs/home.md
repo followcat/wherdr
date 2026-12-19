@@ -76,17 +76,24 @@
   size) and the counters show no number, then everything appears at once in its final order.
   Later refreshes keep what is shown. A read that fails, or has not answered after 10 seconds,
   shows *Part of the list did not load* and **Try again**, never the list without that section.
+  While the live connection is down (the app reopened before the network is back) a failed read
+  shows no error: the shapes stay, and what failed is read again as soon as the connection returns
+  and each time the app comes back to the foreground. Each read gives up after 8 seconds.
   The list kept on this device shows alone only while the network is down.
 
 ### Alfred
 
 Alfred, wherdr's assistant, is always the first row of the agent list, even
-with no agent and projects off. Its row is a card of its own: its emblem (the
-wherdr ram in a bow tie, also in its conversation's header), *wherdr assistant*,
-and its state (*Not started*, *Ready*, *Working*…) with its
-agent. A tap on it opens its conversation. Its card keeps a faint mauve
-wash; like other rows, it looks selected (a mauve edge and left bar) only while its
-conversation is the one open. It helps you get started and, with projects
+with no agent and projects off, on every machine tab and every project tab. Its row is one line, in the coordinator rows' order:
+its state square as on the agent cards (pulsing violet while working, hollow green when ready,
+hollow grey when not started), lined up with the coordinators' squares, a small emblem (the
+wherdr ram in a bow tie, also in its conversation's header), its name, then a chevron
+(a play icon when not started). Its
+state and agent (*Ready · Claude*) show in the row's tooltip. A tap on it opens its
+conversation. It sits on the list's background with a light mauve wash that sets it apart
+from the coordinators; like other rows,
+it looks selected (the active machine tab's lighter tone, an accent left bar and
+accent name) only while its conversation is the one open. It helps you get started and, with projects
 on, coordinates all of them when you ask it: it has no autopilot, each
 project's coordinator runs its own. The first *Start* asks which agent (Claude,
 Codex, OMP…, those offered in Settings › Agents) runs it; the choice is kept, and wherdr
@@ -119,21 +126,33 @@ and *Set up with Alfred* asks Alfred to set them up.
 
 ### Coordinators
 
-Under Alfred and [Tasks to review](#tasks-to-review), while project management is on, one row per running project coordinator, its
-project's key badge in the project's color, then its name: the project's, unless you named it
-in the project's General tab (*[WHR] wherdr*; the tooltip reads *Coordinator of wherdr*)
-([Project management](project-management.md)). A tap opens its conversation, shown as selected
-while it is open. A coordinator whose terminal ended (its machine restarted, say), or that herdr-core kept
+Under Alfred and [Tasks to review](#tasks-to-review), while project management is on, one row per running project coordinator, on
+one line: its state square (as on the agent cards: pulsing violet while working, hollow green
+when ready, hollow grey when stopped or not started), its project's key badge in the project's
+color, its name, then a chevron, or a play icon when stopped or not started. Its name is the
+project's, unless you named it in the project's General tab (*[WHR] wherdr*; the tooltip reads
+*Coordinator of wherdr · Claude · Ready*: its agent and state live there)
+([Project management](project-management.md)). The rows sit on the list's background like the
+agent cards; a tap opens its conversation, and only that row looks selected while it is open
+(the active machine tab's lighter tone, an accent left bar and accent name). Under an active row
+(its agent working or waiting for you, or a task of its project at work or waiting; a workspace's:
+its members' too), chips name its running tasks: each the agent cards' state square (pulsing violet
+while working, amber while waiting for you, those first) and the task's id, *ABC-12*, side by side,
+wrapping onto the next line (five tasks take two lines), never a sideways scroll; a single machine's
+tab lists that machine's tasks only. A tap on a chip opens its task's sheet (an agent whose task is
+not known yet: its conversation); hover, or a long press on a phone, gives its title, its board
+column (*Working*, *Review*, *Your turn*) and its machine. A click anywhere else on the chips' line
+acts as the row: it opens the coordinator. Idle rows get no chips. A coordinator whose terminal ended (its machine restarted, say), or that herdr-core kept
 across its restart with *Keep after restart* (a bare shell, its program gone), stays, marked
 *Stopped*; wherdr never types a message into such a shell, and a message for that coordinator
 starts it again (the shell ended): a tap offers *Resume the conversation* (its last one, with the agent that ran it and
 the same options) or *New conversation*. One whose machine is offline keeps its place with a grey square and
 *Offline · mac-mini* (*Reconnecting… · mac-mini* while core reconnects) in place of its last
-state, the conversation header's words, back to normal by itself once the machine is online. One that never started (a workspace just added whose
-start failed, say) shows *Not started* with **Start**, which launches it with its saved agent; right
-after a failed start its row says *Did not start* and herdr-core's reason in full, with
-**Start again**. One whose first message never reached its session
-(running or stopped) says *First message not delivered*, and its menu starts with *Send again*
+state in its tooltip, the conversation header's words, back to normal by itself once the machine is online. One that never started (a workspace just added whose
+start failed, say) shows *Not started* in its tooltip and a play icon: a tap launches it with its saved agent; right
+after a failed start a line under its row says *Did not start* and herdr-core's reason in full, and a
+tap starts it again. One whose first message never reached its session
+(running or stopped) says *First message not delivered* under its row, and its menu starts with *Send again*
 (a new conversation when its session ended). Its menu (right click on a computer, long press on a
 phone, where it opens as a sheet) offers, in order: *Open the board* (filtered on its project),
 *Project settings* (its General tab), *Autopilot* (its tab, with a check while autopilot is on),
@@ -154,16 +173,18 @@ waiting for you*: its members' and its own features'). A member with a task wait
 orange square on its badge. A tap on the badges lists the members, each opening its board and
 showing its own counts. *n waiting for you* counts what *Tasks to review* lists (not what you snoozed or dismissed; a task whose agent works counts as *working*). It is a link: one task opens its sheet; several open
 the workspace's board, or, on a member's line, *Tasks to review* filtered to that member. Its menu is a coordinator's, with *Workspace settings* for *Project settings*;
-*Open the board* shows the workspace's features and every member's tasks. It reorders and hides
+*Open the board* shows the workspace's features and every member's tasks. It reorders
 like any coordinator.
 
+Every coordinator shows under **All**; to see fewer, make a [group of projects](#projects-as-tabs)
+and pick its tab. *Add to group…* in a row's menu files its project in one of your project groups,
+or in a new one you name there, without opening Settings.
+
 Their order is yours and follows you to every device: drag a row by the ⠿ handle that shows on
-hover (or with the up and down arrows on it), or long press it on a phone, then drag. The menu's
-*Move to hidden* puts a coordinator in the **Hidden** group at the end of the section, as does
-dropping it there; the group stays collapsed behind a muted *Show hidden (3)* link, which opens
-it (*Hide* closes it again). Hidden rows look the same, a little muted; drag one back up, or
-pick *Move back* in its menu. A hidden coordinator still works as usual (wakes, tasks); when it
-needs you (a question, a block), its row comes back in the main list until you answer.
+hover (or with the up and down arrows on it), or long press it on a phone, then drag.
+
+The [project tabs](#projects-as-tabs) above the section focus it on one project: its row alone,
+under *COORDINATOR*; a group's tab on its projects.
 
 Coordinators and **Tasks to review** follow the [machine tab](#machines-as-tabs): a tab shows the
 projects whose allowed machines it holds (a project on machines of several groups shows on each
@@ -254,8 +275,16 @@ the list shows no machine chips while every machine is online: the New sheet pic
 An offline or reconnecting machine gets one compact line at the bottom (state, name, known
 agents) with **Reconnect**. A task's agent on it keeps its card in its group (Working, say), its square grey
 and *Offline · mac-mini* in place of its last message, until the machine is back. Claude quota setup lives in Settings › Agents only.
+With the *Tabs* style, when the tabs do not fit, the row scrolls sideways: with a finger, a two-finger trackpad swipe, or
+the mouse wheel; with a mouse, hovering it shows an arrow on each side that has tabs hidden, and
+a click scrolls it. A swipe on the row only scrolls it; a swipe on the list under the tabs moves
+to the next or previous tab.
 Settings › Appearance › Home screen › **Machine tabs** orders the tabs, hides some of them, or
-hides them all. In **Groups**, create a named selection of machines; groups follow you across
+hides them all. Its style, kept across devices: **Auto** (the default) shows the tabs while they all
+fit in the row's width and the picker as soon as they would not, again on resize, rename or a
+new machine or group (a width right at the limit does not flip back and forth); *Tabs* always shows
+the row; *Picker* always replaces it with one compact **picker**, a selector like the other filters: the current tab and
+its count, a tap listing All, the groups and the machines, one line each with its count on the right; the swipe under it still changes tabs. In **Groups**, create a named selection of machines; groups follow you across
 devices; deleting a group puts the projects shown in it back to Automatic.
 Machines themselves are managed in [Settings › Machines](machines.md#manage-machines).
 
@@ -264,6 +293,35 @@ A project's coordinator and its tasks to review show on the tabs holding one of 
 tasks still runs there. The project sheet's **Shown in** (General tab) keeps it on one
 group or on all tabs instead ([General](project-management.md#general)). Push notifications are
 not filtered by tab; the board is, when its picker follows the machine tab.
+
+### Projects as tabs
+
+A row of **project tabs** sits above the *COORDINATORS* line: **All**, then one tab per project,
+built like the [machine tabs](#machines-as-tabs) (the same cells, overflow arrows, sideways scroll
+and Auto · Tabs · Picker style). A tab shows the project's color square, its name and its count:
+its agents and its running coordinator on the current machine tab. A workspace's tab (a small
+layers icon) covers its members. The row follows the machine tab like the coordinators: it lists
+only the projects whose coordinator shows there (on **All**, those with a machine on the machine
+tabs), and a group's tab only while one of its projects shows, counting only those. A project shown
+with nothing under way is dimmed. A picked project the machine tab no longer shows (another tab, or
+its machine unchecked) falls back to **All**. The row hides when it would show a single project, and it scrolls with the list, as the machine tabs
+do not stick either.
+
+A tap on a project **focuses the whole list on it**: its coordinator row (a workspace: its row
+and members), and only its tasks' agents in Your turn, Working and Ready, and in Needs you and
+Tasks to review. Alfred stays at the top; the agents without a task and the other coordinators
+hide; the title reads *COORDINATOR*. A group's tab focuses it on the group's projects the same way. The machine tabs keep filtering by
+machine: their counts and the counters show only the project's work, and the tabs where it has
+nothing are dimmed. On a machine tab where it has nothing, a line says where it runs, with a
+button to each of those tabs and to All machines. **All** brings back the usual list. The tab you
+picked is kept on the device, like the machine tab.
+
+Settings › Appearance › Home screen › **Project tabs**, right under Machine tabs, sets them the
+same way: **Show the project tabs** (on by default), the **Auto · Tabs · Picker** style (Auto by
+default), their order (drag the ⠿ handles, or the up and down arrows on them), one checkbox per
+project, and **Groups**, named selections of projects, each a tab of its own. A project you
+uncheck only gets no tab of its own: it still shows under **All**, in its groups (not dimmed) and in
+the [coordinators](#coordinators). These settings follow you across devices.
 
 ### New agents and tabs
 

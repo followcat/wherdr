@@ -1,9 +1,10 @@
 // Transcripts: Claude (real lines from a test session + a few synthetic
 // lines) and Codex (reduced test rollout + synthetic tool calls).
-import { mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { createChatDelta } from '../server/utils/chatDelta'
 import { createTranscripts, extractImage, ompTerminalName, parseLines, stripBlobs } from '../server/utils/transcripts'
 
 const fx = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8')
@@ -332,6 +333,81 @@ describe('omp', () => {
     writeFileSync(withCmd, msg({ role: 'user', content: [{ type: 'text', text: '# Aside\n\nRéponds vite.\n\nquelle heure ?' }], attribution: 'user' }, '2026-01-02T00:00:00Z') + '\n')
     const t2 = createTranscripts({ home, herdr: async () => { throw new Error('pas de Herdr') } })
     expect((await t2.chat({ ...omp, id: 'wO:p5', agentSession: withCmd }, {})).items!.map(i => i.text)).toEqual(['/aside quelle heure ?'])
+  })
+
+  it('parses pi notices, model/thinking changes, skips system lines, and isolates omp blob reads', async () => {
+    const piRecords = [
+      j({ type: 'session', version: 3, id: 'pi-1', timestamp: '2026-01-01T00:00:00Z', cwd: '/home/user/x' }),
+      j({ type: 'model_change', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:00Z', provider: 'anthropic', modelId: 'claude-opus-5-5' }),
+      j({ type: 'thinking_level_change', id: 't1', parentId: 'm1', timestamp: '2026-01-01T00:00:00Z', thinkingLevel: 'high' }),
+      j({ type: 'message', id: 's1', parentId: 't1', timestamp: '2026-01-01T00:00:01Z', message: { role: 'system', content: 'persisted internal system', sections: { preamble: 'INTERNAL_ROW_SYS' } } }),
+      j({ type: 'compaction', id: 'c1', parentId: 's1', timestamp: '2026-01-01T00:00:02Z', summary: '  Kept edits and plan.  ', systemMessage: { role: 'system', content: '', sections: { preamble: 'INTERNAL_COMPACT_SYS' } } }),
+      j({ type: 'compaction', id: 'c2', parentId: 'c1', timestamp: '2026-01-01T00:00:03Z', summary: '   ' }),
+      j({ type: 'branch_summary', id: 'b1', parentId: 'c2', timestamp: '2026-01-01T00:00:04Z', summary: 'Switched off experiment' }),
+      j({ type: 'branch_summary', id: 'b2', parentId: 'b1', timestamp: '2026-01-01T00:00:05Z', summary: '' }),
+      j({ type: 'message', id: 'u1', parentId: 'b2', timestamp: '2026-01-01T00:00:06Z', message: { role: 'bashExecution', command: 'git status', output: 'clean', exitCode: 0 } }),
+    ].join('\n') + '\n'
+
+    const piParsed = parseLines(piRecords, 'pi', 0, HOME)
+    expect(piParsed.map(i => `${i.role}:${i.name ? i.name + ' ' : ''}${i.text}`)).toEqual([
+      'system:/model → Opus 5.5',
+      'system:/thinking → high',
+      'notice:compaction Kept edits and plan.',
+      'system:Conversation compacted',
+      'notice:branch_summary Switched off experiment',
+      'system:Branch summary',
+      'bash:git status',
+    ])
+    const serialized = JSON.stringify(piParsed)
+    expect(serialized).not.toContain('INTERNAL_ROW_SYS')
+    expect(serialized).not.toContain('INTERNAL_COMPACT_SYS')
+
+    // Regression: omp stays unchanged (summary stays compact system line, pi-only record types ignored)
+    expect(parseLines(piRecords, 'omp', 0, HOME).map(i => `${i.role}:${i.name ? i.name + ' ' : ''}${i.text}`)).toEqual([
+      'system:Conversation compacted',
+      'system:Conversation compacted',
+      'bash:git status',
+    ])
+
+    const home = mkdtempSync(path.join(tmpdir(), 'hw-pi-blob-'))
+    const dir = path.join(home, '.pi/agent/sessions/--x--')
+    mkdirSync(dir, { recursive: true })
+    mkdirSync(path.join(home, '.omp/agent/blobs'), { recursive: true })
+    writeFileSync(path.join(home, '.omp/agent/blobs', hash), Buffer.from('SECRET-OMP-BLOB'))
+    const file = path.join(dir, '2026-01-01T00-00-00-000Z_pi-1.jsonl')
+    const pngB64 = Buffer.from('PNG1').toString('base64')
+    writeFileSync(file, [
+      j({ type: 'session', version: 3, id: 'pi-1', timestamp: '2026-01-01T00:00:00Z', cwd: '/x' }),
+      j({ type: 'message', id: 'u1', parentId: null, timestamp: '2026-01-01T00:00:01Z', message: { role: 'user', content: [{ type: 'text', text: 'look' }, { type: 'image', data: `blob:sha256:${hash}`, mimeType: 'image/webp' }] } }),
+      j({ type: 'message', id: 'a1', parentId: 'u1', timestamp: '2026-01-01T00:00:02Z', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'tc1', name: 'read', arguments: { path: 'shot.png' } }] } }),
+      j({ type: 'message', id: 'tr1', parentId: 'a1', timestamp: '2026-01-01T00:00:03Z', message: { role: 'toolResult', toolCallId: 'tc1', content: [{ type: 'text', text: 'ok' }, { type: 'image', data: pngB64, mimeType: 'image/png' }] } }),
+    ].join('\n') + '\n')
+
+    const t = createTranscripts({ home, herdr: async () => { throw new Error('pas de Herdr') } })
+    const piPane = { id: 'wPi:p1', agent: 'pi', cwd: '/x', agentSession: 'pi-1' }
+    const r = await t.chat(piPane, {})
+    expect(r.available).toBe(true)
+    expect(r.file).toBe(path.basename(file))
+    const userItem = r.items!.find(i => i.role === 'user')!
+    const toolItem = r.items!.find(i => i.role === 'tool')!
+    expect(await t.image(piPane, r.file!, userItem.ref!, 0)).toBeNull()
+    const inlineImg = await t.image(piPane, r.file!, toolItem.ref!, 0)
+    expect(inlineImg?.type).toBe('image/png')
+    expect(inlineImg?.body.toString()).toBe('PNG1')
+
+    // Even when a pi --session points under ~/.omp/agent/sessions/, blob:sha256 lookups remain blocked
+    const ompSpoofDir = path.join(home, '.omp/agent/sessions/-x')
+    mkdirSync(ompSpoofDir, { recursive: true })
+    const ompSpoofFile = path.join(ompSpoofDir, '2026-01-01T00-00-00-000Z_pi-omp.jsonl')
+    writeFileSync(ompSpoofFile, [
+      j({ type: 'session', version: 3, id: 'pi-omp', timestamp: '2026-01-01T00:00:00Z', cwd: '/x' }),
+      j({ type: 'message', id: 'u-spoof', parentId: null, timestamp: '2026-01-01T00:00:01Z', message: { role: 'user', content: [{ type: 'text', text: 'look' }, { type: 'image', data: `blob:sha256:${hash}`, mimeType: 'image/webp' }] } }),
+    ].join('\n') + '\n')
+    const piSpoofPane = { id: 'wPi:p-omp', agent: 'pi', cwd: '/x', agentSession: ompSpoofFile }
+    const spoofChat = await t.chat(piSpoofPane, {})
+    const spoofImgItem = spoofChat.items!.find(i => i.images)
+    expect(spoofImgItem?.ref).toBeTruthy()
+    expect(await t.image(piSpoofPane, spoofChat.file!, spoofImgItem!.ref!, 0)).toBeNull()
   })
 
   it('names omp terminals like omp does', () => {
@@ -724,5 +800,103 @@ describe('user paragraph spacing', () => {
 
   it.each(cases)('%s preserves every internal newline', (kind, line) => {
     expect(parseLines(JSON.stringify(line), kind).find(i => i.role === 'user')?.text).toBe(text)
+  })
+})
+
+describe('pi through createTranscripts + chatDelta', () => {
+  const j = (o: object) => JSON.stringify(o)
+
+  it('refreshes /new, --session-id, and --no-session after locCache TTL expires', async () => {
+    vi.useFakeTimers()
+    const home = mkdtempSync(path.join(tmpdir(), 'hw-pi-switch-'))
+    try {
+      vi.setSystemTime(1_000_000)
+      const cwd = '/work/switch-app'
+      const dir = path.join(home, '.pi/agent/sessions', `--${cwd.slice(1).replace(/[/\\:]/g, '-')}--`)
+      mkdirSync(dir, { recursive: true })
+      const fA = path.join(dir, '2026-04-12T10-00-00-000Z_sess-a.jsonl')
+      const fB = path.join(dir, '2026-04-12T10-00-05-000Z_sess-b.jsonl')
+      const fNew = path.join(dir, '2026-04-12T10-00-20-000Z_sess-new.jsonl')
+      writeFileSync(fA, `${j({ type: 'session', version: 3, id: 'sess-a', cwd })}\n${j({ type: 'message', id: 'u1', parentId: null, timestamp: '2026-04-12T10:00:01Z', message: { role: 'user', content: 'from-sess-a' } })}\n`)
+      writeFileSync(fB, `${j({ type: 'session', version: 3, id: 'sess-b', cwd })}\n${j({ type: 'message', id: 'u1', parentId: null, timestamp: '2026-04-12T10:00:06Z', message: { role: 'user', content: 'from-sess-b' } })}\n`)
+      utimesSync(fA, 1000, 1000)
+      utimesSync(fB, 1005, 1005)
+
+      let argv = ['node', '/usr/bin/pi', '--session-id', 'sess-a']
+      const t = createTranscripts({ home, herdr: async () => ({ process_info: { foreground_processes: [{ pid: 201, name: 'pi', argv }] } }) })
+      const pane = { id: 'wPi:switch', agent: 'pi', cwd, bornAt: 1_000_000 }
+
+      expect(JSON.stringify((await t.chat(pane, {})).items)).toContain('from-sess-a')
+
+      // Within 8s cache window, still serves cached session
+      argv = ['node', '/usr/bin/pi', '--session-id', 'sess-b']
+      vi.advanceTimersByTime(4000)
+      expect(JSON.stringify((await t.chat(pane, {})).items)).toContain('from-sess-a')
+
+      // Past 8s TTL, transcripts.ts forces fresh pi.locate and switches to sess-b
+      vi.advanceTimersByTime(5000)
+      expect(JSON.stringify((await t.chat(pane, {})).items)).toContain('from-sess-b')
+
+      // /new under plain `pi` argv switches to newer file after 8s TTL
+      writeFileSync(fNew, `${j({ type: 'session', version: 3, id: 'sess-new', cwd })}\n${j({ type: 'message', id: 'u1', parentId: null, timestamp: '2026-04-12T10:00:21Z', message: { role: 'user', content: 'from-sess-new' } })}\n`)
+      utimesSync(fNew, 1020, 1020)
+      argv = ['node', '/usr/bin/pi']
+      vi.advanceTimersByTime(9000)
+      expect(JSON.stringify((await t.chat(pane, {})).items)).toContain('from-sess-new')
+
+      // --no-session after 8s TTL returns unavailable and clears cached location
+      argv = ['node', '/usr/bin/pi', '--no-session']
+      vi.advanceTimersByTime(9000)
+      expect(await t.chat(pane, {})).toEqual({ available: false, reason: 'not_found' })
+      expect(await t.locate(pane)).toBeNull()
+    } finally {
+      vi.useRealTimers()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('catches /tree switch and before pagination through createTranscripts with chatDelta + takenBack token suffixes', async () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'hw-pi-delta-'))
+    try {
+      const cwd = '/work/delta-app'
+      const dir = path.join(home, '.pi/agent/sessions', `--${cwd.slice(1).replace(/[/\\:]/g, '-')}--`)
+      mkdirSync(dir, { recursive: true })
+      const f = path.join(dir, '2026-04-12T10-00-00-000Z_sess-tree.jsonl')
+      const rows: object[] = [{ type: 'session', version: 3, id: 'sess-tree', cwd }]
+      let prev: string | null = null
+      for (let i = 1; i <= 125; i++) {
+        const u = `u${i}`, a = `a${i}`
+        rows.push(
+          { type: 'message', id: u, parentId: prev, timestamp: '2026-04-12T10:00:01Z', message: { role: 'user', content: `q${i}` } },
+          { type: 'message', id: a, parentId: u, timestamp: '2026-04-12T10:00:02Z', message: { role: 'assistant', content: [{ type: 'text', text: `r${i}` }] } },
+        )
+        prev = a
+      }
+      writeFileSync(f, rows.map(j).join('\n') + '\n')
+      const t = createTranscripts({ home, herdr: async () => { throw new Error('pas de Herdr') } })
+      const delta = createChatDelta()
+      const pane = { id: 'wPi:tree', agent: 'pi', cwd, agentSession: 'sess-tree' }
+
+      const p1 = await t.chat(pane, {})
+      expect(p1.available).toBe(true)
+      expect(p1.start!).toBeGreaterThan(0)
+      const sent = delta.reply(pane.id, `${p1.token!}~2`, p1.items!, '', 0, false).token
+
+      writeFileSync(f, [
+        ...rows,
+        { type: 'branch_summary', id: 'bs1', parentId: 'a10', summary: 'alt' },
+        { type: 'message', id: 'b2', parentId: 'bs1', timestamp: '2026-04-12T10:05:00Z', message: { role: 'user', content: 'forked-end' } },
+      ].map(j).join('\n') + '\n')
+
+      const resTail = await t.chat(pane, { since: '', from: p1.start, anchor: sent })
+      expect(resTail.rewritten).toBe(true)
+      expect(JSON.stringify(resTail.items)).toContain('forked-end')
+      expect(JSON.stringify(resTail.items)).not.toContain('r125')
+
+      const resBefore = await t.chat(pane, { anchor: sent, before: p1.start! })
+      expect(resBefore).toMatchObject({ available: true, older: true, rewritten: true, items: [] })
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 })

@@ -422,4 +422,11 @@ describe('coreChoose, same request on a redrawn screen', () => {
     // Only the start of the command shown, shared by both: the screen key stays.
     expect((await card(wide, () => [bashCall('a', CMD + ' | wc -l'), bashCall('b', CMD + ' | sort')])).identity).toMatch(/^screen:/)
   })
+  it('enriches a pi permission card with the pending transcript tool call', async () => {
+    const s = setup([wide], () => [bashCall('pi_call_1')])
+    s.p.agent = 'pi'
+    const c = await withTranscript(s.d, s.p, readCoreScreen(wide, 'pi', 'blocked').choices!, wide)
+    expect(c.identity).toMatch(/^call:/)
+    expect(c.detail).toEqual({ tool: 'Bash', command: CMD })
+  })
 })

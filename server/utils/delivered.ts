@@ -81,11 +81,13 @@ export function createDelivered(store?: DeliveredStore, now = Date.now) {
       if (list.length !== before) store?.save(list)
     },
     // Taken back by a Stop (coreInterrupt): no longer typed into the agent,
-    // so sending that text again is no repeat.
+    // so sending that text again is no repeat. Only the newest receipt of that
+    // text: an older one still answers its own Retry, never typed twice.
     forget(terminal: string, text: string) {
-      const before = fresh().length
-      list = list.filter(r => r.state === 'sending' || r.terminal !== terminal || !matchesDeliveryText(r, text))
-      if (list.length !== before) store?.save(list)
+      const i = fresh().findLastIndex(r => r.state !== 'sending' && r.terminal === terminal && matchesDeliveryText(r, text))
+      if (i < 0) return
+      list = list.filter((_, j) => j !== i)
+      store?.save(list)
     },
     // All of them: a device back after many sends still drops its records.
     ids: (terminal: string) => sent().filter(r => r.terminal === terminal).map(r => r.id),

@@ -18,8 +18,15 @@ let coordinatorsFail = false
 const coordinatorsRead = gated('coordinators', [{ project: 'CO', name: 'demo app', agent: { program: 'claude' }, terminal: 'host/t1' }])
 registerEndpoint('/api/pm/coordinators', () => (coordinatorsFail ? Promise.reject(new Error('boom')) : coordinatorsRead()))
 registerEndpoint('/api/pm/handle', gated('handle', [{ id: 'CO-1', shown: 'CO-1', project: 'CO' }]))
-registerEndpoint('/api/pm/agents', gated('agents', {}))
-registerEndpoint('/api/quotas', () => ({}))
+// Reads made before the network is back hang until the test drops them (a
+// page reloaded after a while, the network not back yet).
+let offlineReads = false
+let hung: (() => void)[] = []
+const dropOffline = () => { hung.forEach(f => f()); hung = [] }
+const offline = () => new Promise((_, fail) => { hung.push(() => fail(new Error('offline'))) })
+const agentsRead = gated('agents', {})
+registerEndpoint('/api/pm/agents', () => (offlineReads ? offline() : agentsRead()))
+registerEndpoint('/api/quotas', () => (offlineReads ? offline() : {}))
 const open = async (name: string) => { await vi.waitFor(() => expect(gates[name]).toBeTypeOf('function')); gates[name]!(); delete gates[name] }
 
 const pane = (id: string, coreAddress?: string) => ({ id, coreAddress, workspace: 'w1', tab: 'w1:t1', agent: 'claude', status: 'idle', title: `Agent ${id}`, cwd: '~/project' }) as Pane
@@ -32,11 +39,13 @@ afterEach(() => {
   homeListReady.value = false
   cachedAt.value = null
   coordinatorsFail = false
+  offlineReads = false
+  hung = []
   Object.assign(homeFirstLoad, { alfred: 'pending', coordinators: 'pending', handle: 'pending', agents: 'pending', quotas: 'pending' })
 })
-const home = () => {
+const home = (live = true) => {
   herdrState.value = { ok: true, panes: [pane('w1:p1', 'host/t1'), pane('w1:p2')], workspaces: [{ id: 'w1', number: 1, label: 's', focused: false }] } as never
-  eventsOpen.value = true
+  eventsOpen.value = live
   return mountSuspended(HomeView, { global: { stubs: { UContextMenu: pass, UTooltip: pass } } })
 }
 
@@ -91,5 +100,41 @@ it('a failed first read shows an error and Try again, not the list without its s
   await vi.waitFor(() => expect(w.findAll('[data-testid="coordinator-row"]')).toHaveLength(1))
   expect(w.find('[data-testid="load-error"]').exists()).toBe(false)
   expect(w.find('[data-testid="tasks-to-review"]').exists()).toBe(true)
+  w.unmount()
+})
+
+// WHR-723: a reloaded page reads before the network is back.
+const offlineHome = async () => {
+  offlineReads = true
+  const w = await home(false)
+  await open('alfred')
+  await open('coordinators')
+  await open('handle')
+  await vi.waitFor(() => expect(hung).toHaveLength(2)) // agents and quotas
+  return w
+}
+
+it('reads still pending when the socket opens read again at once: no error, no Try again', async () => {
+  const w = await offlineHome()
+  // The socket opens: agents and quotas read again at once.
+  offlineReads = false
+  eventsOpen.value = true
+  await vi.waitFor(() => expect(gates.agents).toBeTypeOf('function'))
+  // The offline reads fail only now: the new ones are on their way, no error.
+  dropOffline()
+  await new Promise(r => setTimeout(r, 50))
+  expect(w.find('[data-testid="load-error"]').exists()).toBe(false)
+  await open('agents')
+  await vi.waitFor(() => expect((w.get('[data-testid="home-sections"]').element as HTMLElement).style.display).toBe(''))
+  expect(w.find('[data-testid="load-error"]').exists()).toBe(false)
+  w.unmount()
+})
+
+it('a read failed while offline shows no error, only the skeletons', async () => {
+  const w = await offlineHome()
+  dropOffline()
+  await vi.waitFor(() => expect([homeFirstLoad.agents, homeFirstLoad.quotas]).toEqual(['failed', 'failed']))
+  await vi.waitFor(() => expect(w.find('[data-testid="home-skeleton"]').exists()).toBe(true))
+  expect(w.find('[data-testid="load-error"]').exists()).toBe(false)
   w.unmount()
 })

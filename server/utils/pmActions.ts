@@ -5,7 +5,7 @@
 // then the alert when the task's commit sits on a protected branch that no
 // step of the user and no guarded action put it on.
 import { PATH_SETUP, type CoreAdminDeps } from './coreCreate'
-import { exec } from './pmLaunch'
+import { EXEC_TIMEOUT_SECS, exec } from './pmLaunch'
 import type { PmStore } from './pmStore'
 import { mayMerge } from '../../shared/pm/guards'
 import { BB_STRATEGY, CODE, CORE_BUSY, RETRY_MS, SCRIPT, SLOW, SLOW_SECS, allText, bbReady, errorText, keepsBranch, commandState, guardAction, isTransient, leaks, outputTail, prReady, readPrInfo, receiptId, runsState, type ActionResult, type GhRun, type PrInfo, type ShellResult } from '../../shared/pm/actions'
@@ -439,6 +439,7 @@ export async function watch(deps: Pick<ActionDeps, 'sh'>, job: Pick<ActionJob, '
   const a = job.action
   if (a.source === 'command') {
     const r = await tried(deps.sh, SCRIPT.watchCommand, [job.worktree, a.command!])
+    if (r.timedOut) return { ok: false, later: true, error: `status command hit its ${EXEC_TIMEOUT_SECS}s limit` }
     if (CORE_BUSY.test(r.err ?? '')) return { ok: false, later: true }
     return commandState(r.code, r.out)
   }

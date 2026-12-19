@@ -8,6 +8,17 @@ you turn it on.
 
 ## Getting started
 
+**Key words**, also explained in one line where the interface first shows each one:
+
+- **Alfred**: wherdr's own agent: sets up machines and projects, answers questions about wherdr.
+  It runs on the agent you pick (Claude Code, Codex…) with that agent's default model; both show
+  where you start it. Reads wherdr's docs and settings. Asks before any change.
+- **Project**: one repo, with a coordinator agent that plans and runs its tasks.
+- **Workspace**: several repos under one root folder, with one coordinator across them.
+  Repos that change together (an app and its API): a workspace. Independent repos: one project each.
+- **Task**: one piece of work: an agent in its own worktree and branch, up to a PR.
+- **Session**: one agent conversation. A restart starts a new one.
+
 A setup window walks you through three steps for one project, one per screen.
 Each step does the thing in place; Next waits until it is done, and Back shows
 only when there is a step to go back to (never on the first). While no project
@@ -153,8 +164,8 @@ the Projects header. *Add project* opens the **New** sheet on its *Project* form
 New › Project does; *Open the
 board* goes to the board. Until the list is read, the switch and the rows show
 as grey blocks and both buttons wait; a failed read says why, with *Try again*. A row opens the
-project's sheet, with five tabs: General, Workflow, Guards, Automations and
-Autopilot; on a computer it is a wide window, and its General fields pair up
+project's sheet, with six tabs: General, Workflow, Guards, Automations,
+Webhooks and Autopilot; on a computer it is a wide window, and its General fields pair up
 side by side (name and key, worker and reviewer). Its header has a close cross, and beside it a ⋯ menu that removes the project from wherdr, after a confirmation:
 its folder, branches and task worktrees stay on the machine. Removing is refused,
 with why, while the project has open tasks (finish, abandon or close them first)
@@ -334,7 +345,19 @@ its message under the field and keeps what you typed.
   last check (*Not checked yet* before the first); ↻ runs it again. Each machine also
   shows its memory as placement reads it: *5.2 GB free of 16.0 GB*, on macOS
   *pressure normal, ≈8.3 GB available of 18.0 GB*. ✕ removes a machine:
-  new tasks no longer start there, tasks already there stay. Its switch off pauses it
+  new tasks no longer start there, tasks already there stay. **Make Home**
+  under another machine moves the project's Home there, without recreating the
+  project: it is offered once the machine is online and its check reads *Ready*
+  (else it is disabled, with *Check it first*, *Not ready* or *Offline*; not
+  for a workspace yet). After your confirmation the coordinator's folder
+  (`memory.md`, notes and what else it keeps) is copied there and its role files
+  written anew; a running coordinator starts there in a new session on the same
+  agent and the old one stops; the project's folder becomes that machine's
+  clone, and the old Home stays one of its machines, its folder as its clone.
+  Tasks already started stay on their machines; placement, *Shown in:
+  Automatic* and wakes follow the new Home. All or nothing: if the copy or the
+  start fails, the old Home stays and the error says why. The project's log
+  records the move. Its switch off pauses it
   for the project instead, its clone kept ([Pause a machine for a project](machines.md#pause-a-machine-for-a-project)). Alfred does the
   same with `wherdr alfred project machine add|remove` ([Alfred](alfred.md)).
   Each machine's card shows, live (read again every 10 s), what the
@@ -432,9 +455,11 @@ by itself, so no agent is woken only to read *still running*. It checks every
   `branch`'s commit on origin now (no run yet: still running, so an earlier
   commit's green run never counts); `workflow` keeps one workflow only.
 - `command`: `command`, run in the task's worktree on the project's machine,
-  exits `0` done, `1` failed, `2` still running: a CircleCI or Bitbucket
-  check, a `helm` or `kubectl` status, a health URL. Its output is the step's
-  proof.
+  exits `0` when done, `1` on failure, or `2` when still running. Use a short,
+  repeatable check that finishes within 60 seconds, such as a CI status query
+  or a health check. The output on success is the step's proof. If an invocation
+  hits its 60-second limit, the step log and task card say so and whether polling
+  will continue. The overall watch timeout still governs polling.
 
 Green: the step ends, and the coordinator is not woken. Failed (which run and
 job, and the tail of the output) or past its timeout: the task's log and the
@@ -731,7 +756,7 @@ your yes), can change guards: a project coordinator never can.
 A message that sends you to a tab of the project sheet names it as
 *Settings › Projects › KEY › Guards*; an agent also gives its in-app address,
 `#/settings?section=projects&project=KEY&tab=guards` (tabs: `general`,
-`workflow`, `guards`, `automations`, `autopilot`).
+`workflow`, `guards`, `automations`, `webhooks`, `autopilot`).
 
 ### Automations
 
@@ -755,6 +780,38 @@ its next firing and *Run now*. Its last five results form a short timeline,
 newest first: *Fired* with the task it added, *Waits for room*, *Skipped* (the
 [pace](quotas.md#pace) held it) or *Failed* with the reason. *What it does*
 opens the prompt.
+
+### Webhooks
+
+A webhook lets an outside service reach the project when something happens
+outside wherdr (a health check on the host, an external tracker), instead of
+the coordinator checking on a timer. Each webhook has a name and one kind,
+picked when you create it:
+
+- **Message the coordinator**: the service sends a short text that the
+  project's coordinator receives, marked with the webhook's name.
+- **Propose a task**: the service proposes a task (title, description, type),
+  which then goes through the project's workflow.
+
+To create one, type its name, pick its kind and press *Create*. Names have up to
+60 characters, with no quotes or angle brackets, and are unique within the
+project. The tab then shows the webhook's token once, with *Copy*: store it in
+the service right away, because wherdr keeps only a hash of it and cannot show
+it again. Lost it? Revoke the webhook and create another.
+
+A token works only for its own project and its own kind. It gives no access to
+the board, settings, terminals or any other project. *Revoke* (the bin, after a
+confirmation) refuses that token from then on.
+
+**Manual merge approval** (task webhooks only) is on by default: tasks that
+come from that webhook run on their own, but their merge always waits for your
+approval, whatever the workflow says. Turning it off asks first and warns that
+you accept the risk of an outside service's task merging on its own. The
+project's workflow then decides the merge.
+
+Everything that comes through a webhook is treated as untrusted data. The
+endpoint that receives the calls is not available yet: its JSON schema per kind
+and how agents see what it sends will be described here once it ships.
 
 ### Autopilot tab
 
@@ -1020,6 +1077,17 @@ links to the sheet. Each action goes to the task's or the project's log with the
 acting coordinator's name (`coordinator WHR`), and the other project's
 coordinator is told at its next wake. The coordinator's instructions list these
 projects and their level from its next start.
+
+With Read or Act, `--after` and `--merge-after` (`task add`, `task edit`,
+`feature split`) may also name a task of another project, when the task and the
+one it waits for are each in the coordinator's own project (or workspace) or in
+a project it reaches: ABC's coordinator adds a TV task with `--after ABC-12`, and
+it starts by itself once ABC-12 is done. The engine treats such a link as any
+other: the task waits while ABC-12 runs, waits for you when it fails or is
+abandoned, and a `--merge-after` holds its merge. A cycle through several
+projects is refused, and so is a task of a project it does not reach (the
+refusal names the setting). The card and the task sheet show the other
+project's task id as its key badge.
 
 ## Board
 
@@ -1409,14 +1477,6 @@ snoozed item comes back when its time ends, if it still waits for you, or sooner
 something new happens on the task. A dismissed one stays away until something new
 happens on the task: a new step, a new block or question, a new timeout. A pause that
 only moves the step's deadline is nothing new. They are kept on the server, so every device and every count
-(Home's card, the board's *To review*) follows. *N hidden* under the filter
-has **Show**, which brings them all back.
-
-Each item has a clock (**Snooze**: 1 hour, 4 hours, until tomorrow at 8:00) and an eye
-(**Dismiss**). Both act on the entry only, never on the task, its step or its agent. A
-snoozed item comes back when its time ends, if it still waits for you. A dismissed one
-stays away until something new happens on the task: a new step, a new block or
-question, a new timeout. They are kept on the server, so every device and every count
 (Home's card, the board's *To review*, the coordinators' *n waiting for you*) follows. *N hidden* under the filter
 has **Show**, which brings them all back.
 

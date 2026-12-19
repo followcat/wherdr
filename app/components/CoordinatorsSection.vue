@@ -12,40 +12,48 @@
 // key badges (a small square on one with a task waiting), which a tap expands into
 // the list (one tap opens a member's board), each member with its own counts.
 // "n waiting for you" leads to the waiting task (openWaiting).
+// Each row is one line (#1174): its state square, key badge and name, then a
+// chevron or a play icon; its agent and state are in its tooltip.
 // Their order is the user's (drag a row by its handle, or long press it on a
-// phone), and Move to hidden (or a drop on the group) puts one in the Hidden
-// group at the end, collapsed; one there that needs the user shows above.
+// phone). Every coordinator shows (WHR-739): to see fewer, a project tab or a
+// group of projects (useProjectBar.ts, Add to group… in a row's menu) focuses
+// the list, under COORDINATOR for a single project.
+// An active row lists its tasks at work or waiting for the user as chips under
+// it (CoordinatorChips.vue), on the machine tab's machines.
 import { canResume, liveCounts, type CoordinatorView } from '#shared/pm/coordinator'
 import type { Pane } from '#shared/types'
-import { HIDDEN_MARK, dropSlots, orderKeys } from '#shared/pm/coordinatorOrder'
-import { paneGroup } from '#shared/spaces'
+import { orderKeys, placeShown } from '#shared/pm/coordinatorOrder'
+import { coordinatorActive, workChips } from '~/utils/coordinatorChips'
 
 const busy = ref('')
 const error = ref('')
-const rows = computed(() => projectCoordinators.value.filter(c => (coordinatorPane(c) || coordinatorStopped(c) || coordinatorNotStarted(c)) && projectOnBar(c.project)))
+const rows = computed(() => projectCoordinators.value.filter(c => (coordinatorPane(c) || coordinatorStopped(c) || coordinatorNotStarted(c)) && projectOnBar(c.project) && projectInFocus(c.project)))
 
-// The user's order, and the Hidden group (collapsed by default, this device).
+// The user's order.
 const sorted = computed(() => {
   const by = new Map(rows.value.map(c => [c.project, c]))
   return orderKeys([...by.keys()], coordinatorOrder.value).map(k => by.get(k)!)
 })
-const isHidden = (c: CoordinatorView) => coordinatorsHidden.value.includes(c.project)
-const needsYou = (c: CoordinatorView) => { const p = coordinatorPane(c); return !!p && paneGroup(p) === 'blocked' }
-const hiddenRows = computed(() => sorted.value.filter(c => isHidden(c) && !needsYou(c)))
-const groups = computed(() => [
-  { key: 'main', list: sorted.value.filter(c => !hiddenRows.value.includes(c)) },
-  { key: 'hidden', list: hiddenRows.value },
-])
-const hiddenOpen = ref(false)
-const setHidden = (c: CoordinatorView, on: boolean) => {
-  coordinatorsHidden.value = [...coordinatorsHidden.value.filter(k => k !== c.project), ...(on ? [c.project] : [])]
+// Active: its agent at work or waiting for the user, or its project's tasks (a workspace's: its members' too).
+const active = (c: CoordinatorView) => {
+  const p = coordinatorPane(c), w = c.workspace ?? c.work, n = w ? liveCounts(w, taskAgentWorking) : undefined
+  return coordinatorActive({ status: p && !paneOfflineLabel(p) ? statusKey(p) : undefined, working: n?.working, waiting: n?.waiting.length })
 }
+// Its chips: active rows only (a workspace's: its members' tasks too).
+const livePanes = computed(() => (herdrState.value?.panes ?? []).filter(p => !paneStale(p)))
+const chipSource = computed(() => ({
+  agentOf: (p: Pane) => taskAgentOf(p) || undefined,
+  base: (p: Pane) => { const m = machineInfo(p.machine); return m ? m.baseKey ?? m.key : p.machine || '' },
+  machineLabel: (p: Pane) => machineName(p.machine),
+  selection: machineBarSelection.value,
+}))
+const chipsOf = (c: CoordinatorView) => (c.main || !active(c) ? [] : workChips(livePanes.value, new Set([c.project, ...(c.workspace?.members.map(m => m.key) ?? [])]), chipSource.value))
+const shownChips = computed(() => sorted.value.map(c => ({ c, chips: chipsOf(c) })))
 const list = ref<HTMLElement | null>(null)
-const dnd = useDragOrder(list, (slots, moved) => {
-  const shownHidden = sorted.value.filter(c => isHidden(c) && needsYou(c)).map(c => c.project)
-  const next = dropSlots(slots, hiddenOpen.value ? [] : hiddenRows.value.map(c => c.project), { order: coordinatorOrder.value, hidden: coordinatorsHidden.value }, shownHidden, moved)
-  coordinatorOrder.value = next.order
-  coordinatorsHidden.value = next.hidden
+// A drop: the rows shown (a tab may show only some) swap places among themselves.
+const dnd = useDragOrder(list, (slots) => {
+  const keys = sorted.value.map(c => c.project), saved = coordinatorOrder.value
+  coordinatorOrder.value = placeShown(orderKeys([...new Set([...saved, ...keys])], saved), slots)
 })
 
 async function run(c: CoordinatorView, fn: () => Promise<unknown>) {
@@ -73,9 +81,10 @@ function restartStopped(how: 'resume' | 'new') {
   const c = stopped.value
   if (!c || busy.value) return
   stopped.value = null
+  const stay = whileHere()
   void run(c, async () => {
     const p = await launchCoordinator(c.project, how === 'resume' ? 'resume' : coordinatorAgent(c))
-    if (p) await navigateTo(panePath(p.id))
+    if (p) await stay(() => navigateTo(panePath(p.id)))
   })
 }
 
@@ -94,6 +103,16 @@ const sub = (c: CoordinatorView) => {
   return `${program} · ${tl('Not started')}`
 }
 const startError = (c: CoordinatorView) => coordinatorStartErrors.value[c.project]
+const state = (c: CoordinatorView) => (busy.value === c.project ? tl('Starting…', 'Lancement…') : sub(c))
+// Its state square, as on agent cards: hollow grey while stopped or not started.
+const tone = (c: CoordinatorView) => {
+  const p = coordinatorPane(c)
+  if (busy.value === c.project) return 'working'
+  if (!p) return 'inactive'
+  return paneOfflineLabel(p) ? 'offline' : statusKey(p)
+}
+// What the user must act on stays under its row: a failed start, an undelivered first message.
+const notice = (c: CoordinatorView) => { const p = coordinatorPane(c); return (!p && startError(c)) || (c.undelivered && !(p && paneOfflineLabel(p))) ? sub(c) : '' }
 // "n waiting for you" tapped: one task opens its sheet; several, a member's open
 // Tasks to review on that project, a workspace's its board (Tasks to review has no workspace filter).
 function openWaiting(ids: string[], project: string, member: boolean) {
@@ -128,14 +147,16 @@ const menu = (c: CoordinatorView) => (): MenuItem[] => {
     { label: t('Rename…'), icon: 'i-lucide-pencil', run: () => startRename(c) },
     // The conversation header's mute: a coordinator's exception, kept across its restarts.
     ...(p ? [notificationMenuItem({ ...p, title: coordinatorName(c) }, true)] : []),
-    isHidden(c)
-      ? { label: t('Move back'), icon: 'i-lucide-eye', run: () => setHidden(c, false) }
-      : { label: t('Move to hidden'), icon: 'i-lucide-eye-off', run: () => setHidden(c, true) },
+    { label: tl('Add to group…'), icon: 'i-lucide-group', run: () => { grouping.value = c } },
     { kind: 'separator' },
     { label: tl('Restart with…', 'Relancer avec…'), icon: 'i-lucide-refresh-cw', run: () => choose(c) },
     ...(p ? [{ label: t('Stop the coordinator'), icon: 'i-lucide-square', danger: true, run: () => stop(c, p) }] : []),
   ]
 }
+
+// Add to group…: its project filed in a project group (ProjectGroupSheet.vue).
+const grouping = ref<CoordinatorView | null>(null)
+const groupingOpen = computed({ get: () => !!grouping.value, set: (v) => { if (!v) grouping.value = null } })
 
 // Rename…: its name in place, empty = the project's.
 const renaming = ref('')
@@ -175,11 +196,12 @@ async function restart() {
   error.value = ''
   // The same program keeps its model.
   const agent = c.agent?.program === program ? c.agent : { program }
+  const stay = whileHere()
   try {
     await api('/api/pm/coordinator-agent', { project: c.project, ...agent })
     // The agent that ran its conversation again: that conversation carries on.
     const p = await launchCoordinator(c.project, c.ran?.program === program && canResume(program) ? 'resume' : agent)
-    if (p) await navigateTo(panePath(p.id))
+    if (p) await stay(() => navigateTo(panePath(p.id)))
   }
   catch (e) { showError(c, e) }
   finally { busy.value = '' }
@@ -193,65 +215,61 @@ onUnmounted(() => clearInterval(timer))
 
 <template>
   <section v-if="rows.length" class="agent-group coord-list" data-testid="coordinators">
-    <h2 class="group-title"><span>{{ tl('Coordinators', 'Coordinateurs') }}</span><span class="count">{{ rows.length }}</span></h2>
-    <div ref="list" :class="{ dragging: !!dnd.drag.value }">
-      <UCollapsible v-for="g in groups" :key="g.key" :open="g.key === 'main' || hiddenOpen" :ui="{ content: 'coord-fold' }" @update:open="v => (hiddenOpen = v)">
-        <template v-if="g.key === 'hidden'" #default>
+    <h2 class="group-title coord-title">
+      <span>{{ projectFocus && rows.length === 1 ? tl('Coordinator') : tl('Coordinators', 'Coordinateurs') }}</span><span class="count">{{ rows.length }}</span>
+    </h2>
+    <div ref="list" class="card-list coord-box" :class="{ dragging: !!dnd.drag.value }">
+      <div
+        v-for="{ c, chips } in shownChips" :key="c.project" class="coord-item press-row" :class="{ moving: dnd.drag.value?.id === c.project }" :data-order-id="c.project"
+        :style="{ transform: dnd.shift(c.project) }" @pointerdown="dnd.hold(c.project, $event)"
+      >
+        <UContextMenu :disabled="sheetMenus" :items="rowMenu.dropdown(menu(c))" :press-open-delay="700" :ui="{ content: 'hw-dropdown' }" @update:open="rowMenu.opened">
+        <form v-if="renaming === c.project" class="coord-row coord-rename" data-testid="coordinator-rename" @submit.prevent="rename(c)">
+          <span class="card-state" :class="tone(c)"><i /></span>
+          <UInput v-model="newName" autofocus size="md" class="w-full" maxlength="80" :placeholder="c.name" :aria-label="t('Coordinator name')" @blur="rename(c)" @keydown.esc.prevent="renaming = ''" />
+        </form>
+        <button
+          v-else type="button" class="coord-row" :class="{ sel: selected(c), joined: hasStrip(c) || chips.length }" :aria-current="selected(c) ? 'page' : undefined"
+          :disabled="!!busy" data-testid="coordinator-row" :title="`${tl(`Coordinator of ${c.name}`)} · ${state(c)}`" :aria-label="`${coordinatorName(c)}: ${state(c)}`"
+          v-on="rowMenu.on(menu(c), coordinatorName(c))" @click="open(c)"
+        >
+          <span class="card-state" :class="tone(c)" data-testid="coordinator-state"><i /></span>
+          <ProjectBadge v-if="!c.main" :text="c.label ?? c.project" :color="c.color" />
+          <b class="coord-name" data-testid="coordinator-name">{{ coordinatorName(c) }}</b>
+          <UIcon v-if="coordinatorPane(c)" name="i-lucide-chevron-right" class="coord-go" />
+          <UIcon v-else name="i-lucide-play" class="coord-go play" :data-testid="coordinatorNotStarted(c) ? 'coordinator-start' : undefined" />
+          <small v-if="notice(c)" class="coord-notice" data-testid="coordinator-notice">{{ notice(c) }}</small>
+        </button>
+        </UContextMenu>
+        <template v-if="c.workspace && hasStrip(c)">
+          <div class="ws-strip" :class="{ sel: selected(c) }">
           <button
-            type="button" class="coord-hidden-link" :class="{ empty: !g.list.length }" :data-order-id="HIDDEN_MARK" :style="{ transform: dnd.shift(HIDDEN_MARK) }"
-            :aria-hidden="!g.list.length || undefined" :tabindex="g.list.length ? undefined : -1" data-testid="coordinators-hidden-toggle"
+            v-if="c.workspace.members.length" type="button" class="ws-members" :aria-expanded="membersOpen === c.project"
+            :aria-label="tl(`Members of ${coordinatorName(c)}`)" data-testid="workspace-members" @click="toggleMembers(c)"
           >
-            {{ !g.list.length ? t('Drop here to hide') : hiddenOpen ? t('Hide') : tl(`Show hidden (${g.list.length})`) }}
+            <span v-for="m in c.workspace.members" :key="m.key" class="ws-badge" :class="{ waits: liveCounts(m, taskAgentWorking).waiting.length }"><ProjectBadge :text="m.label ?? m.key" :color="m.color" /></span>
+            <UIcon name="i-lucide-chevron-down" class="ws-chevron" :class="{ open: membersOpen === c.project }" />
           </button>
-        </template>
-        <template #content>
-          <div
-            v-for="c in g.list" :key="c.project" class="coord-item press-row" :class="{ moving: dnd.drag.value?.id === c.project }" :data-order-id="c.project"
-            :style="{ transform: dnd.shift(c.project) }" @pointerdown="dnd.hold(c.project, $event)"
-          >
-            <UContextMenu :disabled="sheetMenus" :items="rowMenu.dropdown(menu(c))" :press-open-delay="700" :ui="{ content: 'hw-dropdown' }" @update:open="rowMenu.opened">
-            <form v-if="renaming === c.project" class="coord-row coord-rename" data-testid="coordinator-rename" @submit.prevent="rename(c)">
-              <i class="coord-dot" aria-hidden="true" />
-              <UInput v-model="newName" autofocus size="lg" class="w-full" maxlength="80" :placeholder="c.name" :aria-label="t('Coordinator name')" @blur="rename(c)" @keydown.esc.prevent="renaming = ''" />
-            </form>
-            <button
-              v-else type="button" class="coord-row" :class="{ on: !!coordinatorPane(c) && !paneOfflineLabel(coordinatorPane(c)), sel: selected(c), aside: g.key === 'hidden', joined: hasStrip(c) }" :aria-current="selected(c) ? 'page' : undefined"
-              :disabled="!!busy" data-testid="coordinator-row" :title="c.main ? undefined : tl(`Coordinator of ${c.name}`)" v-on="rowMenu.on(menu(c), coordinatorName(c))" @click="open(c)"
-            >
-              <i class="coord-dot" aria-hidden="true" />
-              <span class="coord-text"><b v-if="c.main">{{ coordinatorName(c) }}</b><b v-else class="coord-name"><ProjectBadge :text="c.label ?? c.project" :color="c.color" /><span data-testid="coordinator-name">{{ coordinatorName(c) }}</span></b><small :class="{ failed: !coordinatorPane(c) && !!startError(c) }" :title="coordinatorPane(c) ? undefined : startError(c)">{{ busy === c.project ? tl('Starting…', 'Lancement…') : sub(c) }}</small></span>
-              <span v-if="coordinatorNotStarted(c)" class="coord-start" data-testid="coordinator-start"><UIcon name="i-lucide-play" />{{ startError(c) ? tl('Start again') : tl('Start') }}</span>
-              <UIcon v-else :name="coordinatorPane(c) ? 'i-lucide-chevron-right' : 'i-lucide-play'" class="coord-go" />
-            </button>
-            </UContextMenu>
-            <template v-if="c.workspace && hasStrip(c)">
-              <div class="ws-strip" :class="{ aside: g.key === 'hidden' }">
-              <button
-                v-if="c.workspace.members.length" type="button" class="ws-members" :aria-expanded="membersOpen === c.project"
-                :aria-label="tl(`Members of ${coordinatorName(c)}`)" data-testid="workspace-members" @click="toggleMembers(c)"
-              >
-                <span v-for="m in c.workspace.members" :key="m.key" class="ws-badge" :class="{ waits: liveCounts(m, taskAgentWorking).waiting.length }"><ProjectBadge :text="m.label ?? m.key" :color="m.color" /></span>
-                <UIcon name="i-lucide-chevron-down" class="ws-chevron" :class="{ open: membersOpen === c.project }" />
-              </button>
-              <WorkspaceCounts :counts="c.workspace" class="ws-counts" @open="ids => openWaiting(ids, c.project, false)" />
-              </div>
-              <ul v-if="membersOpen === c.project" class="ws-member-list" data-testid="workspace-member-list">
-                <li v-for="m in c.workspace.members" :key="m.key" class="ws-member-row" data-testid="workspace-member">
-                  <NuxtLink :to="coordinatorBoardPath(m.key)" class="ws-member"><ProjectBadge :text="m.label ?? m.key" :color="m.color" /><span>{{ m.name }}</span></NuxtLink>
-                  <WorkspaceCounts :counts="m" class="ws-member-counts" @open="ids => openWaiting(ids, m.key, true)" />
-                </li>
-              </ul>
-            </template>
-            <button
-              type="button" data-grip class="coord-grip" :aria-label="tl(`Move ${coordinatorName(c)}: up and down arrows`)" :title="t('Drag to reorder')"
-              @pointerdown.stop="dnd.grab(c.project, $event)" @keydown="dnd.key(c.project, $event)"
-            >⠿</button>
+          <WorkspaceCounts :counts="c.workspace" class="ws-counts" @open="ids => openWaiting(ids, c.project, false)" />
           </div>
+          <ul v-if="membersOpen === c.project" class="ws-member-list" data-testid="workspace-member-list">
+            <li v-for="m in c.workspace.members" :key="m.key" class="ws-member-row" data-testid="workspace-member">
+              <NuxtLink :to="coordinatorBoardPath(m.key)" class="ws-member"><ProjectBadge :text="m.label ?? m.key" :color="m.color" /><span>{{ m.name }}</span></NuxtLink>
+              <WorkspaceCounts :counts="m" class="ws-member-counts" @open="ids => openWaiting(ids, m.key, true)" />
+            </li>
+          </ul>
         </template>
-      </UCollapsible>
+        <CoordinatorChips v-if="chips.length" :chips="chips" :sel="selected(c)" @open="open(c)" />
+        <button
+          type="button" data-grip class="coord-grip" :aria-label="tl(`Move ${coordinatorName(c)}: up and down arrows`)" :title="t('Drag to reorder')"
+          @pointerdown.stop="dnd.grab(c.project, $event)" @keydown="dnd.key(c.project, $event)"
+        >⠿</button>
+      </div>
     </div>
     <p v-if="error" class="error coord-error">{{ error }}</p>
   </section>
+
+  <ProjectGroupSheet v-model:open="groupingOpen" :project="grouping?.project ?? ''" :name="grouping ? coordinatorName(grouping) : ''" />
 
   <AppSheet v-model:open="stoppedOpen" :title="stopped ? coordinatorName(stopped) : ''">
     <div class="sheet-form coord-stopped" data-testid="coordinator-stopped">
@@ -264,6 +282,7 @@ onUnmounted(() => clearInterval(timer))
   <AppSheet v-model:open="sheetOpen" :title="restarting ? tl(`Restart ${coordinatorName(restarting)} with…`, `Relancer ${coordinatorName(restarting)} avec…`) : ''">
     <div class="sheet-form" data-testid="coordinator-sheet">
       <p class="coord-note">{{ tl('Its folder and memory stay; the current session stops. The agent you pick becomes its default.', 'Son dossier et sa mémoire restent ; la session en cours s’arrête. L’agent choisi devient son défaut.') }}</p>
+      <KeyWord word="session" class="coord-word" />
       <label class="field-label">{{ tl('Agent', 'Agent') }}</label>
       <AgentPicker v-model="pick" :programs="choices" />
     </div>
@@ -279,60 +298,52 @@ onUnmounted(() => clearInterval(timer))
 
 <style scoped>
 .coord-list { display: grid; }
-.coord-row { position: relative; display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; padding: 8px 12px; border: 1px solid var(--line); border-top-width: 0; background: var(--surface); color: var(--text); text-align: left; cursor: pointer; }
-.coord-row::before { content: ''; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 2px; background: transparent; }
-.coord-row.sel { background: var(--surface-2); }
-.coord-row.sel::before { background: var(--mauve); }
-.coord-item:first-child .coord-row { border-top-width: 1px; }
+/* One line per row, on the panel's background like the agent cards; only the
+   open one gets the active machine tab's tone, the accent left bar and text. */
+.coord-row { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; width: 100%; min-height: 30px; padding: 4px 10px 4px 12px; border: 0; background: var(--bg-2); color: var(--text); text-align: left; cursor: pointer; }
+@media (pointer: coarse) { .coord-row { min-height: 44px; } }
+.coord-item + .coord-item { border-top: 1px solid var(--line-soft); }
+.coord-row::before { content: ''; position: absolute; left: -1px; top: 0; bottom: 0; width: 2px; background: transparent; }
+.coord-row.sel, .ws-strip.sel { background: color-mix(in srgb, var(--accent) 9%, var(--bg-2)); }
+.coord-row.sel::before { background: var(--accent); }
+.coord-row.sel .coord-name { color: var(--accent); }
 .coord-item { position: relative; }
-.dragging .coord-item, .dragging .coord-hidden-link { transition: transform .15s; }
+.dragging .coord-item { transition: transform .15s; }
 .coord-item.moving { z-index: 1; transition: none; box-shadow: 0 4px 12px rgb(0 0 0 / .25); }
-.coord-row.aside { opacity: .7; }
-.coord-grip { position: absolute; left: 0; top: 1px; bottom: 1px; width: 22px; border: 0; background: var(--surface-2); color: var(--dim); cursor: grab; opacity: 0; touch-action: none; }
+.coord-grip { position: absolute; left: 0; top: 0; bottom: 0; width: 22px; border: 0; background: var(--surface-2); color: var(--dim); cursor: grab; opacity: 0; touch-action: none; }
 .coord-item:hover .coord-grip, .coord-grip:focus-visible { opacity: 1; }
-.coord-grip:focus-visible { outline: 1px solid var(--mauve); outline-offset: -1px; }
+.coord-grip:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .dragging .coord-grip { cursor: grabbing; }
 @media (hover: none) { .coord-grip { display: none; } }
-.coord-hidden-link { display: block; padding: 8px 12px; border: 0; background: none; color: var(--muted); font: 12px/1.4 var(--mono); cursor: pointer; }
-.coord-hidden-link:hover { color: var(--text-2); }
-.coord-hidden-link.empty { height: 0; padding: 0; overflow: hidden; }
-.dragging .coord-hidden-link.empty { height: auto; padding: 8px 12px; border: 1px dashed var(--line); width: 100%; }
 @media (prefers-reduced-motion: reduce) {
-  .dragging .coord-item, .dragging .coord-hidden-link, .ws-chevron { transition: none; }
-  :deep(.coord-fold) { animation: none !important; }
+  .dragging .coord-item, .ws-chevron { transition: none; }
 }
-.coord-row:hover:not(:disabled) { background: var(--surface-2); }
+@media (hover: hover) { .coord-row:hover:not(:disabled, .sel) { background: var(--surface); } }
 .coord-row:disabled { cursor: progress; }
-.coord-row:focus-visible { outline: 1px solid var(--mauve); outline-offset: -1px; }
-.coord-dot { flex: none; width: 8px; height: 8px; background: var(--dim); }
-.coord-row.on .coord-dot { background: var(--green); }
-.coord-text { display: grid; flex: 1; min-width: 0; }
-.coord-text b { font: 600 14px/1.3 var(--display); }
-.coord-name { display: flex; align-items: center; gap: var(--badge-gap); min-width: 0; }
-.coord-name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.coord-text small { overflow: hidden; color: var(--muted); font: 12px/1.4 var(--mono); text-overflow: ellipsis; white-space: nowrap; }
-.coord-text small.failed { color: var(--blocked); white-space: normal; overflow-wrap: anywhere; }
-.coord-go { flex: none; color: var(--dim); }
-.coord-start { display: inline-flex; flex: none; align-items: center; gap: 4px; color: var(--text-2); font: 12px/1.4 var(--mono); }
+.coord-row:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.coord-name { flex: 1; min-width: 0; overflow: hidden; font: 600 13.5px/1.25 var(--display); text-overflow: ellipsis; white-space: nowrap; }
+.coord-go { flex: none; width: 16px; height: 16px; color: var(--dim); }
+.coord-go.play { width: 14px; height: 14px; color: var(--text-2); }
+/* A failed start or an undelivered first message: under the name, until handled. */
+.coord-notice { flex: 0 0 100%; padding: 2px 0 2px 18px; color: var(--blocked); font: 12px/1.4 var(--mono); overflow-wrap: anywhere; }
 .coord-rename { cursor: default; }
-/* A workspace's members: badges under its name, inside the row's box. */
-.coord-row.joined { border-bottom-width: 0; padding-bottom: 2px; }
-.ws-strip { display: flex; flex-wrap: wrap; align-items: flex-start; border: 1px solid var(--line); border-top-width: 0; background: var(--surface); }
-.ws-members { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; padding: 0 0 8px 30px; border: 0; background: none; cursor: pointer; }
+/* A workspace's members: badges under its name, in the row's box. */
+.coord-row.joined { padding-bottom: 2px; }
+.ws-strip { display: flex; flex-wrap: wrap; align-items: flex-start; background: var(--bg-2); }
+.ws-members { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; padding: 0 0 6px 30px; border: 0; background: none; cursor: pointer; }
 /* A member with a task waiting for the user: a small square on its badge, seen collapsed. */
 .ws-badge { position: relative; display: inline-flex; }
-.ws-badge.waits::after { content: ''; position: absolute; top: -2px; right: -2px; width: 5px; height: 5px; background: var(--blocked); box-shadow: 0 0 0 1px var(--surface); }
-.ws-strip.aside { opacity: .7; }
-@media (hover: hover) { .ws-strip:has(.ws-members:hover) { background: var(--surface-2); } }
+.ws-badge.waits::after { content: ''; position: absolute; top: -2px; right: -2px; width: 5px; height: 5px; background: var(--blocked); box-shadow: 0 0 0 1px var(--bg-2); }
+@media (hover: hover) { .ws-strip:not(.sel):has(.ws-members:hover) { background: var(--surface); } }
 /* Beside the strip's button, which cannot hold the link. */
-.ws-counts { flex: none; margin-left: auto; padding: 0 12px 8px 8px; line-height: 20px; }
-.ws-members:focus-visible { outline: 1px solid var(--mauve); outline-offset: -1px; }
+.ws-counts { flex: none; margin-left: auto; padding: 0 10px 6px 8px; line-height: 20px; }
+.ws-members:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .ws-chevron { color: var(--dim); transition: transform .15s; }
 .ws-chevron.open { transform: rotate(180deg); }
-.ws-member-list { margin: 0; padding: 0 0 4px; list-style: none; border: 1px solid var(--line); border-top-width: 0; background: var(--surface); }
+.ws-member-list { margin: 0; padding: 0 0 4px; list-style: none; background: var(--bg-2); }
 .ws-member-row { display: flex; align-items: center; }
-@media (hover: hover) { .ws-member-row:hover { background: var(--surface-2); } }
-.ws-member-counts { flex: none; padding-right: 12px; }
+@media (hover: hover) { .ws-member-row:hover { background: var(--surface); } }
+.ws-member-counts { flex: none; padding-right: 10px; }
 .ws-member { display: flex; flex: 1; align-items: center; gap: var(--badge-gap); min-width: 0; min-height: 40px; padding: 4px 12px 4px 30px; color: var(--text-2); font-size: 13px; }
 .ws-member > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ws-member:hover { color: var(--text); }
@@ -340,4 +351,5 @@ onUnmounted(() => clearInterval(timer))
 .coord-stopped { display: grid; gap: 10px; }
 .coord-stopped .coord-note { margin-bottom: 4px; }
 .coord-note { margin: 0 2px 14px; color: var(--text-2); font-size: 14px; }
+.coord-word { margin: -8px 2px 14px; }
 </style>

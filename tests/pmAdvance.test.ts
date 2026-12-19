@@ -267,6 +267,11 @@ describe('chained tasks', () => {
     // Its project removed since (WHR-513): waits for the user, never forever with no word.
     expect(chainState(next, [finished('CO-1'), task('CO-2', { project: 'API', state: 'working' }), next], [{ key: 'CO' }]))
       .toEqual({ wait: 'CO-2, which this task starts after, belongs to project API, which was removed' })
+    // Another project's task (WHR-724): waited for, then started, the same way.
+    const tv = task('TV-1', { project: 'TV', after: 'CO-1' }), keys = [{ key: 'CO' }, { key: 'TV' }]
+    expect(chainState(tv, [task('CO-1', { state: 'working' }), tv], keys)).toBeUndefined()
+    expect(chainState(tv, [finished('CO-1'), tv], keys)).toBe('go')
+    expect(chainState(tv, [finished('CO-1', { abandoned: true }), tv], keys)).toEqual({ wait: 'CO-1, which this task starts after, was abandoned' })
   })
 })
 

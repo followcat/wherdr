@@ -1,5 +1,5 @@
-// The home list's header: the Board button (WHR-395, where it leads:
-// tests/boardEntry.test.ts). With the machine bar off, no machine chips
+// The home list's header: the Board button (WHR-395, opens at once; where the
+// board then leads: tests/boardEntry.test.ts, BoardView.test.ts). With the machine bar off, no machine chips
 // (WHR-72): only a machine that is not connected gets a line, with Reconnect.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mockNuxtImport, mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
@@ -13,8 +13,8 @@ const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }))
 mockNuxtImport('navigateTo', () => navigate)
 const connect = vi.fn(() => ({ ok: true }))
 registerEndpoint('/api/machine/connect', { method: 'POST', handler: connect })
-// Off: the button must read this overview to land anywhere but the board.
-registerEndpoint('/api/pm/overview', () => ({ enabled: false, projects: [], templates: [] }))
+// Never answers: the Board button must not wait for it (the board reads it itself, BoardView.vue).
+registerEndpoint('/api/pm/overview', () => new Promise(() => {}))
 
 const machine = (key: string, label: string, status: MachineInfo['status'] = 'online'): MachineInfo =>
   ({ key, label, local: key === '', status, error: null, session: 'default' })
@@ -42,12 +42,12 @@ describe('home list header', () => {
     navigate.mockClear()
   })
 
-  it('the Board button reads the overview: project management off opens Settings › Projects', async () => {
+  it('the Board button opens the board at once, without waiting for the overview', async () => {
     const w = await mountHome()
     // No big title, no silenced line: one row of buttons.
     expect(w.find('.home-top .display').exists()).toBe(false)
     await w.get('[data-testid="home-board"]').trigger('click')
-    await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith('/settings?section=projects'))
+    expect(navigate).toHaveBeenCalledWith('/board')
     w.unmount()
   })
 

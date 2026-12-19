@@ -49,3 +49,19 @@ it('chained starts of two members count in the workspace\'s Tasks / day as they 
   expect(await startChained(deps)).toHaveLength(1)
   expect((await s.runs()).filter(r => r.role === 'worker')).toHaveLength(1)
 })
+
+it('a task after another project\'s starts once that task is done, never held as missing (WHR-724)', async () => {
+  const { startChained } = await import('../server/utils/pmMechanic')
+  const s = env.store!
+  const projects = JSON.parse(await fs.readFile(s.files.projects, 'utf8'))
+  projects.projects.push({ key: 'OT', name: 'Other', machine: '', path: '/src/other', addedAt: 1, reach: [{ project: 'PA', level: 'read' }] })
+  await fs.writeFile(s.files.projects, JSON.stringify(projects))
+  await s.saveCoordinator({ project: 'WS', autopilot: { ...DEFAULT_AUTOPILOT, on: true } })
+  const before = await s.addTask({ project: 'OT', title: 'The API', type: 'feature' })
+  const next = await s.addTask({ project: 'PA', title: 'Then', type: 'feature', after: before.id, addedBy: 'OT' })
+  const deps = { store: s, machines: () => [], call: async () => ({}) } as unknown as PmLaunchDeps
+  expect(await startChained(deps)).toHaveLength(0)
+  expect((await s.task(next.id))?.state).toBe('todo')
+  await s.saveTask({ ...before, state: 'working', step: { at: 0, started: true, done: true, proofs: {}, rounds: {} } })
+  expect(await startChained(deps)).toEqual([next.id])
+})

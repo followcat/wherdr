@@ -201,15 +201,17 @@ export const WAKE_RETRIES = 2
 // engine's chained start does not. A task stopped on a failure starts again
 // too, from its step; in a wake only while it has had few worker runs.
 // `pace`: the worker's account verdict, held to only for automatic work
-// (pacedStart); `engine`: the engine starts it, after its chain.
-export function coordinatorStartRefusal(ap: Autopilot | undefined, task: Task, tasks: Task[], runs: Run[], now: number, wake: boolean, { pace, engine, holds }: { pace?: PaceVerdict, engine?: boolean, holds?: SlotOf } = {}): string | undefined {
+// (pacedStart); `engine`: the engine starts it, after its chain. `every`: all
+// projects' tasks, which its chain is read against (a task of a project its
+// coordinator reaches may be one: WHR-724); else `tasks`, the limits' own.
+export function coordinatorStartRefusal(ap: Autopilot | undefined, task: Task, tasks: Task[], runs: Run[], now: number, wake: boolean, { pace, engine, holds, every }: { pace?: PaceVerdict, engine?: boolean, holds?: SlotOf, every?: Task[] } = {}): string | undefined {
   if (task.kind === 'feature') return `${task.id} is a feature: it runs no agent`
   const stopped = task.state === 'waiting' && !task.waitKind && !task.step?.done
   if (task.state !== 'todo' && !stopped) return `${task.id} is not to do (${taskStatus(task)})`
   // Starts, not attempts: an agent that exits at once gets a second run in the same start.
   const tries = runs.filter(r => r.task === task.id && r.role === 'worker' && r.attempt === 1).length
   if (stopped && wake && tries >= WAKE_RETRIES) return `${task.id} already ran ${tries} times: starting it again is the user's call`
-  const chain = task.after ? chainState(task, tasks) : 'go'
+  const chain = task.after ? chainState(task, every ?? tasks) : 'go'
   if (chain !== 'go') return chain && 'wait' in chain ? chain.wait : chain ? resumeWait(chain.resumes) : `${task.id} starts after ${task.after}, which is not done`
   if (wake && !ap?.on) return 'A task starts only on a request from the user, sent from wherdr, or in a wake with the autopilot on'
   if (!wake && !engine) return

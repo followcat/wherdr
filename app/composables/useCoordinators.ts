@@ -11,9 +11,10 @@ import { syncedRef } from './useSyncedSettings'
 export const coordinators = ref<CoordinatorView[]>([])
 // The projects' own coordinators: Alfred (the main one) has its own row.
 export const projectCoordinators = computed(() => coordinators.value.filter(c => !c.main))
-// The Coordinators section's order and Hidden group, on every device.
+// The Coordinators section's order, on every device.
 export const coordinatorOrder = syncedRef<string[]>('coordinatorOrder', readKeys, v => (v.length ? JSON.stringify(v) : null), { deep: true })
-export const coordinatorsHidden = syncedRef<string[]>('coordinatorsHidden', readKeys, v => (v.length ? JSON.stringify(v) : null), { deep: true })
+// The removed ACT · IDL · HID toggles kept their state here: forgotten.
+if (import.meta.client) { try { localStorage.removeItem('coordinatorGroups') } catch { /* storage unavailable */ } }
 let loading: Promise<void> | null = null
 // Kept conversations of another agent the user chose to resume: no warning
 // any more, also after a reload (this browser only).
@@ -33,17 +34,31 @@ export const coordinatorsLoaded = ref(false)
 export function loadCoordinators() {
   // A deadline: a read lost while the phone slept would otherwise hold
   // `loading`, and every later call would wait on it forever.
-  return (loading ??= api<CoordinatorView[]>('/api/pm/coordinators', undefined, AbortSignal.timeout(8000))
-    .then((v) => { coordinators.value = Array.isArray(v) ? v : []; coordinatorsLoaded.value = true; markHomeLoad('coordinators', true) }, () => markHomeLoad('coordinators', false))
-    .finally(() => { loading = null }))
+  // Each caller marks the home load with its own epoch (a retry joining a read in flight).
+  const mark = homeLoadMark('coordinators')
+  loading ??= api<CoordinatorView[]>('/api/pm/coordinators', undefined, homeReadSignal())
+    .then((v) => { coordinators.value = Array.isArray(v) ? v : []; coordinatorsLoaded.value = true })
+    .finally(() => { loading = null })
+  return loading.then(() => mark(true), () => mark(false))
 }
 
 // Alfred, wherdr's assistant (GET /api/alfred, with projects on or off): its
 // name, the program the user chose (none before its first start), the one
-// running, its conversation. No model: each harness runs its own default.
-export interface AlfredView { name: string, program?: AlfredProgram, ran?: AlfredProgram, terminal?: string, v2?: number } // v2: wherdr v2 projects not set up yet
+// running, its conversation. No model of its own: each harness runs its default,
+// read from that agent's settings (models; unset: left out).
+export interface AlfredView { name: string, program?: AlfredProgram, ran?: AlfredProgram, terminal?: string, v2?: number, models?: Partial<Record<AlfredProgram, string>> } // v2: wherdr v2 projects not set up yet
 export const alfred = ref<AlfredView | null>(null)
-export const loadAlfred = () => api<AlfredView>('/api/alfred').then((v) => { alfred.value = v; markHomeLoad('alfred', true) }, () => markHomeLoad('alfred', false))
+export function loadAlfred() {
+  const mark = homeLoadMark('alfred')
+  return api<AlfredView>('/api/alfred', undefined, homeReadSignal()).then((v) => { alfred.value = v; mark(true) }, () => mark(false))
+}
+// The model Alfred runs (or would run) with this agent: the one its conversation
+// shows while it runs on it, else that agent's default; none known: undefined.
+export function alfredModel(program: string | undefined): string | undefined {
+  if (!program) return undefined
+  const live = alfredPane.value && alfred.value?.ran === program ? alfredPane.value.model?.label : undefined
+  return live || alfred.value?.models?.[program as AlfredProgram]
+}
 export const alfredPane = computed(() => (alfred.value?.terminal ? herdrState.value?.panes.find(p => p.coreAddress === alfred.value!.terminal && !p.lostToRestart) : undefined))
 
 // The coordinator a pane is, by its herdr-core address.
@@ -161,18 +176,20 @@ export async function launchCoordinator(project: string, agent?: CoordinatorAgen
 export const ALFRED_V2_PROMPT = 'Set up my wherdr v2 projects with me.'
 export const ALFRED_SETUP_PROMPT = 'Help me set up project management in wherdr, one question at a time: turn it on, add a project and start its coordinator, which then sets up how I work with me.'
 export async function askAlfred(text: string) {
+  const stay = whileHere()
   await loadAlfred()
   const program = alfred.value?.program ?? offerCoordinators(appConfig.value.kinds)[0]
   const pane = alfredPane.value ?? (program ? await launchCoordinator(MAIN, { program }) : undefined)
   if (!pane) throw new Error('Alfred could not start: check Settings › Agents.')
   await sendMessage(pane, pane.id, text)
-  await navigateTo(panePath(pane.id))
+  await stay(() => navigateTo(panePath(pane.id)))
 }
 
 // The setup window's last step: the project's coordinator, started with the
 // agent and model picked (kept as its default), then its conversation. Its
 // first start on a project with no workflow proposes one (startCoordinator).
 export async function meetCoordinator(project: string, agent?: CoordinatorAgent) {
+  const stay = whileHere()
   const c = coordinators.value.find(x => x.project === project)
   let pane = c ? coordinatorPane(c) : undefined
   if (!pane) {
@@ -180,15 +197,16 @@ export async function meetCoordinator(project: string, agent?: CoordinatorAgent)
     pane = await launchCoordinator(project, agent)
     if (!pane) throw new Error('The coordinator could not start: check Settings › Agents.')
   }
-  await navigateTo(panePath(pane.id))
+  await stay(() => navigateTo(panePath(pane.id)))
 }
 
 // One tap: its conversation while it runs, else a new one with its default agent.
 // draft: a first message offered in its field, unless the user already wrote one.
 export async function openCoordinator(c: CoordinatorView, draft?: string) {
+  const stay = whileHere()
   const p = coordinatorPane(c) ?? await launchCoordinator(c.project, coordinatorAgent(c))
   if (!p) return
   const d = draft ? useDraft(p.id) : null
   if (d && !d.text.trim()) d.text = draft!
-  await navigateTo(panePath(p.id))
+  await stay(() => navigateTo(panePath(p.id)))
 }

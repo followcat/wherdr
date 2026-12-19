@@ -12,10 +12,13 @@
 // (MachineLoad), the strategy in a small picture, and the next to-do task with
 // where it would go, or why it waits. Until its card is read, each machine's
 // memory reading as placement judges it (macOS: by its pressure).
+// Make Home on another machine (online, checked Ready; else disabled with why):
+// once confirmed, the project's Home and its coordinator move there (project-home).
 import { allowedMachines, isPaused, type Project } from '#shared/pm/project'
 import { STRATEGIES, STRATEGY_HINTS, STRATEGY_LABELS, type MachineNow, type Strategy } from '#shared/pm/placement'
 import { memoryLabel } from '#shared/pm/memory'
 import type { Weight } from '#shared/pm/weight'
+import { homeRefusal } from '#shared/pm/homeMove'
 
 // workspace: a member's workspace name, for its placement's ProjectFollow mark.
 const props = defineProps<{ project: Project, ready?: Record<string, string>, workspace?: string }>()
@@ -99,6 +102,19 @@ const setOn = (k: string, on: boolean) => run(`pause:${k}`, async () => {
   await api('/api/pm/project-update', { key: p.value.key, paused: on ? paused : [...paused, k] })
   emit('changed')
 })
+// Why a machine cannot be made Home now ('' it can).
+const homeWhy = (k: string) => {
+  const c = checks[k]
+  return homeRefusal(p.value, k, machines.value.find(m => m.key === k), c ? ('checking' in c ? undefined : c.refused) : props.ready?.[k])
+}
+async function makeHome(k: string) {
+  const ok = await askConfirm(tl(`Make ${labelOf(k)} the Home of ${p.value.name}?\nIts coordinator moves there and starts a new session; its memory and notes are copied. Tasks already started stay on their machines.`), tl('Make Home'), 'primary')
+  if (ok) await run(`home:${k}`, async () => {
+    await api('/api/pm/project-home', { key: p.value.key, machine: k })
+    delete checks[k]
+    emit('changed')
+  })
+}
 const remove = (k: string) => run(`rm:${k}`, async () => {
   await save(others.value.filter(x => x !== k))
   delete checks[k]
@@ -130,6 +146,10 @@ const remove = (k: string) => run(`rm:${k}`, async () => {
       <small v-if="memOf(k) && !nowOf(k)" class="pm-ready" data-testid="pm-machine-memory">{{ memOf(k) }}</small>
       <small v-if="isPaused(p, k)" class="pm-ready" data-testid="pm-machine-paused">{{ tl('Paused for this project: no new task starts here') }}</small>
       <small v-else class="pm-ready" :class="{ bad: status(k).bad }" data-testid="pm-machine-ready">{{ status(k).text }}</small>
+      <span class="pm-make-home">
+        <UButton color="neutral" variant="soft" icon="i-lucide-house" :loading="busy === `home:${k}`" :disabled="busy !== '' || !!homeWhy(k)" data-testid="pm-machine-make-home" @click="makeHome(k)">{{ tl('Make Home') }}</UButton>
+        <small v-if="homeWhy(k)" class="muted" data-testid="pm-machine-home-why">{{ tl(homeWhy(k)) }}</small>
+      </span>
       <MachineLoad v-if="nowOf(k)" :m="nowOf(k)!" />
     </div>
     <form class="pm-machine-add" @submit.prevent="add">
@@ -174,6 +194,8 @@ const remove = (k: string) => run(`rm:${k}`, async () => {
 .pm-slot { width: 28px; } /* home has no check or remove: its switch lines up with the others' */
 .pm-ready { grid-column: 1 / -1; color: var(--muted); overflow-wrap: anywhere; }
 .pm-ready.bad { color: var(--blocked); }
+.pm-make-home { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
+.pm-make-home > button { min-height: 44px; }
 .pm-placement { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .pm-placement > .hw-seg-wrap { flex: 1 1 280px; min-width: 0; }
 .pm-machine-add { display: grid; grid-template-columns: minmax(0, 160px) minmax(0, 1fr) auto; gap: 8px; }

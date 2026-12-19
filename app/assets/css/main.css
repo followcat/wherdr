@@ -196,6 +196,7 @@
   --claude: #d77757;
   --codex: #7a9dff;
   --omp: #c467e0;
+  --pi: var(--ochre);
 
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -439,6 +440,7 @@ body.short-bottom { --safe-bottom: 0px; }
 .global-search-role.claude { color: var(--claude); }
 .global-search-role.codex { color: var(--codex); }
 .global-search-role.omp { color: var(--omp); }
+.global-search-role.pi { color: var(--pi); }
 .global-search-note { display: flex; align-items: center; gap: 10px; margin: 18px 16px; font: 400 12px/1.4 var(--mono); color: var(--muted); }
 .global-search-note .bad { color: var(--rose); }
 .global-search-note > span { display: inline-flex; align-items: center; gap: 10px; }
@@ -572,9 +574,27 @@ body.short-bottom { --safe-bottom: 0px; }
 .machine-bar {
   position: relative;
   display: flex; flex: none; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none;
-  margin: 0 16px 16px; border: 1px solid var(--line); background: var(--bg-2);
+  border: 1px solid var(--line); background: var(--bg-2);
 }
 .machine-bar::-webkit-scrollbar { display: none; }
+/* The row and its overflow arrows: shown on hover (pointer devices), only on a
+   side with tabs hidden past it (HomeView.vue). */
+.machine-bar-wrap, .machine-bar-picker { position: relative; flex: none; min-width: 0; margin: 0 16px 16px; }
+.machine-bar-arrow {
+  position: absolute; top: 1px; bottom: 1px; z-index: 1; display: none; align-items: center; justify-content: center; width: 28px;
+  color: var(--text); background: var(--bg-2); border: 0; border-radius: 0; cursor: pointer;
+}
+.machine-bar-arrow.left { left: 1px; border-right: 1px solid var(--line); }
+.machine-bar-arrow.right { right: 1px; border-left: 1px solid var(--line); }
+.machine-bar-arrow:hover { color: var(--accent); }
+.machine-bar-arrow svg { width: 16px; height: 16px; }
+/* Auto style, picker shown: the tabs stay in the flow at the row's width but
+   take no height, laid out at their natural width to be measured (useFitTabs.ts). */
+.machine-bar-wrap.measure { height: 0; margin-bottom: 0; overflow: hidden; visibility: hidden; pointer-events: none; }
+.machine-bar-wrap.measure .machine-bar { width: max-content; overflow: visible; }
+@media (hover: hover) and (pointer: fine) {
+  .machine-bar-wrap:hover .machine-bar-arrow { display: flex; }
+}
 .machine-bar-item {
   flex: 1 0 auto; display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 40px; padding: 0 14px;
   font: 600 10.5px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted);
@@ -596,6 +616,18 @@ body.short-bottom { --safe-bottom: 0px; }
 .machine-bar-item.offline .machine-bar-state { background: var(--rose); }
 .machine-bar-count { font: 700 11px/1 var(--mono); letter-spacing: 0; color: var(--text); }
 .machine-bar-item.on .machine-bar-count { color: var(--accent); }
+/* Project tabs (HomeTabRow.vue), above the coordinators in the list: the same
+   cells, the project's color square in place of the state square, the chosen
+   one underlined. A tab with nothing for the current choice is dimmed. */
+.scroll .machine-bar-wrap, .scroll .machine-bar-picker { margin: 0 0 16px; }
+.project-bar-row .machine-bar-item.on { box-shadow: inset 0 -2px 0 var(--accent); }
+.project-tab-color { width: 8px; height: 8px; flex: none; background: var(--key-c, var(--muted)); }
+.machine-bar-item.none:not(.on) { opacity: .45; }
+@media (pointer: coarse) { .machine-bar-item { min-height: 44px; } }
+/* A project picked with nothing on this machine tab: where it runs, a button each. */
+.focus-empty { margin: 0 0 22px; padding: 12px 14px; border: 1px dashed var(--line); color: var(--text-2); font-size: 13px; line-height: 1.45; }
+.focus-empty p { margin: 0 0 10px; overflow-wrap: anywhere; }
+.focus-empty-acts { display: flex; flex-wrap: wrap; gap: 8px; }
 /* Claude quotas not configured on a machine that has Claude agents. */
 /* Claude quota status line per machine (ClaudeQuotaSetup.vue): Settings › Agents, setup guide. */
 .claude-quotas .settings-lead { margin-bottom: 12px; }
@@ -823,6 +855,7 @@ body.short-bottom { --safe-bottom: 0px; }
 .avatar.claude { color: var(--claude); }
 .avatar.codex { color: var(--codex); }
 .avatar.omp { color: var(--omp); }
+.avatar.pi { color: var(--pi); }
 .avatar.gemini { color: var(--blue); }
 .avatar.opencode { color: var(--green); }
 .avatar.kimi { color: var(--mauve); }
@@ -1201,6 +1234,7 @@ body.kb #termWrap { overflow: hidden; }
 .msg-who.claude .iconify { color: var(--claude); }
 .msg-who.codex .iconify { color: var(--codex); }
 .msg-who.omp .iconify { color: var(--omp); }
+.msg-who.pi .iconify { color: var(--pi); }
 
 /* Reply: polished markdown. */
 .md { font-size: 15.5px; line-height: 1.6; color: var(--text); overflow-wrap: anywhere; }
@@ -1332,10 +1366,11 @@ body.kb #termWrap { overflow: hidden; }
   pointer-events: none;
 }
 .md-body .tw-trail > .tw-front::before { opacity: .4; }
-/* Color of the cipher effect per agent: Claude orange, Codex blue, omp magenta, accent otherwise. */
+/* Color of the cipher effect per agent: Claude orange, Codex blue, omp magenta, pi ochre, accent otherwise. */
 .tw-claude { --tw-color: var(--claude); }
 .tw-codex { --tw-color: var(--codex); }
 .tw-omp { --tw-color: var(--omp); }
+.tw-pi { --tw-color: var(--pi); }
 .md-body blockquote { margin: 0 0 .75em; padding: 2px 0 2px 14px; border-left: 2px solid var(--mauve); color: var(--text-3); }
 .md-body table { border-collapse: collapse; display: block; overflow-x: auto; font-size: 13.5px; margin: 0 0 .9em; max-width: 100%; }
 .md-body th, .md-body td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
@@ -1378,6 +1413,7 @@ body.kb #termWrap { overflow: hidden; }
   --omp-color: var(--omp, var(--accent));
   margin: 2px 0 4px; padding: 0 0 5px; gap: 0; border: 1px solid var(--line); background: var(--code-bg);
 }
+.tools.omp-console[data-agent="pi"] { --omp-color: var(--pi, var(--accent)); }
 .tools.omp-console.live { border-color: color-mix(in srgb, var(--omp-color) 55%, var(--line)); }
 .omp-console-head {
   display: flex; gap: 12px; align-items: baseline; padding: 4px 10px; border-bottom: 1px solid var(--line-soft);
@@ -1840,11 +1876,12 @@ body.kb .composer { padding-bottom: 8px; }
    action consoles keep omp's colors. */
 :is(.composer, .omp-run)[data-agent="claude"] { --fx-base: var(--claude); --fx-2: var(--ring-2, var(--accent)); }
 :is(.composer, .omp-run)[data-agent="codex"] { --fx-base: var(--codex); --fx-2: var(--ring-2, var(--accent)); }
-:is(.composer, .omp-run)[data-agent="omp"], .tools.omp-console:not(.omp-run) { --fx-base: var(--omp); --fx-2: var(--ring-2, var(--accent)); }
+:is(.composer, .omp-run)[data-agent="omp"], .tools.omp-console:not(.omp-run):not([data-agent="pi"]) { --fx-base: var(--omp); --fx-2: var(--ring-2, var(--accent)); }
+:is(.composer, .omp-run, .tools.omp-console)[data-agent="pi"] { --fx-base: var(--pi); --fx-2: var(--ring-2, var(--accent)); }
 .tools.omp-run { --omp-color: var(--fx-base); }
 /* omp themes: their accent is the omp magenta's neighbour; glide the cyan / blue instead. */
-:root[data-theme="omp"] :is(.composer[data-agent="omp"], .omp-run[data-agent="omp"], .tools.omp-console:not(.omp-run)) { --fx-2: var(--teal); }
-:root[data-theme="omp"][data-mode="light"] :is(.composer[data-agent="omp"], .omp-run[data-agent="omp"], .tools.omp-console:not(.omp-run)) { --fx-2: var(--blue); }
+:root[data-theme="omp"] :is(.composer[data-agent="omp"], .omp-run[data-agent="omp"], .tools.omp-console:not(.omp-run):not([data-agent="pi"])) { --fx-2: var(--teal); }
+:root[data-theme="omp"][data-mode="light"] :is(.composer[data-agent="omp"], .omp-run[data-agent="omp"], .tools.omp-console:not(.omp-run):not([data-agent="pi"])) { --fx-2: var(--blue); }
 .prompt:focus-within { border-color: transparent; outline: none; }
 /* Both masks are as big as what they show (container units size the square): the square is
    at least as wide as the diagonal, so it covers them whatever its angle. */
@@ -2661,6 +2698,7 @@ body.kb .composer { padding-bottom: 8px; }
 .agent-pref-note { font-size: 12px; margin: 9px 2px 0; }
 /* Settings › Machine bar: rows with a ⠿ handle, a checkbox and the machine's state. */
 .machine-bar-settings { margin-top: 22px; }
+.machine-bar-settings .bar-pref-style { margin-top: 12px; }
 .bar-pref-title { margin: 0 0 10px; }
 .bar-pref-head { margin: 18px 2px 8px; font: 500 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--dim); }
 .bar-pref-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); background: var(--bg-2); }
@@ -3051,7 +3089,7 @@ body.kb .interactive-terminal { top: var(--vv-top, 0px); bottom: auto; height: v
   body:has(#home.resizing) iframe, body:has(#home.resizing) .xterm { pointer-events: none; }
   #agent, #placeholder, #settings, #board, #tabview { left: var(--side); }
   /* Collapsed list: column of icons and state counters, the rest hidden (state kept). */
-  #home.rail > .home-top, #home.rail > .machine-bar, #home.rail > .home-content, #home.rail > .fab-wrap { display: none; }
+  #home.rail > .home-top, #home.rail > .machine-bar-wrap, #home.rail > .machine-bar-picker, #home.rail > .home-content, #home.rail > .fab-wrap { display: none; }
   /* Tablet in portrait: the list opened slides over the agent (drawer). */
   #home.drawer { width: min(360px, 86vw); z-index: 19; box-shadow: 1px 0 0 var(--line), 24px 0 48px rgb(0 0 0 / .35); animation: drawer-in .18s ease-out; }
   .list-scrim { position: fixed; inset: 0; z-index: 18; background: rgb(0 0 0 / .45); animation: scrim-in .18s ease-out; }
@@ -3074,7 +3112,7 @@ body.kb .interactive-terminal { top: var(--vv-top, 0px); bottom: auto; height: v
 
   .home-top { padding: 14px 16px 12px; }
   .scroll { padding: 0 12px 96px; }
-  .machine-bar { margin: 0 12px 14px; }
+  .machine-bar-wrap, .machine-bar-picker { margin: 0 12px 14px; }
   .stats { margin-bottom: 22px; }
   .stat b { font-size: 26px; }
   .card { padding: 12px 12px 12px 14px; background: var(--bg-2); }
@@ -3635,6 +3673,10 @@ button.msg-ref:is(:hover, :focus-visible) { border-color: color-mix(in srgb, var
 .card-state.idle { color: var(--idle); }
 .card-state.idle i { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
 .card-state.unknown, .card-state.shell { color: var(--dim); }
+/* Stopped or not started (Alfred, coordinators): hollow grey; machine offline: dim. */
+.card-state.inactive { color: var(--muted); }
+.card-state.inactive i { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
+.card-state.offline { color: var(--dim); }
 /* Waiting for an answer: the line stays loud (tint + rose title). */
 .card.compact.blocked { background: color-mix(in srgb, var(--rose) 8%, var(--bg-2)); }
 .card.compact.blocked .card-title { color: var(--rose); }
@@ -3720,6 +3762,7 @@ button.msg-ref:is(:hover, :focus-visible) { border-color: color-mix(in srgb, var
 .chat-skel .skel-who.claude { background: color-mix(in srgb, var(--claude) 45%, transparent); }
 .chat-skel .skel-who.codex { background: color-mix(in srgb, var(--codex) 45%, transparent); }
 .chat-skel .skel-who.omp { background: color-mix(in srgb, var(--omp) 45%, transparent); }
+.chat-skel .skel-who.pi { background: color-mix(in srgb, var(--pi) 45%, transparent); }
 .chat-skel .skel-tool { display: flex; align-items: center; gap: 10px; width: min(60%, 360px); padding: 7px 10px; border: 1px solid var(--line-soft); }
 .chat-skel .skel-tool span { flex: none; width: 12px; height: 12px; border: 1px solid var(--line); }
 .chat-skel .skel-tool .skel { margin: 0; }

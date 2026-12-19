@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { BAR_ALL, groupedBarItems, readMachineGroups, barMachineSelection, barItems, barPick, moveBarItem, readBarList, readBarPick, setBarItemShown } from '../app/utils/machineBar'
+import { BAR_ALL, groupedBarItems, readMachineGroups, readProjectGroups, barMachineSelection, barItems, barPick, moveBarItem, readBarList, readBarPick, readBarStyle, setBarItemShown } from '../app/utils/machineBar'
+import { tabsFit } from '../app/utils/fitTabs'
 
 // The local machine's key is ''.
 const machines = ['', 'laptop', 'devbox']
@@ -96,5 +97,26 @@ describe('saved machine groups', () => {
     expect(readMachineGroups('{}')).toEqual([])
     expect(readMachineGroups(JSON.stringify([null, { id: 'laptop', name: 'Bad', machines: [] }, ...groups, ...groups]))).toEqual(groups)
     expect(readMachineGroups(JSON.stringify([{ id: '*group:x', name: ' X ', machines: ['', '', 4, '*'] }]))).toEqual([{ id: '*group:x', name: 'X', machines: [''] }])
+    // Project groups (the project tabs) list `projects`.
+    expect(readProjectGroups(JSON.stringify([{ id: '*group:p', name: 'Apps', projects: ['ABC', 'ABC', 'TV'] }, { id: '*group:m', name: 'M', machines: [] }]))).toEqual([{ id: '*group:p', name: 'Apps', projects: ['ABC', 'TV'] }])
+  })
+})
+
+describe('machine bar style', () => {
+  it('defaults to Auto, keeps an explicit Tabs or Picker', () => {
+    expect([null, '', 'bogus', 'auto', 'tabs', 'picker'].map(readBarStyle)).toEqual(['auto', 'auto', 'auto', 'auto', 'tabs', 'picker'])
+  })
+
+  it('Auto: tabs while they fit, the picker past the limit, back only with room to spare', () => {
+    // Tabs showing: they stay up to the exact width, overflow switches to the picker.
+    expect(tabsFit(true, 300, 300)).toBe(true)
+    expect(tabsFit(true, 301, 300)).toBe(false)
+    // Picker showing: a width right at the limit keeps the picker (no flip back and forth).
+    expect(tabsFit(false, 300, 300)).toBe(false)
+    expect(tabsFit(false, 290, 300)).toBe(false)
+    expect(tabsFit(false, 284, 300)).toBe(true)
+    // Not laid out: keep what shows.
+    expect(tabsFit(false, 100, 0)).toBe(false)
+    expect(tabsFit(true, 0, 300)).toBe(true)
   })
 })

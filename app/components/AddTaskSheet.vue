@@ -72,6 +72,7 @@ async function add() {
 <template>
   <AppSheet v-model:open="open" :title="tl('Add a task', 'Ajouter une tâche')" tall>
     <form id="add-task" class="sheet-form" data-testid="add-task" novalidate @submit.prevent="add">
+      <KeyWord word="task" class="add-task-word" />
       <label class="field-label">{{ tl('Project', 'Projet') }}</label>
       <ProjectSelect v-model="projectPick" :items="projectItems" size="xl" class="w-full" :aria-label="tl('Project', 'Projet')" data-testid="add-task-project" />
       <p v-if="shown('project')" class="form-error" data-testid="add-task-error">{{ shown('project') }}</p>
@@ -118,4 +119,5 @@ async function add() {
 
 <style scoped>
 .add-task-plan { margin: 6px 2px 0; font-size: 12px; overflow-wrap: anywhere; }
+.add-task-word { margin: 0 2px 10px; }
 </style>

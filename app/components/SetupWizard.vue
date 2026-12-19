@@ -87,7 +87,9 @@ const meet = () => run(async () => {
   open.value = false
 })
 
-// Instead: Alfred's conversation, with the setup asked of it.
+// Instead: Alfred's conversation, with the setup asked of it, on the agent askAlfred starts it with.
+const alfredProgram = computed(() => alfred.value?.ran ?? alfred.value?.program ?? offerCoordinators(appConfig.value.kinds)[0])
+watch(open, (o) => { if (o) loadAlfred() }, { immediate: true })
 const toAlfred = () => run(async () => {
   await askAlfred(ALFRED_SETUP_PROMPT)
   open.value = false
@@ -115,6 +117,8 @@ const BODY: Record<SetupStepId, string> = {
         <p class="mono-label" data-testid="setup-count">{{ tl(`Step ${index + 1} of ${SETUP_STEPS.length}`) }}</p>
         <h2 class="display">{{ tl(TITLE[step]) }}</h2>
         <p class="muted">{{ tl(BODY[step]) }}</p>
+        <KeyWord v-if="step === 'enable'" word="task" />
+        <KeyWord v-else-if="step === 'project'" word="project" choice />
       </template>
       <p v-if="!data && !error" class="muted">{{ tl('Loading…') }}</p>
 
@@ -122,6 +126,7 @@ const BODY: Record<SetupStepId, string> = {
         <UButton v-if="!done.enable" size="xl" color="primary" class="hw-cta" icon="i-lucide-power" :loading="busy" data-testid="setup-enable" @click="run(() => api('/api/pm/enabled', { enabled: true }))">{{ tl('Turn on') }}</UButton>
         <p v-else class="setup-ok" data-testid="setup-ok">{{ tl('Project management is on.') }}</p>
         <UButton size="lg" color="neutral" variant="ghost" class="setup-secondary" icon="i-lucide-message-circle" :loading="busy" data-testid="setup-alfred" @click="toAlfred">{{ tl('Let Alfred guide me') }}</UButton>
+        <AlfredAbout class="setup-alfred-about" :program="alfredProgram" />
       </template>
 
       <template v-else-if="step === 'project'">
@@ -184,4 +189,5 @@ const BODY: Record<SetupStepId, string> = {
 /* Disabled: like a disabled main button, not a dimmed solid one that still looks active. */
 .setup-nav > button:disabled { background: var(--bg); color: var(--dim); box-shadow: inset 0 0 0 1px var(--line); opacity: 1; }
 .setup-secondary { justify-self: center; min-height: 44px; color: var(--text-2); }
+.setup-alfred-about { justify-self: center; max-width: 34em; margin-top: -4px; text-align: center; }
 </style>

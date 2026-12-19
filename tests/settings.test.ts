@@ -14,6 +14,11 @@ describe('settings patch', () => {
     expect(cleanSettingsPatch([])).toBeNull()
     expect(cleanSettingsPatch('theme')).toBeNull()
   })
+  it('the removed Hidden coordinators become the projects with no tab of their own; the new key wins (WHR-739)', () => {
+    expect(cleanSettingsPatch({ coordinatorsHidden: '["TV"]' })).toEqual({ projectBarHidden: '["TV"]' })
+    expect(cleanSettingsPatch({ coordinatorsHidden: '["TV"]', projectBarHidden: '["ABC"]' })).toEqual({ projectBarHidden: '["ABC"]' })
+  })
+
   it('reports only what changed; null forgets a key', () => {
     const { next, changed } = applySettingsPatch({ theme: 'nord', showCounters: '1' }, { theme: 'nord', showCounters: null, homeGrouping: 'state' })
     expect(next).toEqual({ theme: 'nord', homeGrouping: 'state' })

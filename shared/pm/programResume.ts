@@ -14,6 +14,7 @@
 // pid: the shell that becomes the agent through exec: the record lives as long
 // as the agent, and goes when it exits on its own (an exit is final).
 // time: within a minute of the core's clock. argv: standard base64 of each word.
+import { lostToRestart, type CoreTerminal } from '../coreInventory'
 import { LABEL, type LabelledTerminal, type Run } from './run'
 
 // The resume line, kept in the terminal's environment (herdr-core starts a lost
@@ -86,5 +87,18 @@ export function withResume(o: { program: Resumable, setup: string, start: string
 
 // The worker's terminal, live again on its core after the incident that ended its
 // run: herdr-core resumed it (a kept terminal). The engine takes it back and starts none.
-export const resumedByCore = (worker: Pick<Run, 'id'>, terminals: LabelledTerminal[], install: string) =>
+export type KeptTerminal = LabelledTerminal & Partial<Pick<CoreTerminal, 'reason' | 'foreground' | 'status'>>
+export const resumedByCore = <T extends LabelledTerminal>(worker: Pick<Run, 'id'>, terminals: T[], install: string) =>
   terminals.find(x => x.labels?.[LABEL.install] === install && x.labels[LABEL.run] === worker.id && x.state !== 'finished')
+// What that kept terminal holds. 'wait': still lost to the restart (its reason
+// set), herdr-core respawns it shortly: start nothing yet. 'agent': the worker's
+// program is in the foreground (a just-respawned agent may have no status yet),
+// or it reports a status. 'shell': herdr-core could not resume the program and
+// left a plain shell (reason null): the engine kills it and starts the worker.
+const base = (w: string) => w.slice(w.lastIndexOf('/') + 1)
+export function keptHolds(worker: Pick<Run, 'program'>, t: KeptTerminal): 'wait' | 'agent' | 'shell' {
+  if (lostToRestart(t)) return 'wait'
+  // argv[0], or the script a launcher runs (node …/codex).
+  if (t.foreground?.argv?.slice(0, 2).some(w => base(w) === worker.program)) return 'agent'
+  return t.status ? 'agent' : 'shell'
+}

@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { mockNuxtImport, mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import { getQuery, getRequestHeader, readBody, sendNoContent, setResponseHeader } from 'h3'
 import BoardView from '~/components/BoardView.vue'
-import { herdrState } from '~/composables/useHerdr'
+import { desk, herdrState } from '~/composables/useHerdr'
 import { answerConfirm, confirmState, menuState } from '~/composables/useUi'
 import { boardColumns, cardOf, type Board } from '#shared/pm/board'
 import { boardTagPart, summaryOf } from '#shared/pm/boardSummary'
@@ -19,6 +19,7 @@ import { machineBarSaved, machineGroups } from '~/composables/useMachineBar'
 import { reviewOpen } from '~/composables/useReview'
 import { taskSheetTick } from '~/composables/useTaskSheet'
 import { forgetBoard } from '~/composables/useBoard'
+import { useRouter } from '#app'
 
 const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }))
 mockNuxtImport('navigateTo', () => navigate)
@@ -85,8 +86,12 @@ for (const url of ['/api/pm/task-stop', '/api/pm/task-resume', '/api/pm/task-rem
 const pane = (coreAddress: string, status: Pane['status']) => ({ id: coreAddress, coreAddress, status, agent: 'claude', workspace: 'w', tab: 't' }) as Pane
 herdrState.value = { ok: true, workspaces: [], panes: [pane('host-a/t1', 'working'), pane('host-a/t2', 'idle'), pane('host-a/t3', 'working')] }
 
+// Project management on with a project by default: the board stays.
+const pmOn = () => ({ enabled: true, projects: [{ key: 'VIB' }], templates: [] })
+let overview: () => unknown = pmOn
+registerEndpoint('/api/pm/overview', () => overview())
 let mounted: { unmount: () => void } | null = null
-afterEach(() => { mounted?.unmount(); mounted = null; forgetBoard(); reset(); doneHang = false; boardAsks.length = 0; refuse = ''; posts.length = 0; boardProject.value = null; machineGroups.value = []; machineBarSaved.value = null })
+afterEach(() => { mounted?.unmount(); mounted = null; forgetBoard(); reset(); doneHang = false; boardAsks.length = 0; refuse = ''; posts.length = 0; boardProject.value = null; machineGroups.value = []; machineBarSaved.value = null; overview = pmOn; navigate.mockClear(); desk.value = false })
 const mount = async () => {
   const w = await mountSuspended(BoardView)
   mounted = w
@@ -107,6 +112,26 @@ it('going back to the board paints its last cards before the read answers', asyn
     expect(w.find('[data-testid="board-skeleton"]').exists()).toBe(false)
   }
   finally { hang = false }
+})
+
+it('project management off: the board goes on to Settings › Projects, unless the user left before the overview answered', async () => {
+  const router = useRouter()
+  const before = router.currentRoute.value.fullPath
+  desk.value = true // a computer: leaving the home list does not keep its machine tab for the return (view-history.client.ts)
+  overview = () => ({ enabled: false, projects: [], templates: [] })
+  mounted = await mountSuspended(BoardView)
+  await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith('/settings?section=projects', { replace: true }))
+  mounted.unmount(); navigate.mockClear()
+  // Board, then another page right away: the late answer does not take the user back.
+  let answer: ((v: unknown) => void) | undefined
+  overview = () => new Promise((r) => { answer = r })
+  mounted = await mountSuspended(BoardView)
+  await vi.waitFor(() => expect(answer).toBeDefined())
+  await router.push('/elsewhere') // no page of its own: nothing else mounts
+  answer!({ enabled: false, projects: [], templates: [] })
+  await new Promise(r => setTimeout(r, 50))
+  expect(navigate).not.toHaveBeenCalled()
+  await router.replace(before) // where the other tests mount the board
 })
 
 it('a poll tick skips while the board read is in flight', async () => {
@@ -407,7 +432,8 @@ it('the board\'s project is preselected; a task after others posts them and its 
 
 it('Start on a To do card (menu and sheet) says the server\'s refusal; a task after an open one shows what it waits for instead', async () => {
   board.cards[0] = cardOf(task('VIB-1', initialState(), { type: 'simple', state: 'todo' }), planSteps(vibe, { type: 'simple' }), [])
-  board.cards.push(coTask(task('CO-3', initialState(), { state: 'todo', after: 'CO-1' })))
+  // VIB-1: another project's (a coordinator that reaches it linked it): its key badge.
+  board.cards.push(coTask(task('CO-3', initialState(), { state: 'todo', after: 'CO-1,VIB-1' })))
   refuse = 'Autopilot limit: 2 tasks working at most'
   const w = await mountSuspended(BoardView)
   mounted = w
@@ -417,11 +443,13 @@ it('Start on a To do card (menu and sheet) says the server\'s refusal; a task af
   ;(menuState.items.find(i => 'label' in i && i.label === 'Start') as { run: () => void }).run()
   await vi.waitFor(() => expect(w.find('.error').text()).toBe(refuse))
   expect(posts).toEqual([{ url: '/api/pm/task-start', body: { id: 'VIB-1' } }])
-  expect(card(w, 'CO-3').find('[data-testid="board-waits"]').text()).toBe('Waits for CO-1')
+  expect(card(w, 'CO-3').find('[data-testid="board-waits"]').text()).toBe('Waits for CO-1, VIB-1')
+  expect(card(w, 'CO-3').find('[data-testid="board-waits"] [data-testid="project-badge"]').text()).toBe('VIB-1')
   expect(await menu('CO-3')).not.toContain('Start')
   menuState.open = false
   await card(w, 'CO-3').trigger('click')
-  await vi.waitFor(() => expect(document.querySelector('[data-testid="task-waits"]')?.textContent).toBe('Starts once CO-1 is done.'))
+  await vi.waitFor(() => expect(document.querySelector('[data-testid="task-waits"]')?.textContent).toBe('Starts once CO-1, VIB-1 are done.'))
+  expect(document.querySelector('[data-testid="task-waits"] [data-testid="project-badge"]')?.textContent).toBe('VIB-1')
   expect(document.querySelector('[data-testid="task-start"]')).toBeNull()
 })
 

@@ -7,6 +7,8 @@ import { afterIds, mergeAfterIds } from './advance'
 import { parseFiles } from './files'
 import { parsePlanPath, parseRefs } from './planRefs'
 import { coordinatorKey } from './workspace'
+import { projectPlace } from './places'
+import { REACH_SETTING, reachLevel } from './reach'
 import type { Project } from './project'
 import type { Task } from './run'
 
@@ -95,10 +97,16 @@ export function parsePlan(raw: unknown): Plan | { error: string } {
 // Why `after` (or `mergeAfter`) may not link this task (self: its id, once it
 // exists) to these: a task outside its project's workspace (or project), a
 // feature, or a cycle through after and mergeAfter together (each blocks it).
-export function afterRefusal(project: string, ids: string[], tasks: Pick<Task, 'id' | 'project' | 'after' | 'mergeAfter' | 'kind'>[], projects: Project[], self?: string, field: 'after' | 'mergeAfter' = 'after'): string | undefined {
+// actor: the coordinator's project that links them: when the task's project is
+// its own or one it reaches (Read or Act), a task of any of those may be named too.
+export function afterRefusal(project: string, ids: string[], tasks: Pick<Task, 'id' | 'project' | 'after' | 'mergeAfter' | 'kind'>[], projects: Project[], self?: string, field: 'after' | 'mergeAfter' = 'after', actor?: Pick<Project, 'key' | 'reach'>): string | undefined {
   const group = coordinatorKey(project, projects)
-  const out = ids.find(id => !tasks.some(t => t.id === id && t.kind !== 'feature' && coordinatorKey(t.project, projects) === group))
-  if (out) return `tasks of the same project or workspace, comma-separated (not ${out})`
+  const reached = (key: string) => !!actor && (coordinatorKey(key, projects) === actor.key || !!reachLevel(actor, key))
+  const linkable = (key: string) => coordinatorKey(key, projects) === group || (reached(project) && reached(key))
+  const out = ids.find(id => !tasks.some(t => t.id === id && t.kind !== 'feature' && linkable(t.project)))
+  const other = out ? tasks.find(t => t.id === out && t.kind !== 'feature') : undefined
+  if (other && actor && reached(project)) return `${out} belongs to project ${other.project}, which this coordinator does not reach: it needs Read or Act for ${other.project} in "${REACH_SETTING}", which only the user sets, in ${projectPlace(actor.key, 'general', true)}`
+  if (out) return `tasks of the same project or workspace${actor && reached(project) ? ', or of a project this coordinator reaches' : ''}, comma-separated (not ${out})`
   if (!self) return undefined
   const seen = new Set<string>(), todo = [...ids]
   for (let id = todo.pop(); id; id = todo.pop()) {

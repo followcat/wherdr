@@ -12,7 +12,6 @@
 import type { MachineInfo, Pane } from '#shared/types'
 import { type ReadySort, type Row, type RowGroup, createRowReuse, paneGroup, readyLists, rowGroup, sortReady, spaceRows, urgency } from '#shared/spaces'
 import { claudeApiShown, machineQuotaRows, quotaBlocks, quotaRows, tabQuotaRows } from '~/utils/quotas'
-import { longPress } from '~/utils/longPress'
 import { LIST_DEFAULT, LIST_MAX, LIST_MIN, LIST_RAIL, clampListWidth, listWidthCss, readListCollapsed, readListWidth, readStudioCollapsed, saveListCollapsed, saveListWidth, saveStudioCollapsed } from '~/utils/sideWidth'
 import { headerFold } from '~/utils/headerFold'
 import { sessionSwitcherHeaderWidth, waitingOutsideSession } from '~/utils/sessionTabs'
@@ -22,13 +21,13 @@ import { onceEvery } from '~/utils/onceEvery'
 import { listMode } from '~/utils/layoutMode'
 import { stateMachines } from '~/utils/homeGrouping'
 import { BAR_ALL, barMachineSelection } from '~/utils/machineBar'
-import { type CountGroup, countsTotal, tabCounts } from '~/utils/projectTabs'
+import { type CountGroup, countsTotal, projectFocusKeys, tabCounts, taskProject } from '~/utils/projectTabs'
+import type { TabEntry } from '~/components/HomeTabRow.vue'
 import { individualAgentRows, individualAgentTitle, isIndividualAgentRow } from '~/utils/homeAgentRows'
 import type { LocationQuery } from 'vue-router'
 import { createStudioRowReuse, isStudioGroup, studioGroupRows, studioRowGroup, withoutBacklotDaemons, type StudioHomeRow } from '~/utils/studioGroups'
-import { boardEntry } from '~/utils/boardEntry'
+import { BOARD_PATH } from '~/utils/boardEntry'
 import { groupTaskAgents } from '~/utils/taskAgentRow'
-import type { PmOverview } from '#shared/pm/project'
 import { studioQuery } from '#shared/appLinks'
 import { panePath } from '~/composables/useWorkspaces'
 import { createBacklotHostAdapter } from '~/backlot/adapter'
@@ -86,7 +85,9 @@ const armHomeDeadline = () => { clearTimeout(homeDeadline); homeLate.value = fal
 watch([() => st.value.ok, homeShown], ([ok, shown]) => { if (ok && shown && !homeListReady.value) armHomeDeadline() }, { immediate: true })
 onBeforeUnmount(() => clearTimeout(homeDeadline))
 const listShown = computed(() => homeListReady.value || (offlineView.value && netDown.value))
-const homeLoadError = computed(() => !listShown.value && st.value.ok && (homeLoadFailed() || homeLate.value))
+// Only with the live link up: a read failed while the network was still down
+// (a reloaded page, the state kept offline) keeps the skeletons, not the error.
+const homeLoadError = computed(() => !listShown.value && linkShown.value && st.value.ok && (homeLoadFailed() || homeLate.value))
 function retryHomeLoad() {
   resetHomeLoad()
   armHomeDeadline()
@@ -97,8 +98,15 @@ function retryHomeLoad() {
   if (p.quotas !== 'ok') reloadQuotas()
   homeRetryTick.value++
 }
+// Until the list is ready, every section not in yet (failed, or still pending:
+// a read sent offline may fail only later) reads again when the live link
+// comes up and on every wake (visible, pageshow, online, focus): no Try again
+// and no wait for the next poll once the network is back.
+watch([linkShown, socketWake], ([up]) => {
+  if (up && homeShown.value && !homeListReady.value && !homeSectionsLoaded()) retryHomeLoad()
+})
 const homeSkeleton = useDelayedFlag(computed(() => !listShown.value && !homeLoadError.value && !(linkShown.value && !st.value.ok && !!st.value.error)))
-const counts = computed(() => tabCounts(countedRows.value, countedCoordinators.value, machineBarSelection.value))
+const counts = computed(() => tabCounts(...counted(projectFocus.value), machineBarSelection.value))
 
 const conn = computed(() => {
   if (offlineView.value) return { ok: false, text: t('offline'), idle: false }
@@ -265,7 +273,7 @@ const stateAway = computed(() => stateShown.value.away.map(m => ({
 const mixed = computed(() => stateShown.value.online.length > 1)
 // A task's agent on an offline machine keeps its card, marked offline (AgentCard).
 const stateCards = computed(() => [...stateShown.value.online, ...stateShown.value.away].flatMap(m =>
-  studioRows(spaceRows(homeState.value, m.key)).filter(row => m.status === 'online' || (isIndividualAgentRow(row) && !!taskAgentOf(row.lead)))
+  studioRows(spaceRows(homeState.value, m.key)).filter(row => (m.status === 'online' || (isIndividualAgentRow(row) && !!taskAgentOf(row.lead))) && (!projectFocus.value || projectInFocus(rowProject(row))))
     .map(row => ({ row, machine: mixed.value ? machineName(m.key) || m.label : undefined }))))
 // Agents of the same task share one row, in the group of the most urgent one.
 const stateEntries = computed(() => groupTaskAgents(stateCards.value, c => (isIndividualAgentRow(c.row) ? taskAgentOf(c.row.lead)?.task : undefined), c => urgency(c.row.lead)))
@@ -279,29 +287,60 @@ const stateGroups = computed(() => groupsOf(stateEntries.value.map(e => e.lead.r
 // A tab counts what it lists (the same helper as the counters): the rows of
 // the list, not the terminals, and its running coordinators.
 const countGroup = (g: RowGroup): CountGroup => (g === 'unknown' ? 'ready' : g)
+// A task agent's row belongs to its task's project (project tabs); any other row to none.
+const rowProject = (r: StudioHomeRow) => (isIndividualAgentRow(r) ? taskProject(taskAgentOf(r.lead)?.task) : undefined)
 const countedRows = computed(() => standaloneRows(spaceRows(homeState.value)).filter(r => !paneStale(r.lead))
-  .map(r => ({ base: baseOfPane(r.lead), group: countGroup(rowGroup(r)) })))
+  .map(r => ({ base: baseOfPane(r.lead), group: countGroup(rowGroup(r)), project: rowProject(r) })))
 const countedCoordinators = computed(() => [
-  ...(alfredPane.value && !paneStale(alfredPane.value) ? [{ tabMachines: null, group: countGroup(paneGroup(alfredPane.value)) }] : []),
+  ...(alfredPane.value && !paneStale(alfredPane.value) ? [{ tabMachines: null, group: countGroup(paneGroup(alfredPane.value)), project: undefined }] : []),
   ...projectCoordinators.value.flatMap((c) => {
     const p = coordinatorPane(c)
     return p && !paneStale(p)
-      ? [{ tabMachines: projectTabPlaces.value.get(c.project) ?? null, group: c.proposal ? 'blocked' as const : countGroup(paneGroup(p)) }]
+      ? [{ tabMachines: projectTabPlaces.value.get(c.project) ?? null, group: c.proposal ? 'blocked' as const : countGroup(paneGroup(p)), project: c.project as string | undefined }]
       : []
   }),
 ])
-const barEntries = computed(() => machineBarShown.value.map((id) => {
-  const n = countsTotal(tabCounts(countedRows.value, countedCoordinators.value, barMachineSelection(id, machineGroups.value)))
-  if (id === BAR_ALL) return { id, label: t('All'), status: null, title: undefined, n }
+// What a tab counts, focused on some projects' keys (null: everything).
+const counted = (keys: Set<string> | null) => {
+  const only = <T extends { project?: string }>(list: T[]) => (keys ? list.filter(x => !!x.project && keys.has(x.project)) : list)
+  return [only(countedRows.value), only(countedCoordinators.value)] as const
+}
+// Machine tabs: with a project picked, they count its work and dim where it has none.
+const barEntries = computed<TabEntry[]>(() => machineBarShown.value.map((id) => {
+  const n = countsTotal(tabCounts(...counted(projectFocus.value), barMachineSelection(id, machineGroups.value)))
+  const none = !!projectFocus.value && id !== BAR_ALL && !n
+  if (id === BAR_ALL) return { id, label: t('All'), status: null, title: undefined, n, group: false }
   const group = machineGroups.value.find(g => g.id === id)
-  if (group) return { id, label: group.name, status: null, title: group.name, n }
+  if (group) return { id, label: group.name, status: null, title: group.name, n, group: true, none }
   // A single machine Herdr's state does not list: the one shown in the session row.
   const listed = machines.value.filter(m => baseKeyOf(m) === id)
   const mine = listed.length ? listed : id === soloMachine.value.key ? [soloMachine.value] : []
   const status: MachineInfo['status'] = mine.some(m => m.status === 'online') ? 'online' : mine.some(m => m.status === 'connecting') ? 'connecting' : 'offline'
   const label = (listed.length ? machineName(listed[0]!.key) : mine[0]?.label) || id || t('This machine')
-  return { id, label, status, title: `${label} · ${t(STATE_LABEL[status])}`, n }
+  return { id, label, status, title: `${label} · ${t(STATE_LABEL[status])}`, n, group: false, none }
 }))
+// Project tabs (useProjectBar.ts), above the coordinators: each counts its work on the machine tab.
+const projectEntries = computed<TabEntry[]>(() => projectBarShown.value.map((id) => {
+  const n = countsTotal(tabCounts(...counted(projectFocusKeys(id, projectGroupsOnRow.value, projectCoordinators.value)), machineBarSelection.value))
+  if (id === BAR_ALL) return { id, label: t('All'), status: null, n, group: false }
+  const group = projectGroups.value.find(g => g.id === id)
+  const c = projectCoordinators.value.find(x => x.project === id)
+  const label = group?.name ?? c?.name ?? id
+  return { id, label, title: label, status: null, n, group: !!group, color: c?.color, workspace: !!c?.workspace, none: !n }
+}))
+function pickProject(id: string) {
+  if (id === projectBarPick.value) homeScroll.value?.scrollTo({ top: 0 })
+  haptic()
+  projectBarSaved.value = id
+}
+// The project picked has nothing on this machine tab: where it runs instead.
+const projectHere = (id: string) => [...projectFocus.value ?? []].some(k => projectTabPlaces.value.has(k) && projectOnBarItem(k, id))
+const focusEmpty = computed(() => !!projectFocus.value && machineBarPick.value !== BAR_ALL && !barEntries.value.find(b => b.id === machineBarPick.value)?.n && !projectHere(machineBarPick.value ?? BAR_ALL))
+const focusPlaces = computed(() => barEntries.value.filter(b => b.id !== BAR_ALL && !b.group && (b.n || projectHere(b.id))))
+const focusMessage = computed(() => {
+  const name = projectEntries.value.find(p => p.id === projectBarPick.value)?.label, tab = barEntries.value.find(b => b.id === machineBarPick.value)?.label
+  return [tl(`${name} has nothing on ${tab}.`), focusPlaces.value.length ? tl(`It runs on ${focusPlaces.value.map(b => b.label).join(', ')}.`) : ''].filter(Boolean).join(' ')
+})
 // The machine a bar item stands for (a named session counts as its machine):
 // the base machine itself when Herdr lists it, else its first session.
 function barMachine(id: string): MachineInfo | null {
@@ -320,21 +359,6 @@ function barMenuItems(id: string): MenuItem[] {
   }
   const m = barMachine(id)
   return m ? machineMenuItems(m) : []
-}
-let barPressed: { id: string, label: string } | null = null
-const barLp = longPress({
-  onPress: () => {
-    const items = barPressed ? barMenuItems(barPressed.id) : []
-    if (!barPressed || !items.length) return
-    haptic()
-    openMenu(items, barPressed.label)
-  },
-})
-// Touch or narrow screen only: otherwise the floating context menu handles it.
-function onBarDown(e: PointerEvent, id: string, label: string) {
-  if (!sheetMenus.value) return
-  barPressed = { id, label }
-  barLp.down(e)
 }
 // A single tab, or "All" and the only machine (the same list): no bar.
 const barShown = computed(() => {
@@ -355,21 +379,11 @@ function retireHomeContent(el: Element) {
   el.setAttribute('aria-hidden', 'true')
 }
 const switchMachineConversation = useMachineConversation()
-function pickBar(id: string, event?: MouseEvent) {
-  if (barLp.swallowClick()) return
+function pickBar(id: string) {
   if (id === machineBarPick.value) homeScroll.value?.scrollTo({ top: 0 })
   haptic()
   pickMachineBar(id)
   switchMachineConversation()
-  const button = event?.currentTarget as HTMLElement | null
-  requestAnimationFrame(() => (button ?? Array.from(homeRoot.value?.querySelectorAll<HTMLElement>('.machine-bar-item') ?? []).find(b => b.dataset.barId === id))?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }))
-}
-// A mouse wheel scrolls the bar sideways when it overflows (narrow sidebar).
-function onBarWheel(e: WheelEvent) {
-  const bar = e.currentTarget as HTMLElement
-  if (!e.deltaY || Math.abs(e.deltaX) > Math.abs(e.deltaY) || bar.scrollWidth <= bar.clientWidth) return
-  e.preventDefault()
-  bar.scrollLeft += e.deltaY
 }
 const soloMachine = computed<MachineInfo>(() => machines.value[0] || {
   key: '', label: hostLabel.value || 'herdr', local: true, status: st.value.ok ? 'online' : 'offline',
@@ -473,12 +487,9 @@ function headerMenuItems(): MenuItem[] {
     ...(f.has('board') ? [{ label: tl('Board', 'Tableau'), icon: 'i-lucide-square-kanban', run: openBoard }] : []),
   ]
 }
-// Board: read whether project management is on and has a project at click time
-// (it changes in Settings), and open the board or Settings › Projects.
-async function openBoard() {
-  const o = await api<PmOverview>('/api/pm/overview').catch(() => null)
-  await navigateTo(boardEntry(o))
-}
+// Board: opens at once; the board itself goes on to Settings › Projects when
+// project management is off or has no project (BoardView.vue).
+function openBoard() { return navigateTo(BOARD_PATH) }
 function newAgent() {
   haptic()
   newAgentOpen.value = true
@@ -630,25 +641,7 @@ function resetListWidth() {
     </header>
 
     <AwakePending />
-    <nav v-if="barShown" class="machine-bar" :aria-label="tl('Machines shown', 'Machines affichées')" @wheel="onBarWheel">
-      <UContextMenu
-        v-for="b in barEntries" :key="b.id" :disabled="sheetMenus || b.id === BAR_ALL"
-        :items="sheetMenus || b.id === BAR_ALL ? [] : toDropdown(barMenuItems(b.id))" :ui="{ content: 'hw-dropdown' }"
-      >
-        <button
-          type="button" class="machine-bar-item" :class="[b.status, { on: b.id === machineBarPick }]" :data-bar-id="b.id"
-          :aria-pressed="b.id === machineBarPick" :title="b.title"
-          @pointerdown="onBarDown($event, b.id, b.label)" @pointermove="barLp.move" @pointerup="barLp.cancel" @pointercancel="barLp.cancel"
-          @contextmenu="sheetMenus && $event.preventDefault()" @click="pickBar(b.id, $event)"
-        >
-          <UIcon v-if="machineGroups.some(g => g.id === b.id)" name="i-lucide-group" class="machine-bar-group" aria-hidden="true" />
-          <i v-if="b.status" class="machine-bar-state" aria-hidden="true" />
-          <span class="machine-bar-label">{{ b.label }}</span>
-          <b class="machine-bar-count">{{ b.n }}</b>
-        </button>
-      </UContextMenu>
-      <span class="machine-bar-indicator" aria-hidden="true" />
-    </nav>
+    <HomeTabRow v-if="barShown" :entries="barEntries" :pick="machineBarPick" :bar-style="machineBarStyle" :label="tl('Machines shown', 'Machines affichées')" testid="machine-bar" :menu="barMenuItems" @pick="pickBar" />
     <div class="home-content">
     <Transition :name="swipeDirection < 0 ? 'home-next' : 'home-prev'" @before-leave="retireHomeContent">
     <div :key="machineBarPick ?? BAR_ALL" ref="homeScroll" class="scroll">
@@ -674,6 +667,14 @@ function resetListWidth() {
       <div v-show="listShown && !homeSkeleton" data-testid="home-sections">
       <!-- Reviews first: right under Alfred, above a long Coordinators section. -->
       <AlfredRow v-if="st.ok" />
+      <!-- Project tabs: a tap focuses everything under them on that project. -->
+      <HomeTabRow v-if="st.ok && projectRowShown" :entries="projectEntries" :pick="projectBarPick" :bar-style="projectBarStyle" :label="tl('Projects shown')" testid="project-bar" @pick="pickProject" />
+      <div v-if="focusEmpty" class="focus-empty" data-testid="project-focus-empty">
+        <p>{{ focusMessage }}</p>
+        <div class="focus-empty-acts">
+          <UButton v-for="b in [{ id: BAR_ALL, label: tl('All machines') }, ...focusPlaces]" :key="b.id" color="neutral" variant="outline" size="lg" @click="pickBar(b.id)">{{ b.label }}</UButton>
+        </div>
+      </div>
       <NeedsYouCard v-if="st.ok" />
       <ReviewCard v-if="st.ok" />
       <CoordinatorsSection v-if="st.ok" />
@@ -706,7 +707,7 @@ function resetListWidth() {
           <p class="muted">{{ tl('Start one here, or with', 'Lance-en un ici, ou avec') }} <code>hc</code> {{ t('in a terminal.') }}</p>
         </div>
       </div>
-      <p v-else-if="onlineMachines.length && !stateGroups.length" class="machine-empty state-empty">{{ t('No agents yet.') }}</p>
+      <p v-else-if="onlineMachines.length && !stateGroups.length && !focusEmpty" class="machine-empty state-empty">{{ t('No agents yet.') }}</p>
       <!-- No agent row (Alfred and coordinators have their own): the first project's setup, while there is none. -->
       <HomeSetupHint v-if="st.ok && !stateGroups.length" />
       </div>

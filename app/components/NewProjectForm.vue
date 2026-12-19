@@ -101,6 +101,7 @@ const notes = {
 
 <template>
   <div class="coord-new" data-testid="coordinator-form">
+    <KeyWord word="project" choice class="coord-words" />
     <template v-if="machines">
       <label class="field-label">{{ t('Machine') }}</label>
       <MachineChoice :machines="machines" :model-value="machine" @pick="m => emit('machine', m)" />
@@ -201,6 +202,7 @@ const notes = {
 .coord-note { margin: 14px 2px 0; font-size: 14px; color: var(--text-2); }
 .coord-note a, .coord-hint a { color: var(--mauve); text-decoration: underline; }
 .coord-hint { margin: 8px 2px 0; font-size: 13px; }
+.coord-words { margin: 0 2px 12px; }
 .restart-toggle { display: flex; align-items: center; gap: 6px; min-height: 32px; text-align: left; }
 .restart-chevron { flex: none; width: 14px; height: 14px; color: var(--dim); transition: transform .15s; }
 .restart-chevron.open { transform: rotate(180deg); }

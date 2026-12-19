@@ -36,7 +36,7 @@ export const machines = (): MachineInfo[] => [
 ]
 
 export const MODELS: Record<string, ModelInfo> = {
-  claude: { id: 'claude-sonnet-4-5', label: 'Sonnet 4.5', effort: 'high' },
+  claude: { id: 'claude-opus-5-5', label: 'Opus 5.5', effort: 'high' },
   codex: { id: 'gpt-5-codex', label: 'GPT-5 Codex', effort: 'medium' },
   omp: { id: 'claude-opus-4-1', label: 'Opus 4.1', effort: 'medium' },
 }
@@ -136,10 +136,10 @@ export const jobs = (now: number, pane: string): BackgroundJob[] => pane === WEB
 // The task agents' rows (GET /api/pm/agents): Codex on its task (by address),
 // omp fixing red CI (by its task and role labels, as after a restart).
 export const taskAgents = (): Record<string, TaskAgent> => ({
-  'demo/codex': { task: 'API-12', shown: 'API-12', title: 'Per-key rate limits on the public API', role: 'dev' },
-  'API-13#worker': { task: 'API-13', shown: 'API-13', title: 'Fix the flaky CSV export test', role: 'dev' },
-  'demo/claude-web': { task: 'WEB-7', shown: 'WEB-7', title: 'Dark mode toggle on the settings page', role: 'dev' },
-  'mac-mini/docs': { task: 'DOCS-4', shown: 'DOCS-4', title: 'Search across the guides', role: 'dev' },
+  'demo/codex': { task: 'API-12', shown: 'API-12', title: 'Per-key rate limits on the public API', role: 'dev', step: 'work' },
+  'API-13#worker': { task: 'API-13', shown: 'API-13', title: 'Fix the flaky CSV export test', role: 'dev', step: 'work' },
+  'demo/claude-web': { task: 'WEB-7', shown: 'WEB-7', title: 'Dark mode toggle on the settings page', role: 'dev', step: 'work' },
+  'mac-mini/docs': { task: 'DOCS-4', shown: 'DOCS-4', title: 'Search across the guides', role: 'dev', step: 'work' },
 })
 
 // The notes the agents wrote (GET /api/notes, NotesPanel.vue).

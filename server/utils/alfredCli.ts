@@ -27,6 +27,7 @@ import { UI_TARGETS } from '../../shared/uiTargets'
 import { saveProjectGuards } from './pmProject'
 import { coordinatorKey, workspaceInput } from '../../shared/pm/workspace'
 import { checkMachine } from './pmReady'
+import { homeMoveRefusal, moveHome } from './pmHomeMove'
 import { projectPlace } from '../../shared/pm/places'
 import { EXAMPLES } from '../../shared/pm/examples'
 import { DATA_DIR } from './env'
@@ -354,6 +355,14 @@ async function alfredCommand(deps: Deps, argv: unknown, input: unknown, card?: s
       const mk = m?.key ?? (cmd.action === 'remove' && allowed.includes(cmd.machine) ? cmd.machine : undefined)
       if (mk === undefined) throw new HerdrError('not_found', `Unknown machine ${cmd.machine} (see wherdr alfred machines)`)
       if (mk === p.machine) throw new HerdrError('bad_input', `${machineName(mk)} is the project's own machine`)
+      if (cmd.action === 'home') {
+        const { refused } = await homeMoveRefusal(deps, p.key, mk)
+        if (refused) throw new HerdrError('refused', `${machineName(mk)} cannot be the Home of ${p.key}: ${refused}`)
+        return change({
+          change: [`project ${p.key}: its Home moves from ${machineName(p.machine)} to ${machineName(mk)}, its folder there ${p.clones![mk]}`, `its coordinator's memory and notes are copied there; a running coordinator starts there in a new session`, `${machineName(p.machine)} stays one of its machines; tasks already started stay where they are`],
+          remote: remoteOf(mk) ?? remoteOf(p.machine),
+        }, () => moveHome(deps, p.key, mk, deps.urls, ALFRED))
+      }
       if (cmd.action === 'remove') {
         if (!allowed.includes(mk)) return { unchanged: true, project: p.key, machines: allowedMachines(p).map(machineName) }
         return change({ change: [`project ${p.key}: its tasks no longer start on ${machineName(mk)} (tasks already there stay)`] },

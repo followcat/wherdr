@@ -97,7 +97,7 @@ async function create() {
 
 <template>
   <form v-show="!browsing" :id="id" class="sheet-form" data-testid="add-workspace" novalidate @submit.prevent="create">
-    <p class="muted ws-hint">{{ tl('A workspace\'s coordinator runs the repositories cloned under its root folder, for work that spans several of them.') }}</p>
+    <KeyWord word="workspace" choice class="ws-words" />
     <label class="field-label" :for="`${id}-name`">{{ tl('Name') }}</label>
     <UInput :id="`${id}-name`" v-model="name" size="xl" class="w-full" maxlength="60" data-testid="add-workspace-name" />
     <p v-if="shown('name')" class="form-error">{{ shown('name') }}</p>
@@ -136,6 +136,7 @@ async function create() {
 
 <style scoped>
 .ws-hint { margin: 6px 2px 10px; font-size: 13px; }
+.ws-words { margin: 0 2px 10px; }
 .ws-machines { display: grid; gap: 10px; }
 .ws-machine { display: grid; gap: 6px; }
 .ws-root { display: flex; gap: 8px; }

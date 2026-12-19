@@ -99,8 +99,14 @@ exit 0`
 // Folders and files never read (see the top): resolved on the machine itself.
 // ~/wherdr/data: a v2 install's data folder (its auth.json), next to v3's.
 const PROTECTED_HOME = ['.ssh', '.config/herdr', '.config/gh', 'wherdr/data']
-// Agents' credentials, in the home folder of every machine.
-const PROTECTED_HOME_FILES = ['.claude/.credentials.json', '.codex/auth.json']
+// Agents' credentials, in the home folder of every machine (omp keeps its
+// logins in agent.db, recent writes in its -wal file).
+const PROTECTED_HOME_FILES = [
+  '.claude/.credentials.json', '.codex/auth.json', '.pi/agent/auth.json',
+  '.omp/agent/agent.db', '.omp/agent/agent.db-wal',
+  '.gemini/oauth_creds.json', '.qwen/oauth_creds.json', '.config/cursor/auth.json',
+  '.local/share/opencode/auth.json', '.factory/auth.json', '.local/share/amp/secrets.json',
+]
 // herdr-core's state (the same folder on Linux and macOS), all but each
 // session's `files` folder, where photos and attached files are put for the agent.
 const CORE_STATE = '.local/state/herdr-core'

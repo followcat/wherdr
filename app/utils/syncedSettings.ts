@@ -4,7 +4,7 @@
 // once. A change is written to the copy and sent to the server shortly after;
 // a value from the server (load, or another device's change over /ws/events)
 // updates the copy and the bound settings without being sent back.
-import { SYNCED_SETTINGS, isSyncedSetting, type SettingsMap, type SettingsPatch, type SyncedSetting } from '../../shared/settings'
+import { RENAMED_SETTINGS, SYNCED_SETTINGS, isSyncedSetting, renamedSetting, type SettingsMap, type SettingsPatch, type SyncedSetting } from '../../shared/settings'
 
 export interface LocalStore {
   get: (key: string) => string | null
@@ -31,7 +31,10 @@ function readPending(raw: string | null): Map<SyncedSetting, string | null> {
   try {
     const v: unknown = JSON.parse(raw || '{}')
     if (v && typeof v === 'object' && !Array.isArray(v)) {
-      for (const [key, value] of Object.entries(v)) {
+      // A renamed key's change goes out under its new name, unless one is pending there too.
+      for (const [stored, value] of Object.entries(v)) {
+        const key = renamedSetting(stored)
+        if (key !== stored && Object.hasOwn(v, key)) continue
         if (isSyncedSetting(key) && (value === null || typeof value === 'string')) out.set(key, value)
       }
     }
@@ -41,6 +44,13 @@ function readPending(raw: string | null): Map<SyncedSetting, string | null> {
 
 export function createSettingsSync(opts: { local: LocalStore, transport?: SettingsTransport, delay?: number }) {
   const { local } = opts
+  // The copy of a renamed key (shared/settings.ts) moves to its new name, unless that one is set.
+  for (const [old, key] of Object.entries(RENAMED_SETTINGS)) {
+    const raw = local.get(old)
+    if (raw === null) continue
+    if (local.get(key) === null) local.set(key, raw)
+    local.remove(old)
+  }
   let transport = opts.transport
   const delay = opts.delay ?? 300
   const appliers = new Map<string, Set<SettingApplier>>()

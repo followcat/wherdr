@@ -19,7 +19,7 @@ import type { PmStore } from './pmStore'
 type Deps = CoreAdminDeps & { store: PmStore }
 
 // from: the plan's file (--from, a path under the workspace's root) instead of input.
-export async function splitFeature(deps: Deps, ws: Project | undefined, feature: Task, input: unknown, { by, origin, from }: { by: string, origin: 'user' | 'coordinator', from?: string }, start: (t: Task) => Promise<unknown>) {
+export async function splitFeature(deps: Deps, ws: Project | undefined, feature: Task, input: unknown, { by, origin, from, actor }: { by: string, origin: 'user' | 'coordinator', from?: string, actor?: Project }, start: (t: Task) => Promise<unknown>) {
   if (!ws || !isWorkspace(ws) || feature.kind !== 'feature') throw new HerdrError('bad_input', `${feature.id} is not a workspace's feature`)
   let text = String(input ?? '')
   if (from) {
@@ -54,7 +54,7 @@ export async function splitFeature(deps: Deps, ws: Project | undefined, feature:
     const w = where[i]!, types = (await store.workflow('key' in w ? w.key : ws.key))?.taskTypes
     if (types && !Object.hasOwn(types, t.type)) throw new HerdrError('bad_input', `${t.repo}: no task type "${t.type}": ${Object.keys(types).join(', ')}`)
     for (const k of ['after', 'mergeAfter'] as const) {
-      const outside = afterRefusal(ws.key, t[k].filter(a => !plan.tasks.some(x => x.repo === a)).map(a => storedTaskId(list, a) ?? a), all, list)
+      const outside = afterRefusal(ws.key, t[k].filter(a => !plan.tasks.some(x => x.repo === a)).map(a => storedTaskId(list, a) ?? a), all, list, undefined, k, actor)
       if (outside) throw new HerdrError('bad_input', `${t.repo}: ${k}: ${outside}`)
     }
   }
@@ -65,7 +65,7 @@ export async function splitFeature(deps: Deps, ws: Project | undefined, feature:
     const keyOf = (w: typeof where[number]) => ('key' in w ? w.key : adopted.find(a => a.repo === w.repo)!.key)
     const index = (repo: string) => plan.tasks.findIndex(t => t.repo === repo)
     const { feature: split, tasks } = await store.splitFeature(feature.id, plan.tasks.map((t, i) => ({
-      project: keyOf(where[i]!), title: t.title, type: t.type, description: t.description, files: t.files, refs: t.refs, origin, addedBy: ws.key,
+      project: keyOf(where[i]!), title: t.title, type: t.type, description: t.description, files: t.files, refs: t.refs, origin, addedBy: actor?.key ?? ws.key,
       after: t.after.filter(a => index(a) < 0).join(','), afterIndex: t.after.map(index).filter(x => x >= 0),
       mergeAfter: t.mergeAfter.filter(a => index(a) < 0).join(','), mergeAfterIndex: t.mergeAfter.map(index).filter(x => x >= 0),
     })), plan.order, by, plan.file)

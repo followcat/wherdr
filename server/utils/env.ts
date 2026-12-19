@@ -52,7 +52,7 @@ export const UPLOAD_TTL_MS = 7 * 86400000
 // Other files attached to a message (PDF, text, code…): same 7-day purge.
 export const ATTACH_DIR = env.ATTACH_DIR || path.join(HOME, '.cache/herdr-web/files')
 // Arguments to "resume the last conversation" at launch.
-export const RESUME_ARGS: Record<string, string[]> = { claude: ['--continue'], codex: ['resume', '--last'] }
+export const RESUME_ARGS: Record<string, string[]> = { claude: ['--continue'], codex: ['resume', '--last'], pi: ['--continue'] }
 
 // Herdr identifiers: w1…w9, wA, wB… (not only digits), prefixed with
 // "<machine>~" for a remote machine (see shared/ids.ts).

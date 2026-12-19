@@ -1,4 +1,4 @@
-import { gestureAxis, gestureCommits, gestureOffset, gestureTarget, wheelGesture } from '~/utils/tabGesture'
+import { gestureAxis, gestureCommits, gestureOffset, gestureTarget, swipeBlocked, wheelGesture } from '~/utils/tabGesture'
 
 // Touch previews the current panel; Vue completes the release transition.
 export function useHomeSwipe(root: Ref<HTMLElement | null>, ids: () => string[], current: () => string | null, commit: (id: string) => void) {
@@ -14,7 +14,7 @@ export function useHomeSwipe(root: Ref<HTMLElement | null>, ids: () => string[],
     const reduced = matchMedia('(prefers-reduced-motion: reduce)')
     const width = () => viewport.clientWidth
     function indicate(offset = 0) {
-      const bar = el.querySelector<HTMLElement>('.machine-bar'), indicator = el.querySelector<HTMLElement>('.machine-bar-indicator')
+      const bar = el.querySelector<HTMLElement>('.machine-bar-row .machine-bar'), indicator = el.querySelector<HTMLElement>('.machine-bar-row .machine-bar-indicator')
       if (!bar || !indicator) return
       const buttons = Array.from(bar.querySelectorAll<HTMLElement>('.machine-bar-item'))
       const index = ids().indexOf(current() ?? ''), from = buttons[index]
@@ -51,14 +51,8 @@ export function useHomeSwipe(root: Ref<HTMLElement | null>, ids: () => string[],
       }
       return false
     }
-    function excluded(node: HTMLElement | null, wheel = false) {
-      if (node?.closest('input, textarea, select, [contenteditable], [role="slider"]') || (!wheel && node?.closest('.machine-bar'))) return true
-      while (node && node !== document.body) {
-        if (!(wheel && node.classList.contains('machine-bar')) && node.scrollWidth > node.clientWidth + 2 && /auto|scroll/.test(getComputedStyle(node).overflowX)) return true
-        node = node.parentElement
-      }
-      return false
-    }
+    // The tabs row only scrolls itself: a swipe switches tabs under it.
+    const excluded = (node: HTMLElement | null) => swipeBlocked(node, n => getComputedStyle(n as HTMLElement).overflowX, document.body)
     function down(e: TouchEvent) {
       if (e.touches.length !== 1) { cancel(); return }
       const t = e.touches[0]!
@@ -105,7 +99,7 @@ export function useHomeSwipe(root: Ref<HTMLElement | null>, ids: () => string[],
       if (e.ctrlKey || start) return
       // Wheel transactions can retain a stale target after the list changes.
       const hit = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null
-      if (!hit?.closest('#home, #placeholder') || excluded(hit, true)) return
+      if (!hit?.closest('#home, #placeholder') || excluded(hit)) return
       const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerWidth : 1
       // Source timestamps keep a render stall from splitting the input stream.
       const state = wheel(e.deltaX * unit, e.deltaY * unit, e.timeStamp, (e as WheelEvent & { momentum?: boolean }).momentum, width())

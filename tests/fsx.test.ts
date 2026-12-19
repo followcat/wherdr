@@ -1,5 +1,9 @@
+import { execFile } from 'node:child_process'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { createShellFs, FsError, READ_CHUNK, READ_LIMIT, type ExecResult, type ShellExec } from '../server/utils/fsx'
+import { createShellFs, FsError, localFs, READ_CHUNK, READ_LIMIT, type ExecResult, type ShellExec } from '../server/utils/fsx'
 
 const failing: ShellExec = async () => { throw new Error('no exec expected') }
 const reply = (stdout: Buffer, extra: Partial<ExecResult> = {}): ExecResult => ({ code: 0, stdout, stderr: '', ...extra })
@@ -101,5 +105,70 @@ describe('the read bounds of a remote file system', () => {
     }
     expect((await createShellFs(exec).read('/home/alice/line.jsonl', 0, 99)).toString()).toBe('abc')
     expect(seen).toEqual([99])
+  })
+})
+
+describe('link-aware lstat across localFs and createShellFs', () => {
+  const realSh: ShellExec = (script, args = [], opts = {}) =>
+    new Promise(resolve => execFile('sh', ['-c', script, 'sh', ...args], { encoding: 'buffer', timeout: opts.timeoutMs, maxBuffer: opts.maxBytes ? opts.maxBytes * 2 : undefined },
+      (err, stdout, stderr) => resolve({ code: err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1) : 0, stdout, stderr: stderr.toString('utf8') })))
+
+  it.each([
+    ['localFs', localFs],
+    ['createShellFs', createShellFs(realSh)],
+  ])('reports regular files, directories, symlinks, chains, dangling links, loops, and missing paths (%s)', async (_label, fs) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'hw-fsx-lstat-'))
+    try {
+      const realDir = realpathSync(dir)
+      const subA = path.join(dir, 'a')
+      const subB = path.join(dir, 'b')
+      const fakeJsonlDir = path.join(dir, 'dir.jsonl')
+      mkdirSync(subA)
+      mkdirSync(subB)
+      mkdirSync(fakeJsonlDir)
+      const jsonl = path.join(subA, 'real.jsonl')
+      const secret = path.join(dir, 'auth.json')
+      writeFileSync(jsonl, '{"type":"session"}\n')
+      writeFileSync(secret, '{"token":"secret"}\n')
+      const linkDir = path.join(dir, 'link-b')
+      symlinkSync(subB, linkDir)
+      const okLink = path.join(subB, 'alias.jsonl')
+      symlinkSync('../a/real.jsonl', okLink)
+      const badLink = path.join(dir, 'evil.jsonl')
+      symlinkSync(secret, badLink)
+      const hop2 = path.join(dir, 'hop2.jsonl')
+      const hop1 = path.join(dir, 'hop1.jsonl')
+      symlinkSync(secret, hop2)
+      symlinkSync(hop2, hop1)
+      const dangling = path.join(dir, 'dangling.jsonl')
+      symlinkSync(path.join(dir, 'missing.jsonl'), dangling)
+      const loopA = path.join(dir, 'loopA.jsonl')
+      const loopB = path.join(dir, 'loopB.jsonl')
+      symlinkSync(loopB, loopA)
+      symlinkSync(loopA, loopB)
+      const dirLink = path.join(dir, 'dirlink.jsonl')
+      symlinkSync(fakeJsonlDir, dirLink)
+
+      expect(await fs.lstat!(jsonl)).toEqual({ isFile: true, isDir: false, isSymbolicLink: false })
+      expect(await fs.lstat!(fakeJsonlDir)).toEqual({ isFile: false, isDir: true, isSymbolicLink: false })
+      expect(await fs.lstat!(path.join(linkDir, 'alias.jsonl'))).toEqual({
+        isFile: true, isDir: false, isSymbolicLink: true, target: path.join(realDir, 'a', 'real.jsonl'),
+      })
+      expect(await fs.lstat!(badLink)).toEqual({
+        isFile: true, isDir: false, isSymbolicLink: true, target: path.join(realDir, 'auth.json'),
+      })
+      expect(await fs.lstat!(hop1)).toEqual({
+        isFile: true, isDir: false, isSymbolicLink: true, target: path.join(realDir, 'auth.json'),
+      })
+      expect(await fs.lstat!(dangling)).toEqual({ isFile: false, isDir: false, isSymbolicLink: true })
+      expect(await fs.lstat!(loopA)).toEqual({ isFile: false, isDir: false, isSymbolicLink: true })
+      expect(await fs.lstat!(dirLink)).toEqual({
+        isFile: false, isDir: true, isSymbolicLink: true, target: path.join(realDir, 'dir.jsonl'),
+      })
+      const missingErr = await fs.lstat!(path.join(dir, 'nope.jsonl')).catch((e: unknown) => e)
+      expect((missingErr as { code?: string }).code).toBe('ENOENT')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

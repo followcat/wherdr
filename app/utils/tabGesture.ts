@@ -37,3 +37,14 @@ export function wheelGesture() {
   }
   return Object.assign(feed, { cancel: () => { used = true } })
 }
+// Where a Home swipe may not start: fields, the tabs row and its picker (a
+// swipe there scrolls the row), and anything that scrolls sideways itself.
+export const SWIPE_SKIP = 'input, textarea, select, [contenteditable], [role="slider"], .machine-bar-wrap, .machine-bar, .machine-bar-picker'
+export interface SwipeNode { closest: (selector: string) => unknown, scrollWidth: number, clientWidth: number, parentElement: SwipeNode | null }
+export function swipeBlocked(node: SwipeNode | null, overflowX: (node: SwipeNode) => string, stop: unknown = null) {
+  if (node?.closest(SWIPE_SKIP)) return true
+  for (; node && node !== stop; node = node.parentElement) {
+    if (node.scrollWidth > node.clientWidth + 2 && /auto|scroll/.test(overflowX(node))) return true
+  }
+  return false
+}

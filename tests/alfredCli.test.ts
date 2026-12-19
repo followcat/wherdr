@@ -62,6 +62,7 @@ describe('parseAlfredCommand', () => {
     expect(parseAlfredCommand(['project', 'template', 'WEB', 'example:common', '--propose', '--apply'])).toEqual({ error: '--propose or --apply, not both' })
     expect(parseAlfredCommand(['project', 'machine', 'add', 'web', 'Mac', '--clone', '~/project'])).toEqual({ name: 'project machine', apply: false, key: 'WEB', action: 'add', machine: 'Mac', clone: '~/project' })
     expect(parseAlfredCommand(['project', 'machine', 'remove', 'WEB', 'mac', '--apply'])).toEqual({ name: 'project machine', apply: true, key: 'WEB', action: 'remove', machine: 'mac' })
+    expect(parseAlfredCommand(['project', 'machine', 'home', 'WEB', 'mac'])).toEqual({ name: 'project machine', apply: false, key: 'WEB', action: 'home', machine: 'mac' })
     expect(parseAlfredCommand(['project', 'machine', 'add', 'WEB', 'mac'])).toEqual({ error: 'usage: wherdr alfred project machine add <KEY> <machine> --clone <folder> [--apply]' })
     expect(parseAlfredCommand(['project', 'machine', 'remove', 'WEB', 'mac', '--clone', '/x'])).toEqual({ error: '--clone is for add only' })
   })

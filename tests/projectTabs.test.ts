@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { BAR_ALL, barMachineSelection, type MachineGroup } from '../app/utils/machineBar'
-import { countsTotal, projectOnTab, projectsMatching, projectTabMachines, tabCounts, tabHolds } from '../app/utils/projectTabs'
+import { BAR_ALL, barMachineSelection, barPick, type MachineGroup } from '../app/utils/machineBar'
+import { barShownMachines, countsTotal, projectPickGone, projectOnTab, projectsMatching, projectTabMachines, projectTabsOnTab, tabCounts, tabHolds } from '../app/utils/projectTabs'
 import { readProjectTabs } from '../shared/settings'
 
 const groups: MachineGroup[] = [
@@ -121,5 +121,33 @@ describe('projects on a tab, then searched', () => {
     expect(found('SRC/SITE')).toEqual(['WEB'])
     expect(found('  ')).toEqual(['WEB', 'API'])
     expect(found('nothing')).toEqual([])
+  })
+})
+
+describe('project tabs on a machine tab', () => {
+  // home on '', devbox on Work's machine, spare on a machine with no tab, pinned on every tab.
+  const places = new Map<string, string[] | null>([['HOME', ['']], ['DEV', ['devbox']], ['SPARE', ['spare']], ['PIN', null]])
+  const pgroups = [{ id: '*group:a', projects: ['HOME', 'SPARE'] }, { id: '*group:b', projects: ['SPARE'] }]
+  const items = [BAR_ALL, 'HOME', 'DEV', 'SPARE', 'PIN', '*group:a', '*group:b']
+  const shownMachines = barShownMachines([BAR_ALL, '*group:personal', 'devbox'], groups)
+  const row = (selection: string[] | null) => projectTabsOnTab(items, pgroups, p => tabHolds(places.get(p), selection ?? shownMachines))
+
+  it('All lists the projects with a machine on the machine tabs; a tab or group only its own', () => {
+    expect(shownMachines).toEqual(['', 'laptop', 'devbox'])
+    expect(row(null)).toEqual([BAR_ALL, 'HOME', 'DEV', 'PIN', '*group:a'])
+    expect(row(barMachineSelection('devbox', groups))).toEqual([BAR_ALL, 'DEV', 'PIN'])
+    expect(row(barMachineSelection('*group:personal', groups))).toEqual([BAR_ALL, 'HOME', 'PIN', '*group:a'])
+    // Every machine unchecked: only a project pinned to every tab; the row off: every machine.
+    expect(projectTabsOnTab(items, pgroups, p => tabHolds(places.get(p), barShownMachines([BAR_ALL], groups)))).toEqual([BAR_ALL, 'PIN'])
+    expect(barShownMachines([], groups)).toBeNull()
+  })
+
+  it('a pick the machine tab no longer shows falls back to All', () => {
+    expect(barPick('HOME', row(barMachineSelection('devbox', groups)))).toBe(BAR_ALL)
+    expect(barPick('DEV', row(barMachineSelection('devbox', groups)))).toBe('DEV')
+    // Kept as All, also when the row hides (a single project left on the tab).
+    expect(projectPickGone('HOME', row(barMachineSelection('devbox', groups)))).toBe(true)
+    expect(projectPickGone('HOME', [BAR_ALL, 'HOME'])).toBe(false)
+    expect(projectPickGone(BAR_ALL, [])).toBe(false)
   })
 })

@@ -132,7 +132,7 @@ export async function machinesNow(deps: PmLaunchDeps, p: Project, now = Date.now
   const pace = await paceOf(deps.store, p, task, now).catch(() => undefined)
   const n = head ? busyNext(ap, counted, runs, now, { pace: pace?.verdict, holds }) : undefined
   const why = n ? ('why' in n ? n.why : undefined)
-    : task.held || (task.sameFiles ? sameFilesText(task.sameFiles) : coordinatorStartRefusal(ap, task, counted, runs, now, false, { engine: true }) ?? `${task.id} starts after ${task.after}`)
+    : task.held || (task.sameFiles ? sameFilesText(task.sameFiles) : coordinatorStartRefusal(ap, task, counted, runs, now, false, { engine: true, every: all }) ?? `${task.id} starts after ${task.after}`)
   const on = 'machine' in placed ? machines.find(m => m.key === placed.machine)?.label ?? placed.machine : undefined
   return { strategy, machines, next: showIds(projects, { task: task.id, title: task.title, weight, ...(on !== undefined ? { on } : { hold: 'hold' in placed ? placed.hold : '' }), ...(why ? { why } : {}) }) }
 }
@@ -144,8 +144,9 @@ export async function machinesNow(deps: PmLaunchDeps, p: Project, now = Date.now
 // tasks (features, no agent) are never started, so left out.
 export async function pilotOf(store: PmStore, projects: Project[], key: string) {
   const pk = coordinatorKey(key, projects), held = handledBy(pk, projects)
-  const all = (await store.tasks()).filter(t => held.some(x => x.key === t.project && !isWorkspace(x)))
-  return { ap: (await store.coordinator(pk))?.autopilot, all, held, holds: await slotsOf(store, held) }
+  // every: all projects' tasks, which a chain is read against (coordinatorStartRefusal).
+  const every = await store.tasks(), all = every.filter(t => held.some(x => x.key === t.project && !isWorkspace(x)))
+  return { ap: (await store.coordinator(pk))?.autopilot, all, every, held, holds: await slotsOf(store, held) }
 }
 
 export async function slotsOf(store: PmStore, projects: Project[]): Promise<SlotOf> {

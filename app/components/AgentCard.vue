@@ -318,5 +318,4 @@ onUnmounted(list.unmount)
 /* A reviewer kept between rounds: dimmed, not mistaken for an active agent. */
 .card.task-reserve .card-title, .card.task-reserve .card-state, .task-agent-line.reserve { opacity: .5; }
 .card.task-row .card-more-in { padding-left: 18px; }
-.card-state.offline { color: var(--dim); }
 </style>

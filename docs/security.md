@@ -51,7 +51,8 @@ only the routes listed in `shared/coreRoutes.ts` answer.
   subscriptions, the OpenRouter key), its settings (`wherdr.env`, which can hold
   `OPENROUTER_API_KEY`, and `wherdr.json`, in `WHERDR_DIR` and in `~/wherdr`), a v2 data folder
   next to v3 (`~/wherdr/data`, with its `auth.json`), `~/.ssh`, `~/.config/herdr`, `~/.config/gh`,
-  agents' credentials (`~/.claude/.credentials.json`, `~/.codex/auth.json`) or herdr-core's state
+  agents' credentials (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.pi/agent/auth.json`,
+  omp's `~/.omp/agent/agent.db`, Gemini's, Qwen's, Cursor's, OpenCode's, Droid's and Amp's login files) or herdr-core's state
   (`~/.local/state/herdr-core`, but each session's `files` folder, where photos and attached files
   go), on any machine, even through a symlink or inside a browsed project. For paths shown in conversations only, Settings › Security › **Also show
   protected files** (off by default) lifts this. Agents themselves can still read them: the lock

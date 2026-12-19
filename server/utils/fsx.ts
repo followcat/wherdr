@@ -11,6 +11,7 @@ const fsp = fs.promises
 // `ino`: inode number when known (a file replaced by another, even at the same
 // size and second, gets another one).
 export interface FsStat { size: number, mtimeMs: number, isFile: boolean, isDir: boolean, ino?: number }
+export interface FsLstat { isFile: boolean, isDir: boolean, isSymbolicLink: boolean, target?: string }
 export interface PidLock { name: string, pid: number, stat: FsStat }
 
 export interface MachineFs {
@@ -19,6 +20,10 @@ export interface MachineFs {
   // what keeps per-second polls cheap). Rejects when missing.
   stat: (p: string, opts?: { fresh?: boolean }) => Promise<FsStat>
   statMany: (ps: string[]) => Promise<(FsStat | null)[]>
+  // Link-aware stat: reports whether `p` itself is a symlink and, when it is,
+  // its resolved canonical target path and target file/dir kind. Rejects with
+  // ENOENT when `p` does not exist at all.
+  lstat?: (p: string) => Promise<FsLstat>
   readdir: (p: string) => Promise<string[]>
   readFile: (p: string) => Promise<string>
   // `len` bytes from `start` (fewer at the end of the file).
@@ -42,6 +47,13 @@ const toStat = (st: fs.Stats): FsStat => ({ size: st.size, mtimeMs: st.mtimeMs, 
 export const localFs: MachineFs = {
   stat: async p => toStat(await fsp.stat(p)),
   statMany: ps => Promise.all(ps.map(p => fsp.stat(p).then(toStat, () => null))),
+  async lstat(p) {
+    const st = await fsp.lstat(p)
+    if (!st.isSymbolicLink()) return { isFile: st.isFile(), isDir: st.isDirectory(), isSymbolicLink: false }
+    const target = await fsp.realpath(p).catch(() => undefined)
+    const dst = target ? await fsp.stat(target).catch(() => null) : null
+    return { isFile: Boolean(dst?.isFile()), isDir: Boolean(dst?.isDirectory()), isSymbolicLink: true, ...(target ? { target } : {}) }
+  },
   readdir: p => fsp.readdir(p),
   readFile: p => fsp.readFile(p, 'utf8'),
   async readPidLocks(dir) {
@@ -143,6 +155,49 @@ done`
 // (dash's failed `cd`, for example, never says "No such file").
 const MISSING_PATH_EXIT = 44
 const REQUIRE_PATH = `[ -e "$1" ] || exit ${MISSING_PATH_EXIT}\n`
+
+// Link-aware stat for one path: reports non-symlink type (`f`/`d`/`o`) or
+// follows symlinks one link at a time (POSIX `readlink` + `cd -P`, portable
+// to pre-macOS 13 where `realpath` is absent) and returns `l`/`lf`/`ld`/`lo`
+// followed by NUL and the resolved target path.
+export const LSTAT_SCRIPT = `if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit ${MISSING_PATH_EXIT}; fi
+if [ ! -L "$1" ]; then
+  if [ -f "$1" ]; then printf 'f\\0'
+  elif [ -d "$1" ]; then printf 'd\\0'
+  else printf 'o\\0'; fi
+  exit 0
+fi
+nl='
+'
+f=$1; i=0
+while [ -L "$f" ]; do
+  i=$((i + 1)); [ "$i" -gt 40 ] && { printf 'l\\0'; exit 0; }
+  t=$(readlink -- "$f" && printf x) || { printf 'l\\0'; exit 0; }
+  t=\${t%x}; t=\${t%"$nl"}
+  case "$t" in
+    /*) f=$t ;;
+    *) case "$f" in */*) f="\${f%/*}/$t" ;; *) f=$t ;; esac ;;
+  esac
+  while [ "\${f%/}" != "$f" ] && [ "$f" != / ]; do f=\${f%/}; done
+  case "$f" in */*) p=\${f%/*}; b=\${f##*/} ;; *) p=.; b=$f ;; esac
+  dir=$(cd -P -- "\${p:-/}" 2>/dev/null && pwd -P) || { printf 'l\\0'; exit 0; }
+  f="\${dir%/}/$b"
+done
+if [ ! -e "$f" ]; then printf 'l\\0'
+elif [ -f "$f" ]; then printf 'lf\\0%s' "$f"
+elif [ -d "$f" ]; then printf 'ld\\0%s' "$f"
+else printf 'lo\\0%s' "$f"; fi`
+
+export function parseLstat(raw: string): FsLstat {
+  const nul = raw.indexOf('\0')
+  const kind = nul < 0 ? '' : raw.slice(0, nul)
+  const target = nul < 0 ? '' : raw.slice(nul + 1)
+  if (kind === 'f' || kind === 'd' || kind === 'o') return { isFile: kind === 'f', isDir: kind === 'd', isSymbolicLink: false }
+  if (kind === 'l' || kind === 'lf' || kind === 'ld' || kind === 'lo') {
+    return { isFile: kind === 'lf', isDir: kind === 'ld', isSymbolicLink: true, ...(target ? { target } : {}) }
+  }
+  throw new FsError('remote', 'invalid lstat reply')
+}
 
 // One stat process for the entire glob. Filename/PID fields are NUL-delimited;
 // each bounded lock is read by the shell, without per-file utility processes.
@@ -275,6 +330,10 @@ export function createShellFs(exec: ShellExec, opts: { statTtlMs?: number, readC
       return s
     },
     statMany,
+    async lstat(p) {
+      const raw = (await run(LSTAT_SCRIPT, [p], 15000, undefined, 8192)).toString('utf8')
+      return parseLstat(raw)
+    },
     async readPidLocks(dir) {
       const raw = (await run(PID_LOCKS_SCRIPT, [dir])).toString('utf8')
       if (raw === '!') return null

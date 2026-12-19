@@ -10,14 +10,15 @@ import { keepIfSame } from '~/utils/keepIfSame'
 export const quotaNow = ref(Date.now())
 
 export async function reloadQuotas() {
+  const mark = homeLoadMark('quotas')
   try {
-    const q = await api<Quotas>('/api/quotas')
+    const q = await api<Quotas>('/api/quotas', undefined, homeReadSignal())
     // Unchanged quotas keep the same object: the tables do not re-render.
     homeQuotas.value = keepIfSame(homeQuotas.value ?? undefined, q)
     if (mayReadOffline(readOfflineAccess())) saveQuotas(q)
-    markHomeLoad('quotas', true)
+    mark(true)
   }
-  catch { markHomeLoad('quotas', false) /* retry on the next round */ }
+  catch { mark(false) /* retry on the next round */ }
   quotaNow.value = Date.now()
 }
 

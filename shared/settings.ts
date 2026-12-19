@@ -12,7 +12,10 @@ export const SYNCED_SETTINGS = [
   // Appearance
   'theme', 'themeMode', 'customThemes',
   // Machine bar and groups
-  'machineBar', 'machineBarOrder', 'machineBarHidden', 'machineGroups',
+  'machineBar', 'machineBarStyle', 'machineBarOrder', 'machineBarHidden', 'machineGroups',
+  // Project tabs above the coordinators (useProjectBar.ts); projectBarHidden:
+  // the projects with no tab of their own (was coordinatorsHidden, see below)
+  'projectBar', 'projectBarStyle', 'projectBarOrder', 'projectBarHidden', 'projectGroups',
   // Which home tab shows each project (see readProjectTabs)
   'projectTabs',
   // Home list (the removed compactList, compactListV2 and showShells are
@@ -22,8 +25,8 @@ export const SYNCED_SETTINGS = [
   'autoReorderReady', 'readySort', 'hiddenAgents', 'agentOrder',
   // Named agents: a name for a command per machine (shared/pm/namedAgents.ts), read by the engine
   'namedAgents',
-  // Coordinators section: their order and Hidden group (shared/pm/coordinatorOrder.ts)
-  'coordinatorOrder', 'coordinatorsHidden',
+  // Coordinators section: their order (shared/pm/coordinatorOrder.ts)
+  'coordinatorOrder',
   // Conversation
   'typewriterSpeed', 'encryptedText', 'defaultViewMode', 'copyOnSelect',
   // Board
@@ -62,13 +65,22 @@ export const SETTING_MAX = 16 * 1024
 const known = new Set<string>(SYNCED_SETTINGS)
 export const isSyncedSetting = (key: string): key is SyncedSetting => known.has(key)
 
-// The valid part of a change sent by a client: known keys only, each a text
-// up to SETTING_MAX, or null. Null when nothing valid is left.
+// Renamed keys: the old Hidden coordinators (removed) were the projects taken
+// off the project tabs, so they keep no tab of their own. The new key wins.
+export const RENAMED_SETTINGS: Record<string, SyncedSetting> = { coordinatorsHidden: 'projectBarHidden' }
+
+export const renamedSetting = (key: string) => (Object.hasOwn(RENAMED_SETTINGS, key) ? RENAMED_SETTINGS[key]! : key)
+
+// The valid part of a change sent by a client (or of the stored file): known
+// keys only, each a text up to SETTING_MAX, or null. Null when nothing valid is left.
 export function cleanSettingsPatch(raw: unknown): SettingsPatch | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const out: SettingsPatch = {}
   let any = false
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+  const all = raw as Record<string, unknown>
+  for (const [stored, value] of Object.entries(all)) {
+    const key = renamedSetting(stored)
+    if (key !== stored && Object.hasOwn(all, key)) continue
     if (!isSyncedSetting(key)) continue
     if (value === null || (typeof value === 'string' && value.length <= SETTING_MAX)) {
       out[key] = value

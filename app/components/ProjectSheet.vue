@@ -7,7 +7,7 @@
 // shows it (ProjectShownIn).
 // Workflow: ProjectWorkflow (read only, its chart), its own entries first in the ⋯ menu. The ⋯ menu
 // removes the project. Guards: ProjectGuards. Automations: ProjectAutomations,
-// this project's only. Autopilot: CoordinatorAutopilot, the one in the
+// this project's only. Webhooks: ProjectHooks, its inbound webhooks. Autopilot: CoordinatorAutopilot, the one in the
 // coordinator window (both read the shared coordinators, so a save in one
 // shows in the other), and a link to the pace of every account. A
 // coordinator's proposed workflow change: a badge on Workflow, its first row
@@ -509,6 +509,7 @@ async function remove() {
           <p v-else class="muted settings-hint">{{ tl('No workflow chosen yet: tasks follow a minimal one (to do, work, done). Ask the project’s coordinator to propose one.') }}</p>
         </template>
         <ProjectAutomations v-else-if="tab === 'automations'" :project="p.key" :name="p.name" />
+        <ProjectHooks v-else-if="tab === 'webhooks'" :project="p.key" :name="p.name" />
         <template v-else-if="tab === 'autopilot'">
           <PartHead part="autopilot" :project="p.key" class="pm-part" />
           <CoordinatorAutopilot v-if="coordinator" ref="autopilot" data-ui-target="project.autopilot" :c="coordinator" />

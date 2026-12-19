@@ -41,7 +41,7 @@ beforeAll(async () => {
   symlinkSync(path.join(home, '.ssh'), path.join(home, 'project/keys'))
   symlinkSync('data/auth.json', path.join(app, 'secret-link'))
   // Agents' credentials, gh's tokens and herdr-core's state, but its uploads.
-  for (const [f, body] of [['.claude/.credentials.json', '{}'], ['.codex/auth.json', '{}'], ['.config/gh/hosts.yml', 'x'],
+  for (const [f, body] of [['.claude/.credentials.json', '{}'], ['.codex/auth.json', '{}'], ['.pi/agent/auth.json', '{}'], ['.config/gh/hosts.yml', 'x'],
     ['.local/state/herdr-core/default/default.sock', 'x'], ['.local/state/herdr-core/default/files/t1/photo.txt', 'photo']]) {
     mkdirSync(path.dirname(path.join(home, f)), { recursive: true })
     writeFileSync(path.join(home, f), `${body}\n`)
@@ -107,11 +107,11 @@ describe('protected folders in the file browser', () => {
 
   it('refuses agents\' credentials, gh and herdr-core\'s state, but shows an upload under it', async () => {
     const state = '~/.local/state/herdr-core'
-    for (const p of ['~/.claude/.credentials.json', '~/.codex/auth.json', '~/.config/gh/hosts.yml', `${state}/default/default.sock`, `${state}/default/files`]) {
+    for (const p of ['~/.claude/.credentials.json', '~/.codex/auth.json', '~/.pi/agent/auth.json', '~/.config/gh/hosts.yml', `${state}/default/default.sock`, `${state}/default/files`]) {
       await expect(files.readWrittenPreview(m, home, p), p).rejects.toMatchObject({ code: 'protected' })
     }
     // Browsed as a project: checked on the machine.
-    await expect(files.readFilePreview(m, home, '.codex/auth.json')).rejects.toMatchObject({ code: 'protected' })
+    for (const p of ['.codex/auth.json', '.pi/agent/auth.json']) await expect(files.readFilePreview(m, home, p), p).rejects.toMatchObject({ code: 'protected' })
     await expect(files.readFilePreview(m, home, '.local/state/herdr-core/default/default.sock')).rejects.toMatchObject({ code: 'protected' })
     expect(await files.readWrittenPreview(m, home, `${state}/default/files/t1/photo.txt`)).toMatchObject({ kind: 'text', text: 'photo\n' })
     expect(await files.readFilePreview(m, home, '.local/state/herdr-core/default/files/t1/photo.txt')).toMatchObject({ kind: 'text', text: 'photo\n' })

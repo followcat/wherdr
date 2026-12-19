@@ -190,13 +190,13 @@ export async function startChained(deps: PmLaunchDeps, now = Date.now()) {
   for (const p of projects) await perProject(store, p.key, async () => {
     // A member's: its workspace's autopilot, whose limits count all its projects' tasks.
     // Runs read again: a member started above counts in its workspace's limits.
-    const { ap, all, holds } = await pilotOf(store, projects, p.key), runs = await store.runs()
+    const { ap, all, every, holds } = await pilotOf(store, projects, p.key), runs = await store.runs()
     const mine = all.filter(t => t.project === p.key)
     // A chain the coordinator or an automation made is automatic work: held by the pace.
     let next: typeof mine[number] | undefined, pace: Awaited<ReturnType<typeof paceOf>> | undefined
     for (const t of mine.filter(x => x.after && x.state === 'todo' && !x.sameFiles)) {
       pace = pacedStart(t, 'engine') ? await paceOf(store, p, t, now) : undefined
-      const why = coordinatorStartRefusal(ap, t, all, runs, now, false, { pace: pace?.verdict, engine: true, holds })
+      const why = coordinatorStartRefusal(ap, t, all, runs, now, false, { pace: pace?.verdict, engine: true, holds, every })
       if (!why) { next = t; break }
       // Held by the autopilot's limits, hours or pace: why, on its card.
       if (t.held !== why) await store.updateTask(t.id, x => (x.state === 'todo' && x.held !== why ? { ...x, held: why } : null))
@@ -230,7 +230,7 @@ export async function startHeld(deps: PmLaunchDeps, now = Date.now()) {
     const pace = pacedStart(t, 'wake') ? await paceOf(store, p, t, now) : undefined
     // An engine start its machine was out of reach for: already decided, it only waits for a machine.
     const why = t.machineWait ? undefined : originOf(t) === 'automation' ? paceRefusal(pace?.verdict)
-      : await pilotOf(store, projects, p.key).then(o => coordinatorStartRefusal(o.ap, t, o.all, runs, now, true, { pace: pace?.verdict, holds: o.holds }))
+      : await pilotOf(store, projects, p.key).then(o => coordinatorStartRefusal(o.ap, t, o.all, runs, now, true, { pace: pace?.verdict, holds: o.holds, every: o.every }))
     if (why && /autopilot on/.test(why)) { await store.logTask({ ...t, held: undefined }, 'engine', `no longer held: ${why}`); return }
     const placed = why ? { hold: `Waits: ${why}` } : await placeFor(deps, t, { waits: pace?.waits })
     if ('hold' in placed) { if (placed.hold !== t.held) await store.saveTask({ ...t, held: placed.hold }); return }
