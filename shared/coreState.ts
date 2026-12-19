@@ -110,7 +110,8 @@ export function coreState(terminals: CoreTerminal[], machines: CoreMachine[], do
     const state = activity === 'error' ? 'blocked' : activity
     // idle after a turn nobody looked at yet = finished, unread ('done').
     const status = updated ? 'blocked' : (state === 'idle' || state === 'done') && terminal.labels?.[SEEN_LABEL] !== undefined ? (coreUnread(terminal) ? 'done' : 'idle') : state
-    const pane: Pane = { id: `${workspace}:p${id}`, coreAddress: terminal.address, machine, ...sessionFields, workspace, tab, tabLabel: result.tabs!.find(t => t.id === tab)!.label,
+    const tabEntry = result.tabs!.find(t => t.id === tab)!
+    const pane: Pane = { id: `${workspace}:p${id}`, coreAddress: terminal.address, machine, ...sessionFields, workspace, tab, tabLabel: tabEntry.label, ...(tabEntry.docName ? { tabDocName: true as const } : {}),
       agent, name: addressOnly(terminal.name, terminal.address) ? null : maskCreds(terminal.name) || null, label: maskCreds(ownTitle(terminal)) || null, title: terminal.title == null ? null : cleanTitle(terminal.title), cwd, agentSession: null,
       status, interaction: 'unknown', ...(terminal.labels && Object.keys(terminal.labels).length ? { labels: { ...terminal.labels } } : {}), ...(terminal.labels?.[LABEL.task] ? { task: terminal.labels[LABEL.task], ...(terminal.labels[LABEL.role] ? { role: terminal.labels[LABEL.role] } : {}), ...(waitOf(terminal) ? { wait: waitOf(terminal) } : {}) } : {}),
       ...(terminal.labels?.['wherdr.coordinator'] !== undefined ? { coordinator: true } : {}),

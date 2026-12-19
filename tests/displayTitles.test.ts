@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Pane, Workspace } from '../shared/types'
-import { cleanLabel, conversationSubtitle, coreOwnName, homeTitle, desktopHeaderTitle, spaceTitle } from '../shared/displayTitles'
+import { cleanLabel, conversationSubtitle, coreOwnName, explicitTabTitle, homeTitle, desktopHeaderTitle, spaceTitle } from '../shared/displayTitles'
 
 const p: Pane = { id: 'w1:p1', workspace: 'w1', tab: 'w1:t1', tabLabel: 'agent', agent: 'claude', name: 'claude', label: null, status: 'idle', title: 'Customer portal brief', cwd: '/tmp/demo', agentSession: null }
 const w: Workspace = { id: 'w1', label: 'Customer Portal 2', number: 1, status: null, worktree: false }
@@ -62,8 +62,22 @@ describe('desktop header title', () => {
     expect(desktopHeaderTitle({ ...p, label: ' Review ' }, w, false)).toBe('Review')
     expect(desktopHeaderTitle({ ...p, label: 'Review' }, w, true)).toBe('Review')
   })
+  it('prefers an explicit document tab title on single-pane tabs, and keeps paneTitle on splits', () => {
+    const named = { ...p, coreAddress: 't18f6j', tabLabel: 'wherdr', tabDocName: true as const }
+    expect(desktopHeaderTitle(named, w, false)).toBe('wherdr')
+    expect(desktopHeaderTitle(named, w, true)).toBe('Customer portal brief')
+    expect(desktopHeaderTitle({ ...named, label: 'Manual rename' }, w, false)).toBe('Manual rename')
+  })
   it('keeps the space name when the pane was not renamed', () => {
     expect(desktopHeaderTitle(p, w, false)).toBe('Customer Portal 2')
+  })
+})
+
+describe('explicitTabTitle', () => {
+  it('returns only explicit document tab names, never fallback labels or addresses', () => {
+    expect(explicitTabTitle({ coreAddress: 't8', tabLabel: 'backend', tabDocName: true })).toBe('backend')
+    expect(explicitTabTitle({ coreAddress: 't8', tabLabel: 'backend' })).toBe('')
+    expect(explicitTabTitle({ coreAddress: 'box-a/t8', tabLabel: 't8', tabDocName: true })).toBe('')
   })
 })
 
@@ -77,10 +91,15 @@ describe('coreOwnName', () => {
 })
 
 describe('homeTitle', () => {
-  it('is the own name of a core terminal, else its space', () => {
+  it('is the own name of a core terminal, else an explicit tab title, else its space', () => {
     const core = { ...p, coreAddress: 'box/t4', label: 'Parser-agent-5' }
     expect(homeTitle(core, w)).toBe('Parser-agent-5')
     expect(homeTitle({ ...core, label: 't4' }, w)).toBe('Customer Portal 2')
     expect(homeTitle({ ...p, label: 'legacy' }, w)).toBe('Customer Portal 2')
+    expect(homeTitle({ ...p, coreAddress: 'box-a/t8', tabLabel: 'backend', tabDocName: true }, w)).toBe('backend')
+    expect(homeTitle({ ...core, tabLabel: 'backend', tabDocName: true }, w)).toBe('Parser-agent-5')
+    // Duplicate conversation subtitle matching explicit tab title is hidden, distinct subject stays.
+    expect(conversationSubtitle({ ...p, coreAddress: 't1', tabLabel: 'wherdr', tabDocName: true, title: 'Review PR' }, w)).toBe('Review PR')
+    expect(conversationSubtitle({ ...p, coreAddress: 't1', tabLabel: 'wherdr', tabDocName: true, title: 'wherdr' }, w)).toBe('')
   })
 })

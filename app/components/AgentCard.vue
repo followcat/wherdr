@@ -16,7 +16,7 @@ const list = createListShown()
 import type { Pane } from '#shared/types'
 import type { Row } from '#shared/spaces'
 import { tabStates } from '#shared/spaces'
-import { homeTitle } from '#shared/displayTitles'
+import { homeTitle, spaceTitle } from '#shared/displayTitles'
 import type { MenuItem } from '~/composables/useUi'
 import { longPress } from '~/utils/longPress'
 import { chatHoverIntent } from '~/utils/chatIntent'
@@ -55,7 +55,7 @@ const branch = computed(() => ws.value?.branch || null)
 const task = computed(() => (isIndividualAgentRow(props.row) ? taskAgentOf(props.pane) : undefined))
 // Its task id in the project's colored key badge; the title then leaves the key out.
 const badge = computed(() => (task.value ? { text: task.value.shown, color: paneBadge({ ...props.pane, task: task.value.task })?.color } : null))
-const title = computed(() => props.titleOverride || (isIndividualAgentRow(props.row) ? paneTaskTitle(props.pane, !badge.value) || individualAgentTitle(props.pane) : homeTitle(props.pane, ws.value)))
+const title = computed(() => props.titleOverride || (isIndividualAgentRow(props.row) ? paneTaskTitle(props.pane, !badge.value) || individualAgentTitle(props.pane) : space.value && space.value.tabs.length > 1 ? spaceTitle(props.pane, ws.value) : homeTitle(props.pane, ws.value)))
 const roleTitleOf = (role: AgentRole) => ({ 'dev': tl('Working on the task'), 'review': tl('Reviewing'), 'fix': tl('Fixing what was sent back'), 'catch-up': tl('Merging the base branch') })[role]
 const age = computed(() => (task.value ? stateDuration(props.pane.since, taskAgentsNow.value) : ''))
 // A task's row: one line per agent under the title, 'ROLE · machine · last message'.

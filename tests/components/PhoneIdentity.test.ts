@@ -107,3 +107,26 @@ it('labels the close of a shell pane as its terminal, the same action in both vi
     expect(items.filter(x => /^Close/.test(x))).toEqual(['Close this terminal'])
   } finally { wrapper.unmount() }
 })
+
+it('uses an explicit document tab title on a single-pane tab, keeping own title on splits and fallback labels', async () => {
+  const namedTab: Pane = { ...pane, coreAddress: 't18f6j', agent: 'agy', name: null, title: 'Long Conversation Subject', tabLabel: 'wherdr', tabDocName: true }
+  herdrState.value = { ok: true, panes: [namedTab], workspaces: [ws], tabs: [{ ...tab('w1:t1', 1, 'wherdr'), docName: true }] }
+  const w1 = await mountSuspended(PhoneIdentity, { props: { pane: namedTab, workspace: ws } })
+  try {
+    expect(w1.find('.phone-identity-title').text()).toBe('wherdr')
+    // Explicit pane rename still beats tab title.
+    await w1.setProps({ pane: { ...namedTab, label: 'custom-pane' } })
+    expect(w1.find('.phone-identity-title').text()).toBe('custom-pane')
+    // Auto-generated tabLabel (no tabDocName) keeps conversation title.
+    await w1.setProps({ pane: { ...namedTab, tabDocName: undefined } })
+    expect(w1.find('.phone-identity-title').text()).toBe('Long Conversation Subject')
+  } finally { w1.unmount() }
+
+  // Multi-pane split tab keeps each pane's own title instead of repeating the shared tab title.
+  const peer: Pane = { ...namedTab, id: 'w1:p2', coreAddress: 't18f6k', title: 'Second Split Pane' }
+  herdrState.value = { ok: true, panes: [namedTab, peer], workspaces: [ws], tabs: [{ ...tab('w1:t1', 1, 'wherdr'), docName: true }] }
+  const w2 = await mountSuspended(PhoneIdentity, { props: { pane: namedTab, workspace: ws } })
+  try {
+    expect(w2.find('.phone-identity-title').text()).toBe('Long Conversation Subject')
+  } finally { w2.unmount() }
+})

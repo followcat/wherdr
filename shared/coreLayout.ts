@@ -20,7 +20,7 @@ import type { Pane } from './types'
 // A document of unknown shape, reduced to what we read (anything else is dropped).
 export function cleanDoc(raw: unknown): CoreAppDoc | null {
   if (!raw || typeof raw !== 'object' || !Array.isArray((raw as CoreAppDoc).spaces)) return null
-  const text = (v: unknown) => (typeof v === 'string' ? v : undefined)
+  const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
   const spaces: CoreDocSpace[] = []
   for (const s of (raw as { spaces: unknown[] }).spaces) {
     const o = s as Record<string, unknown> | null
@@ -33,6 +33,175 @@ export function cleanDoc(raw: unknown): CoreAppDoc | null {
     spaces.push({ id: o.id, name: text(o.name), folder: text(o.folder), tabs })
   }
   return { spaces }
+}
+
+const utf8Enc = new TextEncoder()
+const utf8Dec = new TextDecoder()
+
+function readLenPrefixed(bytes: Uint8Array, pos: number): { value: string; next: number } | null {
+  let colon = pos
+  while (colon < bytes.length && bytes[colon]! >= 0x30 && bytes[colon]! <= 0x39) colon++
+  if (colon === pos || colon >= bytes.length || bytes[colon] !== 0x3a) return null
+  const len = Number(utf8Dec.decode(bytes.subarray(pos, colon)))
+  const start = colon + 1
+  if (!Number.isSafeInteger(len) || len < 0 || start + len > bytes.length) return null
+  return { value: utf8Dec.decode(bytes.subarray(start, start + len)), next: start + len }
+}
+
+function matchAscii(bytes: Uint8Array, pos: number, literal: string): number {
+  if (pos + literal.length > bytes.length) return -1
+  for (let i = 0; i < literal.length; i++) if (bytes[pos + i] !== literal.charCodeAt(i)) return -1
+  return pos + literal.length
+}
+
+function parseHcTuiSpaceKey(key: string): { machine: string; space: string } | null {
+  const bytes = utf8Enc.encode(key)
+  const m = readLenPrefixed(bytes, 0)
+  if (!m) return null
+  const afterSpace = matchAscii(bytes, m.next, '/space:')
+  if (afterSpace < 0) return null
+  const s = readLenPrefixed(bytes, afterSpace)
+  if (!s || !s.value || s.next !== bytes.length) return null
+  return { machine: m.value, space: s.value }
+}
+
+function parseHcTuiTabKey(key: string): { machine: string; space: string; tab: string } | null {
+  const bytes = utf8Enc.encode(key)
+  const m = readLenPrefixed(bytes, 0)
+  if (!m) return null
+  const afterSpace = matchAscii(bytes, m.next, '/space:')
+  if (afterSpace < 0) return null
+  const s = readLenPrefixed(bytes, afterSpace)
+  if (!s || !s.value) return null
+  const afterTab = matchAscii(bytes, s.next, '/tab:')
+  if (afterTab < 0) return null
+  const t = readLenPrefixed(bytes, afterTab)
+  if (!t || !t.value || t.next !== bytes.length) return null
+  return { machine: m.value, space: s.value, tab: t.value }
+}
+
+function parseHcTuiOrderTab(entry: string): { space: string; tab: string } | null {
+  const bytes = utf8Enc.encode(entry)
+  const afterSpace = matchAscii(bytes, 0, 'space:')
+  if (afterSpace < 0) return null
+  const s = readLenPrefixed(bytes, afterSpace)
+  if (!s || !s.value) return null
+  const afterTab = matchAscii(bytes, s.next, '/tab:')
+  if (afterTab < 0) return null
+  const t = readLenPrefixed(bytes, afterTab)
+  if (!t || !t.value || t.next !== bytes.length) return null
+  return { space: s.value, tab: t.value }
+}
+
+// Parse hc-tui's shared core document ("hc-tui") into CoreDocs per machine so
+// tab names and tab order set in hc-tui show up identically to herdr-app's.
+export function cleanHcTuiDocs(raw: unknown): CoreDocs {
+  if (!raw || typeof raw !== 'object') return {}
+  const doc = raw as { tabs?: unknown; order?: unknown; adoptions?: unknown }
+  if (!doc.tabs || typeof doc.tabs !== 'object' || Array.isArray(doc.tabs)) return {}
+  const trimText = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
+  const byMachine = new Map<string, Map<string, { name?: string; tabs: Map<string, CoreDocTab> }>>()
+  const ensureSpace = (machine: string, spaceId: string) => {
+    let spaces = byMachine.get(machine)
+    if (!spaces) byMachine.set(machine, spaces = new Map())
+    let sp = spaces.get(spaceId)
+    if (!sp) spaces.set(spaceId, sp = { tabs: new Map() })
+    return sp
+  }
+
+  if (doc.adoptions && typeof doc.adoptions === 'object' && !Array.isArray(doc.adoptions)) {
+    for (const [key, val] of Object.entries(doc.adoptions as Record<string, unknown>)) {
+      const parsed = parseHcTuiSpaceKey(key)
+      const o = val as { custom_label?: unknown; name?: unknown } | null
+      if (!parsed || !o || o.custom_label !== true) continue
+      const name = trimText(o.name)
+      if (name) ensureSpace(parsed.machine, parsed.space).name = name
+    }
+  }
+
+  for (const [key, val] of Object.entries(doc.tabs as Record<string, unknown>)) {
+    const parsed = parseHcTuiTabKey(key)
+    const o = val as { name?: unknown; root?: unknown } | null
+    if (!parsed || !o || typeof o !== 'object') continue
+    const sp = ensureSpace(parsed.machine, parsed.space)
+    sp.tabs.set(parsed.tab, {
+      id: parsed.tab,
+      name: trimText(o.name),
+      ...(o.root && typeof o.root === 'object' ? { root: o.root } : {}),
+    })
+  }
+
+  const tabRank = new Map<string, Map<string, number>>()
+  if (doc.order && typeof doc.order === 'object' && !Array.isArray(doc.order)) {
+    for (const [key, val] of Object.entries(doc.order as Record<string, unknown>)) {
+      const parsed = parseHcTuiSpaceKey(key)
+      if (!parsed || !Array.isArray(val)) continue
+      const ranks = new Map<string, number>()
+      val.forEach((item, idx) => {
+        if (typeof item !== 'string') return
+        const t = parseHcTuiOrderTab(item)
+        if (t && t.space === parsed.space && !ranks.has(t.tab)) ranks.set(t.tab, idx)
+      })
+      tabRank.set(`${parsed.machine}\0${parsed.space}`, ranks)
+    }
+  }
+
+  const out: CoreDocs = {}
+  for (const [machine, spaces] of byMachine) {
+    const list: CoreDocSpace[] = []
+    for (const [spaceId, sp] of spaces) {
+      const ranks = tabRank.get(`${machine}\0${spaceId}`)
+      const tabs = [...sp.tabs.values()]
+      if (ranks?.size) {
+        const idx = new Map(tabs.map((t, i) => [t.id, i]))
+        tabs.sort((a, b) => (ranks.get(a.id) ?? 1e6) - (ranks.get(b.id) ?? 1e6) || idx.get(a.id)! - idx.get(b.id)!)
+      }
+      list.push({ id: spaceId, ...(sp.name ? { name: sp.name } : {}), tabs })
+    }
+    if (list.length) out[machine] = { spaces: list }
+  }
+  return out
+}
+
+// Merge primary layout documents (herdr-app) with fallback documents (hc-tui):
+// primary entries win on conflict, fallback fills missing spaces, tabs and names.
+export function mergeCoreDocs(primary: CoreDocs, fallback: CoreDocs): CoreDocs {
+  const machines = new Set([...Object.keys(primary), ...Object.keys(fallback)])
+  const out: CoreDocs = {}
+  for (const machine of machines) {
+    const a = primary[machine] ?? null
+    const b = fallback[machine] ?? null
+    if (!a) { out[machine] = b; continue }
+    if (!b) { out[machine] = a; continue }
+    const spaces: CoreDocSpace[] = (a.spaces ?? []).map(s => ({ ...s, tabs: (s.tabs ?? []).map(t => ({ ...t })) }))
+    const bySpace = new Map(spaces.map(s => [s.id, s]))
+    for (const bs of b.spaces ?? []) {
+      const existing = bySpace.get(bs.id)
+      if (!existing) {
+        const copy: CoreDocSpace = { ...bs, tabs: (bs.tabs ?? []).map(t => ({ ...t })) }
+        spaces.push(copy)
+        bySpace.set(copy.id, copy)
+        continue
+      }
+      if (!existing.name && bs.name) existing.name = bs.name
+      if (!existing.folder && bs.folder) existing.folder = bs.folder
+      const existingTabs = existing.tabs ?? (existing.tabs = [])
+      const byTab = new Map(existingTabs.map(t => [t.id, t]))
+      for (const bt of bs.tabs ?? []) {
+        const et = byTab.get(bt.id)
+        if (!et) {
+          const copy = { ...bt }
+          existingTabs.push(copy)
+          byTab.set(copy.id, copy)
+        } else {
+          if (!et.name && bt.name) et.name = bt.name
+          if (et.root === undefined && bt.root !== undefined) et.root = bt.root
+        }
+      }
+    }
+    out[machine] = { spaces }
+  }
+  return out
 }
 
 // Terminals a tab's layout tree points to (blocks hold `{ terminal: "t7" }`).

@@ -20,9 +20,18 @@ export function spaceTitle(p: Pane, workspace?: Workspace | null): string {
   return (!p.label && coordinatorTitle(p)) || workspace?.label?.trim() || paneTitle(p)
 }
 
-// Desktop header: a renamed pane shows its own name.
+// Explicit tab title from a layout document (herdr-app or hc-tui), never an
+// auto-generated fallback like `user@host:~/dir` or a raw address.
+export function explicitTabTitle(p: Pick<Pane, 'tabLabel' | 'tabDocName' | 'coreAddress'>): string {
+  if (!p.tabDocName) return ''
+  const name = p.tabLabel?.trim() || ''
+  return addressOnly(name, p.coreAddress) ? '' : name
+}
+
+// Desktop header: a renamed pane shows its own name; otherwise a single-pane
+// tab with an explicit tab title shows that title, falling back to the space.
 export function desktopHeaderTitle(p: Pane, workspace: Workspace | null | undefined, ownTitle: boolean): string {
-  return p.label?.trim() || (ownTitle ? paneTitle(p) : spaceTitle(p, workspace))
+  return p.label?.trim() || (ownTitle ? paneTitle(p) : explicitTabTitle(p) || spaceTitle(p, workspace))
 }
 
 export function conversationSubtitle(p: Pane, workspace?: Workspace | null): string {
@@ -31,6 +40,8 @@ export function conversationSubtitle(p: Pane, workspace?: Workspace | null): str
   const generic = [p.agent, p.name, 'Claude Code', 'Claude', 'Codex', 'Gemini CLI', 'OpenCode', 'Kimi', 'Antigravity', ...CMD_GENERIC_TITLES]
   if (generic.some(x => x && x.trim().toLocaleLowerCase() === title.toLocaleLowerCase())) return ''
   if (title.toLocaleLowerCase() === spaceTitle(p, workspace).toLocaleLowerCase()) return ''
+  const tab = explicitTabTitle(p)
+  if (tab && title.toLocaleLowerCase() === tab.toLocaleLowerCase()) return ''
   return title
 }
 
@@ -42,7 +53,8 @@ export function coreOwnName(p: Pick<Pane, 'coreAddress' | 'label'>): string {
   return addressOnly(name, p.coreAddress) ? '' : name
 }
 
-// Title of a terminal on its home card and in the search results: its own name, else its space.
+// Title of a terminal on its home card and in the search results: its own name,
+// else an explicit tab title, else its space.
 export function homeTitle(p: Pane, workspace?: Workspace | null): string {
-  return coreOwnName(p) || spaceTitle(p, workspace)
+  return coreOwnName(p) || explicitTabTitle(p) || spaceTitle(p, workspace)
 }

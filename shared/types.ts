@@ -148,6 +148,8 @@ export interface Pane {
   workspace: string
   tab: string
   tabLabel: string | null
+  // herdr-core: tabLabel comes from a client layout document (herdr-app or hc-tui), not a terminal fallback.
+  tabDocName?: true
   agent: string | null
   name: string | null
   label: string | null

@@ -12,7 +12,7 @@ it('reads core machines and terminals without legacy discovery', async () => {
   const state = await readCoreState({ ok: false, panes: [], workspaces: [] })
   expect(state.ok).toBe(true)
   expect(state.panes[0]?.status).toBe('unknown')
-  expect(vi.mocked(coreCall).mock.calls.map(c => c[1])).toEqual(['terminal.list', 'machine.list', 'doc.get'])
+  expect(vi.mocked(coreCall).mock.calls.map(c => c[1])).toEqual(['terminal.list', 'machine.list', 'doc.get', 'doc.get'])
   vi.mocked(coreCall).mockRejectedValue(new Error('Disconnected'))
   const offline = await readCoreState(state)
   expect(offline.ok).toBe(false)
