@@ -15,7 +15,7 @@ export const installedAgents = computed(() => orderAgents(agentMachines.value.fl
 // The offered programs among `installed` (one machine's), or among all of them.
 export const offerAgents = (installed: readonly string[] = installedAgents.value) => offeredAgents(installed, hiddenAgents.value, agentOrder.value)
 // The offered programs that can run Alfred (the main coordinator), or with a
-// project key, that project's coordinator (Claude, Codex and omp: see canRunCoordinator).
+// project key, that project's coordinator (Claude, Codex, omp and OpenCode: see canRunCoordinator).
 export const offerCoordinators = (installed?: readonly string[], project: string = MAIN) =>
   offerAgents(installed).filter(isCoordinatorProgram).filter(p => canRunCoordinator(p, project))
 

@@ -12,7 +12,7 @@ import { pmFolderCheck, probeFolder } from '../server/utils/pmFolder'
 import { createPmStore } from '../server/utils/pmStore'
 import { OMP_COORDINATOR_TOOLS, coordinatorArgs, isPlainFolder, roleFiles } from '../shared/pm/coordinator'
 import { EXAMPLES } from '../shared/pm/examples'
-import type { CoreAdminDeps } from '../server/utils/coreCreate'
+import { forgetHomes, type CoreAdminDeps } from '../server/utils/coreCreate'
 
 describe('name and key proposal', () => {
   it('names a project after its folder', () => {
@@ -66,7 +66,7 @@ const deps = {
   machines: () => [{ key: '', label: 'host-a', local: true, status: 'online' }],
 } as unknown as CoreAdminDeps
 const mk = (...parts: string[]) => fs.mkdir(path.join(home, ...parts), { recursive: true })
-beforeEach(async () => { home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pm-new-'))) })
+beforeEach(async () => { forgetHomes(); home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pm-new-'))) })
 afterEach(() => fs.rm(home, { recursive: true, force: true }))
 
 describe('repository discovery', () => {

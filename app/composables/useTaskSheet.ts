@@ -15,16 +15,29 @@ export const taskAgentWorking = (id: string) => !!herdrState.value?.panes.some(p
 // A task's agent at work again (its question answered here, in its
 // conversation, by a coordinator's tell or on another device) or idle again
 // (its words are new): every task list (Tasks to review, Tasks to handle, the
-// board, the counts) reads again at once, and once more a moment later, after
-// the server saved it. TaskSheetHost.vue, always mounted.
+// board, the counts) reads again once the server saved it. The changes are
+// coalesced: one read 1–2 s after the last one (a random share per tab, so the
+// tabs do not all ask in the same instant), at most AGENTS_MAX_WAIT after the
+// first under constant churn, and one more when a change came too late for the
+// read just sent. (What a working agent hides, ReviewCard filters at once.)
+// TaskSheetHost.vue, always mounted.
+export const AGENTS_SETTLE = 1000
+export const AGENTS_MAX_WAIT = 5000
 export function watchTaskAgents() {
-  let again: ReturnType<typeof setTimeout> | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let first = 0, last = 0
+  const read = () => {
+    timer = undefined
+    taskChanged()
+    if (Date.now() - last < AGENTS_SETTLE) { first = Date.now(); timer = setTimeout(read, AGENTS_SETTLE) }
+  }
   const working = () => new Set((herdrState.value?.panes ?? []).filter(p => p.task && p.status === 'working').map(p => p.id))
   watch(working, (now, before) => {
     if (![...now].some(id => !before.has(id)) && ![...before].some(id => !now.has(id))) return
-    taskChanged()
-    clearTimeout(again)
-    again = setTimeout(taskChanged, 2000)
+    last = Date.now()
+    if (!timer) first = last
+    clearTimeout(timer)
+    timer = setTimeout(read, Math.max(0, Math.min(AGENTS_SETTLE * (1 + Math.random()), first + AGENTS_MAX_WAIT - last)))
   })
 }
 

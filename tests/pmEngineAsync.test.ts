@@ -7,6 +7,7 @@ import { startTask, type PmLaunchDeps } from '../server/utils/pmLaunch'
 import { mechanicTick } from '../server/utils/pmMechanic'
 import { ACTION_LIMIT_MS, actionRunning, actionsSettled, startAction } from '../server/utils/pmBoard'
 import type { Template } from '../shared/pm/workflow'
+import { archiveTask } from '../server/utils/pmStop'
 
 const flow: Template = {
   id: 'flow', prefs: { agent: 'claude', model: 'sonnet' },
@@ -97,6 +98,19 @@ describe('step actions outside the ticks', () => {
     const after = (await store.task('WH-1'))!
     expect(after.step).toMatchObject({ at: 4, done: true })
     expect(after.log!.map(l => l.text)).toContain('merge: merged')
+  })
+
+  it('a task archived while its merge reads the PR never merges and stays archived', async () => {
+    const merge = vi.fn(async () => ({ code: 0, stdout: '' }))
+    let archive: (() => Promise<unknown>) | undefined
+    const { store, deps } = await setup([{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }], merge, async () => { const a = archive; archive = undefined; await a?.() })
+    archive = () => archiveTask(deps, 'WH-1', { said: 'drop it', userTurn: true }, 'coordinator WH')
+    expect(startAction(deps, 'WH-1')).toBe(true)
+    await actionsSettled()
+    expect(merge).not.toHaveBeenCalled()
+    const t = (await store.task('WH-1'))!
+    expect([t.step!.done, t.step!.abandoned, !!t.archived]).toEqual([true, true, true])
+    expect(t.log!.at(-1)!.text).toMatch(/^merge: the task was archived meanwhile/)
   })
 
   it('a hung action frees its task after the limit, with a log line', async () => {

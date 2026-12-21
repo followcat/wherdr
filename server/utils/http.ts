@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import { defineEventHandler, getRequestHeader, getRequestHeaders, sendNoContent, setResponseHeader, setResponseStatus, getRequestURL } from 'h3'
 import { createAuth, type ReqLike } from './auth'
 import { DATA_DIR, PASSKEY_USER, log } from './env'
+import { jsonBody } from './gzipJson'
 import { HerdrError } from './herdr'
 
 export const auth = createAuth({ dataDir: DATA_DIR, log, passkeyUser: PASSKEY_USER })
@@ -150,13 +151,26 @@ export function defineApi<T>(
 
 // The answer's tag is a hash of its JSON (weak: the same whether gzipped or not);
 // the app sends it back on its next poll, and an unchanged answer is a 304.
+// One JSON.stringify when the tagged part is the answer itself (the whole board); a
+// 304 stringifies only the tagged part.
 function tagged<T>(event: H3Event, out: T, part?: (out: T) => unknown) {
-  const json = JSON.stringify(out) ?? ''
-  const tag = `W/"${createHash('sha1').update(part ? JSON.stringify(part(out)) ?? '' : json).digest('base64url')}"`
+  const tagged = part ? part(out) : out
+  const tagJson = JSON.stringify(tagged) ?? ''
+  const tag = `W/"${createHash('sha1').update(tagJson).digest('base64url')}"`
   setResponseHeader(event, 'etag', tag)
   const asked = String(getRequestHeader(event, 'if-none-match') || '').split(',').map(s => s.trim())
   if (asked.includes(tag) || asked.includes(tag.slice(2))) return sendNoContent(event, 304)
-  return out
+  return gzipJson(event, out, tagged === out ? tagJson : JSON.stringify(out) ?? '')
+}
+
+// Large JSON answers gzipped when the browser takes it (gzipJson.ts).
+function gzipJson<T>(event: H3Event, out: T, json?: string): T | Buffer | string {
+  const r = jsonBody(getRequestHeader(event, 'accept-encoding'), out, json)
+  setResponseHeader(event, 'vary', 'accept-encoding')
+  if (!r) return out
+  setResponseHeader(event, 'content-type', 'application/json')
+  if (r.gzip) setResponseHeader(event, 'content-encoding', 'gzip')
+  return r.body
 }
 
 // Binary image (conversation or sent photo).

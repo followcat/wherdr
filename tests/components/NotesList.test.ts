@@ -6,11 +6,13 @@ import { nextTick } from 'vue'
 import NotesList from '~/components/NotesList.vue'
 import { noteFiles, notes, notesFilter } from '~/composables/useNotes'
 import { machineBarSaved, machineGroups } from '~/composables/useMachineBar'
+import { coordinators } from '~/composables/useCoordinators'
+import { projectBarSaved } from '~/composables/useProjectBar'
 import { NOTES_FOLLOW, type Note } from '#shared/notes'
 import { pick } from '../helpers/select'
 
 const note = (id: string, scope: string, body: string): Note => ({ id, title: id, scope, body, created: '', updated: '' })
-afterEach(() => { notes.value = null; noteFiles.value = null; notesFilter.value = NOTES_FOLLOW; machineGroups.value = []; machineBarSaved.value = null })
+afterEach(() => { notes.value = null; noteFiles.value = null; notesFilter.value = NOTES_FOLLOW; machineGroups.value = []; machineBarSaved.value = null; coordinators.value = []; projectBarSaved.value = null })
 
 it('follows the tab, renders badges and keeps checkboxes read-only', async () => {
   machineGroups.value = [{ id: 'g1', name: 'Work', machines: ['host-a'] }, { id: 'g2', name: 'Home', machines: ['host-b'] }]
@@ -63,6 +65,23 @@ it('says which machine tab it follows, and when that tab has no note of its own'
   await nextTick()
   expect(w.find('[data-testid=notes-tab-empty]').exists()).toBe(false)
   expect(w.findAll('[data-testid=note]').length).toBe(2)
+  w.unmount()
+})
+
+it('follows the project tab too: names both tabs, and shows a project note\'s key badge (WHR-856)', async () => {
+  machineGroups.value = [{ id: 'g1', name: 'Work', machines: ['host-a'] }]
+  machineBarSaved.value = 'g1'
+  coordinators.value = ['WD', 'AC'].map(project => ({ project, name: project, agent: { program: 'claude' }, machines: ['host-a'], color: 'blue' }) as never)
+  projectBarSaved.value = 'WD'
+  notes.value = [note('wd', 'project:WD', 'x'), note('ac', 'project:AC', 'y'), note('work', 'g1', 'z')]
+  const w = await mountSuspended(NotesList)
+  await nextTick()
+  expect(w.find('[data-testid=notes-following]').text()).toBe('Work · WD · following the tabs')
+  expect(w.findAll('[data-testid=note] h3 > span:first-child').map(x => x.text())).toEqual(['wd', 'work'])
+  expect(w.find('#note-wd [data-testid=note-scope-key]').text()).toBe('WD')
+  projectBarSaved.value = '*' // the project tab on All: the machine tab alone
+  await nextTick()
+  expect(w.find('[data-testid=notes-following]').text()).toBe('Work · following the tab')
   w.unmount()
 })
 

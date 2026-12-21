@@ -417,12 +417,16 @@ export function markQuestions(root: ParentNode, labels: ReplyLabels) {
 
 // The buttons of a `choices` line (utils/markdown.ts) answer the last
 // question written before them: each carries it (`data-q`). Without one, a
-// tap quotes the whole message.
+// tap quotes the whole message; so does a `questions` card. Those cards carry
+// their rank among them from the second one on (`data-card`, the "#k" of their
+// reference, see choiceRef in ChatView.vue): each keeps its own answer.
 function markChoices(root: ParentNode) {
   let question: string | null = null
-  for (const el of root.querySelectorAll<HTMLElement>('.q-reply, .w-choices')) {
+  let card = 0
+  for (const el of root.querySelectorAll<HTMLElement>('.q-reply, .w-choices, .w-questions')) {
     if (el.classList.contains('q-reply')) question = el.dataset.q || null
-    else if (question) for (const b of el.querySelectorAll<HTMLElement>('.q-choice')) b.dataset.q = question
+    else if (question && el.classList.contains('w-choices')) for (const b of el.querySelectorAll<HTMLElement>('.q-choice')) b.dataset.q = question
+    else if (++card > 1) el.dataset.card = String(card)
   }
 }
 

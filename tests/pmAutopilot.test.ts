@@ -49,7 +49,9 @@ describe('autopilot settings', () => {
     // Every off: no interval wake; the old health field is dropped.
     expect(cleanAutopilot({ ...DEFAULT_AUTOPILOT, every: 'off', health: '6h' })).toEqual({ autopilot: DEFAULT_AUTOPILOT })
     for (const perDay of [0, 250]) expect(cleanAutopilot({ ...DEFAULT_AUTOPILOT, perDay })).toMatchObject({ autopilot: { perDay } })
-    expect(cleanAutopilot({ ...DEFAULT_AUTOPILOT, perDay: 2000 })).toEqual({ error: expect.stringMatching(/perDay/) })
+    // Each limit refused on its own, named first: the form shows it under its field.
+    expect(cleanAutopilot({ ...DEFAULT_AUTOPILOT, perDay: 2000 })).toEqual({ error: expect.stringMatching(/^perDay:/) })
+    expect(cleanAutopilot({ ...DEFAULT_AUTOPILOT, atOnce: 30 })).toEqual({ error: expect.stringMatching(/^atOnce:/) })
     expect(cleanAutopilot({ ...DEFAULT_AUTOPILOT, hours: { from: 8, to: 8 } })).toEqual({ error: expect.stringMatching(/hours/) })
   })
 

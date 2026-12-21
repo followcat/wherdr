@@ -46,15 +46,16 @@ only the routes listed in `shared/coreRoutes.ts` answer.
   dates, no machine name, no server clock. Unlocking lists no key: the device offers its own
   passkey for the site (passkeys are registered as discoverable credentials). Unlock attempts
   are limited to 10 per minute per client, and at most 100 unlock challenges wait at once.
-- **Protected files**: the file browser and the file paths shown in conversations never preview,
-  download or stream wherdr's data folder (`DATA_DIR`, with `auth.json`, the push keys and
+- **Protected files**: the file browser and the file paths shown in conversations never list,
+  preview, download or stream wherdr's data folder (`DATA_DIR`, with `auth.json`, the push keys and
   subscriptions, the OpenRouter key), its settings (`wherdr.env`, which can hold
   `OPENROUTER_API_KEY`, and `wherdr.json`, in `WHERDR_DIR` and in `~/wherdr`), a v2 data folder
   next to v3 (`~/wherdr/data`, with its `auth.json`), `~/.ssh`, `~/.config/herdr`, `~/.config/gh`,
   agents' credentials (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.pi/agent/auth.json`,
-  omp's `~/.omp/agent/agent.db`, Gemini's, Qwen's, Cursor's, OpenCode's, Droid's and Amp's login files) or herdr-core's state
+  omp's `~/.omp/agent/agent.db` (and its `-wal`), Gemini's, Qwen's, Cursor's, OpenCode's, Droid's and Amp's login files) or herdr-core's state
   (`~/.local/state/herdr-core`, but each session's `files` folder, where photos and attached files
-  go), on any machine, even through a symlink or inside a browsed project. For paths shown in conversations only, Settings › Security › **Also show
+  go), on any machine, even through a symlink or inside a browsed project: the tree leaves them out and a
+  protected folder lists nothing. For paths shown in conversations only, Settings › Security › **Also show
   protected files** (off by default) lifts this. Agents themselves can still read them: the lock
   protects the app, not the machine.
 - **Files shown from conversations**: which folders a path written by an agent may open

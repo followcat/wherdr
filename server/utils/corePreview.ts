@@ -23,7 +23,7 @@ const PROMPT = /(?:^|\s)[\w.-]+@[\w.-]+:[^\s]*\s*[$#%]\s*$|^[$#%>❯»]\s*$/u
 const RULE = /^[\s─━│┃┌┐└┘├┤┬┴┼╭╮╰╯═║\-_=*·.]*$/u
 
 // TUI footers (Claude, Codex, agy): key hints and mode lines, never content.
-const FOOTER = /^(?:[⏵▶►]{1,2}\s|←\s+for agents|\?\s+for shortcuts|auto mode (?:on|off)\b|accept edits on\b|plan mode on\b|bypass permissions on\b|esc to interrupt|enter to (?:confirm|select)\b|esc to cancel|ctrl\+[a-z] to |shift\+tab to |tab to (?:queue|cycle)|\d+% context left|gpt-[\w.-]+ .*·|\S+ · \d+% left|(?:auto|plan|ask|fast|manual)\s+·\s+.+$)/iu
+const FOOTER = /^(?:[⏵▶►]{1,2}\s|←\s+for agents|\?\s+for shortcuts|auto mode (?:on|off)\b|accept edits on\b|plan mode on\b|bypass permissions on\b|esc to interrupt|enter to (?:confirm|select)\b|esc to cancel|↑\/↓ to navigate\b|tab to amend\b|ctrl\+[a-z] to |shift\+tab to |tab to (?:queue|cycle)|\d+% context left|gpt-[\w.-]+ .*·|\S+ · \d+% left|(?:auto|plan|ask|fast|manual)\s+·\s+.+$)/iu
 
 // Empty-input placeholders ("› Ask Codex to do anything", '❯ Try "fix lint errors"') and the
 // status lines under them ("◐ medium · /effort", "GPT-6 medium · ~/dir · title").

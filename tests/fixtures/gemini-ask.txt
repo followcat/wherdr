@@ -1,0 +1,21 @@
+✦ I will ask you a few questions first.
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Answer Questions                                                                                 │
+│                                                                                                  │
+│ Which color do you prefer for the                                                                │
+│ new theme?                                                                                       │
+│                                                                                                  │
+│ ▲                                                                                                │
+│ ● 1.  Red                                                                                        │
+│       The color red                                                                              │
+│   2.  Green                                                                                      │
+│       The color green                                                                            │
+│   3.  Blue                                                                                       │
+│       The color blue                                                                             │
+│ ▼                                                                                                │
+│                                                                                                  │
+│ Enter to select · ↑/↓ to navigate · Esc to cancel                                                │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ ~/project (main)                      no sandbox                       gemini-3-pro-preview

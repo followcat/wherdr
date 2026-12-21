@@ -1,0 +1,16 @@
+✦ I will ask you a few questions first.
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ? Shell  echo hello > out.txt                                                             1 of 2 │
+│ ╭──────────────────────────────────────────────────────────────────────────────────────────────╮ │
+│ │ echo hello > out.txt                                                                         │ │
+│ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
+│ Allow execution of [Shell]?                                                                      │
+│ Redirection detected. To auto-accept, press Shift+Tab                                            │
+│                                                                                                  │
+│ ● 1. Allow once                                                                                  │
+│   2. Allow for this session                                                                      │
+│   3. No, suggest changes (esc)                                                                   │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ ~/project (main)                      no sandbox                       gemini-3-pro-preview

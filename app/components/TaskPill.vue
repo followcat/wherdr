@@ -5,12 +5,12 @@
 // for a moment once through) and Open the task (its sheet). Nothing to press unless the task
 // waits that way (taskTodo: a merge or a step ending with the user). Before the board is
 // read, or for a task not on it, the pill stays a plain badge.
-import { canStop, mergeGoesNow, mergeStuck, mergeWaits, mayAccept, taskRow } from '#shared/pm/board'
+import { canStop, mergeGoesNow, mergeStuck, mergeWaits, mayAccept, taskRow, type Waiter } from '#shared/pm/board'
+import type { BoardSummary } from '#shared/pm/boardSummary'
 import { DONE_MS, taskTodo } from '~/utils/taskTodo'
 
 const props = defineProps<{ task: string, text: string, color?: string }>()
 const card = useBoardCard(() => props.task)
-const cards = useBoardCards()
 const open = ref(false)
 const { busy, pressing, refused, error, press, markDone } = useTaskActions(() => card.value ?? undefined, taskChanged)
 
@@ -36,6 +36,9 @@ async function pressStep() {
 onBeforeUnmount(() => clearTimeout(timer))
 // Mark done asks once more: it moves the task to Done as it stands, whatever its step.
 const closing = ref(false)
+// The tasks that may wait on this one, from the board's summary (as the task sheet's), read when Mark done asks.
+const cards = ref<Waiter[]>([])
+watch(closing, (v) => { if (v) api<BoardSummary>('/api/pm/board?view=summary').then((b) => { cards.value = b.cards }, () => {}) })
 const finishes = computed(() => !!card.value && canStop(card.value))
 const doneWaiting = computed(() => (closing.value && card.value ? markDoneWaiting(card.value.id, cards.value) : ''))
 async function close() {

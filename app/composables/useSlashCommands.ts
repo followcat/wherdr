@@ -1,7 +1,7 @@
 // The commands and skills a conversation's agent offers after "/" (GET /api/commands): asked
 // the first time a message starts with "/", then again once the answer is a little old. Kept
 // per conversation and folder, outside the composer: another composer of the same conversation
-// (the grid, a reopened pane) does not ask again. Only omp and Claude Code can say.
+// (the grid, a reopened pane) does not ask again. Only omp, Claude Code and pi can say.
 import type { Pane } from '#shared/types'
 import { hasSlashList, type SlashCommand, type SlashList } from '#shared/slashCommands'
 

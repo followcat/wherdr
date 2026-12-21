@@ -10,6 +10,7 @@ const text = [
   '',
   '↳ Quote decision 11:37 #3 : Publish the release notes? —', 'No',
   '↳ Décision : Publier le thème ? —', 'Oui, lundi.',
+  '↳ Quote point 11:38 ~k3f in api-review@aaaa1111 : Limit per project —', '> Limit per project', 'Why?',
   '> an old quote', 'Its answer',
   '↳ not a reference —',
 ].join('\n')
@@ -23,13 +24,14 @@ describe('QuotedText', () => {
       ['message', '11:35', 'Three things to note: the cache…'],
       ['decision', '11:37 · #3', 'Publish the release notes?'],
       ['task', 'Décision', 'Publier le thème ?'],
+      ['point', '11:38 · api-review', 'Limit per project'],
     ])
     // The words of the syntax are drawn, not repeated; the rest is the user's text.
     expect(w.text()).not.toContain('Quote message')
     expect(w.text()).toContain('Noted — thanks.')
     expect(w.text()).toContain('↳ not a reference —')
     // A run of "> " lines, as quotes were written before.
-    expect(w.findAll('.msg-q').map(q => q.text())).toEqual(['an old quote'])
+    expect(w.findAll('.msg-q').map(q => q.text())).toEqual(['Limit per project', 'an old quote'])
     w.unmount()
   })
 

@@ -6,7 +6,9 @@ import { boardColumns, cardOf, toHandle, type Board, type Card } from '../../sha
 import { onEvent, planSteps } from '../../shared/pm/steps'
 import { summaryOf } from '../../shared/pm/boardSummary'
 import { publicTask, taskPlan, type Task } from '../../shared/pm/run'
-import { MAIN, type CoordinatorView } from '../../shared/pm/coordinator'
+import { waitedOn } from '../../shared/pm/stop'
+import { MAIN, workCounts, type CoordinatorView } from '../../shared/pm/coordinator'
+import { allowedMachines } from '../../shared/pm/project'
 import { dismiss, hideOf, show, snooze, snoozeEnd, type Hidden } from '../../shared/pm/reviewHide'
 import * as P from './projects'
 
@@ -31,7 +33,8 @@ export class DemoPm {
   board(): Board {
     const now = this.clock.now()
     const done = (t: Task) => !!t.step?.done
-    const card = (t: Task): Card => withHide({ ...cardOf(t, this.plan(t), this.runs, now), ...(this.projects.find(p => p.key === t.project)?.color ? { color: this.projects.find(p => p.key === t.project)!.color } : {}) })
+    const waited = waitedOn(this.tasks)
+    const card = (t: Task): Card => withHide({ ...cardOf(t, this.plan(t), this.runs, now, waited), ...(this.projects.find(p => p.key === t.project)?.color ? { color: this.projects.find(p => p.key === t.project)!.color } : {}) })
     const withHide = (c: Card): Card => { const h = c.yourTurn && !c.state?.done ? hideOf(this.hidden, c, now) : undefined; return h ? { ...c, hidden: h } : c }
     const plans = Object.keys(P.TEMPLATE.taskTypes).map(type => ({ id: type, steps: planSteps(P.TEMPLATE, { type }, 'main') }))
     return {
@@ -41,11 +44,15 @@ export class DemoPm {
     }
   }
 
+  // As the server's coordinatorsView: each project's machines (its tab on the
+  // project tabs) and its tasks at work or waiting (its row's chips).
   coordinators(): CoordinatorView[] {
     const agent = { program: 'claude' as const }
+    const cards = this.board().cards
+    const work = (key: string) => { const w = workCounts(this.tasks.filter(t => t.project === key), cards); return w.working || w.waiting.length ? { work: w } : {} }
     return [
       { project: MAIN, main: true, name: 'Alfred', agent, ran: agent, terminal: P.ALFRED_AT },
-      ...this.projects.map(p => ({ project: p.key, name: p.name, ...(p.coordinatorName ? { coordinatorName: p.coordinatorName } : {}), ...(p.color ? { color: p.color } : {}), template: 'standard', agent, ran: agent, terminal: COORD_AT[p.key]! })),
+      ...this.projects.map(p => ({ project: p.key, name: p.name, ...(p.coordinatorName ? { coordinatorName: p.coordinatorName } : {}), machines: allowedMachines(p), ...(p.color ? { color: p.color } : {}), template: 'standard', agent, ran: agent, terminal: COORD_AT[p.key]!, ...work(p.key) })),
     ]
   }
 
@@ -58,6 +65,8 @@ export class DemoPm {
       case '/api/pm/archived': return ok({ card: this.board().cards.find(c => c.id === q.get('id')) ?? null })
       case '/api/pm/handle': return ok(toHandle(this.board().cards))
       case '/api/pm/logins': return ok([])
+      // No webhooks in the demo; creating one gets the demo's refusal (server.ts).
+      case '/api/pm/hooks': return ok({ hooks: [] })
     }
     return null
   }

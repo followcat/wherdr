@@ -3,22 +3,35 @@
 // the paths and links that stay inside the notes folder, and a coordinator's
 // default scope. The server (server/utils/notesStore.ts) reads and writes the files.
 import { projectOnTab, projectTabMachines } from '../app/utils/projectTabs'
-import { BAR_ALL, type MachineGroup } from '../app/utils/machineBar'
+import { BAR_ALL, type MachineGroup, type ProjectGroup } from '../app/utils/machineBar'
 import { PROJECT_COLORS, isProjectColor } from './pm/projectKey'
 
 // A home tab: all (every tab), a tab group's id (*group:…, from the
-// machineGroups setting), or a machine shown as its own tab (machine:<base key>).
+// machineGroups setting), or a machine shown as its own tab (machine:<base key>);
+// or a project tab (WHR-856): a project (project:<key>) or a project group
+// (project:*group:…, from the projectGroups setting).
 export type NoteScope = string
 export const machineScope = (key: string): NoteScope => `machine:${key}`
 export const scopeMachine = (scope: NoteScope) => (scope.startsWith('machine:') ? scope.slice(8) : null)
-// A home tab a note may be scoped to: its scope, its name and its machines.
-export interface NoteTab { scope: NoteScope, name: string, machines: string[] }
+export const projectScope = (keyOrGroup: string): NoteScope => `project:${keyOrGroup}`
+export const scopeProject = (scope: NoteScope) => (scope.startsWith('project:') ? scope.slice(8) : null)
+// A tab a note may be scoped to: its scope, its name and its machines (none for
+// a project tab); a project's also answers to its fixed key (aliases).
+export interface NoteTab { scope: NoteScope, name: string, machines: string[], aliases?: string[] }
 // The home tabs, in the bar's order (bar: its item ids), All left out. label:
 // a machine's name from its base key.
 export function noteTabs(bar: readonly string[], groups: readonly MachineGroup[], label: (key: string) => string): NoteTab[] {
   return bar.filter(id => id !== BAR_ALL).map((id) => {
     const g = groups.find(x => x.id === id)
     return g ? { scope: g.id, name: g.name, machines: g.machines } : { scope: machineScope(id), name: label(id), machines: [id] }
+  })
+}
+// The project tabs (bar: their item ids, All left out), groups first then
+// projects as the bar has them. label: a project's shown key from its fixed one.
+export function projectNoteTabs(bar: readonly string[], groups: readonly ProjectGroup[], label: (key: string) => string): NoteTab[] {
+  return bar.filter(id => id !== BAR_ALL).map((id) => {
+    const g = groups.find(x => x.id === id)
+    return g ? { scope: projectScope(g.id), name: g.name, machines: [] } : { scope: projectScope(id), name: label(id), machines: [], aliases: [id] }
   })
 }
 // The home tab a bar pick stands for, null for every machine.
@@ -39,10 +52,10 @@ export const MAX_BODY = 1500
 export const NOTE_LIMIT = `at most ${MAX_LINES} content lines (blank lines, --- separators and # headings do not count) and ${MAX_BODY} characters`
 
 export const NOTES_COMMANDS: { usage: string, does: string }[] = [
-  { usage: 'notes list [--scope all|<tab>]', does: 'every note (id, title, scope, dates), or one scope\'s, and the linked files' },
+  { usage: 'notes list [--scope <scope>]', does: 'every note (id, title, scope, dates), or one scope\'s, and the linked files' },
   { usage: 'notes show <id|path>', does: 'one note, or one linked file' },
-  { usage: 'notes add "<title>" [--scope all|<tab>] < lines.md', does: `add a note: a title and a few short Markdown lines on stdin, ${NOTE_LIMIT}` + ' (checkboxes, links to another note `other-note.md`, a file `plans/x.md` or an in-app place `#/board?task=ID`); scope all (every tab) or one home tab (a tab group or a machine shown as its own tab), by name; left out, the tab your project shows in' },
-  { usage: 'notes edit <id> [--title "<title>"] [--scope all|<tab>] [--if-updated <iso>] < lines.md', does: 'change a note: new lines on stdin replace its own, same limit (empty stdin keeps them); --scope moves it; --if-updated: refused unless the note is still as last shown (its updated date), so a change made meanwhile is never lost. Rewrite a note to keep it short rather than add another' },
+  { usage: 'notes add "<title>" [--scope <scope>] < lines.md', does: `add a note: a title and a few short Markdown lines on stdin, ${NOTE_LIMIT}` + ' (checkboxes, links to another note `other-note.md`, a file `plans/x.md` or an in-app place `#/board?task=ID`); <scope>: all (every tab), a project key or project group, or a machine tab (a tab group or a machine shown as its own tab), by name; a name that is both a machine tab and a project: tab:<name> or project:<name>; left out, your own project' },
+  { usage: 'notes edit <id> [--title "<title>"] [--scope <scope>] [--if-updated <iso>] < lines.md', does: 'change a note: new lines on stdin replace its own, same limit (empty stdin keeps them); --scope moves it; --if-updated: refused unless the note is still as last shown (its updated date), so a change made meanwhile is never lost. Rewrite a note to keep it short rather than add another' },
   { usage: 'notes remove <id>', does: 'remove a note once its subject is decided or done' },
   { usage: 'notes file put <folder/name.md> < file.md', does: 'write a Markdown file under a folder of the notes (plans/x.md), for content too long for a note: link it from a note' },
   { usage: 'notes file remove <folder/name.md>', does: 'remove a linked file no note needs any more' },
@@ -79,18 +92,29 @@ export function noteBadges(body: string, mark: (i: number) => string): { text: s
   return { text, badges }
 }
 
-// The Notes panel's filter: follow the home tab, every note, or one tab.
+// The Notes panel's filter: follow the tabs, every note, or one tab.
 export const NOTES_FOLLOW = 'follow'
-// The home tab a filter shows, null for every note. followed: the home tab
-// picked (tabScope).
-export const filterTab = (filter: string, followed: NoteScope | null) => (filter === NOTES_FOLLOW ? followed : filter === 'all' ? null : filter)
-// The notes it shows: that tab's own and the all ones. A group's tab also
-// shows the notes of its machines (a machine that joined it keeps its notes).
-export function notesShown(notes: readonly Note[], filter: string, followed: NoteScope | null, groups: readonly MachineGroup[]): Note[] {
-  const tab = filterTab(filter, followed)
-  if (!tab) return [...notes]
-  const members = groups.find(g => g.id === tab)?.machines ?? []
-  return notes.filter(n => n.scope === 'all' || n.scope === tab || members.includes(scopeMachine(n.scope) ?? '\0'))
+// The tabs picked on Home: the machine tab's scope and the project tab's
+// (tabScope, projectScope), null on All.
+export interface FollowedTabs { tab: NoteScope | null, project: NoteScope | null }
+// The tabs a filter shows, none for every note: Follow tab, both rows.
+export const filterTabs = (filter: string, followed: FollowedTabs): NoteScope[] =>
+  (filter === NOTES_FOLLOW ? [followed.tab, followed.project].filter((x): x is NoteScope => !!x) : filter === 'all' ? [] : [filter])
+// The scopes a tab shows besides its own: a machine group's machines (a
+// machine that joined it keeps its notes), a project group's projects, and
+// the groups holding a project.
+function scopesOf(tab: NoteScope, groups: readonly MachineGroup[], projectGroups: readonly ProjectGroup[]): NoteScope[] {
+  const p = scopeProject(tab)
+  if (p === null) return [tab, ...(groups.find(g => g.id === tab)?.machines ?? []).map(machineScope)]
+  const group = projectGroups.find(g => g.id === p)
+  return [tab, ...(group ? group.projects : projectGroups.filter(g => g.projects.includes(p)).map(g => g.id)).map(projectScope)]
+}
+// The notes it shows: those scoped all and each tab's (scopesOf).
+export function notesShown(notes: readonly Note[], filter: string, followed: FollowedTabs, groups: readonly MachineGroup[], projectGroups: readonly ProjectGroup[] = []): Note[] {
+  const tabs = filterTabs(filter, followed)
+  if (!tabs.length) return [...notes]
+  const ok = new Set(['all', ...tabs.flatMap(t => scopesOf(t, groups, projectGroups))])
+  return notes.filter(n => ok.has(n.scope))
 }
 
 export const MAX_FILE = 200_000
@@ -200,15 +224,28 @@ export function readNote(id: string, text: string): Note | null {
   return { id, title: f.title, scope: f.scope, body: m[2]!.replace(/\n+$/, ''), created: f.created ?? '', updated: f.updated ?? f.created ?? '' }
 }
 
-// A scope as an agent names it (all, a home tab's name or scope) → its stored value.
-export function resolveScope(raw: string, tabs: readonly NoteTab[]): NoteScope | { error: string } {
-  if (raw.toLowerCase() === 'all') return 'all'
-  const t = tabs.find(x => x.scope === raw) ?? tabs.find(x => x.name.toLowerCase() === raw.trim().toLowerCase())
-  return t ? t.scope : { error: `Unknown scope ${raw}: all, or a home tab (${tabs.map(x => x.name).join(', ') || 'none yet'})` }
+// A scope as an agent names it (all, a tab's scope, a machine tab's name, a
+// project's key or a project group's name) → its stored value. A name that is
+// both a machine tab and a project is refused: tab:<name> or project:<name>
+// says which.
+export function resolveScope(raw: string, tabs: readonly NoteTab[], projectTabs: readonly NoteTab[] = []): NoteScope | { error: string } {
+  const r = raw.trim()
+  if (r.toLowerCase() === 'all') return 'all'
+  const exact = [...tabs, ...projectTabs].find(x => x.scope === r)
+  if (exact) return exact.scope
+  const [, row = '', rest = r] = /^(tab|project):(.+)$/i.exec(r) ?? []
+  const want = rest.trim().toLowerCase()
+  const named = (list: readonly NoteTab[]) => list.find(x => [x.name, ...(x.aliases ?? [])].some(n => n.toLowerCase() === want))
+  const tab = row.toLowerCase() === 'project' ? undefined : named(tabs)
+  const project = row.toLowerCase() === 'tab' ? undefined : named(projectTabs)
+  if (tab && project) return { error: `${r} is both a machine tab and a project: --scope tab:${rest.trim()} or --scope project:${rest.trim()}` }
+  const t = tab ?? project
+  const names = (list: readonly NoteTab[]) => list.map(x => x.name).join(', ') || 'none yet'
+  return t ? t.scope : { error: `Unknown scope ${raw}: all, a project or project group (${names(projectTabs)}), or a machine tab (${names(tabs)})` }
 }
-// A scope's name: all, its tab's, else a machine's (label) or the scope itself.
+// A scope's name: all, its tab's, else a machine's (label), a project's key or the scope itself.
 export const scopeName = (scope: NoteScope, tabs: readonly NoteTab[], label: (key: string) => string = k => k) =>
-  (scope === 'all' ? 'all' : tabs.find(t => t.scope === scope)?.name ?? (scopeMachine(scope) !== null ? label(scopeMachine(scope)!) : scope))
+  (scope === 'all' ? 'all' : tabs.find(t => t.scope === scope)?.name ?? (scopeMachine(scope) !== null ? label(scopeMachine(scope)!) : scopeProject(scope) ?? scope))
 
 // The home tabs a project shows in, all (every tab) first when it shows in
 // every one: its coordinator's default scope. override: its projectTabs entry.

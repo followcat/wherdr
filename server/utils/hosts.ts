@@ -33,7 +33,14 @@ export function tailnetDomainHosts(names = allowedHosts(), self = tailnetSelf): 
   return self ? [...names, self] : [...names]
 }
 
-export function allowedHosts(appUrl = process.env.APP_URL || '', extra = process.env.HERDR_WEB_ALLOWED_HOSTS || '', interfaces = os.networkInterfaces(), served = servedHosts): Set<string> {
+// This machine's addresses, read again past a few seconds: the guard checks every request twice.
+let ifaces: { at: number, list: ReturnType<typeof os.networkInterfaces> } | null = null
+function recentInterfaces(now = Date.now()) {
+  if (!ifaces || now - ifaces.at > 5000) ifaces = { at: now, list: os.networkInterfaces() }
+  return ifaces.list
+}
+
+export function allowedHosts(appUrl = process.env.APP_URL || '', extra = process.env.HERDR_WEB_ALLOWED_HOSTS || '', interfaces = recentInterfaces(), served = servedHosts): Set<string> {
   const names = new Set(['localhost', '127.0.0.1', '::1', os.hostname().toLowerCase(), ...served])
   try { if (appUrl) names.add(new URL(appUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '')) } catch { /* avertissement APP_URL ailleurs */ }
   for (const addresses of Object.values(interfaces)) {

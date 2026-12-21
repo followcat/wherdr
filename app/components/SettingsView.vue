@@ -253,12 +253,10 @@ async function applyQuiet(on: boolean) {
     if (previous && (!on || previous !== quietScope.value)) await setQuiet(previous, false)
   } catch (err) { toast((err as Error).message, true) }
 }
-const quietOn = computed({
-  get: () => Boolean(quietCurrent.value),
-  set: (v: boolean) => { applyQuiet(v) },
-})
-function pickQuietScope(v: QuietScope) { quietScope.value = v; if (quietOn.value) applyQuiet(true) }
-function pickQuietDuration(v: QuietDuration) { quietDuration.value = v; if (quietOn.value) applyQuiet(true) }
+// The switch moves at once; quick taps are sent one after the other, the last one winning.
+const quietOn = optimistic(() => Boolean(quietCurrent.value), applyQuiet)
+function pickQuietScope(v: QuietScope) { quietScope.value = v; if (quietOn.value) quietOn.value = true }
+function pickQuietDuration(v: QuietDuration) { quietDuration.value = v; if (quietOn.value) quietOn.value = true }
 const quietEnd = computed(() => {
   const cur = quietCurrent.value
   if (!cur) return ''
@@ -341,16 +339,14 @@ const maxSessionItems = computed(() => MAX_SESSION_DAYS.map(d => ({
   label: d === 1 ? t('1 day') : d === 365 ? t('1 year') : tl(`${d} days`, `${d} jours`),
   value: d,
 })))
-const maxSession = computed({
-  get: () => sec.value?.maxSessionDays ?? DEFAULT_MAX_SESSION_DAYS,
-  set: async (days: MaxSessionDays) => {
-    try {
-      await api('/api/auth/max-session', { days })
-      // Reducing it can move this session's deadline: read it back.
-      await confirmLock()
-    } catch (err) { toast((err as Error).message, true) }
-    refreshSecurity()
-  },
+// The pick shows at once (optimistic), the saved value once read back.
+const maxSession = optimistic<MaxSessionDays>(() => sec.value?.maxSessionDays ?? DEFAULT_MAX_SESSION_DAYS, async (days) => {
+  try {
+    await api('/api/auth/max-session', { days })
+    // Reducing it can move this session's deadline: read it back.
+    await confirmLock()
+  } catch (err) { toast((err as Error).message, true) }
+  await refreshSecurity()
 })
 // When this device must unlock again (client clock), shown under the setting.
 const deadlineText = computed(() => {

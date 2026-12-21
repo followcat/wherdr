@@ -19,8 +19,8 @@ export function liveTerminals(list: CoreTerminal[]): CoreTerminals {
 
 // Returns what changed: 'terminal' (a terminal fact), 'doc' (a shared document changed),
 // or null (unknown type, unknown terminal or heartbeat: ignored).
-// Core's `status` and `turn` events carry no `status_ms`: a new state or turn stamps it with
-// `now`, so the card order and the preview (both keyed on it) follow the live terminal.
+// A new state or turn takes the `status_ms` core sends with the event, or `now` when it
+// sends none, so the card order and the preview (both keyed on it) follow the live terminal.
 export function applyCoreEvent(terminals: CoreTerminals, event: CoreEvent, now: number = Date.now()): 'terminal' | 'doc' | null {
   const data = isObject(event.data) ? event.data : {}
   if (event.type === 'doc') return 'doc'

@@ -2,7 +2,7 @@
 // without a result) or from the screen. Entirely fictional content.
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { parseChoices } from '../server/utils/choices'
+import { looseIdentity, parseChoices, promptIdentity } from '../server/utils/choices'
 import { isPermissionQuestion, lineStats, pendingClaudeCalls, pendingCodexCalls } from '../server/utils/promptDetail'
 import { detailLine, diffKind } from '../app/utils/promptDetail'
 
@@ -157,6 +157,21 @@ describe('screen: block above the question', () => {
     ].join('\n'))!
     expect(c.question).toBe('Would you like to run the following command?')
     expect(c.detail).toEqual({ tool: 'shell', description: 'Needs network access', command: 'curl -fsSL https://example.com/install.sh' })
+  })
+
+  it('Codex MCP tool approval: no Field header, label and hint apart, arguments as detail and identity (WHR-784)', () => {
+    const text = fx('codex-approve-mcp.txt')
+    const c = parseChoices(text, { agent: 'codex' })!
+    expect(c.question).toBe('Allow the probe MCP server to run tool "stamp"?')
+    expect(c.options).toEqual([
+      { label: 'Allow', hint: 'Run the tool and continue', n: 1 },
+      { label: 'Cancel', hint: 'Cancel this tool call', n: 2 },
+    ])
+    expect(c.detail).toEqual({ tool: 'stamp', command: 'note: hello' })
+    const other = text.replace('note: hello', 'note: second')
+    const c2 = parseChoices(other, { agent: 'codex' })!
+    expect(looseIdentity(c2)).not.toBe(looseIdentity(c))
+    expect(promptIdentity(other, 'codex')).not.toBe(promptIdentity(text, 'codex'))
   })
 
   it('no detail for an ordinary question or folder trust', () => {

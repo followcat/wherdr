@@ -11,9 +11,15 @@
 // - `<type> <reference> : <excerpt>`: the types below, in English whatever the
 //   language of the interface (the agent reads them, and one spelling is one
 //   thing to recognize); the time shown on the message, then "#" and the
-//   number of the row (or rows, "#1-4", "#1,4") for a decision table, then
+//   number of the row (or rows, "#1-4", "#1,4") for a decision table (for a
+//   message, the rank of the card answered, from the second one), then
 //   "~" and a short code (messageId): what tells apart two messages of the same
 //   minute, or two tables of one message. The app reads it, nobody else has to.
+// - Then, for a quote taken into another conversation (a new agent), "in
+//   <name>@<code>": the source pane's name, for the reader and the agent, and
+//   8 hex characters of its agent session, what the app follows (pane ids are
+//   positional and reused after a close). A line without it is of the same
+//   conversation, as every line written before.
 // - The excerpt is plain text on one line, cut with "…" when long: the time
 //   and the number find the message, the excerpt says which part of it.
 // - Task references keep their own labels, in both languages ("↳ Decision:
@@ -34,19 +40,30 @@ export interface Reference {
   // Null for a task, and for a line written without one.
   id: string | null
   excerpt: string
+  // Conversation the quote was taken from, when it is another one.
+  src?: RefSource
 }
+// The source conversation: its pane's name and the first 8 hex characters
+// of its agent session.
+export interface RefSource { name: string, session: string }
 
 // Longest excerpt of a whole message or of a whole decision table (its
 // start), and of a point, a passage or a row (its start and its end). Short:
 // on a phone a reference should stay two or three lines of the field.
 export const MESSAGE_MAX = 80
 export const POINT_MAX = 120
+// Longest passage a quote carries into a new agent, which cannot read the
+// source conversation, and longest source name.
+export const PASSAGE_MAX = 2000
+export const SOURCE_NAME_MAX = 32
 
 const TIME = String.raw`\d{1,2}[:h.]\d{2}(?:\s?[AaPp][Mm])?`
 // Characters of a message's code; a table after the first adds its rank ("k3f2").
 const ID_CHARS = 3
-// Groups: 1 = head up to the excerpt, 2 = kind, 3 = time, 4 = number, 5 = code, 6 = excerpt, 7 = tail.
-const QUOTE_RE = new RegExp(`^(↳ Quote (message|point|decisions?)(?: (${TIME}))?(?: #(\\S+))?(?: ~([0-9a-z]{${ID_CHARS}}\\d*))? : )(\\S.*?)( —[ \\t]*)$`)
+const SESSION_CHARS = 8
+// Groups: 1 = head up to the excerpt, 2 = kind, 3 = time, 4 = number, 5 = code,
+// 6 = source name, 7 = source session, 8 = excerpt, 9 = tail.
+const QUOTE_RE = new RegExp(`^(↳ Quote (message|point|decisions?)(?: (${TIME}))?(?: #(\\S+))?(?: ~([0-9a-z]{${ID_CHARS}}\\d*))?(?: in ([^@:\\s](?:[^@:]*?[^@:\\s])?)@([0-9a-f]{${SESSION_CHARS}}))? : )(\\S.*?)( —[ \\t]*)$`)
 export const TASK_LABELS = ['Decision:', 'Décision :', 'Problem:', 'Problème :', 'Question:', 'Question :', 'Detail on', 'Précision sur', 'Feedback on', 'Retour sur'] as const
 // Groups: 1 = head, 2 = label, 3 = task, 4 = tail.
 const TASK_RE = new RegExp(`^(↳ (${TASK_LABELS.join('|')}) )(\\S.*?)( —[ \\t]*)$`)
@@ -68,6 +85,15 @@ export function messageId(m: { ts: string | null, text: string }): string {
 export const tableId = (id: string | null | undefined, table = 1) => (id && table > 1 ? `${id}${table}` : id || null)
 // The message a code belongs to.
 export const messageOf = (id: string) => id.slice(0, ID_CHARS)
+
+// Source of a quote taken into another conversation; null without a session
+// to follow. The name loses what would end it early ("@", ":") and stays short.
+export function refSource(name: string | null | undefined, agentSession: string | null | undefined): RefSource | null {
+  const session = String(agentSession || '').toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, SESSION_CHARS)
+  if (session.length < SESSION_CHARS) return null
+  const label = truncate(oneLine(String(name || '').replace(/[@:—↳]/g, ' ')), SOURCE_NAME_MAX)
+  return { name: label || 'agent', session }
+}
 
 // Whole agent message: the start of its readable text.
 export function messageRef(markdown: string, time?: string | null, id?: string | null): Reference {
@@ -91,7 +117,21 @@ export function taskRef(label: typeof TASK_LABELS[number], task: string): Refere
 export function refLine(r: Reference): string {
   if (!r.excerpt) return ''
   if (r.kind === 'task') return `↳ ${r.label} ${r.excerpt} —`
-  return `↳ Quote ${r.kind}${r.time ? ` ${r.time}` : ''}${r.n ? ` #${r.n}` : ''}${r.id ? ` ~${r.id}` : ''} : ${r.excerpt} —`
+  return `↳ Quote ${r.kind}${r.time ? ` ${r.time}` : ''}${r.n ? ` #${r.n}` : ''}${r.id ? ` ~${r.id}` : ''}${r.src ? ` in ${r.src.name}@${r.src.session}` : ''} : ${r.excerpt} —`
+}
+
+// First message of a new agent asked about a passage of another conversation:
+// the reference with its source, the whole passage as "> " lines (capped,
+// since the new agent cannot read the source), and an empty line for the
+// question. '' when there is nothing to quote. Without a source (a pane with no
+// agent session yet) the line names none: the passage still carries the quote.
+export function quoteForNewAgent(ref: Reference, src: RefSource | null, passage: string): string {
+  const line = refLine(src ? { ...ref, src } : ref)
+  if (!line) return ''
+  const body = String(passage || '').replace(/\r\n?/g, '\n').trim()
+  const capped = body.length > PASSAGE_MAX ? `${body.slice(0, PASSAGE_MAX - 1).trimEnd()}…` : body
+  const quoted = capped ? capped.split('\n').map(l => (l.trim() ? `> ${l}` : '>')).join('\n') : ''
+  return quoted ? `${line}\n${quoted}\n\n` : `${line}\n\n`
 }
 
 // A line cut where a field draws it: what introduces the excerpt, the
@@ -101,9 +141,13 @@ export function refParts(line: string): RefParts | null {
   const q = QUOTE_RE.exec(line)
   if (q) {
     const kind = q[2] as RefKind
-    // A row number belongs to a decision, and a decision has one.
-    if ((kind === 'decision' || kind === 'decisions') !== Boolean(q[4])) return null
-    return { ref: { kind, label: '', time: clean(q[3]), n: q[4] ?? null, id: q[5] ?? null, excerpt: q[6]! }, head: q[1]!, tail: q[7]! }
+    // A row number belongs to a decision, and a decision has one; a message
+    // may carry the rank of the card answered (ChatView.vue choiceRef), a point none.
+    const table = kind === 'decision' || kind === 'decisions'
+    if (table ? !q[4] : q[4] && (kind !== 'message' || !/^\d+$/.test(q[4]))) return null
+    const ref: Reference = { kind, label: '', time: clean(q[3]), n: q[4] ?? null, id: q[5] ?? null, excerpt: q[8]! }
+    if (q[6] && q[7]) ref.src = { name: q[6], session: q[7] }
+    return { ref, head: q[1]!, tail: q[9]! }
   }
   const t = TASK_RE.exec(line)
   return t ? { ref: { kind: 'task', label: t[2]!, time: null, n: null, id: null, excerpt: t[3]! }, head: t[1]!, tail: t[4]! } : null
@@ -113,10 +157,11 @@ export const isRefLine = (line: string) => refParts(line) !== null
 
 // The same thing referred to. The codes say whether it is the same message
 // and table; a reference written without one is told by its time, and one
-// written without a time (a message that has none) matches any.
+// written without a time (a message that has none) matches any. A quote of
+// another conversation is never the same as one of this conversation.
 const norm = (s: string | null) => oneLine(s || '').toLowerCase()
 export function sameRef(a: Reference, b: Reference): boolean {
-  return a.kind === b.kind && norm(a.label) === norm(b.label) && norm(a.n) === norm(b.n) && norm(a.excerpt) === norm(b.excerpt)
+  return a.kind === b.kind && (a.src?.session ?? '') === (b.src?.session ?? '') && norm(a.label) === norm(b.label) && norm(a.n) === norm(b.n) && norm(a.excerpt) === norm(b.excerpt)
     && (a.id && b.id ? a.id === b.id : !a.time || !b.time || a.time === b.time)
 }
 

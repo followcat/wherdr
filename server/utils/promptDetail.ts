@@ -239,6 +239,43 @@ export function pendingCodexCalls(lines: string[]): PendingCall[] {
   return [...pending].map(([call, p]) => ({ call, detail: codexCallDetail(p) }))
 }
 
+// ------------------------------------------------------------ Gemini CLI
+// Its JSONL appends a message again (same id) as it progresses, the last copy
+// holding its state; `$rewindTo` drops a message and the ones after it. The calls
+// of the turn (after the last user message) not yet done: `scheduled` while Gemini
+// asks (an ask_user question, a permission).
+export interface GeminiCall { id: string, name: string, title: string, args: Json }
+const GEMINI_DONE = new Set(['success', 'error', 'cancelled'])
+export function geminiPendingTools(lines: string[]): GeminiCall[] {
+  const msgs = new Map<string, Json>()
+  for (const line of lines) {
+    if (!line || line[0] !== '{') continue
+    let r: Json
+    try { r = JSON.parse(line) }
+    catch { continue }
+    if (typeof r?.$rewindTo === 'string') {
+      const ids = [...msgs.keys()]
+      const at = ids.indexOf(r.$rewindTo)
+      if (at >= 0) for (const id of ids.slice(at)) msgs.delete(id)
+    } else if (typeof r?.id === 'string' && typeof r.type === 'string') msgs.set(r.id, r)
+  }
+  const out: GeminiCall[] = []
+  for (const m of [...msgs.values()].reverse()) {
+    if (m.type === 'user') break
+    if (m.type !== 'gemini' || !Array.isArray(m.toolCalls)) continue
+    const calls = m.toolCalls.filter((t: Json) => t && typeof t.id === 'string' && !GEMINI_DONE.has(t.status))
+    out.unshift(...calls.map((t: Json) => ({ id: t.id, name: String(t.name || ''), title: String(t.displayName || t.name || 'tool'), args: t.args && typeof t.args === 'object' ? t.args : {} })))
+  }
+  return out
+}
+export function pendingGeminiCalls(lines: string[]): PendingCall[] {
+  return geminiPendingTools(lines).filter(t => t.name !== 'ask_user').map(t => ({
+    call: t.id,
+    detail: { tool: t.title, ...(typeof t.args.description === 'string' && t.args.description.trim() ? { description: t.args.description.trim() } : {}),
+      ...(typeof t.args.command === 'string' ? body(t.args.command) : typeof t.args.file_path === 'string' ? { file: t.args.file_path } : {}) },
+  }))
+}
+
 // ------------------------------------------------------------ screen
 function dedent(lines: string[]): string[] {
   const ind = Math.min(...lines.filter(l => l.trim()).map(l => l.match(/^\s*/)![0].length))
@@ -255,8 +292,16 @@ function trimBlank(lines: string[]): string[] {
 const prose = (l: string) => /^[A-Z][^$|&;<>`=\\{}[\]]*$/.test(l.trim()) && /\s/.test(l.trim())
 
 // Codex: "Reason: …" and "$ command" between the question and the options.
-function codexScreen(between: string[]): PromptDetail | null {
+// An MCP tool approval ('Allow the x MCP server to run tool "y"?') lists the
+// call's arguments there instead, one "key: value" per line: they are its
+// detail, so two calls of the same tool never share a card.
+function codexScreen(question: string, between: string[]): PromptDetail | null {
   const lines = trimBlank(dedent(between))
+  const mcp = question.match(/\brun tool "([^"]+)"/)
+  if (mcp) {
+    const args = lines.filter(l => l.trim())
+    return { tool: mcp[1]!, ...(args.length && /^[\w.-]+:(?:\s|$)/.test(args[0]!) ? body(args.join('\n')) : {}) }
+  }
   let description: string | undefined
   const cmd: string[] = []
   let inCmd = false
@@ -282,7 +327,14 @@ function claudeScreen(lines: string[], q: number): PromptDetail | null {
   const title = block[0]!.trim()
   if (title.length > 60) return null
   const rest = trimBlank(block.slice(1))
-  if (rest.some(l => DASHED.test(l)) || /\bfile\b/i.test(title)) {
+  // Claude Code 2.1.339+: "Bash command", its description, then the command between dashed rules.
+  const dashes = rest.flatMap((l, i) => (DASHED.test(l) ? [i] : []))
+  if (/\bcommand$/i.test(title) && dashes.length === 2) {
+    const description = rest.slice(0, dashes[0]).map(l => l.trim()).filter(Boolean).join(' ')
+    const cmd = trimBlank(dedent(rest.slice(dashes[0]! + 1, dashes[1])))
+    return { tool: title, ...(description ? { description } : {}), ...(cmd.length ? body(cmd.join('\n')) : {}) }
+  }
+  if (dashes.length || /\bfile\b/i.test(title)) {
     // File: path then diff excerpt (line numbers, +/-).
     const content = rest.filter(l => !DASHED.test(l))
     const fi = content.findIndex(l => l.trim() && !/\s{2}/.test(l.trim()) && !/^\s*\d+\s/.test(l))
@@ -305,5 +357,5 @@ function claudeScreen(lines: string[], q: number): PromptDetail | null {
 // of any neighbouring panel).
 export function screenDetail(lines: string[], q: number, top: number): PromptDetail | null {
   if (q < 0) return null
-  return codexScreen(lines.slice(q + 1, top)) || claudeScreen(lines, q)
+  return codexScreen(lines[q]!, lines.slice(q + 1, top)) || claudeScreen(lines, q)
 }

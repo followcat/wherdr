@@ -1,7 +1,7 @@
 // Tasks to review (ReviewCard.vue, ReviewSheet.vue): the sheet open or not and
-// its filter, kept on the server like the Board's project picker: Follow group
-// tab, All, a project (`p:KEY`) or a machine group (its id); null until the
-// user picks (then Follow once machine groups exist, else All).
+// its filter, kept on the server like the Board's project picker: Follow tab,
+// All, a project (`p:KEY`) or a machine group (its id); null until the user
+// picks (then Follow tab).
 import { waitsOnYou, type Card } from '#shared/pm/board'
 import type { SummaryCard } from '#shared/pm/boardSummary'
 import { syncedRef } from './useSyncedSettings'
@@ -9,7 +9,11 @@ import { syncedRef } from './useSyncedSettings'
 export const REVIEW_FOLLOW = 'follow'
 export const REVIEW_ALL = 'all'
 export const reviewOpen = ref(false)
-export const showReview = (v = true) => { reviewOpen.value = v }
+// focused: opened from Home's card under a project tab, the sheet then follows
+// that tab (projectFocus), like the card; anywhere else (a #/review link, the
+// board, the command menu) it lists every project.
+export const reviewFocused = ref(false)
+export const showReview = (v = true, focused = false) => { reviewOpen.value = v; reviewFocused.value = v && focused }
 // A card the sheet lists (before what it handled itself): the board's To review counts the same, as
 // Home's card and the coordinators' rows do (waitsOnYou): not what the user snoozed or dismissed, nor
 // a task whose agent works.
@@ -21,14 +25,16 @@ export const reviewFilter = syncedRef<string | null>('reviewFilter', raw => raw 
 // The filter as it applies: a group or project removed since it was picked falls back to the default.
 export const reviewPick = (known: (v: string) => boolean) => {
   const saved = reviewFilter.value
-  return saved && (saved === REVIEW_FOLLOW || saved === REVIEW_ALL || known(saved)) ? saved : machineGroups.value.length ? REVIEW_FOLLOW : REVIEW_ALL
+  return saved && (saved === REVIEW_FOLLOW || saved === REVIEW_ALL || known(saved)) ? saved : REVIEW_FOLLOW
 }
 
-// Whether a project's tasks show under that filter: the home tab's projects
-// (projectOnBar), every project, one project, or the projects on a group's machines.
+// Whether a project's tasks show under that filter: Follow tab, the home tabs'
+// projects as Home's card counts them (the machine tab, projectOnBar, and once
+// opened from that card the project tab, projectInFocus), every project, one
+// project, or the projects on a group's machines.
 export function reviewShows(pick: string, project: string) {
   if (pick === REVIEW_ALL) return true
-  if (pick === REVIEW_FOLLOW) return projectOnBar(project)
+  if (pick === REVIEW_FOLLOW) return projectOnBar(project) && (!reviewFocused.value || projectInFocus(project))
   if (pick.startsWith('p:')) return pick.slice(2) === project
   const group = machineGroups.value.find(g => g.id === pick)
   return !group || projectOnBarItem(project, pick)

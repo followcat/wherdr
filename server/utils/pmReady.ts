@@ -20,9 +20,10 @@ const last = new Map<string, Readiness & { refused?: string }>() // project|mach
 const needsRelay = (t: Template | null, task: Pick<Task, 'type' | 'prefs'> | undefined) => !!t && !!task && prefOf(t, task, 'browser') === 'relay'
 const keyOf = (project: string, machine: string, visual: boolean, relay: boolean) => `${project}|${machine}|${visual ? 1 : 0}|${relay ? 1 : 0}`
 
-// The last check's failure, for the board ('' ready, undefined never checked).
+// The newest check's failure, whatever its kind, for the board ('' ready, undefined never checked).
 export const lastReadiness = (project: string, machine: string) => {
-  const r = [0, 1].flatMap(v => [0, 1].map(x => last.get(`${project}|${machine}|${v}|${x}`))).find(Boolean)
+  const r = [0, 1].flatMap(v => [0, 1].map(x => last.get(`${project}|${machine}|${v}|${x}`)))
+    .reduce<Readiness & { refused?: string } | undefined>((a, b) => (b && (!a || b.at > a.at) ? b : a), undefined)
   return r && (r.refused ?? '')
 }
 

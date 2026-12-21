@@ -1,7 +1,7 @@
 // Commands proposed in an agent's reply: what Copy and Run take from a code
 // block or an inline span, and how each agent runs it.
 import { describe, expect, it, vi } from 'vitest'
-import { blockCommand, inlineCommand, runMessage } from '../app/utils/shellCommand'
+import { blockCommand, canRunCommands, inlineCommand, runMessage } from '../app/utils/shellCommand'
 import { md } from '../app/utils/markdown'
 
 vi.mock('dompurify', () => ({ default: { sanitize: (s: string) => s, addHook: () => {} } }))
@@ -69,8 +69,11 @@ describe('inlineCommand', () => {
 })
 
 describe('runMessage', () => {
-  it('uses the "!" shell mode of Claude Code, Codex and omp', () => {
-    for (const agent of ['claude', 'codex', 'omp']) expect(runMessage(agent, 'echo hello')).toBe('! echo hello')
+  it('uses the "!" shell mode of Claude Code, Codex, omp and pi', () => {
+    for (const agent of ['claude', 'codex', 'omp', 'pi']) {
+      expect(canRunCommands(agent)).toBe(true)
+      expect(runMessage(agent, 'echo hello')).toBe('! echo hello')
+    }
   })
 
   it('no shell mode, no run', () => {

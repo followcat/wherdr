@@ -26,7 +26,7 @@ test('board: Your turn, the reviewer\'s state and the step button', async ({ pag
     await json('pm.json', { v: 1, enabled: true })
     await json('projects.json', { v: 1, projects: [
       { key: 'CO', name: 'Company', machine: '', path: '/workspace/demo', template: 'company', addedAt: 1 },
-      { key: 'CM', name: 'Studies', machine: '', path: '/workspace/other', template: 'common', addedAt: 1 },
+      { key: 'CM', name: `Studies ${LONG}`, machine: '', path: '/workspace/other', template: 'common', addedAt: 1 },
     ] })
     await json('templates/company.json', company)
     // A long step button: the board's Your turn card shows it as its badge.
@@ -47,14 +47,43 @@ test('board: Your turn, the reviewer\'s state and the step button', async ({ pag
       await page.setViewportSize(size)
       await expect.poll(() => list.evaluate((el) => {
         const right = el.getBoundingClientRect().right
-        const out = [...el.querySelectorAll('*')].filter(e => e.getBoundingClientRect().right > right + 0.5).map(e => `${e.tagName}.${e.className}`)
+        // The tabs kept hidden at their natural width to be measured (Auto style) do not count.
+        const out = [...el.querySelectorAll('*')].filter(e => !e.closest('.measure') && e.getBoundingClientRect().right > right + 0.5).map(e => `${e.tagName}.${e.className}`)
         return { scroll: el.scrollWidth - el.clientWidth, out: out.slice(0, 12) }
       })).toEqual({ scroll: 0, out: [] })
       await page.screenshot({ path: `.shots/sidebar-${size.width}.png` })
     }
     await page.setViewportSize({ width: 390, height: 664 })
+    // WHR-816: on the phone, Open the task in Tasks to review opens the task sheet
+    // (the review sheet's back entry is taken back first, the ?task push lands).
+    await page.getByTestId('review-open').click()
+    await expect(page.getByTestId('review-item')).toHaveAttribute('data-task', 'CM-1')
+    await page.getByTestId('review-answer').click()
+    await expect(page).toHaveURL(/task=CM-1/)
+    await expect(page.locator('[data-tab="todo"]')).toBeVisible()
+    await expect(page.getByTestId('review-sheet')).toHaveCount(0)
+    await page.goBack()
+    await expect(page).not.toHaveURL(/task=/)
     await core.open(page, '/#/board')
     const card = (id: string) => page.locator(`#board [data-task="${id}"]`)
+    // WHR-817: at 390 px the header keeps one line with every control on screen; the project and
+    // tag pickers and Machines go behind one Filters button, which counts the filters on.
+    const header = page.locator('.board-top')
+    const filters = page.getByTestId('board-filters-button')
+    await expect(filters).toHaveText('Filters')
+    await expect.poll(() => header.evaluate(h => ({
+      height: Math.round(h.getBoundingClientRect().height),
+      out: [...h.children].filter(e => !e.closest('.measure') && e.getBoundingClientRect().right > innerWidth).map(e => e.className),
+    }))).toEqual({ height: 44, out: [] })
+    await filters.click()
+    await page.getByTestId('board-filter-project').click()
+    await page.getByRole('option', { name: /Company/ }).click()
+    await expect(filters).toHaveText('Filters · 1')
+    await page.getByTestId('board-filter-project').click()
+    await page.getByRole('option', { name: 'All projects' }).click()
+    await expect(filters).toHaveText('Filters')
+    await page.locator('.hw-sheet-close').click()
+    await expect(page.getByTestId('board-filters-sheet')).toHaveCount(0)
     await expect(page.locator('[data-lane="your-turn"]').locator('[data-task="CM-1"]')).toContainText('Create these tasks')
     await expect(card('CO-1').getByTestId('holder-state')).toHaveAttribute('aria-label', /^Reviewer: /)
     await expect(card('CM-1').getByTestId('holder-state')).toHaveCount(0)

@@ -1,4 +1,4 @@
-import type { HerdrState } from '../../shared/types'
+import type { HerdrState, Pane } from '../../shared/types'
 import { BAR_ALL, barMachineSelection, type MachineGroup } from './machineBar'
 import { projectOnTab } from './projectTabs'
 
@@ -35,10 +35,27 @@ export function conversationIn(s: HerdrState, view: Conversation, pick: string |
   const machine = conversationMachine(s, view)
   return machine !== undefined && (selection === null || selection.includes(machine))
 }
-// undefined keeps the current route; null opens the usual empty state.
-export function machineConversation(s: HerdrState, pick: string | null, groups: MachineGroup[], memory: ConversationMemory, current: Conversation | null, coordinators: readonly CoordinatorPlace[] = []): Conversation | null | undefined {
-  if (pick === null || pick === BAR_ALL || (current && conversationIn(s, current, pick, groups, coordinators))) return undefined
+// The rule every Home tab row follows (machine tabs, project tabs): a view
+// the new tab holds stays, else the tab's last one if it still holds it, else
+// the empty state. undefined keeps the current route; null opens the usual empty state.
+export function tabConversation(pick: string | null, memory: ConversationMemory, current: Conversation | null, holds: (view: Conversation) => boolean): Conversation | null | undefined {
+  if (pick === null || (current && holds(current))) return undefined
   const saved = Object.hasOwn(memory, pick) ? memory[pick] : undefined
-  if (saved && conversationIn(s, saved, pick, groups, coordinators)) return saved
-  return null
+  return saved && holds(saved) ? saved : null
+}
+export function machineConversation(s: HerdrState, pick: string | null, groups: MachineGroup[], memory: ConversationMemory, current: Conversation | null, coordinators: readonly CoordinatorPlace[] = []): Conversation | null | undefined {
+  if (pick === BAR_ALL) return undefined
+  return tabConversation(pick, memory, current, view => conversationIn(s, view, pick, groups, coordinators))
+}
+// A project tab holds a conversation of one of its projects (keys:
+// projectFocusKeys, null on All). projectOf gives a pane's project: null for
+// Alfred, which belongs to every tab; undefined for none. A tab plan belongs
+// where one of its panes does.
+export function conversationInProject(s: HerdrState, view: Conversation, keys: ReadonlySet<string> | null, projectOf: (pane: Pane) => string | null | undefined): boolean {
+  const panes = 'pane' in view ? s.panes.filter(p => p.id === view.pane) : s.panes.filter(p => p.tab === view.tab)
+  if (!panes.length) return false
+  return !keys || panes.some((p) => {
+    const project = projectOf(p)
+    return project === null || (!!project && keys.has(project))
+  })
 }

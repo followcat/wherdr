@@ -428,7 +428,7 @@ describe('a task\'s start and the sweep', () => {
     await startTask(deps, 'WEB-1')
     const dir = path.join(home, '.wherdr/pm/context/PAY', sha)
     expect(fs.existsSync(path.join(dir, 'src/a.txt'))).toBe(true)
-    expect(runs[0]!.line).toContain(`exec claude '--add-dir' '${dir}' '--model' 'opus'`)
+    expect(runs[0]!.line).toContain(`exec claude '--add-dir' '${dir}' '--settings'`)
     expect(runs[0]!.line).not.toContain('context/API')
     const text = files[path.join(home, '.wherdr/pm/tasks/WEB-1/instructions.md')]!
     expect(text).toContain('## Context (read only)')

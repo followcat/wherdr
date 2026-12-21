@@ -10,6 +10,9 @@ export interface CoreCapabilities {
   // A kept terminal comes back running the command its program reported with
   // OSC 7577 (the Program Resume Protocol, core after 0.1.22).
   programResume: boolean
+  // terminal.run's `size`: a new terminal starts at the viewer's grid instead of the
+  // headless 200×120 (core 0.1.18+).
+  runSize: boolean
 }
 
 // An SSH target that ends with a port: `user@host:2222`, `[::1]:22`.
@@ -31,6 +34,10 @@ function documentsResume(discover: Discover | null | undefined) {
   return typeof keep?.description === 'string' && /\bOSC 7577\b/.test(keep.description)
 }
 
+// A param that exists only from the version that accepts it.
+const runTakes = (discover: Discover | null | undefined, name: string) =>
+  Boolean(discover?.methods?.find(m => m?.name === 'terminal.run')?.params?.some(p => p?.name === name))
+
 export function coreCapabilities(discover: Discover | null | undefined): CoreCapabilities {
-  return { hostPort: documentsPort(discover), programResume: documentsResume(discover) }
+  return { hostPort: documentsPort(discover), programResume: documentsResume(discover), runSize: runTakes(discover, 'size') }
 }

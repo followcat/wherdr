@@ -4,9 +4,16 @@
 // slot); under it the keep-awake line, then the memory line and its settings.
 import type { MachineInfo } from '#shared/types'
 
-const props = defineProps<{ machine: Pick<MachineInfo, 'key' | 'label' | 'local' | 'status' | 'error'>, memory?: MemoryRow, busy?: boolean, editing?: boolean }>()
+const props = defineProps<{ machine: Pick<MachineInfo, 'key' | 'label' | 'local' | 'status' | 'error' | 'needsLogin' | 'lingerOff'>, memory?: MemoryRow, busy?: boolean, editing?: boolean }>()
 const emit = defineEmits<{ edit: [], cancel: [], save: [name: string], forget: [], reconnect: [] }>()
 const STATE: Record<string, string> = { online: 'Connected', connecting: 'Connecting…', offline: 'Offline' }
+// Linger off: `loginctl enable-linger` keeps the user's programs (herdr-core and its
+// agents) running after logout; without a user it applies to whoever runs it.
+const lingerCmd = computed(() => `loginctl enable-linger${props.machine.lingerOff ? ` ${props.machine.lingerOff}` : ''}`)
+async function copyLinger() {
+  try { await navigator.clipboard.writeText(lingerCmd.value); toast(t('Command copied')) }
+  catch { toast(t('Copy failed: select the command instead')) }
+}
 const online = computed(() => props.machine.local || props.machine.status === 'online')
 const awakeLoading = computed(() => Boolean(awakeBusy.value[props.machine.key]))
 const newName = ref('')
@@ -30,7 +37,7 @@ const time = (r: MemoryRow, field: 'from' | 'to', e: Event) => saveHours(r, { [f
     </form>
     <template v-else>
       <b class="machine-name" :title="machine.label">{{ machine.label }}</b>
-      <span class="mono-label machine-state" :data-status="machine.local ? 'local' : machine.status" data-testid="machine-state">{{ machine.local ? t('Host') : t(STATE[machine.status] || machine.status) }}</span>
+      <span class="mono-label machine-state" :data-status="machine.local ? 'local' : machine.needsLogin && !online ? 'login' : machine.status" data-testid="machine-state">{{ machine.local ? t('Host') : machine.needsLogin && !online ? t('Needs a login') : t(STATE[machine.status] || machine.status) }}</span>
       <span class="machine-actions">
         <UButton v-if="online" color="neutral" variant="ghost" size="sm" icon="i-lucide-sun" :loading="awakeLoading" :aria-label="t('Keep awake')" data-testid="machine-awake-open" @click="openAwake(machine)" />
         <i v-else />
@@ -42,7 +49,12 @@ const time = (r: MemoryRow, field: 'from' | 'to', e: Event) => saveHours(r, { [f
     </template>
     <div class="machine-sub">
       <small v-if="machine.error" class="muted">{{ machine.error }}</small>
+      <small v-if="machine.needsLogin && !online" class="muted" data-testid="machine-needs-login">{{ t('herdr-core could not log in over SSH and tries again every 10 min. Check the SSH key, then Reconnect to try now.') }}</small>
       <UButton v-if="!online" class="machine-reconnect" color="neutral" variant="outline" size="sm" :loading="busy" @click="emit('reconnect')">{{ t('Reconnect') }}</UButton>
+      <div v-if="machine.lingerOff !== undefined" class="linger-warn" role="note" data-testid="machine-linger">
+        <span>{{ t('Agents stop when you log out of this machine, task workers included. Run this once on it:') }}</span>
+        <span class="linger-cmd"><code class="mono">{{ lingerCmd }}</code><UButton color="neutral" variant="ghost" size="sm" icon="i-lucide-copy" :aria-label="t('Copy command')" data-testid="machine-linger-copy" @click="copyLinger" /></span>
+      </div>
       <MachineAwake :machine-key="machine.key" :online="online" />
     </div>
     <div v-if="memory" class="machine-memory">
@@ -78,6 +90,11 @@ const time = (r: MemoryRow, field: 'from' | 'to', e: Event) => saveHours(r, { [f
 .machine-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .machine-state { white-space: nowrap; justify-self: end; }
 .machine-state[data-status='online'] { color: var(--green, var(--text)); }
+.machine-state[data-status='login'] { color: var(--ochre); }
+.linger-warn { display: grid; gap: 4px; margin-top: 6px; padding: 8px 0 0 10px; border-left: 2px solid var(--ochre); font-size: 13px; color: var(--text-2); }
+.linger-cmd { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.linger-cmd code { overflow-wrap: anywhere; user-select: all; color: var(--text); }
+.linger-cmd :deep(button) { min-width: 44px; min-height: 44px; justify-content: center; }
 .machine-actions { display: grid; grid-template-columns: repeat(3, 44px); justify-items: center; }
 .rename-form { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; }
 .machine-sub { grid-column: 1 / -1; display: grid; gap: 4px; justify-items: start; overflow-wrap: anywhere; }

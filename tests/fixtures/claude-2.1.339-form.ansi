@@ -1,0 +1,45 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.339[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mOpus 5.5 with medium effort · Claude API[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m~/project[39m
+
+[38;5;220m⚠[39m [38;5;220mYour login expires in 2 days[38;5;246m · run /login to renew[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mUse AskUserQuestion with one multiSelect question: which pets I like, options Cat, Dog, Fish, each with a [39m
+  [38;5;231mshort description. Nothing else.[39m
+
+[38;5;246m[49m⏺[39m Declined to answer Claude's questions:
+[38;5;246m  ⎿  · Which pets do you like? (Cat / Dog / Fish)[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mNow use AskUserQuestion once with two questions in the same call: 1) favourite colour (single choice: Red, [39m
+  [38;5;231mGreen, Blue), 2) which drinks I like (multiSelect: Tea, Coffee, Juice). Short descriptions. Nothing else.[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[49m──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [1mAsk[0m [1;7m Colour [0m  Drinks   Submit
+
+  What is your favourite colour?
+  [38;5;153m❯[39m [38;5;246m1.[39m [38;5;153mRed[39m
+       [38;5;246mWarm and bold[39m
+    [38;5;246m2.[39m Green
+       [38;5;246mFresh and natural[39m
+    [38;5;246m3.[39m Blue
+       [38;5;246mCalm and cool[39m
+    [38;5;246m4. Type something else[39m
+
+  [38;5;246m↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel[39m

@@ -24,7 +24,7 @@
 - **Terminal key bar**: as wide as the message field, most used keys first (esc, arrows, tab,
   ^C, y, n). When the column is too narrow the keys scroll sideways; the keyboard button
   stays at the end of the bar.
-- **Keyboard shortcuts** (`Mod` is ⌘ on macOS, Ctrl elsewhere; `Mod+/` or `?` lists them all,
+- **Keyboard shortcuts** (`Mod` is ⌘ on macOS, iPhone and iPad, Ctrl elsewhere; the hints show the same; `Mod+/` or `?` lists them all,
   also in Settings › Shortcuts, where **Change** gives a shortcut new keys, **Reset** goes back
   to its default; keys used by another shortcut or by the browser are refused, Escape and `?`
   stay reserved; your keys follow you on every device and show in the help and tooltips):

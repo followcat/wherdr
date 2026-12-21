@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { validateTaskInput, validateTemplate, type Template } from '../shared/pm/workflow'
-import { modelRefusal, workerPlan, type Task } from '../shared/pm/run'
+import { agentLine, effortText, modelRefusal, reviewerPlan, workerPlan, type Task } from '../shared/pm/run'
 import { agentChangeRefusal } from '../shared/pm/stop'
-import { parseCommand } from '../shared/pm/coordinator'
+import { commandList, parseCommand } from '../shared/pm/coordinator'
 import { combineGuards, mayMerge } from '../shared/pm/guards'
 
 const template = (): Template => ({
@@ -136,6 +136,36 @@ describe('a model per program', () => {
     expect(parseCommand(['task', 'add', 'Fix it', '--type', 'simple', '--agent', 'codex', '--model', 'gpt-5', '--review-model', 'opus'])).toMatchObject({ prefs: { agent: 'codex', model: 'gpt-5', reviewModel: 'opus' } })
     expect(parseCommand(['task', 'edit', 'WEB-1', '--model', '', '--reason', 'back to the workflow'])).toMatchObject({ prefs: { model: '' } })
     expect(parseCommand(['task', 'add', 'Fix it', '--type', 'simple', '--model', 'not a model'])).toEqual({ error: expect.stringContaining('--model') })
+  })
+
+  it('task add and task edit take --effort and --review-effort', () => {
+    expect(parseCommand(['task', 'add', 'Fix it', '--type', 'simple', '--effort', 'high', '--review-effort', 'max'])).toMatchObject({ prefs: { effort: 'high', reviewEffort: 'max' } })
+    expect(parseCommand(['task', 'edit', 'WEB-1', '--review-effort', '', '--reason', 'back to the workflow'])).toMatchObject({ prefs: { reviewEffort: '' } })
+    expect(parseCommand(['task', 'add', 'Fix it', '--type', 'simple', '--effort', 'xhigh'])).toEqual({ error: '--effort is one of low, medium, high, max' })
+    // The coordinator is told when to pick a level.
+    expect(commandList().find(l => l.includes('wherdr pm task add'))).toMatch(/high or max for delicate work .*spend the account's quota fast.*, low for small text fixes/)
+  })
+
+  it('gives each agent its effort, nearest level first, and checks the workflow\'s', () => {
+    const wf: Template = { ...t(), prefs: { ...t().prefs, effort: 'low' }, taskTypes: { simple: { ...template().taskTypes.simple!, prefs: { reviewEffort: 'max' } } } }
+    expect(workerPlan(wf, task({ effort: 'high' }))).toEqual({ program: 'claude', model: 'sonnet', effort: 'high' })
+    expect(workerPlan(wf, task())).toMatchObject({ effort: 'low' })
+    expect(reviewerPlan(wf, task())).toMatchObject({ model: 'opus', effort: 'max' })
+    // None set: none passed, as before.
+    expect(workerPlan(t(), task())).toEqual({ program: 'claude', model: 'sonnet' })
+    expect(paths(validateTemplate({ ...t(), prefs: { ...t().prefs, effort: 'xhigh', reviewEffort: 'high' } }))).toEqual(['prefs.effort'])
+  })
+
+  it('passes the effort the way each program takes it', () => {
+    expect(agentLine({ program: 'claude', effort: 'high' }, 'opus', '/h/i.md')).toBe(`exec claude '--model' 'opus' '--effort' 'high' 'Read /h/i.md and follow it.'`)
+    expect(agentLine({ program: 'codex', effort: 'max' }, 'gpt-5', '/h/i.md', { id: 's1', resume: true })).toBe(`exec codex '-c' 'check_for_update_on_startup=false' '--model' 'gpt-5' '-c' 'model_reasoning_effort="max"' 'resume' 's1'`)
+    expect(agentLine({ program: 'omp', effort: 'low' }, 'sonnet', '/h/i.md')).toBe(`exec omp '--model' 'sonnet' '--thinking' 'low' 'Read /h/i.md and follow it.'`)
+    expect(agentLine({ program: 'claude' }, 'opus', '/h/i.md')).toBe(agentLine('claude', 'opus', '/h/i.md'))
+    // A program with no such setting is passed none, and says so.
+    expect(agentLine({ program: 'other', effort: 'high' }, 'm', '/h/i.md')).toBe(`exec other '--model' 'm' 'Read /h/i.md and follow it.'`)
+    expect(effortText('other', 'high')).toBe('effort not supported by Other')
+    expect(effortText('codex', 'high')).toBe('high')
+    expect(effortText('codex')).toBeUndefined()
   })
 
   it('changes a started task\'s agents only once it is stopped at its worker\'s step', () => {

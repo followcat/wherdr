@@ -1,0 +1,45 @@
+
+ [38;5;174m▐[48;5;16m▛███▛█[49m [39m  [1mClaude Code [0m[38;5;248mv2.1.353[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mOpus 5.5 with medium effort · Claude API[39m
+[38;5;248m [38;5;174m▝▝   ▝▝   [38;5;248m~/project[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mUse the AskUserQuestion tool to ask me one single-choice question: which fruit I prefer, options Apple, [39m
+  [38;5;231mPear, Banana, each with a short description. Nothing else.[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[49m──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [1mAsk [0m[38;5;248m· [39mFruit
+
+  Which fruit do you prefer?
+  [38;5;153m❯ [38;5;248m1. [38;5;153mApple[39m
+       [38;5;248mCrisp and refreshing, sweet to tart[39m
+[38;5;248m    2. [39mPear
+       [38;5;248mSoft, juicy and delicately sweet[39m
+    [38;5;248m3. [39mBanana
+       [38;5;248mCreamy, sweet and easy to peel[39m
+[38;5;248m    4. Type something else[39m
+
+  [38;5;248m↑/↓ to navigate · enter to select · esc to cancel[39m

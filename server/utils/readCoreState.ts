@@ -1,5 +1,5 @@
 import { coreCall } from './core'
-import { readCoreDocs } from './readCoreDocs'
+import { clearCoreDocs, readCoreDocs } from './readCoreDocs'
 import { clearBacklotDocs } from './backlotDocs'
 import type { CoreSession } from './coreSession'
 import { coreState, type CoreMachine } from '../../shared/coreState'
@@ -17,7 +17,8 @@ let cache: { at: number; machines: CoreMachine[]; docs: Awaited<ReturnType<typeo
 export const useCoreSession = (s: CoreSession | null) => { session = s; cache = null }
 // A read already in flight when this runs must not refill the cache with what it saw before.
 let generation = 0
-export const staleCoreDocs = () => { generation++; cache = null; clearBacklotDocs() }
+// The documents' own cache goes too, or a `doc` event would show only after its 5 s TTL.
+export const staleCoreDocs = () => { generation++; cache = null; clearCoreDocs(); clearBacklotDocs() }
 
 // The live terminals of every machine, from the events session when it holds a
 // snapshot, else one terminal.list. Read-only (the Studio view).
@@ -28,7 +29,7 @@ export async function coreTerminals(endpoint: string): Promise<CoreTerminal[]> {
 export async function readCoreState(previous: HerdrState): Promise<HerdrState> {
   try {
     const endpoint = process.env.HC_SOCKET
-    if (!endpoint) throw new Error('Missing core endpoint')
+    if (!endpoint) return { ...previous, ok: false, ready: true, error: 'HC_SOCKET is not set', errorKind: 'configuration' }
     const held = session?.snapshot() ?? null
     const terminals = held ?? [...liveTerminals((await coreCall<CoreInventory>(endpoint, 'terminal.list')).terminals).values()]
     const gen = generation
@@ -40,7 +41,7 @@ export async function readCoreState(previous: HerdrState): Promise<HerdrState> {
     }
     return coreState(terminals, cache.machines, cache.docs, localMachineLabel())
   } catch {
-    return { ...previous, ok: false, ready: true, error: 'Cannot read herdr-core inventory',
+    return { ...previous, ok: false, ready: true, error: 'Cannot read herdr-core inventory', errorKind: undefined,
       machines: previous.machines?.map(m => ({ ...m, status: 'offline' })) }
   }
 }

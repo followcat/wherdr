@@ -2,6 +2,7 @@ import { userMessageTo } from '../utils/pmCoordinator'
 import { pmStore } from '../utils/pmStore'
 import { userWrote } from '../utils/pmTalk'
 import { coreForPane } from '../utils/state'
+import { resumeAtReset } from '../utils/resumeAtReset'
 import { replyTarget, sendThenLog, userRepliedTo, type ReplyTarget } from '../utils/pmReply'
 
 // The user's message. To a project coordinator, it also starts a user turn
@@ -13,19 +14,28 @@ import { replyTarget, sendThenLog, userRepliedTo, type ReplyTarget } from '../ut
 export default defineApi(async (_event, b) => {
   // A supplied malformed ID is refused first, whatever the pane's state (coreSend does the same).
   suppliedClientId(b.client_id)
+  if (b.follow_up !== undefined && typeof b.follow_up !== 'boolean') {
+    throw new HerdrError('bad_request', 'follow_up must be a boolean')
+  }
+  const followUp = b.follow_up === true
   const deps = coreInputDeps(b.pane_id, heldMessages)
   const p = deps.pane(String(b.pane_id))
   const text = typeof b.text === 'string' ? b.text : ''
-  if (p?.stopped && text.trim()) throw new HerdrError('agent_stopped', 'Codex exited after updating itself: restart it, then send again.')
+  if (p?.stopped && text.trim()) {
+    throw new HerdrError('agent_stopped', p.agent === 'codex'
+      ? 'Codex exited after updating itself: restart it, then send again.'
+      : 'The agent stopped: restart it, then send again.')
+  }
   const onPrimary = p ? coreForPane(p.id)?.primary : false
   // Typed by this request (not held, not a retry) to a task's agent: its task and coordinators learn it (pmReply.ts).
   // Its run and the agent's response noted before the send: a report accepted meanwhile keeps the mark off.
   let target: ReplyTarget | undefined
   return sendThenLog(
-    beforeSend => coreSend(deps, b, { holdWhileInstalling: true, beforeSend }),
+    beforeSend => coreSend(deps, b, { holdWhileInstalling: true, holdWhileWorking: p?.agent === 'pi' && followUp, beforeSend }),
     async () => {
       if (!onPrimary) return
       userWrote(p?.coreAddress)
+      if (p?.coreAddress) resumeAtReset().cancel(p.coreAddress, 'wrote')
       target = await replyTarget(pmStore(), p?.coreAddress, text).catch(() => undefined)
       if (text.trim()) await userMessageTo(pmStore(), p?.coreAddress, text, b.tab).catch(() => {})
     },

@@ -6,7 +6,9 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Quotas } from '../shared/types'
 import { createPmStore } from '../server/utils/pmStore'
-import { alfredView, answerProposal, coordinatorsView, issueToken, noteTurn, runCommand, setCoordinatorAgent, startCoordinator, takeUpdateNotice, userMessageTo } from '../server/utils/pmCoordinator'
+import { alfredView, answerProposal, coordinatorsView, issueToken, runCommand, setCoordinatorAgent, startCoordinator, takeUpdateNotice, userMessageTo } from '../server/utils/pmCoordinator'
+import { noteTurn } from '../server/utils/coordinatorTurn'
+import { CoreError } from '../server/utils/core'
 import { REMOTE_SCRIPT } from '../server/utils/pmVisibility'
 import { inTurn } from '../server/utils/terminalTurns'
 import { CREATE_SCRIPT, launched } from '../server/utils/pmLaunch'
@@ -14,7 +16,7 @@ import { execFileSync } from 'node:child_process'
 import { trustKeys } from '../shared/pm/run'
 import { coordinatorStart, setupDone } from '../shared/pm/setup'
 import { WORKSPACE_FIRST } from '../shared/pm/workspace'
-import { FIRST_REPLY, MAIN, OMP_COORDINATOR_ROLE, OMP_COORDINATOR_TOOLS, canResume, canRunCoordinator, commandList, defaultProjectProgram, parseCommand, promptAsArg, roleFiles, coordinatorArgs, tellTarget, updateNotice } from '../shared/pm/coordinator'
+import { FIRST_REPLY, MAIN, OMP_COORDINATOR_ROLE, OMP_COORDINATOR_TOOLS, canResume, canRunCoordinator, commandList, defaultProjectProgram, parseCommand, promptAsArg, roleFiles, coordinatorArgs, coordinatorEnv, withFirstMessage, tellTarget, updateNotice } from '../shared/pm/coordinator'
 import pkg from '../package.json'
 import { EXAMPLES, common, company as example, github } from '../shared/pm/examples'
 import { DONE_CMD, reviewFile } from '../shared/pm/advance'
@@ -61,7 +63,8 @@ beforeEach(async () => {
   ] }))
   token = await issueToken(store, 'CO')
 })
-afterEach(() => fs.rm(dir, { recursive: true, force: true }))
+// A start's last background write (its greeting delivered) may land while the folder is removed: retried.
+afterEach(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
 
 describe('the token', () => {
   it('works for its own project only, and a new one replaces it', async () => {
@@ -894,6 +897,33 @@ describe('role files', () => {
     expect(runs[1]).toMatchObject({ terminal: 'host/t2' })
   })
 
+  it('a restart answered unavailable takes only its own new session, never the one before (live with the same labels)', async () => {
+    const { runs, deps } = fakeCore()
+    await setCoordinatorAgent(store, 'CO', { program: 'claude' })
+    await startCoordinator(deps, 'CO', {}, urls)
+    const old = { address: 'host/t5', state: 'live', labels: runs[0]!.labels as Record<string, string> }
+    const live = [old]
+    const base = (deps as unknown as { call: (m: string, p: Record<string, unknown>) => Promise<unknown> }).call
+    let started = true
+    const call = async (m: string, p: Record<string, unknown>) => {
+      if (m === 'terminal.list') return { terminals: live }
+      if (m !== 'terminal.run') return base(m, p)
+      runs.push({ method: m, ...p })
+      if (started) live.push({ address: 'host/new', state: 'live', labels: p.labels as Record<string, string> })
+      throw new CoreError('unavailable', 'could not save the registry')
+    }
+    const d = { ...deps, call } as typeof deps
+    // It did start: the new one is kept, the old one ends.
+    await startCoordinator(d, 'CO', {}, urls)
+    expect(await store.coordinator('CO')).toMatchObject({ terminal: 'host/new' })
+    expect(runs.at(-1)).toMatchObject({ method: 'terminal.kill', terminal: 'host/t5' })
+    // A real refusal: the live session before is not taken for the new one.
+    started = false
+    live.splice(0, live.length, { ...old, address: 'host/new', labels: live[1]!.labels })
+    await expect(startCoordinator(d, 'CO', {}, urls)).rejects.toMatchObject({ code: 'unreachable' })
+    expect((await store.coordinator('CO'))!.terminal).toBeUndefined()
+  })
+
   it('start with the project\'s default agent, remember the agent that ran, and a new conversation replaces the old one', async () => {
     const { runs, deps } = fakeCore()
     // No default set yet: none in the view (the client offers the user's first agent).
@@ -912,10 +942,11 @@ describe('role files', () => {
     expect((await store.coordinator('CO'))).toMatchObject({ agent: { program: 'codex' }, ran: { program: 'codex' }, terminal: 'host/t6' })
     // omp is kept out of a project's repository by its tool list: a project's coordinator may run on it, with a model.
     expect((await setCoordinatorAgent(store, 'CO', { program: 'omp', model: 'anthropic/claude-sonnet-5-5' })).agent).toEqual({ program: 'omp', model: 'anthropic/claude-sonnet-5-5' })
+    expect((await setCoordinatorAgent(store, 'CO', { program: 'opencode', model: 'anthropic/claude-sonnet-5-5' })).agent).toEqual({ program: 'opencode', model: 'anthropic/claude-sonnet-5-5' })
     await setCoordinatorAgent(store, 'CO', { program: 'codex' })
     // The others start bare, so they run Alfred but not a project's coordinator.
-    await refused(setCoordinatorAgent(store, 'CO', { program: 'pi' }), 'claude, codex or omp')
-    await refused(startCoordinator(deps, 'CO', { program: 'pi' }, urls), 'claude, codex or omp')
+    await refused(setCoordinatorAgent(store, 'CO', { program: 'pi' }), 'claude, codex, omp or opencode')
+    await refused(startCoordinator(deps, 'CO', { program: 'pi' }, urls), 'claude, codex, omp or opencode')
     await setCoordinatorAgent(store, MAIN, { program: 'omp' })
     await refused(setCoordinatorAgent(store, 'CO', { program: 'cline' }), 'an agent that can coordinate')
     await refused(setCoordinatorAgent(store, 'NOPE', { program: 'claude', model: 'opus' }), 'Unknown project')
@@ -1088,13 +1119,22 @@ describe('role files', () => {
     // Alfred on omp: its greeting typed, its conversation can be resumed.
     expect([canResume('omp'), promptAsArg('omp', MAIN), canResume('claude'), promptAsArg('claude', MAIN)]).toEqual([true, false, true, true])
     // Which program may coordinate: omp offered for a project, any harness for Alfred.
-    expect(['claude', 'codex', 'omp', 'pi'].map(p => canRunCoordinator(p, 'CO'))).toEqual([true, true, true, false])
+    expect(['claude', 'codex', 'omp', 'opencode', 'pi'].map(p => canRunCoordinator(p, 'CO'))).toEqual([true, true, true, true, false])
+    // OpenCode: its model with -m, -c for its folder's last session, the first message with --prompt (Alfred's too).
+    expect(coordinatorArgs('opencode', '/h/c', '/src/co', false, true, 'anthropic/claude-sonnet-5-5')).toEqual(['opencode', '-m', 'anthropic/claude-sonnet-5-5', '-c'])
+    expect(withFirstMessage('opencode', ['opencode'], 'Hi')).toEqual(['opencode', '--prompt', 'Hi'])
+    expect([canResume('opencode'), promptAsArg('opencode', MAIN), promptAsArg('opencode', 'CO')]).toEqual([true, true, true])
+    // A project's OpenCode: no edit or write tool, its repository readable with no prompt; a plain folder keeps edits; Alfred has no repository.
+    expect(JSON.parse(coordinatorEnv('opencode', '/src/co/').OPENCODE_PERMISSION!)).toEqual({ edit: 'deny', external_directory: { '/src/co': 'allow', '/src/co/*': 'allow' } })
+    expect(JSON.parse(coordinatorEnv('opencode', '/src/co', true).OPENCODE_PERMISSION!).edit).toBeUndefined()
+    expect([coordinatorEnv('opencode'), coordinatorEnv('claude', '/src/co')]).toEqual([{ OPENCODE_DISABLE_AUTOUPDATE: '1' }, {}])
     expect(canRunCoordinator('pi', MAIN)).toBe(true)
     // Nobody chose: a Claude or Codex first, even when the user's order puts omp first; omp only when it is all there is.
     expect(defaultProjectProgram(['omp', 'codex', 'claude'])).toBe('codex')
     expect(defaultProjectProgram(['omp', 'claude'])).toBe('claude')
     expect(defaultProjectProgram(['omp', 'pi'])).toBe('omp')
     expect(defaultProjectProgram(['pi'])).toBeUndefined()
+    expect(defaultProjectProgram(['opencode', 'claude'])).toBe('claude')
     expect(codex).not.toContain('--add-dir')
     expect(codex).not.toContain('-s') // a sandbox mode would bring back the profile-less sandbox, without network
     expect(codex).toEqual(expect.arrayContaining(['default_permissions="wherdr"', 'permissions.wherdr.extends=":workspace"', 'permissions.wherdr.network.enabled=true']))
@@ -1563,6 +1603,24 @@ describe('commands of lot 10', () => {
     // Its number is never given again.
     expect((await store.addTask({ project: 'CO', title: 'New', type: 'feature' })).id).toBe('CO-4')
     await refused(cli(['task', 'remove', 'ST-1', '--reason', 'x']), 'Unknown task')
+  })
+
+  it('task archive: on the user\'s words in their turn, the agent ended, never in a wake nor while others wait', async () => {
+    expect(parseCommand(['task', 'stop', 'CO-1', '--archive', '--user-said', 'drop it'])).toEqual({ name: 'task archive', task: 'CO-1', userSaid: 'drop it' })
+    expect(parseCommand(['task', 'archive', 'CO-1'])).toMatchObject({ error: '--user-said needs the user\'s words' })
+    const [a, b] = [await store.addTask({ project: 'CO', title: 'Old', type: 'feature' }), await store.addTask({ project: 'CO', title: 'Next', type: 'feature', mergeAfter: 'CO-1' })]
+    await store.saveRun({ id: 'r1', task: a.id, role: 'worker', program: 'claude', model: 'opus', machine: '', worktree: '/w', branch: 'b', instructions: '', terminal: '', attempt: 1, state: 'running', startedAt: 1 })
+    await store.saveTask({ ...a, run: 'r1', state: 'working', step: state(1) })
+    await noteTurn(store, 'CO', 'user', 'Stop CO-1')
+    await refused(cli(['task', 'archive', a.id, '--user-said', 'Stop CO-1']), 'CO-2 waits for CO-1 (after): remove it first')
+    await store.saveTask({ ...b, mergeAfter: undefined })
+    await noteTurn(store, 'CO', 'wake')
+    await refused(cli(['task', 'archive', a.id, '--user-said', 'Stop CO-1']), 'only for a turn that comes from the user')
+    await noteTurn(store, 'CO', 'user', 'Stop CO-1')
+    const done = (await cli(['task', 'stop', a.id, '--archive', '--user-said', 'Stop CO-1', '--reason', 'No longer needed.'])).task
+    expect([done.step.done, done.step.abandoned, done.state, !!done.archived]).toEqual([true, true, 'working', true])
+    expect((await store.runs()).find(r => r.id === 'r1')?.state).toBe('ended')
+    expect((await store.task(a.id))!.log?.map(l => [l.by, l.text])).toContainEqual(['coordinator CO', 'archived on the user\'s message "Stop CO-1" (No longer needed.); its worktree goes, its branch stays'])
   })
 
   it('tell: an agent\'s question in a wake; never a permission', async () => {

@@ -6,10 +6,10 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { machineQuotaRows, quotaLeft } from '../app/utils/quotas'
 import { createShellFs, localFs } from '../server/utils/fsx'
 
-const state = vi.hoisted(() => ({ machines: [] as unknown[] }))
-vi.mock('../server/utils/coreQuotaMachines', () => ({ coreQuotaMachines: async () => state.machines }))
+const state = vi.hoisted(() => ({ machines: [] as unknown[], lists: 0 }))
+vi.mock('../server/utils/coreQuotaMachines', () => ({ coreQuotaMachines: async () => { state.lists++; return state.machines } }))
 vi.mock('../server/utils/coreAdminDeps', () => ({ coreAdminDeps: () => ({}) }))
-import { readQuotas } from '../server/utils/quotas'
+import { forgetQuotas, readQuotas } from '../server/utils/quotas'
 
 const homes: string[] = []
 afterEach(() => {
@@ -131,4 +131,14 @@ it.each([
   expect(Math.floor((next - sharedStamp) / 60000)).toBe(398)
   const old = JSON.parse(fs.readFileSync(sharedFile, 'utf8')).rate_limits
   expect([old.five_hour.used_percentage, old.seven_day.used_percentage]).toEqual([3, 72])
+})
+
+// WHR-783: right after a restart a remote read can outlast the app's wait; its
+// retries join the read in flight instead of each starting a new round.
+it('reads asked while one is in flight join it', async () => {
+  forgetQuotas()
+  const before = state.lists
+  const [a, b] = await Promise.all([readQuotas(), readQuotas()])
+  expect(a).toBe(b)
+  expect(state.lists - before).toBe(1)
 })

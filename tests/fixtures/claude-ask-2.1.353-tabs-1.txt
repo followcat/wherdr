@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.353
+▝▜██████▀  Opus 5.5 with medium effort · Claude API
+ ▝▝   ▝▝   ~/project
+
+
+❯ Use the AskUserQuestion tool to ask me one single-choice question: which fruit I prefer, options Apple,
+  Pear, Banana, each with a short description. Nothing else.
+
+⏺ Answered Claude's questions:
+  ⎿  · Which fruit do you prefer? → Kiwi
+
+⏺ Noted: you prefer kiwi.
+
+✻ Baked for 2s · done 11:48 PM
+
+❯ Now use AskUserQuestion with one multiSelect question: which pets I like, options Cat, Dog, Fish, each with
+  a short description. Nothing else.
+
+⏺ Answered Claude's questions:
+  ⎿  · Which pets do you like? → Cat, Hamster
+
+⏺ Noted: you like cats and hamsters.
+
+✻ Cooked for 2s · done 11:49 PM
+
+❯ Now use AskUserQuestion once with two questions in the same call: 1) favourite colour (single choice: Red,
+  Green, Blue), 2) which drinks I like (multiSelect: Tea, Coffee, Juice). Short descriptions. Nothing else.
+
+
+
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Colour   Drinks   Submit
+
+  What is your favourite colour?
+  ❯ 1. Red
+       Warm and bold
+    2. Green
+       Fresh and natural
+    3. Blue
+       Cool and calm
+    4. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel

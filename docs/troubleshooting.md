@@ -12,10 +12,15 @@
   - `Incompatible herdr-core. Protocol generation 1 is required.`, or `herdr-core is missing
     required capabilities` with the missing methods: update hc ([Setup](core.md#setup)).
 - **"Unavailable with herdr-core"** (HTTP 503): that route is v2 only ([herdr-core › Setup](core.md#setup)).
-- **No conversation, only the terminal**: the agent is not Claude Code or Codex, or its
-  transcript was not found. A core started from inside a Claude Code session inherits
-  `CLAUDE_CODE_CHILD_SESSION`, which turns transcript saving off: start hc from a plain shell,
+- **No conversation, only the terminal**: the agent is not one wherdr reads (Claude Code,
+  Codex, omp, Devin, Command Code, Antigravity, Hermes Agent, OpenCode, Gemini CLI, Pi; Command
+  Code on Linux only), or its transcript was not found. A core started with an explicit
+  `hc server start` from inside a Claude Code session, or any core older than 0.1.23 started
+  from one, inherits `CLAUDE_CODE_CHILD_SESSION`, which turns transcript saving off: start hc from a plain shell,
   then start a new agent ([Conversations](core.md#conversations)).
+- **"Claude is showing a menu: close it, then send again."**: Claude Code shows a picker or a
+  full-screen menu (`/resume`, `/model`, `/config`), so nothing was typed. Close it (Esc) in the
+  terminal, then send again ([Conversations](core.md#conversations)).
 - **"herdr-core did not confirm: check the list before creating it again"** after New: core did
   not answer in time and the new terminal was not found in the inventory. Nothing is relaunched
   blindly: check the home list, then try again.
@@ -27,6 +32,10 @@
 - **A core machine is offline**: Settings › Machines shows its last error; **Reconnect**
   tries again. Check that this host can log in with `ssh -o BatchMode=yes <target> true` and that
   herdr-core is installed there ([Machines](machines.md)).
+- **"another wherdr server (pid N) already uses the data folder"** at startup: a wherdr is
+  already running on that `DATA_DIR` (a login service and an `npm start`, or two terminals).
+  Stop it (end that pid, or stop its service) or give the second one its own `DATA_DIR`. A lock left
+  by a server that died is taken over by itself ([Configuration](configuration.md#configuration)).
 - **wherdr stops when you log out** (Linux): lingering is off. Run `loginctl enable-linger` once
   (or `sudo loginctl enable-linger $USER`).
 - **Passkeys or notifications unavailable**: the page must be served over HTTPS (or
@@ -46,6 +55,12 @@
   page gives on the machine: it tells whether `tailscale serve` publishes wherdr's port there.
   For another private name, add the hostname or IP address to `HERDR_WEB_ALLOWED_HOSTS`, or use
   the hostname in `APP_URL`, then restart wherdr.
+- **Tasks say *Waiting for GitHub's limit, retries at …***: the GitHub account's GraphQL quota
+  (5,000 points an hour, shared by wherdr, every task agent that runs `gh` and the coordinators)
+  is spent; they go on by themselves at that time. To see who spends it, read the server log's
+  `[gh]` lines (every 10 minutes per machine: wherdr's own calls there beside that account's points), and
+  `gh api graphql -f query='{rateLimit{used remaining resetAt}}'` for the account now
+  ([What wherdr fixes on its own](project-management.md#what-wherdr-fixes-on-its-own)).
 - **Quotas missing**: see [Claude and Codex quotas](quotas.md#claude-and-codex-quotas).
 - **iPhone layout cut at the bottom** after changing the status bar style: reinstall the home
   screen icon (iOS reads this setting at install time).

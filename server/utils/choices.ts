@@ -37,9 +37,27 @@
 // first/last one when more are hidden ("↑ 2.", "↓ 3."), the numbering then has
 // gaps ("❯ 1." … "5. Chat about this"). The full question and options come
 // from the transcript (pendingClaudeAsk, completeClaudeAsk).
+//
+// Claude Code 2.1.339+ draws it under an "Ask" header, with no "│" bar, no
+// separator and no "Chat about this": the free answer is the last option,
+// typed in place (Enter on it empty does nothing), and a multiSelect question
+// in a form of several ends with "Next" instead of "Submit":
+//
+//   Ask · Fruit                                 Ask  Colour ✔   Drinks   Submit
+//                                               (several questions: the tabs)
+//   Which fruit do you prefer?
+//   ❯ 1. Apple
+//        Crisp and refreshing
+//     2. Pear
+//        …
+//     4. Type something else
+//
+//   ↑/↓ to navigate · enter to select · esc to cancel
+//
+// Its last step lists the answers ("Colour:  Red") above "1. Submit answers".
 import { createHash } from 'node:crypto'
 import type { ChoiceOption, Choices, PromptDetail } from '../../shared/types'
-import { isPermissionQuestion, screenDetail, type PendingCall } from './promptDetail'
+import { geminiPendingTools, isPermissionQuestion, screenDetail, type PendingCall } from './promptDetail'
 import { OMP_CURSOR, OMP_UP_DOWN, ompAlt } from '../../shared/ompSymbols'
 import { parseClineApproval } from '../../shared/clineScreen'
 
@@ -119,11 +137,22 @@ interface RawOption { n: number | null, label: string, hint: string | null, line
 // option below the separator.
 export const CLAUDE_FREE = 'Type something.'
 export const CLAUDE_CHAT = 'Chat about this'
-// Claude's multiSelect questions: "[ ] Cat", "[✔] Dog", then Submit.
+// Claude's multiSelect questions: "[ ] Cat", "[✔] Dog", then Submit (Next in
+// a 2.1.339+ form of several questions).
 const CHECKBOX = /^\[([ ✔✓x×])\]\s+/
 const SUBMIT = 'Submit'
+const SUBMIT_ROW = /^(?:Submit|Next)$/
 // Free answer among checkboxes: no final dot there.
 const CLAUDE_FREE_BOX = 'Type something'
+// Claude Code 2.1.339+: the free answer's placeholder and the box's header
+// ("Ask · Fruit", or the tabs "Ask  Colour   Drinks   Submit").
+const CLAUDE_FREE_ELSE = 'Type something else'
+const CLAUDE_ASK_HEAD = /^\s*Ask(?: · \S| {2,}\S.*\sSubmit\s*$)/
+// Its footer (the older box's reads "Enter to select · ↑/↓ to navigate").
+const CLAUDE_ASK_FOOT = /^\s*↑\/↓ to navigate · /
+// Its plan approval: "Tell Claude what to change", a free answer typed in place.
+const PLAN_CHANGE = 'Tell Claude what to change'
+const PLAN_CHANGE_HINT = 'shift+tab to approve with this feedback'
 
 // `strict`: only accept numbered lists. Used when Herdr does not see
 // the agent as blocked (Codex's trust screen passes for "idle"):
@@ -153,7 +182,7 @@ export function parseChoices(text: string | null | undefined, { strict = false, 
   // Cursor on the "Submit" line of Claude's checkboxes: the list is read from
   // the numbered option just above.
   let anchor = c
-  if (cursorText === SUBMIT) {
+  if (SUBMIT_ROW.test(cursorText)) {
     for (let i = c - 1; i >= Math.max(0, c - 40) && anchor === c; i--) if (NUMBERED.test(lines[i]!)) anchor = i
   }
   const col = textColumn(lines[anchor]!, gt)
@@ -177,9 +206,9 @@ export function parseChoices(text: string | null | undefined, { strict = false, 
       const m = line.match(NUMBERED)
       if (m && textColumn(line, gt) === col) {
         options.push({ n: Number(m[2]), label: m[3]!, hint: null, line: i, end: i })
-      } else if (options.length && !submit && /^\s*(?:❯\s+)?Submit$/.test(line) && textColumn(line, gt) > col) {
-        // Claude's checkboxes: "Submit" below them, unnumbered.
-        submit = { n: null, label: SUBMIT, hint: null, line: i, end: i }
+      } else if (options.length && !submit && /^\s*(?:❯\s+)?(?:Submit|Next)$/.test(line) && textColumn(line, gt) > col) {
+        // Claude's checkboxes: "Submit" (or "Next") below them, unnumbered.
+        submit = { n: null, label: line.replace(/^\s*(?:❯\s+)?/, ''), hint: null, line: i, end: i }
       } else if (options.length && line.trim() && !RULE.test(line) && textColumn(line, gt) > col) {
         // More indented lines just below an option: its description.
         const o = options[options.length - 1]!
@@ -196,7 +225,7 @@ export function parseChoices(text: string | null | undefined, { strict = false, 
     if (submit && !options.some(o => CHECKBOX.test(o.label))) {
       // Not a list of checkboxes after all: a description.
       const o = [...options].reverse().find(x => x.line < submit!.line)
-      if (o && o.end === submit.line - 1 && !o.hint) o.hint = SUBMIT
+      if (o && o.end === submit.line - 1 && !o.hint) o.hint = submit.label
       submit = null
     }
     for (let i = 0; i < options.length; i++) {
@@ -234,6 +263,7 @@ export function parseChoices(text: string | null | undefined, { strict = false, 
     options.splice(at < 0 ? options.length : at, 0, submit)
   }
   if (options.length < 2 || options.length > 12) return null
+  if (agent === 'codex') splitCodexHints(options)
   const cursor = options.findIndex(o => o.line === c)
   if (cursor < 0) return null
 
@@ -252,6 +282,18 @@ export function parseChoices(text: string | null | undefined, { strict = false, 
     if (!nearest) nearest = { t, i }
   }
   question = question || asks || nearest
+  // Claude Code 2.1.339+'s question box, and its last step (the answers, then Submit answers).
+  const head = lastMatch(lines.slice(0, top), CLAUDE_ASK_HEAD)
+  // A short pane may scroll the header out: its free row's placeholder, or its footer
+  // with no "Chat about this" row, still tells the 2.1.339+ box.
+  const below = lines.slice(Math.max(...options.map(o => o.end)) + 1)
+  const ask = (head >= 0 && top - head <= 12)
+    || options.some(o => o.label.replace(CHECKBOX, '') === CLAUDE_FREE_ELSE)
+    || ((!agent || agent === 'claude') && !options.some(o => o.label === CLAUDE_CHAT) && below.some(l => CLAUDE_ASK_FOOT.test(l)))
+  const answers = ask && head >= 0 && options[0]!.label === 'Submit answers'
+    ? lines.slice(head + 1, top).map(l => l.match(/^\s*([^\s:][^:]*):\s+(\S.*?)\s*$/)).filter(Boolean).map(m => `${m![1]}: ${m![2]}`)
+    : []
+  if (answers.length) question = null
 
   const out: Choices = {
     question: question ? (/\?\s*$/.test(question.t) ? joinQuestion(lines, question.i) : question.t).replace(/^[☐☒✔●◆▸•│\s]+/, '').slice(0, full ? undefined : 300) : null,
@@ -272,10 +314,24 @@ export function parseChoices(text: string | null | undefined, { strict = false, 
       if (!m) return o
       const label = o.label.slice(m[0].length)
       if (o.n !== free) return { ...o, label, checked: m[1] !== ' ' }
-      const typed = label === CLAUDE_FREE_BOX ? null : [label, o.hint].filter(Boolean).join(' ')
+      const typed = label === CLAUDE_FREE_BOX || label === CLAUDE_FREE_ELSE ? null : [label, o.hint].filter(Boolean).join(' ')
       return { ...o, label: CLAUDE_FREE, hint: typed, checked: m[1] !== ' ', free: true }
     })
-  } else markClaudeFree(out.options)
+  } else markClaudeFree(out.options, ask && !answers.length && !options.some(o => /^\s*↓/.test(lines[o.line]!)))
+  // 2.1.339+: the free answer takes its text where the cursor stands.
+  if (ask && out.options.some(o => o.free)) out.form = true
+  if (answers.length) out.options[0] = { ...out.options[0]!, hint: answers.join(' · ').slice(0, full ? undefined : 300) }
+  // Plan approval (2.1.339+): its last option is a feedback typed in place.
+  // A feedback too long for its row wraps in front of the hint: the rest of it is typed text too.
+  // Checked on the whole hint: a long feedback would push the phrase past the 300-character cut.
+  const change = out.options.findIndex((o, i) => o.n && options[i]!.hint?.endsWith(PLAN_CHANGE_HINT))
+  if (change >= 0) {
+    const o = out.options[change]!
+    const raw = options[change]!
+    const typed = [raw.label, raw.hint!.slice(0, -PLAN_CHANGE_HINT.length).trim()].filter(Boolean).join(' ')
+    out.options[change] = { ...o, label: PLAN_CHANGE, hint: typed === PLAN_CHANGE ? null : typed.slice(0, full ? undefined : 300), free: true }
+    out.form = true
+  }
   // Last step of several questions ("Review your answers", "● question",
   // "→ answer", then "Ready to submit your answers?"): the answers under Submit.
   const review = lastMatch(lines.slice(0, top), /^\s*Review your answers\s*$/)
@@ -295,10 +351,26 @@ export function parseChoices(text: string | null | undefined, { strict = false, 
   return out
 }
 
+// Codex draws an option's description on its own line, in a column aligned
+// after the longest label ("Allow   Run the tool and continue" above
+// "Cancel  Cancel this tool call"): the first run of 3+ spaces gives that
+// column, and every label with 2+ spaces just before it is split there.
+function splitCodexHints(options: RawOption[]) {
+  const at = options.map(o => o.label.match(/^(.*?\S) {3,}(?=\S)/)).find(Boolean)
+  if (!at) return
+  const col = at[0].length
+  for (const o of options) {
+    if (o.hint || o.label.length <= col || !/\S {2,}$/.test(o.label.slice(0, col)) || o.label[col] === ' ') continue
+    o.hint = o.label.slice(col).trim()
+    o.label = o.label.slice(0, col).trim()
+  }
+}
+
 // Question wrapped over several lines: the lines just above in the same
 // paragraph, with the same indentation (Claude's "│" bar included), that do not
 // end a sentence ("Bash command" above "Do you want to proceed?" stays apart).
 const BAR = /^(\s*)(│ ?)?/
+const FIELD_HEAD = /^Field \d+\/\d+$/
 function joinQuestion(lines: string[], at: number): string {
   const lead = (l: string) => l.match(BAR)![0]
   const text = (l: string) => l.slice(lead(l).length).trim()
@@ -306,7 +378,8 @@ function joinQuestion(lines: string[], at: number): string {
   for (let i = at - 1; i >= Math.max(0, at - 6); i--) {
     const l = lines[i]!
     const t = text(l)
-    if (!t || RULE.test(l) || lead(l) !== lead(lines[at]!) || /[.?!:)]$/.test(t)) break
+    // Codex's form header ("Field 1/1") is not part of the question.
+    if (!t || RULE.test(l) || lead(l) !== lead(lines[at]!) || /[.?!:)]$/.test(t) || FIELD_HEAD.test(t)) break
     parts.unshift(t)
   }
   return parts.join(' ')
@@ -314,14 +387,16 @@ function joinQuestion(lines: string[], at: number): string {
 
 // AskUserQuestion: "Type something." (or the text already typed there, which
 // replaces its label) is the free answer, just above "Chat about this".
-function markClaudeFree(options: ChoiceOption[]) {
+// 2.1.339+ (`last`: its box, every option shown): "Type something else", the last option.
+function markClaudeFree(options: ChoiceOption[], last = false) {
   const chat = options.findIndex(o => o.label === CLAUDE_CHAT && o.n)
   for (let i = 0; i < options.length; i++) {
     const o = options[i]!
     if (!o.n) continue
-    const typed = chat >= 0 && o.n === options[chat]!.n! - 1
-    if (o.label !== CLAUDE_FREE && !typed) continue
-    options[i] = { ...o, label: CLAUDE_FREE, hint: o.label === CLAUDE_FREE ? null : [o.label, o.hint].filter(Boolean).join(' '), free: true }
+    const typed = (chat >= 0 && o.n === options[chat]!.n! - 1) || (last && i === options.length - 1)
+    const placeholder = o.label === CLAUDE_FREE || o.label === CLAUDE_FREE_ELSE
+    if (!placeholder && !typed) continue
+    options[i] = { ...o, label: CLAUDE_FREE, hint: placeholder ? null : [o.label, o.hint].filter(Boolean).join(' '), free: true }
   }
 }
 
@@ -333,6 +408,8 @@ export function keysFor(choices: Choices, index: number): string[] {
   // Cline's permission box answers with the letter beside the option (`[y]`).
   const key = choices.options[index]?.key
   if (key) return [key]
+  const own = choices.options[index]?.keys
+  if (own) return [...own]
   const from = choices.options[choices.cursor]?.n
   const to = choices.options[index]?.n
   const d = from && to ? to - from : index - choices.cursor
@@ -807,6 +884,237 @@ function ansiCells(line: string): { text: string, marks: string[] } {
   return { text, marks }
 }
 
+// OpenCode 1.19 started by hand (no API port, WHR-748): its prompt takes the
+// input box's place at the bottom of the screen, behind a "┃" bar.
+//
+//   ┃  Which color do you prefer?               ┃  △ Permission required
+//   ┃                                           ┃    # Shell command
+//   ┃  1. Red                                   ┃
+//   ┃     The color red                         ┃  $ echo hello
+//   ┃  2. Green                                 ┃
+//   ┃  3. Type your own answer                  ┃   Allow once   Allow always   Reject   … enter confirm
+//   ┃
+//   ┃  ↑↓ select  enter submit  esc dismiss
+//
+// Neither draws its cursor as a glyph. A question's digit key picks its option
+// whatever the cursor: only a single question with one answer is read (several
+// questions, checkboxes or the free answer's open field stay in the terminal).
+// A permission offers Allow once (Enter, right only while the first button is
+// the highlighted one: opencodeAllowLit on the colored screen) and Reject (Esc;
+// a subagent's then asks for a reason, left to the terminal). "Allow always"
+// asks to confirm in a second box: not offered.
+const OC_ROW = /^\s*┃(.*)$/
+const OC_QUESTION_FOOTER = /^↑↓ select {2}enter submit {2}esc dismiss$/
+const OC_BUTTONS = /^Allow once {3}Allow always {3}Reject(?: {2,}.*\benter confirm)?$/
+const OC_OPTION = /^ {2}(\d)\. (\S.*)$/
+const OC_HINT = /^ {5}(\S.*)$/
+export const OPENCODE_FREE = 'Type your own answer'
+export function parseOpencodePrompt(text: string | null | undefined, full = false): Choices | null {
+  if (!text) return null
+  const all = text.replace(/\s+$/, '').split('\n')
+  // The prompt's rows: the bar's run at the bottom (blank rows inside it kept).
+  let top = all.length
+  while (top > 0 && OC_ROW.test(all[top - 1]!)) top--
+  const rows = all.slice(top).map(l => OC_ROW.exec(l)![1]!.trimEnd())
+  while (rows.length && !rows[rows.length - 1]!.trim()) rows.pop()
+  const cut = (s: string) => s.slice(0, full ? undefined : 200)
+  const last = rows.length - 1
+  if (last < 0) return null
+  // Narrow (under 80 columns): the key hints wrap below the buttons.
+  const above = rows.findLastIndex((r, i) => i < last && r.trim())
+  const buttons = OC_BUTTONS.test(rows[last]!.trim()) ? last
+    : /\benter confirm$/.test(rows[last]!) && OC_BUTTONS.test(rows[above]?.trim() ?? '') ? above : -1
+  if (buttons >= 0) {
+    const title = rows.findLastIndex((r, i) => i < buttons && /^ {2}△ \S/.test(r))
+    if (title < 0) return null
+    const body = rows.slice(title + 1, buttons).map(r => r.trim()).filter(Boolean)
+    const tool = body.length && /^[#←→] /.test(body[0]!) ? body.shift()!.slice(2) : 'permission'
+    return {
+      question: rows[title]!.trim().slice(2),
+      cursor: 0,
+      options: [{ label: 'Allow once', hint: null, keys: ['enter'] }, { label: 'Reject', hint: null, keys: ['esc'] }],
+      detail: { tool, ...(body.length ? { command: cut(body.join('\n')) } : {}) },
+      unseenCursor: true,
+    }
+  }
+  if (!OC_QUESTION_FOOTER.test(rows[last]!.trim())) return null
+  let i = last - 1
+  while (i >= 0 && !rows[i]!.trim()) i--
+  // Up from the last option; a description (over one row or more) belongs to the option above it.
+  const options: ChoiceOption[] = []
+  let hint: string[] = []
+  for (; i >= 0; i--) {
+    const h = OC_HINT.exec(rows[i]!)
+    if (h) { hint.unshift(h[1]!); continue }
+    const o = OC_OPTION.exec(rows[i]!)
+    if (!o) break
+    options.unshift({ label: cut(o[2]!), hint: hint.length ? cut(hint.join(' ')) : null, n: Number(o[1]) })
+    hint = []
+  }
+  if (hint.length) return null
+  // Numbered 1…n with no gap (every option has its digit key), the question above after a blank row.
+  if (!options.length || options.some((o, k) => o.n !== k + 1)) return null
+  if (i < 0 || rows[i]!.trim()) return null
+  let q = i
+  while (q > 0 && rows[q - 1]!.trim()) q--
+  const question = rows.slice(q, i).map(r => r.trim()).join(' ')
+  if (!question) return null
+  const free = options[options.length - 1]!
+  if (free.label === OPENCODE_FREE) {
+    // Its field open (or holding an answer): a row under it, and digits would be typed there.
+    if (free.hint) return null
+    free.free = true
+  }
+  return { question: cut(question), cursor: 0, options: options.map(o => ({ ...o, keys: [String(o.n)] })) }
+}
+
+// Colored screen: OpenCode's first permission button (Allow once) is the
+// highlighted one, its background differing from both others'. Pure.
+export function opencodeAllowLit(ansi: string | null | undefined): boolean {
+  const rows = String(ansi || '').split('\n').map(ansiCells)
+  const row = rows.findLast(r => OC_BUTTONS.test(OC_ROW.exec(r.text)?.[1]?.trim() ?? ''))
+  if (!row) return false
+  const bg = (label: string) => row.marks[row.text.indexOf(label)]
+  return bg('Allow always') === bg('Reject') && bg('Allow once') !== bg('Reject')
+}
+
+// Gemini CLI 0.74 (WHR-820): its question, permission and folder-trust prompts are
+// a rounded box at the bottom of the screen, its ● cursor on one option:
+//
+//   ╭─────────────────────────────────────╮   ╭─────────────────────────────────╮
+//   │ Answer Questions                    │   │ ? Shell  list files      1 of 3 │
+//   │ ← ✓ DB │ □ API │ ≡ Review →         │   │ ╭─────────────────────────────╮ │
+//   │                                     │   │ │ ls                          │ │
+//   │ Which database?                     │   │ ╰─────────────────────────────╯ │
+//   │ ▲                                   │   │ Allow execution of [Shell]?     │
+//   │ ● 1.  PostgreSQL                    │   │                                 │
+//   │       Relational database           │   │ ● 1. Allow once                 │
+//   │   2.  Enter a custom value          │   │   2. Allow for this session     │
+//   │ ▼                                   │   │   3. No, suggest changes (esc)  │
+//   │ Enter to select · ←/→ to switch …   │   ╰─────────────────────────────────╯
+//   ╰─────────────────────────────────────╯
+//
+// A digit picks its option wherever the cursor stands (a question's list scrolls: ▲ ▼),
+// so every numbered option is answered by its digit. A checkbox question ("(Select all
+// that apply)", [ ] / [x]) toggles with digits and ends on its unnumbered Done row,
+// reached with ↓ from the cursor. The last numbered option of a question is its free
+// answer, typed where the cursor stands (`form`). Several questions: tabs, then a
+// Review page submitted with Enter. "Modify with external editor" is not offered.
+const GM_TOP = /^\s*╭─*╮\s*$/
+const GM_BOTTOM = /^\s*╰─*╯\s*$/
+const GM_ROW = /^\s*│(.*)│\s*$/
+const GM_OPTION = /^\s*([●\s])\s*(\d{1,2})\.\s+(?:\[([ x])\]\s+)?(\S.*)$/
+const GM_DONE = /^\s*([●\s])\s+Done$/
+const GM_ASK = /^(?:Answer Questions|Ready to start implementation\?)$/
+const GM_TABS = /^← (.+) →$/
+const GM_MULTI = '(Select all that apply)'
+const GM_EDITOR = 'Modify with external editor'
+export const GEMINI_FREE = 'Enter a custom value'
+// The rows of the last boxes on screen (Gemini's own input box may sit below the prompt),
+// the side borders and their padding stripped.
+function geminiBoxes(lines: string[]): string[][] {
+  const boxes: string[][] = []
+  for (let b = lines.length - 1; b >= Math.max(0, lines.length - 80) && boxes.length < 2; b--) {
+    if (!GM_BOTTOM.test(lines[b]!)) continue
+    let t = b - 1
+    while (t >= 0 && GM_ROW.test(lines[t]!)) t--
+    if (t < 0 || !GM_TOP.test(lines[t]!)) continue
+    boxes.push(lines.slice(t + 1, b).map(l => GM_ROW.exec(l)![1]!.replace(/^ /, '').trimEnd()))
+    b = t
+  }
+  return boxes
+}
+export function parseGeminiPrompt(text: string | null | undefined, full = false): Choices | null {
+  if (!text) return null
+  for (const rows of geminiBoxes(text.replace(/\s+$/, '').split('\n'))) {
+    const c = readGeminiBox(rows, full)
+    if (c) return c
+  }
+  return null
+}
+function readGeminiBox(rows: string[], full: boolean): Choices | null {
+  const cut = (s: string) => s.slice(0, full ? undefined : 200)
+  const first = rows.findIndex(r => r.trim())
+  if (first < 0) return null
+  const head = rows[first]!.trim().replace(/\s{2,}\d+ of \d+$/, '')
+  const ask = GM_ASK.test(head)
+  let i = first + 1
+  while (ask && i < rows.length && !rows[i]!.trim()) i++
+  const bar = ask ? GM_TABS.exec(rows[i]?.trim() ?? '') : null
+  const tabs = bar ? bar[1]!.split(' │ ').map(t => t.replace(/^\S+ /, '')) : undefined
+  if (bar) i++
+  const body = rows.slice(i).map(r => r.trim()).filter(Boolean)
+  if (ask && body[0] === 'Review your answers:' && /^Enter to submit\b/.test(body[body.length - 1]!)) {
+    const answers = body.filter(r => / → /.test(r))
+    return { question: 'Review your answers', cursor: 0, options: [{ label: 'Submit', hint: cut(answers.join(' · ')) || null, keys: ['enter'] }], ...(tabs ? { tabs, tab: tabs.length - 1 } : {}) }
+  }
+  // The options, each with the description rows under it; ▲ ▼ mark hidden ones.
+  const options: ChoiceOption[] = []
+  let cursor = -1
+  let top = -1
+  let end = -1
+  let more = false
+  for (let k = i; k < rows.length; k++) {
+    const r = rows[k]!
+    const o = GM_OPTION.exec(r)
+    const done = options.length ? GM_DONE.exec(r) : null
+    if (o || done) {
+      if (top < 0) top = k
+      if ((o || done)![1] === '●') cursor = options.length
+      options.push(o ? { label: cut(o[4]!), hint: null, n: Number(o[2]), ...(o[3] ? { checked: o[3] === 'x' } : {}) } : { label: 'Done', hint: null })
+      end = k
+    } else if (options.length && end === k - 1 && /^\s{3,}\S/.test(r)) {
+      const last = options[options.length - 1]!
+      if (last.n) last.hint = cut(last.hint ? `${last.hint} ${r.trim()}` : r.trim())
+      end = k
+    } else if (/^[▲▼]$/.test(r.trim())) {
+      if (options.length) { end = k; more = true }
+    } else if (options.length) break
+  }
+  const numbered = options.filter(o => o.n)
+  if (cursor < 0 || !numbered.length || numbered.some((o, k) => o.n !== numbered[0]!.n! + k || o.n! > 9)) return null
+  if (options.findIndex(o => !o.n) >= 0 && options.findIndex(o => !o.n) !== options.length - 1) return null
+  const above = rows.slice(i, top).map(r => r.trim())
+  let question: string
+  let detail: PromptDetail | undefined
+  if (ask) {
+    // A question needs its legend under the options.
+    if (!rows.slice(end + 1).some(r => /^Enter to /.test(r.trim()))) return null
+    question = above.filter(r => r && !/^[▲▼]$/.test(r) && r !== GM_MULTI).join(' ')
+    // The free answer is the last one, unless more options are hidden below.
+    if (!more) numbered[numbered.length - 1]!.free = true
+  } else {
+    // A permission (or the folder trust): its question is the last line ending in "?".
+    const q = rows.findLastIndex((r, k) => k < top && /\?$/.test(r.trim()))
+    if (q < first) return null
+    question = rows[q]!.trim()
+    const tool = /^\? (\S.*?)(?: {2}(\S.*))?$/.exec(head)
+    const box = rows.slice(first + 1, q).map(r => /^│ ?(.*?) ?│$/.exec(r)?.[1]).filter((r): r is string => r !== undefined).map(r => r.trimEnd())
+    if (tool) detail = { tool: tool[1]!, ...(tool[2] ? { description: tool[2] } : {}), ...(box.length ? { command: cut(box.join('\n').trimEnd()) } : {}) }
+  }
+  if (!question) return null
+  const cur = options[cursor]!
+  const last = numbered[numbered.length - 1]!.n!
+  for (const o of options) {
+    // The cursor already on the free answer: its field is open, a digit would be typed there.
+    o.keys = o.n ? (o.free && o === cur ? [] : [String(o.n)])
+      : o === cur ? ['enter'] : cur.n ? [...Array(last - cur.n + 1).fill('down'), 'enter'] : []
+  }
+  // The cursor on the free answer: its field has the keys (digits, arrows are typed or
+  // kept there), so it alone is offered, an open field (`typing`).
+  const shown = cur.free ? [cur] : options.filter(o => o.label !== GM_EDITOR)
+  return {
+    question: cut(question),
+    cursor: Math.max(0, shown.indexOf(cur)),
+    options: shown,
+    ...(numbered.some(o => o.checked !== undefined) || above.includes(GM_MULTI) ? { multi: true } : {}),
+    ...(ask ? { form: true } : {}),
+    ...(cur.free ? { typing: true } : {}),
+    ...(tabs ? { tabs } : {}),
+    ...(detail ? { detail } : {}),
+  }
+}
+
 // omp's "ask" call still unanswered (JSON lines of its transcript):
 // its full questions and descriptions. The box folds a long question
 // ("…", ^O to unfold) and only the 1st line of a description can be read there.
@@ -934,10 +1242,13 @@ export function completeClaudeAsk(choices: Choices, asked: ClaudeAsked[], checks
   if (!asked.length || choices.options.some(o => !o.n)) return choices
   const cur = choices.options[choices.cursor]!
   const multi = Boolean(choices.multi)
+  // 2.1.339+ (`form`): no "Chat about this", and Submit may read Next.
+  const submit = choices.options.find(o => SUBMIT_ROW.test(o.label) && !o.free && o.checked === undefined)?.label ?? SUBMIT
+  const after = choices.form ? [] : [CLAUDE_CHAT]
   const fits = (q: ClaudeAsked) => {
     const k = q.options.length
     if (q.multi !== multi || !k) return false
-    const tail = multi ? [SUBMIT, CLAUDE_CHAT] : [CLAUDE_CHAT]
+    const tail = multi ? [submit, ...after] : after
     return choices.options.every(o => (o.n! <= k
       ? !o.free && sameLabel(o.label, q.options[o.n! - 1]!.label)
       : o.n === k + 1 ? Boolean(o.free) : o.label === tail[o.n! - k - 2] && !o.free && o.checked === undefined))
@@ -952,7 +1263,7 @@ export function completeClaudeAsk(choices: Choices, asked: ClaudeAsked[], checks
     const options: ChoiceOption[] = [
       ...q.options.map((o, i) => ({ label: o.label.slice(0, 200), hint: o.description ? o.description.slice(0, 600) : null, n: i + 1 })),
       { label: CLAUDE_FREE, hint: free ? free.hint : null, free: true, n: k + 1 },
-      { label: CLAUDE_CHAT, hint: null, n: k + 2 },
+      ...after.map(label => ({ label, hint: null, n: k + 2 })),
     ]
     return { ...choices, question: q.question, cursor: cur.n! - 1, options }
   }
@@ -964,10 +1275,44 @@ export function completeClaudeAsk(choices: Choices, asked: ClaudeAsked[], checks
   const options: ChoiceOption[] = [
     ...q.options.map((o, i) => ({ label: o.label.slice(0, 200), hint: o.description ? o.description.slice(0, 600) : null, n: i + 1, checked: box(choices.options.find(s => s.n === i + 1)?.label ?? o.label) })),
     { label: CLAUDE_FREE, hint: free ? free.hint : seen(CLAUDE_FREE)?.hint ?? null, free: true, n: k + 1, checked: free ? Boolean(free.checked) : Boolean(seen(CLAUDE_FREE)?.checked) },
-    { label: SUBMIT, hint: null, n: k + 2 },
-    { label: CLAUDE_CHAT, hint: null, n: k + 3 },
+    { label: submit, hint: null, n: k + 2 },
+    ...after.map(label => ({ label, hint: null, n: k + 3 })),
   ]
   return { ...choices, question: q.question, cursor: cur.n! - 1, options }
+}
+
+// Gemini's ask_user call still unanswered (geminiPendingTools), its questions in order.
+export function pendingGeminiAsk(lines: string[]): ClaudeAsked[] {
+  const call = geminiPendingTools(lines).findLast(t => t.name === 'ask_user')
+  const qs: Json[] = call && Array.isArray(call.args.questions) ? call.args.questions : []
+  return qs.filter(q => q && typeof q.question === 'string').map(q => ({
+    call: call!.id,
+    question: q.question.trim(),
+    multi: Boolean(q.multiSelect),
+    options: (q.type === 'choice' || !q.type) && Array.isArray(q.options) ? q.options.filter((o: Json) => o && typeof o.label === 'string')
+      .map((o: Json) => ({ label: o.label, description: typeof o.description === 'string' && o.description.trim() ? o.description.trim() : null })) : [],
+  }))
+}
+// Gemini's question box completed by its call: the full question, which tab it is,
+// every option with its whole description (the list scrolls). A checkbox question
+// only gets its descriptions: the hidden boxes' state is not known.
+export function completeGeminiAsk(choices: Choices, asked: ClaudeAsked[]): Choices {
+  const at = asked.findIndex(a => sameQuestion(choices.question, a.question))
+  const q = asked[at]
+  if (!q || !choices.form) return choices
+  const out: Choices = { ...choices, question: q.question, identity: callIdentity(q.call!, q.question), ...(choices.tabs?.length === asked.length + 1 ? { tab: at } : {}) }
+  const k = q.options.length
+  if (!k || choices.typing || choices.options.some(o => o.n && o.n <= k && (o.free || !sameLabel(o.label, q.options[o.n - 1]!.label)))) return out
+  const hint = (i: number) => q.options[i]!.description?.slice(0, 600) ?? null
+  if (q.multi) return { ...out, options: choices.options.map(o => (o.n && o.n <= k ? { ...o, hint: hint(o.n - 1) } : o)) }
+  const free = choices.options.find(o => o.free)
+  if (free && free.n !== k + 1) return out
+  const cur = choices.options[choices.cursor]!
+  const options: ChoiceOption[] = [
+    ...q.options.map((o, i) => ({ label: o.label.slice(0, 200), hint: hint(i), n: i + 1, keys: [String(i + 1)] })),
+    free ?? { label: GEMINI_FREE, hint: null, free: true, n: k + 1, keys: [String(k + 1)] },
+  ]
+  return { ...out, options, cursor: Math.max(0, options.findIndex(o => o.n === cur.n)) }
 }
 
 // Same question on the re-read screen and on the phone: either one may be
@@ -988,7 +1333,9 @@ export function promptIdentity(screen: string | null | undefined, agent?: string
   const text = screen?.split('\n').filter(l => !VOLATILE.test(l)).join('\n')
   const c = agent === 'omp' ? parseOmpPrompt(text, true)
     : agent === 'cline' ? parseClineApproval(text)
-      : agent ? parseChoices(text, { full: true, agent }) : parseChoices(text, { full: true }) || parseOmpPrompt(text, true)
+      : agent === 'opencode' ? parseOpencodePrompt(text, true)
+        : agent === 'gemini' ? parseGeminiPrompt(text, true)
+          : agent ? parseChoices(text, { full: true, agent }) : parseChoices(text, { full: true }) || parseOmpPrompt(text, true)
   return identity(c ? { question: c.question, options: c.options.map(({ label, hint, n, free, key }) => ({ label, hint, n, free, key })), detail: c.detail, multi: c.multi, tabs: c.tabs } : null)
 }
 
@@ -1042,7 +1389,7 @@ export function pickCall(calls: PendingCall[], text: string, c: Choices): Pendin
 // On-screen prompt re-read before choose/nav; Claude questions can be
 // completed by the pending transcript call after their screen identity is set.
 export function screenChoices(text: string | null | undefined, agent: string | null | undefined, asked: ClaudeAsked[] = []): Choices | null {
-  const c = agent === 'omp' ? parseOmpPrompt(text) : parseChoices(text, { agent }) || parseChoices(text, { strict: true, agent })
+  const c = agent === 'omp' ? parseOmpPrompt(text) : agent === 'opencode' ? parseOpencodePrompt(text) : agent === 'gemini' ? parseGeminiPrompt(text) : parseChoices(text, { agent }) || parseChoices(text, { strict: true, agent })
   if (c) c.identity = looseIdentity(c)
   return c && agent === 'claude' ? completeClaudeAsk(c, asked) : c
 }

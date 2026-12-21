@@ -18,14 +18,15 @@ registerEndpoint('/api/pm/project-home', { method: 'POST', handler: async (e) =>
 registerEndpoint('/api/pm/project-update', { method: 'POST', handler: async (e) => { posts.push(['update', await readBody(e)]); return {} } })
 // Laptop is a Mac: its room is macOS's available estimate, by its pressure.
 registerEndpoint('/api/machine/memory', () => ({ machines: [{ key: 'a', mem: { total: 18432, available: 8479, swapTotal: 0, swapFree: 0, pressure: 'normal' } }] }))
-registerEndpoint('/api/pm/project-machine-check', { method: 'POST', handler: async (e) => { posts.push(['check', await readBody(e)]); return { items: [], at: 1, refused: 'gh login: not logged in' } } })
+let checkGate: Promise<void> = Promise.resolve() // holds each readiness check
+registerEndpoint('/api/pm/project-machine-check', { method: 'POST', handler: async (e) => { posts.push(['check', await readBody(e)]); await checkGate; return { items: [], at: 1, refused: 'gh login: not logged in' } } })
 
 let live: unknown = { machines: [], next: null }
 registerEndpoint('/api/pm/project-machines', () => live)
 
 const m = (key: string, label: string, status: MachineInfo['status'] = 'online') => ({ key, label, local: !key, status, error: null }) as MachineInfo
 let w: Awaited<ReturnType<typeof mountSuspended>> | null = null
-afterEach(() => { w?.unmount(); w = null; posts.length = 0 })
+afterEach(() => { w?.unmount(); w = null; posts.length = 0; checkGate = Promise.resolve() })
 
 it('adds a connected machine with its clone, shows its check, and removes one', async () => {
   herdrState.value = { ok: true, workspaces: [], panes: [], machines: [m('', 'Host'), m('a', 'Laptop'), m('b', 'Builder'), m('c', 'Away', 'offline')] }
@@ -60,6 +61,23 @@ it('adds a connected machine with its clone, shows its check, and removes one', 
   await vi.waitFor(() => expect(posts[4]).toEqual(['update', { key: 'WEB', paused: ['b'] }]))
   await b.setProps({ project: { ...project, machines: ['', 'a', 'b'], clones: { a: '~/web', b: '~/project' }, paused: ['b'] } })
   expect(b.findAll('[data-testid="pm-machine-paused"]').map(x => x.text())).toEqual(['Paused for this project: no new task starts here'])
+})
+
+it('the readiness check after adding a machine leaves the block usable: the machine is already saved', async () => {
+  herdrState.value = { ok: true, workspaces: [], panes: [], machines: [m('', 'Host'), m('a', 'Laptop'), m('b', 'Builder')] }
+  const project = { key: 'WEB', name: 'Web', machine: '', path: '~/project', machines: ['', 'a'], clones: { a: '~/web' } } as Project
+  const b = w = await mountSuspended(ProjectMachines, { props: { project } })
+  let release!: () => void
+  checkGate = new Promise((r) => { release = r })
+  await pick(b, 'pm-machine-pick', 'b')
+  await b.find('[data-testid="pm-machine-clone"]').setValue('~/project')
+  await b.find('form').trigger('submit')
+  await vi.waitFor(() => expect(posts.map(p => p[0])).toEqual(['update', 'check']))
+  await b.setProps({ project: { ...project, machines: ['', 'a', 'b'], clones: { a: '~/web', b: '~/project' } } })
+  await vi.waitFor(() => expect(b.findAll('[data-testid="pm-machine-ready"]').map(x => x.text())).toContain('Checking…'))
+  expect(b.findAll('[data-testid="pm-machine-remove"]')[0]!.attributes('disabled')).toBeUndefined()
+  release()
+  await vi.waitFor(() => expect(b.findAll('[data-testid="pm-machine-ready"]').map(x => x.text())).toContain('Not ready: gh login: not logged in'))
 })
 
 // The live view: each machine's card with what it takes now or why not, and the next task's line.

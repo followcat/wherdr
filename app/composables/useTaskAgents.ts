@@ -9,13 +9,10 @@ export const taskAgents = ref<Record<string, TaskAgent>>({})
 export const taskAgentsNow = ref(Date.now())
 // An unchanged answer leaves the rows as they are.
 export function loadTaskAgents() {
-  const mark = homeLoadMark('agents')
-  return api<Record<string, TaskAgent>>('/api/pm/agents', undefined, homeReadSignal())
-    .then((v) => {
-      const next = v && typeof v === 'object' && !Array.isArray(v) ? v : {}
-      if (JSON.stringify(next) !== JSON.stringify(taskAgents.value)) taskAgents.value = next
-      mark(true)
-    }, () => mark(false))
+  return homeRead<Record<string, TaskAgent>>('agents', '/api/pm/agents', (v) => {
+    const next = v && typeof v === 'object' && !Array.isArray(v) ? v : {}
+    if (JSON.stringify(next) !== JSON.stringify(taskAgents.value)) taskAgents.value = next
+  })
     .finally(() => { taskAgentsNow.value = Date.now() })
 }
 

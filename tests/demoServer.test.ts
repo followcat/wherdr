@@ -4,6 +4,8 @@ import { CLAUDE_WEB, COORD, CODEX, OMP, scriptFor } from '../app/demo/scenario'
 import { BACKLOT_WIRE_VERSION } from '../shared/backlot'
 import type { ChatResponse } from '../shared/types'
 import type { Board, ToHandle } from '../shared/pm/board'
+import type { CoordinatorView } from '../shared/pm/coordinator'
+import { workChips } from '../app/utils/coordinatorChips'
 
 // Manual clock: timers run only when the test advances time.
 function clock() {
@@ -487,5 +489,17 @@ describe('demo server', () => {
     expect(sum2.value.hollywood.cards).toEqual([])
     expect(sum2.value.hollywood.pending).toBe(0)
     expect(sum2.value.hollywood.exchange.some(e => e.card_id === 'c1' && e.text?.includes('Cancelled card c1'))).toBe(true)
+  })
+
+  it('shows the project tabs, the active rows\' chips and an empty Webhooks tab', () => {
+    const s = new DemoServer(clock())
+    const coords = s.handle('GET', '/api/pm/coordinators').body as CoordinatorView[]
+    const api = coords.find(c => c.project === 'API')!
+    expect(coords.filter(c => !c.main).every(c => c.machines?.length)).toBe(true)
+    expect(api.work?.working).toBeGreaterThan(0)
+    const chips = workChips(s.state().panes, new Set(['API']), { agentOf: () => undefined, base: p => p.machine || '', machineLabel: () => '', selection: null })
+    expect(chips.map(c => c.key).sort()).toEqual(['API-12', 'API-13'])
+    expect(s.handle('GET', '/api/pm/hooks?project=API').body).toEqual({ hooks: [] })
+    expect(s.handle('POST', '/api/pm/hooks', { project: 'API', create: { name: 'ci', kind: 'message' } })).toMatchObject({ status: 403, body: { error: DEMO_REFUSAL } })
   })
 })

@@ -40,6 +40,7 @@ export interface StepState {
   fix?: string // what the worker must fix, when an engine action sent the task back to it
   rereview?: Rereview // the PR head moved after the review: only that change is reviewed again
   acting?: boolean // an engine action is running
+  limited?: number // a merge waiting out a long GitHub rate limit: when it goes on by itself
   watch?: { from: number, next: number, warning?: string } // pipeline.watch or a merge waiting for CI: when it began, next look, last command cutoff
   mergeWait?: string // its merge action is held for the tasks it merges after (mergeQueue.ts mergeHold): the card's reason
   mergeBy?: 'user' // that held merge was the user's click: it runs as theirs once released
@@ -231,7 +232,7 @@ function failureText(step: Step, error: string | undefined, link?: string): stri
 export function planSteps(t: Template, input: TaskInput, base?: string): PlannedStep[] {
   const tt = t.taskTypes[input.type]
   if (!tt) return []
-  const g = taskGuards(t, input.type)
+  const g = taskGuards(t, input.type, input.guards)
   let prBase: string | undefined // of the PR opened by an earlier step
   return tt.steps.map(s => (typeof s === 'string' ? t.steps![s]! : s)).map((step) => {
     const s = step.action ? { ...step, action: withBase(step.action, base) } : step

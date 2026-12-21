@@ -161,9 +161,9 @@ export function changeHeadline(c: WorkflowChanges): string {
 export interface StepMark { kind: ChangeKind, holder: string, ends?: string, fields: FieldChange[], step?: Step }
 // Plain words for the fields named in taskImpact.
 const words = (field: string) => { const prog = modelsProgram(field); return prog ? `model if the task runs ${programName(prog)}` : WORDS[field] ?? field }
-const WORDS: Record<string, string> = { agent: 'agent', model: 'model', reviewAgent: 'agent', reviewModel: 'model', reviewFallbackAgent: 'fallback agent', reviewFallbackModel: 'fallback model', ends: 'ending', sendBack: 'send-back step', evidence: 'proofs' }
+const WORDS: Record<string, string> = { agent: 'agent', model: 'model', reviewAgent: 'agent', reviewModel: 'model', reviewFallbackAgent: 'fallback agent', reviewFallbackModel: 'fallback model', effort: 'effort', reviewEffort: 'effort', ends: 'ending', sendBack: 'send-back step', evidence: 'proofs' }
 // The per-program models are the worker's (the reviewer's model is reviewModel).
-const HOLDER_PREFS: Record<string, string> = { agent: 'worker', model: 'worker', reviewAgent: 'reviewer', reviewModel: 'reviewer', reviewFallbackAgent: 'reviewer', reviewFallbackModel: 'reviewer' }
+const HOLDER_PREFS: Record<string, string> = { agent: 'worker', model: 'worker', reviewAgent: 'reviewer', reviewModel: 'reviewer', reviewFallbackAgent: 'reviewer', reviewFallbackModel: 'reviewer', effort: 'worker', reviewEffort: 'reviewer' }
 const holderOf = (field: string) => HOLDER_PREFS[field] ?? (modelsProgram(field) ? 'worker' : undefined)
 export function stepMarks(c: WorkflowChanges, type: string, next?: Template): Map<string, StepMark> {
   const t = c.types.find(x => x.type === type)

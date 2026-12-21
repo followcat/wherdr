@@ -1,0 +1,30 @@
+  >_ OpenAI Codex (v0.165.0)
+     ~/project
+
+  Tip: Use the desktop app. Run codex app to open it. It installs automatically if needed.
+
+
+› Test of the async question tool, do not touch any file. First call request_user_input_async with exactly
+  one question titled "Which fruit do you prefer?" and options ["Apple","Pear","Banana"]. Then, without
+  waiting for the answer, run the shell command: sleep 120. Then say done.
+
+
+• I’ll ask the question, then run sleep 120 without waiting for your answer. I won’t touch any files.
+
+• Which fruit do you prefer?
+
+  • Apple
+  • Pear
+  • Banana
+
+⚠ Heads up, you have less than 50% of your 5h limit left. Run /status for a breakdown.
+
+• Working (0s • esc to interrupt)
+
+• Queued follow-up inputs
+  ? 1 question
+    ⇧← to answer
+
+› Ask Codex to do anything
+
+  GPT-6.1-Sol medium · ~/project · ← for agents                   ⚠ 1 warning · f2 to view

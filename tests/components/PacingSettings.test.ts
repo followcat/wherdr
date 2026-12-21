@@ -22,11 +22,13 @@ const reset = () => {
   calls.length = 0
 }
 reset()
+let hold: Promise<void> = Promise.resolve() // holds the answer to a change
 registerEndpoint('/api/pacing', {
   handler: async (event) => {
     if (event.method === 'GET') return { rows }
     const body = await readBody(event)
     calls.push({ url: '/api/pacing', body })
+    await hold
     rows = rows.map(r => r.account?.key === body.key ? { ...r, policy: mergePolicy(r.policy, body.policy) } : r)
     return { rows }
   },
@@ -42,7 +44,7 @@ registerEndpoint('/api/quotas/name', {
 })
 
 let mounted: { unmount: () => void } | null = null
-afterEach(() => { mounted?.unmount(); mounted = null; reset(); quotaDisplay.value = 'left' })
+afterEach(() => { mounted?.unmount(); mounted = null; reset(); hold = Promise.resolve(); quotaDisplay.value = 'left' })
 
 it('an account with credits keeps its bars and auto state; a program with no reading shows no auto state', async () => {
   rows[0] = { ...rows[0]!, credits: { unlimited: false, balance: 120 } }
@@ -108,4 +110,23 @@ it('shows each account\'s pace, changes its mode, days, numbers and name; a prog
   await name.setValue('  Work Pro ')
   await name.trigger('blur')
   await vi.waitFor(() => expect(calls[5]).toEqual({ url: '/api/quotas/name', body: { key: 'claude:a1b2c3d4', name: 'Work Pro' } }))
+})
+
+it('a change made while another saves is sent after it, and a name being typed is kept when an answer comes', async () => {
+  const w = await mountSuspended(PacingSettings, { props: { active: true } })
+  mounted = w
+  await vi.waitFor(() => expect(w.findAll('[data-testid="pace-row"]')).toHaveLength(2))
+  await w.find('[data-testid="pace-more"]').trigger('click')
+  let answer!: () => void
+  hold = new Promise((r) => { answer = r })
+  await w.find('[data-testid="pace-per-day"]').setValue('3')
+  await vi.waitFor(() => expect(calls).toHaveLength(1))
+  await w.find('[data-testid="pace-5h"]').setValue('25')
+  const name = w.find('[data-testid="pace-name"]')
+  await name.setValue('Work account')
+  answer()
+  hold = Promise.resolve()
+  await vi.waitFor(() => expect(calls.map(c => c.body)).toContainEqual({ key: 'claude:a1b2c3d4', policy: { reserve5h: 25 } }))
+  await new Promise(r => setTimeout(r, 50))
+  expect((name.element as HTMLInputElement).value).toBe('Work account')
 })

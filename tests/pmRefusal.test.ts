@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { actionFix, agentCatchingUp, refusalSaid, thrownReason, turnText } from '../shared/pm/refusal'
+import { actionFix, agentCatchingUp, refusalSaid, thrownReason, turnText, blockSaid, modelRefusal } from '../shared/pm/refusal'
 import { CoreError } from '../bin/lib/hc.mjs'
 import { initialState } from '../shared/pm/steps'
 
@@ -17,6 +17,15 @@ it('says each merge refusal in plain words, never a command', () => {
   expect(short('merge: the PR head is not the task\'s commit')).toBe('The PR is not at the task\'s latest commit')
   expect(short('merge: base branch policy prohibits the merge')).toBe('GitHub\'s branch rules refuse the merge')
   expect(short('merge: no open PR for this task')).toBe('no open PR')
+  expect(refusalSaid('merge: github.merge was interrupted before its result was known: check by hand, then try again')).toEqual({
+    short: 'The merge was interrupted', long: 'The merge was interrupted before wherdr knew its result: check the PR, then Try again.',
+  })
+  // Each action kind in words, with what to check: no PR to check for a landing or a push.
+  const long = (kind: string, more = 'before its result was known') => refusalSaid(`step: ${kind} was interrupted ${more}: check by hand, then try again`).long
+  expect(long('git.land')).toBe('Landing the branch was interrupted before wherdr knew its result: check whether the branch is in its target, then Try again.')
+  expect(long('git.push')).toBe('The push was interrupted before wherdr knew its result: check whether the branch is on the remote, then Try again.')
+  expect(long('github.pr', '3 times')).toBe('Opening the PR was interrupted 3 times: check whether the PR is open, then Try again.')
+  expect(long('git.verify-merged')).toBe('The merge check was interrupted before wherdr knew its result: Try again.')
   // An old error that kept GitHub's hint: the command is never shown.
   expect(refusalSaid('Merge: merge: gh pr checkout 505 && git fetch origin v3 && git merge origin/v3')).toEqual({
     short: 'GitHub refused the merge', long: 'GitHub refused the merge. Press again, or ask the coordinator to look at the task.',
@@ -60,4 +69,19 @@ it('keeps herdr-core\'s kind and hint in a thrown action\'s reason', () => {
   expect(thrownReason(new CoreError('unavailable', 'herdr-core rejected the request', 'machine box is offline'))).toBe('herdr-core rejected the request (unavailable: machine box is offline)')
   expect(thrownReason(new CoreError('rpc', 'herdr-core rejected the request'))).toBe('herdr-core rejected the request')
   expect(thrownReason(new Error('No worktree'))).toBe('No worktree')
+})
+
+it('says each block in one plain sentence, with only the buttons that can end it, the recommended one first', () => {
+  const raw = "pr: invalid character 'S' looking for beginning of value"
+  // A GitHub hiccup: Try again, then Open the PR; never the agent, even where it could be asked.
+  expect(blockSaid({ error: raw, fixable: true, pr: true })).toEqual({ say: 'GitHub did not answer properly: try again in a minute.', detail: raw, acts: ['retry', 'pr'] })
+  expect(blockSaid({ error: 'merge: HTTP 502 Bad Gateway', fixable: true, pr: false })?.acts).toEqual(['retry'])
+  // The agent's to fix: Ask the agent first; not when it cannot be asked (no worker started).
+  expect(blockSaid({ error: 'merge: 2 check(s) failed', fixable: true, pr: true })?.acts).toEqual(['fix', 'retry', 'pr'])
+  expect(blockSaid({ error: 'merge: 2 check(s) failed', fixable: false, pr: false })?.acts).toEqual(['retry'])
+  // Nobody knows: a plain sentence, the raw text under Details, Try again only (nothing says it is the agent's).
+  expect(blockSaid({ error: 'merge: exit code 1', fixable: true, pr: false })).toEqual({ say: expect.stringMatching(/^The step's action failed for a reason wherdr does not recognize: try again\./), detail: 'merge: exit code 1', acts: ['retry'] })
+  // A model refusal: Continue with the same model.
+  expect(blockSaid({ waiting: modelRefusal('x', 'codex'), fixable: true, pr: true })).toMatchObject({ detail: 'The agent refused model x (codex): start it again with another model.', acts: ['continue'] })
+  expect(blockSaid({ waiting: 'Its agent asks a question', fixable: false, pr: false })).toBeUndefined()
 })

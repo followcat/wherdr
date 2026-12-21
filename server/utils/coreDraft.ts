@@ -43,6 +43,13 @@ export function pasting(text: string): boolean {
   return end > 0 && lines.slice(end + 1).some(l => l.trim().startsWith('Pasting…'))
 }
 
+/**
+ * Pure: no input field of Claude's on its screen, not even an empty one: a
+ * picker or full-screen menu (/resume, /model, /config, /agents) is open, and
+ * text typed there would go into its search (WHR-765). Plain screen.
+ */
+export const noField = (text: string) => inputBox(text) === null
+
 const norm = (t: string) => t.replace(/\s+/g, '')
 export const sameText = (a: string, b: string) => norm(a) === norm(b)
 

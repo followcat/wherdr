@@ -2,19 +2,22 @@
 // for Claude Code (no OSC 7501) and never describes a question, so the visible
 // screen (terminal.read) fills in `prompt`, `interaction` and, when core
 // reports nothing, the status. Reads are cached, bounded and never fatal.
-import type { Choices, ClaudeScreen, OmpActivity, OmpStatus, Pane } from '../../shared/types'
+import type { Choices, ClaudeScreen, OmpActivity, OmpStatus, Pane, Quotas } from '../../shared/types'
 import { classifyScreen, confirmedInput } from '../../shared/interactiveScreen'
 import { codexError } from '../../shared/codexError'
+import { checkLimit, machineReadings, screenLimit, type PaneLimit } from '../../shared/usageLimit'
 import { hasTranscript } from '../../shared/agentKind'
 import { parseOmpStatus } from '../../shared/ompStatus'
-import { parseChoices, parseOmpPrompt, looseIdentity, callIdentity, pickCall, completeClaudeAsk, type ClaudeAsked } from './choices'
+import { parseChoices, parseOmpPrompt, parseOpencodePrompt, parseGeminiPrompt, opencodeAllowLit, looseIdentity, callIdentity, pickCall, completeClaudeAsk, completeGeminiAsk, type ClaudeAsked } from './choices'
 import type { PendingCall } from './promptDetail'
+import { completeCodexAsk, parseCodexQueued } from './codexAsk'
 import { queueSendNow, readDraft, sameText } from './coreDraft'
 import { lastSentText, sendingTo } from './submitting'
 import { fieldHolds } from '../../shared/queuedMatch'
 import { parseClaudeActivity, parseClaudeBackground, parseClaudeScreen } from './claudeScreen'
 import { ompActivityOf, parseOmpActivity } from './ompActivity'
 import { clineWorking, parseClineApproval } from '../../shared/clineScreen'
+import { opencodeAt, opencodePending } from './opencodeApi'
 
 const WORKING = /\besc(?:ape)? to interrupt\b/i
 // Antigravity's running turn offers "esc to cancel"; its pickers number their
@@ -53,6 +56,8 @@ export function asksTrust(text: string): boolean {
 const AGY_PICKER = /(?:↑\/↓\s*Navigate\s*·\s*enter\s*(?:Confirm|Select)|Do you trust the contents of this project\?)/i
 // Claude's spinner line: "✻ Pondering… (12s · ↑ 1.2k tokens)".
 const SPINNER = /^\s*[*✢✳✶✻✽·]\s+\S.*…\s*\(\d+[smh]/
+// OpenCode at a question (its footer) or a permission request: worth asking its API.
+const OC_ASKING = /\besc dismiss\b|△ Permission required/
 
 export interface CoreReading {
   status: 'working' | 'blocked' | 'idle' | null
@@ -62,6 +67,9 @@ export interface CoreReading {
 
 // Pure: screen text of an agent -> what to show. `status`: core's own, if any.
 export function readCoreScreen(text: string, agent: string | null | undefined, status: string | null | undefined): CoreReading {
+  // Codex's question asked mid-turn (codexAsk): its turn goes on, the question is Your turn.
+  const queued = agent === 'codex' ? parseCodexQueued(text) : null
+  if (queued) return { status: 'blocked', choices: { ...queued, identity: looseIdentity(queued) }, interaction: 'native' }
   const tail = text.trimEnd().split('\n').slice(-14).join('\n')
   const working = WORKING.test(tail)
     || (agent === 'agy' && !NUMBERED_OPTION.test(tail)
@@ -72,12 +80,14 @@ export function readCoreScreen(text: string, agent: string | null | undefined, s
   if (!working) {
     choices = agent === 'omp' ? parseOmpPrompt(text)
       : agent === 'cline' ? parseClineApproval(text)
-        : parseChoices(text, {
-          agent,
-          strict: status !== 'blocked'
-            && !(agent === 'claude' && asksTrust(text))
-            && !(agent === 'agy' && AGY_PICKER.test(tail)),
-        })
+        : agent === 'opencode' ? parseOpencodePrompt(text)
+          : agent === 'gemini' ? parseGeminiPrompt(text)
+            : parseChoices(text, {
+              agent,
+              strict: status !== 'blocked'
+                && !(agent === 'claude' && asksTrust(text))
+                && !(agent === 'agy' && AGY_PICKER.test(tail)),
+            })
     if (choices) choices.identity = looseIdentity(choices)
   }
   const known = status && status !== 'unknown' ? status : null
@@ -100,11 +110,13 @@ export interface TranscriptDeps {
 // AskUserQuestion, or the tool call a permission asks for. Its id becomes the
 // card's identity, and its full command the card's detail (never cut by the width).
 export async function withTranscript(deps: TranscriptDeps, p: Pane, choices: Choices, text: string): Promise<Choices> {
-  if (p.agent === 'claude' && deps.asked) {
-    const asked = completeClaudeAsk(choices, await deps.asked(p).catch(() => []))
+  if ((p.agent === 'claude' || p.agent === 'codex' || p.agent === 'gemini') && deps.asked) {
+    const pending = await deps.asked(p).catch(() => [])
+    const complete = p.agent === 'codex' ? completeCodexAsk : p.agent === 'gemini' ? completeGeminiAsk : completeClaudeAsk
+    const asked = complete(choices, pending)
     if (asked !== choices) return asked
   }
-  if (!deps.pending || !['claude', 'codex', 'omp', 'pi'].includes(p.agent || '')) return choices
+  if (!deps.pending || !['claude', 'codex', 'omp', 'pi', 'gemini'].includes(p.agent || '')) return choices
   const call = pickCall(await deps.pending(p).catch(() => []), text, choices)
   return call ? { ...choices, detail: call.detail, identity: callIdentity(call.call) } : choices
 }
@@ -119,6 +131,8 @@ export interface CoreScreenDeps extends TranscriptDeps {
   /** Ask for a poll in `ms`: a suppressed 'terminal' wants its second read. */
   wake?: (ms: number) => void
   now?: () => number
+  /** Last account reading (no new read): cross-checks a pane's usage limit. */
+  quotas?: () => Quotas | null
 }
 
 const VIEWED_MS = 1000
@@ -144,7 +158,7 @@ const TURN_START_MS = 3000
 
 // What one screen text says, kept while the text, the agent and core's status
 // stay the same: most polls see the screens they saw before.
-interface Parsed { agent: string | null | undefined, status: string | null | undefined, r: CoreReading, error: ReturnType<typeof codexError>, sendNow: boolean, draft?: ReturnType<typeof readDraft>, claude?: ClaudeScreen | null, verb?: string | null }
+interface Parsed { agent: string | null | undefined, status: string | null | undefined, r: CoreReading, error: ReturnType<typeof codexError>, limit: PaneLimit | null, sendNow: boolean, draft?: ReturnType<typeof readDraft>, claude?: ClaudeScreen | null, verb?: string | null, lit?: boolean, api?: Choices | null }
 
 export function createCoreScreens(deps: CoreScreenDeps) {
   const now = deps.now ?? Date.now
@@ -217,8 +231,9 @@ export function createCoreScreens(deps: CoreScreenDeps) {
     // reports are not read: normal activity is not a question. An open Claude
     // conversation still is, for its queue's "send now".
     async enrich(panes: Pane[]): Promise<void> {
-      const agents = panes.filter(p => p.coreAddress && p.agent && hasTranscript(p.agent)
-        && (p.status !== 'working' || (p.agent === 'claude' && deps.viewed(p.id))))
+      // OpenCode has no transcript wherdr reads, but its questions are on screen (parseOpencodePrompt).
+      const agents = panes.filter(p => p.coreAddress && p.agent && (hasTranscript(p.agent) || p.agent === 'opencode')
+        && (p.status !== 'working' || p.agent === 'codex' || (p.agent === 'claude' && deps.viewed(p.id))))
       // A working omp is read too, for its context gauge only.
       const ompWorking = panes.filter(p => p.coreAddress && p.agent === 'omp' && p.status === 'working')
       const due = [...agents, ...ompWorking].filter(p => {
@@ -258,22 +273,41 @@ export function createCoreScreens(deps: CoreScreenDeps) {
           } else delete p.background
         }
         if (c.parsed?.agent !== p.agent || c.parsed.status !== p.status) {
+          const error = p.agent === 'codex' ? codexError(c.text) : null
           c.parsed = { agent: p.agent, status: p.status, r: readCoreScreen(c.text, p.agent, p.status),
-            error: p.agent === 'codex' ? codexError(c.text) : null, sendNow: queueSendNow(c.text, p.agent) }
+            error, limit: screenLimit(c.text, p.agent, c.at, error), sendNow: queueSendNow(c.text, p.agent) }
         }
         const parsed = c.parsed
         const r = parsed.r
+        // A working Codex is read for a question it asks mid-turn (codexAsk) only.
+        if (p.agent === 'codex' && p.status === 'working' && !r.choices) continue
         if (!born.has(p.id)) born.set(p.id, c.at)
         const status = r.status || p.status
         c.open = status !== 'blocked' && status !== 'working'
-        const choices = r.choices && r.interaction === 'native' ? await withTranscript(deps, p, r.choices, c.text) : null
-        if (r.status) p.status = r.status
+        // An OpenCode wherdr started (its local API): the request itself, whatever the screen shows
+        // of it (once per text, and only while a question or permission is drawn).
+        const api = p.agent === 'opencode' && !failed.has(p.id) && r.status !== 'working' && OC_ASKING.test(c.text.slice(-4000)) ? opencodeAt(p.coreAddress) : undefined
+        if (api && parsed.api === undefined) parsed.api = await opencodePending(api)
+        const fromApi = api ? parsed.api : null
+        // A prompt whose cursor only shows in color (OpenCode's permission): offered once the
+        // colored screen shows it on the first button, else left to the terminal (once per text).
+        const blind = !fromApi && Boolean(r.choices?.unseenCursor) && !failed.has(p.id)
+        if (blind) parsed.lit ??= deps.colors ? await deps.colors(p).then(opencodeAllowLit, () => false) : false
+        const hidden = blind && !parsed.lit
+        const choices = fromApi || (r.choices && r.interaction === 'native' && !hidden ? await withTranscript(deps, p, r.choices, c.text) : null)
+        if (fromApi) { p.status = 'blocked'; c.open = false }
+        else if (r.status) p.status = r.status
         // A task's agent at a trust box wherdr leaves to the user: its task waits (pmMechanic's syncWaits).
         if (r.status === 'blocked' && p.task && !p.wait && p.agent === 'claude' && asksTrust(c.text)) p.wait = 'permission'
         const error = parsed.error
         if (error) p.error = error
         else delete p.error
-        const raw = failed.has(p.id) ? 'unknown' : r.interaction
+        // The limit on screen, its reset checked against the account reading.
+        if (parsed.limit) {
+          // Only the account of the pane's own machine.
+          p.usageLimit = checkLimit(parsed.limit, machineReadings(deps.quotas?.(), parsed.limit.program, p.machine ?? ''), now())
+        } else delete p.usageLimit
+        const raw = failed.has(p.id) ? 'unknown' : fromApi ? 'native' : hidden ? 'terminal' : r.interaction
         // Any agent can be caught mid-repaint: only a 'terminal' seen in two
         // consecutive reads is published (see terms).
         const prev = terms.get(p.id)

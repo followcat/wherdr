@@ -13,7 +13,8 @@
 // the list (one tap opens a member's board), each member with its own counts.
 // "n waiting for you" leads to the waiting task (openWaiting).
 // Each row is one line (#1174): its state square, key badge and name, then a
-// chevron or a play icon; its agent and state are in its tooltip.
+// play icon while stopped or not started (no chevron: the whole card opens it,
+// WHR-755); its agent and state are in its tooltip.
 // Their order is the user's (drag a row by its handle, or long press it on a
 // phone). Every coordinator shows (WHR-739): to see fewer, a project tab or a
 // group of projects (useProjectBar.ts, Add to group… in a row's menu) focuses
@@ -72,6 +73,17 @@ function open(c: CoordinatorView) {
   if (busy.value || rowMenu.swallowClick() || dnd.swallowClick()) return
   if (coordinatorStopped(c)) { stopped.value = c; return }
   void run(c, () => openCoordinator(c))
+}
+
+// A right click on the chips line (WHR-746) opens its row's own menu, at the
+// pointer: the dropdown hangs on the name line (UContextMenu), so the line hands
+// it the click. The sheet (touch, narrow) comes from rowMenu.on on the line.
+function menuFromChips(e: MouseEvent) {
+  if (sheetMenus.value) return
+  const row = (e.target as Element).closest('.coord-item')?.querySelector('.coord-row')
+  if (!row) return
+  e.preventDefault()
+  row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: e.clientX, clientY: e.clientY }))
 }
 
 // A stopped conversation: resume it (with the agent that ran it), or a new one.
@@ -177,9 +189,11 @@ function rename(c: CoordinatorView) {
 // Stop: its agent ends; the next message or wake starts it again.
 async function stop(c: CoordinatorView, p: Pane) {
   if (!(await askConfirm(tl(`Stop ${coordinatorName(c)}? It starts again on the next message or wake.`), t('Stop')))) return
+  // Somewhere else by the time it answers (Settings opened beside it): stays there.
+  const stay = whileHere()
   void run(c, async () => {
     await api('/api/close', { pane_id: p.id })
-    if (curPane.value === p.id) await navigateTo('/')
+    if (curPane.value === p.id) await stay(() => navigateTo('/'))
   })
 }
 function choose(c: CoordinatorView) {
@@ -206,6 +220,8 @@ async function restart() {
   catch (e) { showError(c, e) }
   finally { busy.value = '' }
 }
+// Restart with… the agent that ran its conversation: that conversation resumes (restart's rule).
+const resumes = computed(() => { const c = restarting.value; return !!c && !!pick.value && !!c.ran && c.ran.program === pick.value && canResume(c.ran.program) })
 const sheetOpen = computed({ get: () => !!restarting.value, set: (v) => { if (!v) restarting.value = null } })
 
 let timer: ReturnType<typeof setInterval> | undefined
@@ -220,7 +236,8 @@ onUnmounted(() => clearInterval(timer))
     </h2>
     <div ref="list" class="card-list coord-box" :class="{ dragging: !!dnd.drag.value }">
       <div
-        v-for="{ c, chips } in shownChips" :key="c.project" class="coord-item press-row" :class="{ moving: dnd.drag.value?.id === c.project }" :data-order-id="c.project"
+        v-for="{ c, chips } in shownChips" :key="c.project" class="coord-item press-row" :class="{ sel: selected(c), moving: dnd.drag.value?.id === c.project }" :data-order-id="c.project"
+        data-testid="coordinator-card"
         :style="{ transform: dnd.shift(c.project) }" @pointerdown="dnd.hold(c.project, $event)"
       >
         <UContextMenu :disabled="sheetMenus" :items="rowMenu.dropdown(menu(c))" :press-open-delay="700" :ui="{ content: 'hw-dropdown' }" @update:open="rowMenu.opened">
@@ -229,20 +246,19 @@ onUnmounted(() => clearInterval(timer))
           <UInput v-model="newName" autofocus size="md" class="w-full" maxlength="80" :placeholder="c.name" :aria-label="t('Coordinator name')" @blur="rename(c)" @keydown.esc.prevent="renaming = ''" />
         </form>
         <button
-          v-else type="button" class="coord-row" :class="{ sel: selected(c), joined: hasStrip(c) || chips.length }" :aria-current="selected(c) ? 'page' : undefined"
+          v-else type="button" class="coord-row" :class="{ joined: hasStrip(c) || chips.length }" :aria-current="selected(c) ? 'page' : undefined"
           :disabled="!!busy" data-testid="coordinator-row" :title="`${tl(`Coordinator of ${c.name}`)} · ${state(c)}`" :aria-label="`${coordinatorName(c)}: ${state(c)}`"
           v-on="rowMenu.on(menu(c), coordinatorName(c))" @click="open(c)"
         >
           <span class="card-state" :class="tone(c)" data-testid="coordinator-state"><i /></span>
           <ProjectBadge v-if="!c.main" :text="c.label ?? c.project" :color="c.color" />
           <b class="coord-name" data-testid="coordinator-name">{{ coordinatorName(c) }}</b>
-          <UIcon v-if="coordinatorPane(c)" name="i-lucide-chevron-right" class="coord-go" />
-          <UIcon v-else name="i-lucide-play" class="coord-go play" :data-testid="coordinatorNotStarted(c) ? 'coordinator-start' : undefined" />
+          <UIcon v-if="!coordinatorPane(c)" name="i-lucide-play" class="coord-go play" :data-testid="coordinatorNotStarted(c) ? 'coordinator-start' : undefined" />
           <small v-if="notice(c)" class="coord-notice" data-testid="coordinator-notice">{{ notice(c) }}</small>
         </button>
         </UContextMenu>
         <template v-if="c.workspace && hasStrip(c)">
-          <div class="ws-strip" :class="{ sel: selected(c) }">
+          <div class="ws-strip">
           <button
             v-if="c.workspace.members.length" type="button" class="ws-members" :aria-expanded="membersOpen === c.project"
             :aria-label="tl(`Members of ${coordinatorName(c)}`)" data-testid="workspace-members" @click="toggleMembers(c)"
@@ -259,7 +275,7 @@ onUnmounted(() => clearInterval(timer))
             </li>
           </ul>
         </template>
-        <CoordinatorChips v-if="chips.length" :chips="chips" :sel="selected(c)" @open="open(c)" />
+        <CoordinatorChips v-if="chips.length" :chips="chips" v-on="rowMenu.on(menu(c), coordinatorName(c))" @open="open(c)" @menu="menuFromChips" />
         <button
           type="button" data-grip class="coord-grip" :aria-label="tl(`Move ${coordinatorName(c)}: up and down arrows`)" :title="t('Drag to reorder')"
           @pointerdown.stop="dnd.grab(c.project, $event)" @keydown="dnd.key(c.project, $event)"
@@ -282,14 +298,15 @@ onUnmounted(() => clearInterval(timer))
   <AppSheet v-model:open="sheetOpen" :title="restarting ? tl(`Restart ${coordinatorName(restarting)} with…`, `Relancer ${coordinatorName(restarting)} avec…`) : ''">
     <div class="sheet-form" data-testid="coordinator-sheet">
       <p class="coord-note">{{ tl('Its folder and memory stay; the current session stops. The agent you pick becomes its default.', 'Son dossier et sa mémoire restent ; la session en cours s’arrête. L’agent choisi devient son défaut.') }}</p>
-      <KeyWord word="session" class="coord-word" />
+      <p v-if="resumes" class="muted coord-word coord-resumes" data-testid="coordinator-resumes">{{ tl('The agent that ran it: its conversation resumes. Another agent starts a new one.') }}</p>
+      <KeyWord v-else word="session" class="coord-word" />
       <label class="field-label">{{ tl('Agent', 'Agent') }}</label>
       <AgentPicker v-model="pick" :programs="choices" />
     </div>
     <template #footer>
       <div class="sheet-form">
         <UButton block size="xl" color="primary" class="hw-cta" icon="i-lucide-play" :disabled="!choices.some(p => p === pick)" data-testid="coordinator-restart" @click="restart">
-          {{ tl('Restart', 'Relancer') }}
+          {{ resumes ? tl('Resume') : tl('Restart', 'Relancer') }}
         </UButton>
       </div>
     </template>
@@ -297,59 +314,77 @@ onUnmounted(() => clearInterval(timer))
 </template>
 
 <style scoped>
-.coord-list { display: grid; }
-/* One line per row, on the panel's background like the agent cards; only the
-   open one gets the active machine tab's tone, the accent left bar and text. */
-.coord-row { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; width: 100%; min-height: 30px; padding: 4px 10px 4px 12px; border: 0; background: var(--bg-2); color: var(--text); text-align: left; cursor: pointer; }
-@media (pointer: coarse) { .coord-row { min-height: 44px; } }
+/* Never wider than the sidebar: a long member line ellipsizes its name (WHR-755). */
+.coord-list { display: grid; grid-template-columns: minmax(0, 1fr); }
+/* The card (#1174, WHR-755): one box, whatever lines it holds (name, notice,
+   members, member list, chips, chip tip), owns every state: the selected tone
+   and accent bar over its full height, hover, focus and press. Its lines stay
+   transparent; a chip, a member row and the grip keep their own. Only the open
+   one gets the active machine tab's tone, the accent bar and text. */
+.coord-item { position: relative; background: var(--bg-2); transition: background .12s ease; }
 .coord-item + .coord-item { border-top: 1px solid var(--line-soft); }
-.coord-row::before { content: ''; position: absolute; left: -1px; top: 0; bottom: 0; width: 2px; background: transparent; }
-.coord-row.sel, .ws-strip.sel { background: color-mix(in srgb, var(--accent) 9%, var(--bg-2)); }
-.coord-row.sel::before { background: var(--accent); }
-.coord-row.sel .coord-name { color: var(--accent); }
-.coord-item { position: relative; }
+.coord-item::before { content: ''; position: absolute; z-index: 2; left: -1px; top: 0; bottom: 0; width: 2px; background: transparent; pointer-events: none; }
+.coord-item.sel { background: color-mix(in srgb, var(--accent) 9%, var(--bg-2)); }
+.coord-item.sel::before { background: var(--accent); }
+.coord-item.sel .coord-name { color: var(--accent); }
+/* Hover anywhere on the card lights it all; on a chip or a member row (they
+   open something else) only that one changes. */
+@media (hover: hover) {
+  .coord-item:not(.sel, .moving):hover:not(:has(.coord-row:disabled, .coord-rename, .wchip:hover, .ws-member-list:hover)) { background: var(--surface); }
+}
+/* Pressed on a phone: the agent cards' feedback, on the card. */
+.coord-item:not(.moving):active:not(:has(.coord-row:disabled, .coord-rename, .wchip:active, .ws-member-list:active, .ws-members:active)) { background: var(--surface-2); }
+/* Keyboard focus on its main button rings the whole card. */
+.coord-item:has(.coord-row:focus-visible) { outline: 1px solid var(--accent); outline-offset: -1px; }
+.coord-row { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; width: 100%; min-height: 30px; padding: 4px 10px 4px 12px; border: 0; background: none; color: var(--text); text-align: left; cursor: pointer; }
+@media (pointer: coarse) { .coord-row { min-height: 44px; } }
+.coord-row:focus-visible { outline: none; }
 .dragging .coord-item { transition: transform .15s; }
-.coord-item.moving { z-index: 1; transition: none; box-shadow: 0 4px 12px rgb(0 0 0 / .25); }
-.coord-grip { position: absolute; left: 0; top: 0; bottom: 0; width: 22px; border: 0; background: var(--surface-2); color: var(--dim); cursor: grab; opacity: 0; touch-action: none; }
+.coord-item.moving { z-index: 3; transition: none; box-shadow: 0 4px 12px rgb(0 0 0 / .25); }
+.coord-grip { position: absolute; z-index: 1; left: 0; top: 0; bottom: 0; width: 22px; border: 0; background: var(--surface-2); color: var(--dim); cursor: grab; opacity: 0; touch-action: none; }
 .coord-item:hover .coord-grip, .coord-grip:focus-visible { opacity: 1; }
 .coord-grip:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .dragging .coord-grip { cursor: grabbing; }
 @media (hover: none) { .coord-grip { display: none; } }
 @media (prefers-reduced-motion: reduce) {
-  .dragging .coord-item, .ws-chevron { transition: none; }
+  .coord-item, .dragging .coord-item, .ws-chevron { transition: none; }
 }
-@media (hover: hover) { .coord-row:hover:not(:disabled, .sel) { background: var(--surface); } }
 .coord-row:disabled { cursor: progress; }
-.coord-row:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .coord-name { flex: 1; min-width: 0; overflow: hidden; font: 600 13.5px/1.25 var(--display); text-overflow: ellipsis; white-space: nowrap; }
-.coord-go { flex: none; width: 16px; height: 16px; color: var(--dim); }
-.coord-go.play { width: 14px; height: 14px; color: var(--text-2); }
+.coord-go { flex: none; width: 14px; height: 14px; color: var(--text-2); }
 /* A failed start or an undelivered first message: under the name, until handled. */
 .coord-notice { flex: 0 0 100%; padding: 2px 0 2px 18px; color: var(--blocked); font: 12px/1.4 var(--mono); overflow-wrap: anywhere; }
 .coord-rename { cursor: default; }
 /* A workspace's members: badges under its name, in the row's box. */
 .coord-row.joined { padding-bottom: 2px; }
-.ws-strip { display: flex; flex-wrap: wrap; align-items: flex-start; background: var(--bg-2); }
+.ws-strip { display: flex; flex-wrap: wrap; align-items: flex-start; }
 .ws-members { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; padding: 0 0 6px 30px; border: 0; background: none; cursor: pointer; }
 /* A member with a task waiting for the user: a small square on its badge, seen collapsed. */
 .ws-badge { position: relative; display: inline-flex; }
 .ws-badge.waits::after { content: ''; position: absolute; top: -2px; right: -2px; width: 5px; height: 5px; background: var(--blocked); box-shadow: 0 0 0 1px var(--bg-2); }
-@media (hover: hover) { .ws-strip:not(.sel):has(.ws-members:hover) { background: var(--surface); } }
 /* Beside the strip's button, which cannot hold the link. */
 .ws-counts { flex: none; margin-left: auto; padding: 0 10px 6px 8px; line-height: 20px; }
 .ws-members:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .ws-chevron { color: var(--dim); transition: transform .15s; }
 .ws-chevron.open { transform: rotate(180deg); }
-.ws-member-list { margin: 0; padding: 0 0 4px; list-style: none; background: var(--bg-2); }
+.ws-member-list { margin: 0; padding: 0 0 4px; list-style: none; }
 .ws-member-row { display: flex; align-items: center; }
 @media (hover: hover) { .ws-member-row:hover { background: var(--surface); } }
 .ws-member-counts { flex: none; padding-right: 10px; }
 .ws-member { display: flex; flex: 1; align-items: center; gap: var(--badge-gap); min-width: 0; min-height: 40px; padding: 4px 12px 4px 30px; color: var(--text-2); font-size: 13px; }
 .ws-member > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ws-member:hover { color: var(--text); }
+/* By touch: the members toggle and each member row are 44 px tall, the counts centered beside the toggle. */
+@media (pointer: coarse) {
+  .ws-strip { align-items: center; }
+  .ws-members { min-height: 44px; padding-bottom: 0; }
+  .ws-counts { padding-bottom: 0; }
+  .ws-member { min-height: 44px; }
+}
 .coord-error { margin: 6px 0 0; }
 .coord-stopped { display: grid; gap: 10px; }
 .coord-stopped .coord-note { margin-bottom: 4px; }
 .coord-note { margin: 0 2px 14px; color: var(--text-2); font-size: 14px; }
 .coord-word { margin: -8px 2px 14px; }
+.coord-resumes { font-size: 13px; line-height: 1.45; }
 </style>

@@ -11,7 +11,9 @@
 // instead, with why (the worker fixes them, or waits to). A step the coordinator holds that
 // waits on the user says what waits, and Ask the coordinator sends it the user's message.
 // The button pressed alone shows it sends (loading) until the server answered, the others
-// disabled meanwhile; once through, a check on it for a moment (DONE_MS), Send back's says Sent back.
+// disabled meanwhile; once through, a check on it for a moment (DONE_MS), Send back's says Sent back,
+// Try again's Started. A step action (Try again's merge) is through once the task left that wait
+// (useTaskActions), not when its request ends after the PR's checks.
 // Under the step's line, below the TL;DR (its `review` slot), every step that is not a stop or a decision
 // shows TaskReview: the task's links and screenshots to look at, one tap each (no screenshots chip above a gallery).
 import { adviceChoices } from '#shared/pm/decisions'
@@ -20,14 +22,14 @@ import { sendBackTo, stepLabels } from '#shared/pm/steps'
 import { RESUMES, stoppedText, type Resume } from '#shared/pm/stop'
 import { earlierCommit, shotUrl } from '#shared/pm/shots'
 import { reviewNote, workerNote } from '#shared/pm/report'
-import { agentCatchingUp } from '#shared/pm/refusal'
+import { agentCatchingUp, blockSaid, type BlockAct } from '#shared/pm/refusal'
 import type { Choice } from '#shared/pm/verdict'
 import type { Pane } from '#shared/types'
 import type { WaitKind } from '#shared/pm/run'
 import type { TodoKind } from '~/utils/taskTodo'
 
 const props = defineProps<{ card: Card, kind: TodoKind, pane?: Pane, busy: boolean, pressing: boolean, refused: string, failed?: boolean, waitsFor?: string[], stepAbove?: boolean }>()
-const emit = defineEmits<{ press: [], start: [], resume: [how: Resume], decide: [choice: Choice], back: [note: string], review: [], worker: [], ask: [], fix: [], comments: [] }>()
+const emit = defineEmits<{ press: [], start: [], resume: [how: Resume], decide: [choice: Choice], back: [note: string], review: [], worker: [], ask: [], fix: [], continue: [], comments: [] }>()
 
 // Where the engine's catch-up of a conflict stands: the agent on it, or done.
 const told = computed(() => agentCatchingUp(props.card))
@@ -77,6 +79,18 @@ const coordFor = computed(() => (coord.value ? fmtDuration(Math.floor((Date.now(
 // unless the failure may be outside the code (fixFirst: Try again first).
 const fixes = computed(() => fixable(props.card, props.kind))
 const fixesFirst = computed(() => fixFirst(props.card, props.kind))
+// A failed engine action or a model refusal: a Blocked label, one plain sentence
+// (the raw text under Details), and only the buttons that can end it, the
+// recommended one first (blockSaid). Try again is here, not at the sheet's top.
+const block = computed(() => (props.kind === 'refused' || props.kind === 'blocked') && !stuck.value
+  ? blockSaid({ error: props.kind === 'refused' ? props.card.state?.yourTurn?.error ?? props.card.yourTurn ?? '' : undefined, waiting: props.card.yourTurn, fixable: fixes.value, pr: !!pr.value, told: told.value })
+  : undefined)
+const ACT: Record<BlockAct, { label: string, icon: string, fire?: () => void }> = {
+  continue: { label: 'Continue with the same model', icon: 'i-lucide-play', fire: () => emit('continue') },
+  retry: { label: 'Try again', icon: 'i-lucide-rotate-ccw', fire: () => emit('press') },
+  fix: { label: 'Ask the agent to fix it', icon: 'i-lucide-wrench', fire: () => emit('fix') },
+  pr: { label: 'Open the PR', icon: 'i-lucide-square-arrow-out-up-right' },
+}
 
 // The button pressed on this task: loading while its action runs, then done for a moment.
 const pressed = ref('')
@@ -146,6 +160,20 @@ const ASK_LABEL: Record<WaitKind, [string, string]> = { question: ['Its agent as
       <TaskReview :card="card" />
     </template>
 
+    <template v-else-if="block && !refused">
+      <div class="todo-block" data-testid="todo-block">
+        <p class="todo-block-label"><UIcon name="i-lucide-triangle-alert" class="todo-block-icon" aria-hidden="true" />{{ tl('Blocked') }}</p>
+        <p data-testid="task-badge">{{ tl(block.say) }}</p>
+        <details v-if="block.detail" class="todo-block-detail" data-testid="todo-block-detail">
+          <summary>{{ tl('Details') }}</summary>
+          <p>{{ block.detail }}</p>
+        </details>
+      </div>
+      <TaskTldr :card="card" :worker="notes.worker" :review="notes.review" @comments="emit('comments')">
+        <template #review><TaskReview :card="card" /></template>
+      </TaskTldr>
+    </template>
+
     <template v-else-if="!refused">
       <p class="todo-say" data-testid="task-badge">{{ badge }}</p>
       <TaskTldr :card="card" :worker="notes.worker" :review="notes.review" @comments="emit('comments')">
@@ -169,10 +197,13 @@ const ASK_LABEL: Record<WaitKind, [string, string]> = { question: ['Its agent as
         </div>
       </template>
       <div v-else class="task-sheet-actions todo-buttons">
-        <!-- A refused action is tried again from the sheet's top (Try again). -->
-        <UButton v-if="fixes" :color="fixesFirst ? 'primary' : 'neutral'" :variant="fixesFirst ? 'solid' : 'outline'" size="xl" :icon="confirmed === 'fix' ? 'i-lucide-check' : 'i-lucide-wrench'" :class="{ confirmed: confirmed === 'fix' }" :loading="sending('fix')" :disabled="busy" data-testid="todo-fix" @click="act('fix', () => emit('fix'))">{{ tl('Ask the agent to fix it') }}</UButton>
+        <template v-if="block">
+          <UButton v-for="(a, i) in block.acts" :key="a" :color="i === 0 ? 'primary' : 'neutral'" :variant="i === 0 ? 'solid' : 'outline'" size="xl" :icon="confirmed === a ? 'i-lucide-check' : ACT[a].icon" :class="['hit-44', { confirmed: confirmed === a }]"
+            :loading="a === 'retry' ? pressing : sending(a)" :disabled="a !== 'pr' && busy" :to="a === 'pr' ? pr?.url : undefined" :target="a === 'pr' ? '_blank' : undefined" :data-testid="`todo-${a}`" :data-act="a" @click="ACT[a].fire && act(a, ACT[a].fire)">{{ confirmed === 'retry' && a === 'retry' ? tl('Started') : tl(ACT[a].label) }}</UButton>
+        </template>
+        <UButton v-else-if="fixes" :color="fixesFirst ? 'primary' : 'neutral'" :variant="fixesFirst ? 'solid' : 'outline'" size="xl" :icon="confirmed === 'fix' ? 'i-lucide-check' : 'i-lucide-wrench'" :class="{ confirmed: confirmed === 'fix' }" :loading="sending('fix')" :disabled="busy" data-testid="todo-fix" @click="act('fix', () => emit('fix'))">{{ tl('Ask the agent to fix it') }}</UButton>
         <StepButton v-if="card.userLabel && kind !== 'refused' && !stepAbove" :card="card" :busy="busy" :loading="sending('press')" @press="act('press', () => emit('press'))" />
-        <UButton v-if="pr" color="neutral" variant="outline" size="xl" icon="i-lucide-square-arrow-out-up-right" :to="pr.url" target="_blank" data-testid="todo-pr">{{ tl('Open the PR') }}</UButton>
+        <UButton v-if="pr && !block" color="neutral" variant="outline" size="xl" icon="i-lucide-square-arrow-out-up-right" :to="pr.url" target="_blank" data-testid="todo-pr">{{ tl('Open the PR') }}</UButton>
         <UButton v-if="stuck" color="primary" size="xl" :icon="confirmed === 'worker' ? 'i-lucide-check' : 'i-lucide-play'" :class="{ confirmed: confirmed === 'worker' }" :loading="sending('worker')" :disabled="busy" data-testid="todo-worker-start" @click="act('worker', () => emit('worker'))">{{ tl('Start the worker') }}</UButton>
         <UButton v-if="kind === 'review'" color="primary" size="xl" :icon="confirmed === 'review' ? 'i-lucide-check' : 'i-lucide-rotate-ccw'" :class="{ confirmed: confirmed === 'review' }" :loading="sending('review')" :disabled="busy" data-testid="todo-review-restart" @click="act('review', () => emit('review'))">{{ tl('Restart the review') }}</UButton>
         <UButton v-if="coord" color="primary" size="xl" :icon="coord.asked ? 'i-lucide-check' : 'i-lucide-message-circle'" :loading="sending('ask')" :disabled="busy || coord.asked !== undefined" data-testid="todo-ask-coordinator" @click="act('ask', () => emit('ask'))">{{ coord.asked ? tl('Asked') : tl('Ask the coordinator') }}</UButton>
@@ -198,6 +229,14 @@ const ASK_LABEL: Record<WaitKind, [string, string]> = { question: ['Its agent as
 .todo { display: flex; flex-direction: column; gap: 12px; flex: 1 0 auto; }
 .todo p { margin: 0; }
 .todo-say { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+.todo-block { display: grid; gap: 6px; }
+.todo-block-label { display: flex; align-items: center; gap: 6px; color: var(--blocked); font: 600 12px/1.4 var(--mono); text-transform: uppercase; letter-spacing: .04em; }
+.todo-block-icon { width: 14px; height: 14px; flex: none; }
+.todo-block-detail summary { display: inline-flex; align-items: center; min-height: 44px; color: var(--muted); font: 12px/1.4 var(--mono); cursor: pointer; }
+.todo-block-detail summary::before { content: '▸'; margin-right: 6px; }
+.todo-block-detail[open] summary::before { content: '▾'; }
+@media (pointer: fine) { .todo-block-detail summary { min-height: 0; } }
+.todo-block-detail p { color: var(--muted); font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
 .todo-actions { display: flex; flex-direction: column; gap: 10px; }
 .todo-choice { display: grid; gap: 4px; justify-items: start; }
 /* The step's button beside Open the PR: one row, wrapping on the phone. */

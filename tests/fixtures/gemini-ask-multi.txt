@@ -1,0 +1,24 @@
+✦ I will ask you a few questions first.
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Answer Questions                                                                                 │
+│                                                                                                  │
+│ ← ✓ DB │ □ Feat │ □ API │ ≡ Review →                                                             │
+│                                                                                                  │
+│ Which features should the app have?                                                              │
+│ (Select all that apply)                                                                          │
+│                                                                                                  │
+│   1. [x] Auth                                                                                    │
+│          Sign-in and accounts                                                                    │
+│ ● 2. [ ] Search                                                                                  │
+│          Full-text search                                                                        │
+│   3. [ ] All of the above                                                                        │
+│          Select all options                                                                      │
+│   4. [ ] Enter a custom value                                                                    │
+│    Done                                                                                          │
+│    Finish selection                                                                              │
+│                                                                                                  │
+│ Enter to select · ←/→ to switch questions · Esc to cancel                                        │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ ~/project (main)                      no sandbox                       gemini-3-pro-preview

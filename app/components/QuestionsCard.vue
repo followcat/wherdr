@@ -14,7 +14,10 @@ import { optionLetter, questionsReply, readQuestionsReply, SKIP, splitNote, type
 const props = defineProps<{ items: WherdrQuestion[], live: boolean, given: string | null }>()
 const emit = defineEmits<{ send: [text: string] }>()
 // Sent from here: no second Send while the reply reaches the conversation.
+// Once the view says otherwise (the reply queued, cancelled, or its send
+// failed), the view decides again.
 const sent = ref(false)
+watch(() => [props.live, props.given], () => { sent.value = false })
 const live = computed(() => props.live && !sent.value)
 const root = ref<HTMLElement | null>(null)
 const mine = ref<QuestionPick[]>(props.items.map(() => null))
@@ -51,7 +54,8 @@ function send() {
 const focusQuestion = (i: number) => root.value?.querySelector<HTMLElement>(`[data-q="${i}"] button`)?.focus()
 function onKey(e: KeyboardEvent) {
   if (!live.value || e.ctrlKey || e.metaKey || e.altKey || (e.target as HTMLElement).tagName === 'INPUT') return
-  const at = Number((e.target as HTMLElement).closest<HTMLElement>('[data-q]')?.dataset.q ?? 0)
+  // Outside every question (Send, after the last pick): the last question.
+  const at = Number((e.target as HTMLElement).closest<HTMLElement>('[data-q]')?.dataset.q ?? props.items.length - 1)
   const digit = /^[1-9]$/.test(e.key) ? Number(e.key) - 1 : -1
   const letter = /^[a-d]$/i.test(e.key) ? e.key.toUpperCase().charCodeAt(0) - 65 : -1
   if (digit >= 0 && digit < props.items.length) { e.preventDefault(); focusQuestion(digit) }

@@ -28,6 +28,10 @@ it('creates a hook (a message hook by default) and shows its token once, until D
   await b.find('[data-testid="hook-name"]').setValue('Health check')
   await b.find('[data-testid="hook-new"]').trigger('submit')
   await vi.waitFor(() => expect(b.find('[data-testid="hook-token"]').text()).toContain('whk_abc_secret'))
+  // Tokens are case-sensitive: shown as they are, never uppercased.
+  const shown = b.find('[data-testid="hook-token-value"]')
+  expect(shown.classes()).not.toContain('mono-label')
+  expect(getComputedStyle(shown.element).textTransform).not.toBe('uppercase')
   expect(posts).toEqual([{ project: 'WEB', create: { name: 'Health check', kind: 'message' } }])
   expect(b.findAll('[data-testid="hook"]')).toHaveLength(1)
   expect(b.find('[data-testid="hook-manual-merge"]').exists()).toBe(false)
@@ -47,4 +51,22 @@ it('a task hook\'s manual merge approval is on; turning it off asks first and po
   await b.find('[data-testid="hook-manual-merge"]').trigger('click')
   await vi.waitFor(() => expect(posts).toEqual([{ project: 'WEB', id: 'abc', manualMerge: false }]))
   expect(String(confirm.mock.calls[1]![0])).toContain('accept the risk')
+})
+
+it('a task hook does not start tasks automatically; turning it on asks first; its calls a day saves a whole number', async () => {
+  list = [{ id: 'abc', project: 'WEB', name: 'Tracker', kind: 'task', createdAt: 1 }]
+  const b = await mount()
+  await vi.waitFor(() => expect(b.find('[data-testid="hook-auto-start"]').exists()).toBe(true))
+  expect(b.find('[data-testid="hook-auto-start"]').attributes('aria-checked')).toBe('false')
+  await b.find('[data-testid="hook-auto-start"]').trigger('click')
+  await vi.waitFor(() => expect(posts).toEqual([{ project: 'WEB', id: 'abc', autoStart: true }]))
+  expect(String(confirm.mock.calls[0]![0])).toContain('without your Start')
+  const field = b.find('[data-testid="hook-per-day"]')
+  expect((field.element as HTMLInputElement).value).toBe('20')
+  await field.setValue('0')
+  await field.trigger('change')
+  expect((field.element as HTMLInputElement).value).toBe('20')
+  await field.setValue('50')
+  await field.trigger('change')
+  await vi.waitFor(() => expect(posts.at(-1)).toEqual({ project: 'WEB', id: 'abc', perDay: 50 }))
 })

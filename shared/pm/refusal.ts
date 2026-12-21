@@ -2,6 +2,7 @@
 // for people, on the card and in the task sheet: what went wrong and what
 // happens next, never a command. The raw error stays in the step state: it is
 // for the engine, and the commands go to the agent in what the engine sends it.
+import { NOT_JSON } from './actions'
 import type { TaskLogEntry } from './run'
 import type { StepState } from './steps'
 
@@ -19,6 +20,15 @@ export function agentCatchingUp(c: ToldOf): Told | undefined {
 // short: the card's status line. long: the sheet, with what to do next.
 // told: where the agent's catch-up stands; waits: nothing for the user to do yet.
 export interface Said { short: string, long: string, waits?: true }
+// An interrupted action (refusalSaid): its name in words, and what the user checks first.
+const INTERRUPTED: Record<string, [string, string]> = {
+  'github.merge': ['The merge', 'check the PR'],
+  'bitbucket.merge': ['The merge', 'check the PR'],
+  'github.pr': ['Opening the PR', 'check whether the PR is open'],
+  'git.land': ['Landing the branch', 'check whether the branch is in its target'],
+  'git.push': ['The push', 'check whether the branch is on the remote'],
+  'git.verify-merged': ['The merge check', ''],
+}
 const KNOWN: [RegExp, (m: RegExpMatchArray, told?: Told) => Said][] = [
   [/the PR head is not the task's commit/, () => ({
     short: 'The PR is not at the task\'s latest commit',
@@ -36,6 +46,19 @@ const KNOWN: [RegExp, (m: RegExpMatchArray, told?: Told) => Said][] = [
   [/base branch policy prohibits the merge|review is required|required status check/i, () => ({
     short: 'GitHub\'s branch rules refuse the merge',
     long: 'GitHub\'s rules for the target branch refuse the merge for now (a review or a check they require). Press again once they allow it.',
+  })],
+  // pmActions.ts: "merge: github.merge was interrupted before its result was known" (a restart mid-action), or "… was interrupted 3 times".
+  // Each action kind named in words, with what to check before trying again.
+  [/(\S*) was interrupted( \d+ times)?/, (m) => {
+    const [what, check] = INTERRUPTED[m[1]!] ?? ['The step\'s action', '']
+    const when = m[2] ? m[2].trim() : 'before wherdr knew its result'
+    return { short: `${what} was interrupted`, long: `${what} was interrupted ${when}: ${check ? `${check}, then ` : ''}Try again.` }
+  }],
+  // Outside the code (actionFix): what happened, and that a later try is all it takes.
+  [NOT_JSON, () => ({ short: 'GitHub did not answer properly', long: 'GitHub did not answer properly: try again in a minute.' })],
+  [/rate limit/i, () => ({ short: 'GitHub asks to slow down', long: 'GitHub asks wherdr to slow down (its rate limit): try again in a few minutes.' })],
+  [/HTTP 5\d\d|bad gateway|service unavailable|could not resolve host|connection (reset|refused|timed out|closed)|remote end hung up|RPC failed|early EOF|timed out|did not respond/i, () => ({
+    short: 'GitHub or the machine did not answer', long: 'GitHub or the task\'s machine did not answer: try again in a minute.',
   })],
   [/no open PR for this task/, () => ({ short: 'no open PR', long: 'This task has no open PR to merge: the PR step has to open one first.' })],
 ]
@@ -62,7 +85,7 @@ export function refusalSaid(text: string, told?: Told): Said {
 // offline, or a setting only the user's: the working branch): Try again only. unknown: Try again first, the agent second.
 export type ActionFix = 'code' | 'outside' | 'unknown'
 const CODE_FIX = /conflicts? with|is behind|not mergeable|cannot be cleanly created|check\(s\) failed|refused|rejected\]|fast-forward|\(fetch first\)|since the review|head is not the task's commit|commits the task's worktree never had/i
-const OUTSIDE_FIX = /herdr-core|unreachable|offline|machine_unknown|timed out|did not respond|interrupted|(?:HTTP|status|error)[ :]*5\d\d\b|bad gateway|service unavailable|could not resolve host|connection (reset|refused|timed out|closed)|remote end hung up|RPC failed|early EOF|rate limit|unreadable PR details|working branch in Settings/i
+const OUTSIDE_FIX = /herdr-core|unreachable|offline|machine_unknown|timed out|did not respond|interrupted|(?:HTTP|status|error)[ :]*5\d\d\b|bad gateway|service unavailable|could not resolve host|connection (reset|refused|timed out|closed)|remote end hung up|RPC failed|early EOF|rate limit|unreadable PR details|working branch in Settings|looking for beginning of value|end of JSON input/i
 export function actionFix(error: string | undefined): ActionFix {
   if (!error) return 'unknown'
   if (OUTSIDE_FIX.test(error)) return 'outside'
@@ -87,4 +110,31 @@ export function turnText(c: ToldOf & { yourTurn?: string, state?: StepState }): 
   if (!c.yourTurn || y?.reason !== 'action' || !y.error || !y.badge.endsWith(`: ${y.error}`)) return c.yourTurn
   const said = refusalSaid(y.error, agentCatchingUp(c))
   return said.waits ? undefined : `${y.badge.slice(0, -(y.error.length + 2))}: ${said.short}`
+}
+
+// The engine's words when an agent refused its model at start (pmMechanic.ts):
+// the task waits, though its agent may well have done its work.
+export const modelRefusal = (model: string, program: string) => `The agent refused model ${model} (${program}): start it again with another model.`
+export const MODEL_REFUSED = /^The agent refused model /
+
+// A block of a task (a failed engine action, a model refusal) for people: one
+// plain sentence, the raw text under Details, and only the buttons that can
+// end it, the recommended one first. continue: go on with the same model;
+// retry: Try again; fix: Ask the agent to fix it (only when the fix is the
+// agent's, `fixable` from the card); pr: Open the PR. undefined: no such block.
+const UNKNOWN_SAY = 'The step\'s action failed for a reason wherdr does not recognize: try again. If it fails the same way, look at Details or ask the coordinator.'
+export type BlockAct = 'continue' | 'retry' | 'fix' | 'pr'
+export interface Block { say: string, detail?: string, acts: BlockAct[] }
+export function blockSaid(b: { error?: string, waiting?: string, fixable: boolean, pr: boolean, told?: Told }): Block | undefined {
+  if (b.waiting && MODEL_REFUSED.test(b.waiting)) return {
+    say: 'The agent stopped on a model refusal. If its work was done, continue with the same model; if not, stop the task and start it with another model.',
+    detail: b.waiting, acts: ['continue'],
+  }
+  if (b.error === undefined) return
+  // A failure no pattern knows: a plain sentence, the raw text under Details, and no agent:
+  // nothing says the fix is its.
+  const fix = actionFix(b.error), said = refusalSaid(b.error, b.told)
+  const say = fix === 'unknown' && said.long === b.error ? UNKNOWN_SAY : said.long
+  const acts: BlockAct[] = fix === 'code' && b.fixable ? ['fix', 'retry'] : ['retry']
+  return { say, ...(say !== b.error ? { detail: b.error } : {}), acts: b.pr ? [...acts, 'pr'] : acts }
 }

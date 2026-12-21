@@ -8,10 +8,12 @@ import type { Wake } from '#shared/pm/wakes'
 const posts: Record<string, unknown>[] = []
 registerEndpoint('/api/pm/coordinators', () => [])
 let refuse = ''
+let hold: Promise<void> = Promise.resolve() // holds the answer to a save
 // Registered when this file runs: another file's mock of the same URL (another component's test) is not used.
 beforeAll(() => registerEndpoint('/api/pm/autopilot', { method: 'POST', handler: async (e) => {
   const body = await readBody(e)
   posts.push(body)
+  await hold
   if (refuse) { setResponseStatus(e, 400); return { code: 'bad_input', error: refuse } }
   return body.autopilot ? { autopilot: body.autopilot } : {}
 } }))
@@ -31,7 +33,7 @@ const view = (more: Partial<CoordinatorView> = {}): CoordinatorView => ({
 })
 let w: Awaited<ReturnType<typeof mountSuspended>> | null = null
 const mount = async (c = view()) => (w = await mountSuspended(CoordinatorAutopilot, { props: { c } }))
-afterEach(() => { w?.unmount(); w = null; posts.length = 0; refuse = '' })
+afterEach(() => { w?.unmount(); w = null; posts.length = 0; refuse = ''; hold = Promise.resolve() })
 
 it('shows today\'s counters against the limits, and the switch saves the autopilot as it is', async () => {
   const b = await mount()
@@ -186,4 +188,42 @@ it('keeps unsaved edits across reloads, takes changes saved elsewhere, and shows
   // A slow CI runner can take over a second to save.
   await vi.waitFor(() => expect(b.find('[data-testid="autopilot-saved"]').exists()).toBe(true), { timeout: 5000 })
   expect(b.find('[data-testid="autopilot-error-every"]').exists()).toBe(false)
+})
+
+it('Save keeps what is typed while it runs: only the fields still as sent take the saved values', async () => {
+  const b = await mount()
+  const goal = () => (b.find('textarea#ap-goal-CO').element as HTMLTextAreaElement).value
+  const every = () => (b.find('input#ap-every-CO').element as HTMLInputElement).value
+  let answer!: () => void
+  hold = new Promise((r) => { answer = r })
+  await b.find('textarea#ap-goal-CO').setValue('Fix the board ')
+  await b.find('[data-testid="autopilot-save"]').trigger('submit')
+  await vi.waitFor(() => expect(posts).toHaveLength(1))
+  await b.find('textarea#ap-goal-CO').setValue('Fix the board first')
+  await b.find('input#ap-every-CO').setValue('30m')
+  answer()
+  await vi.waitFor(() => expect(b.find('[data-testid="autopilot-save"]').attributes('disabled')).toBeUndefined())
+  await new Promise(r => setTimeout(r, 50))
+  expect([goal(), every()]).toEqual(['Fix the board first', '30m'])
+  expect(b.find('[data-testid="autopilot-unsaved"]').exists()).toBe(true)
+})
+
+it('reads one empty end of the hours as 0 or 24, and a cleared New tasks / day as its default', async () => {
+  const b = await mount()
+  await b.find('input#ap-from-CO').setValue('22')
+  await b.find('[data-testid="autopilot-look-for-work"]').trigger('click')
+  await b.find('input#ap-look-CO').setValue('')
+  await b.find('[data-testid="autopilot-save"]').trigger('submit')
+  await vi.waitFor(() => expect(posts).toEqual([{ project: 'CO', autopilot: { ...autopilot, routines: [], hours: { from: 22, to: 24 }, lookForWork: true, lookPerDay: 3 } }]))
+})
+
+it('Cancel takes an edited routine back to its days and time', async () => {
+  const b = await mount(view({ autopilot: { ...autopilot, events: [...autopilot.events], routines: [{ id: 'r1', when: 'daily 09:00', goal: '', on: true }] } }))
+  await b.find('[data-testid="routine-edit"]').trigger('click')
+  await b.find('[data-testid="routine-advanced"]').trigger('click')
+  await b.find('input[data-testid="routine-cron"]').setValue('0 8 * * 1-5')
+  expect(b.find('[data-testid="routine-day-mon"]').exists()).toBe(false)
+  await b.find('[data-testid="autopilot-cancel"]').trigger('click')
+  expect(b.find('[data-testid="routine-day-mon"]').exists()).toBe(true)
+  expect(b.find('[data-testid="routine-cron"]').exists()).toBe(false)
 })

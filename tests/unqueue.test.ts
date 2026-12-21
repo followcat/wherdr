@@ -33,6 +33,8 @@ describe('champ de saisie de Claude Code', () => {
   })
   it('not found (menu, other screen)', () => {
     expect(inputBox('Do you trust this folder?\n❯ 1. Yes')).toBeNull()
+    // Claude's /resume picker (plain screen): its search box is no field (WHR-765).
+    expect(inputBox(fx('claude-resume-picker.txt'))).toBeNull()
   })
   // Fresh Claude Code 2.1.292 (hwtest session): 'Try "…"' placeholder.
   it('a fresh session\'s placeholder is not typed text, in color or not', () => {

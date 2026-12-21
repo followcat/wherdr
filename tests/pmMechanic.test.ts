@@ -324,6 +324,32 @@ describe('what a task waits for', () => {
     } finally { await fs.rm(dir, { recursive: true, force: true }) }
   })
 
+  it('syncWaits keeps the OpenCode permission request the wait shows, and follows a newer one', async () => {
+    const fs = await import('node:fs/promises'), os = await import('node:os'), path = await import('node:path')
+    const { createPmStore } = await import('../server/utils/pmStore')
+    const { syncWaits } = await import('../server/utils/pmMechanic')
+    const { bindOpencodeTerminal, newOpencodeAccess } = await import('../server/utils/opencodeApi')
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm-mech-'))
+    try {
+      const store = createPmStore(dir)
+      await store.setEnabled(true)
+      await fs.writeFile(store.files.projects, JSON.stringify({ v: 1, projects: [{ key: 'CO', name: 'CO', machine: '', path: '/src', addedAt: 1 }] }))
+      const t = await store.addTask({ project: 'CO', title: 'Fix', type: 'feature' })
+      await store.saveRun({ id: 'oc2', task: t.id, role: 'worker', program: 'opencode', model: 'm', machine: '', worktree: '/w', branch: 'b', instructions: '', terminal: 'host/oc2', attempt: 1, state: 'running', startedAt: Date.now() - 3600_000 })
+      await store.saveTask({ ...t, state: 'working', run: 'oc2' })
+      let pending = 'per_A', term = { address: 'host/oc2', status: { state: 'blocked', msg: 'approve bash: npm test' } }
+      newOpencodeAccess('oc2')
+      bindOpencodeTerminal('oc2', 'host/oc2', async (_s, [, , p]) => ({ code: 0, out: JSON.stringify(p === '/permission' ? [{ id: pending, permission: 'bash' }] : []) }))
+      const deps = { store, call: async () => ({ terminals: [term] }) } as unknown as Parameters<typeof syncWaits>[0]
+      await syncWaits(deps)
+      expect(await store.task(t.id)).toMatchObject({ state: 'waiting', waitKind: 'permission', waiting: 'approve bash: npm test', waitAsk: 'per_A' })
+      pending = 'per_B'
+      term = { address: 'host/oc2', status: { state: 'blocked', msg: 'approve bash: rm -rf ~/project' } }
+      await syncWaits(deps)
+      expect(await store.task(t.id)).toMatchObject({ waiting: 'approve bash: rm -rf ~/project', waitAsk: 'per_B' })
+    } finally { await fs.rm(dir, { recursive: true, force: true }) }
+  })
+
   it('syncWaits answers the trust dialog of the task\'s own worktree once, and no other dialog', async () => {
     const fs = await import('node:fs/promises'), os = await import('node:os'), path = await import('node:path')
     const { createPmStore } = await import('../server/utils/pmStore')
@@ -365,6 +391,19 @@ describe('what a task waits for', () => {
     expect(refusedModelOf('There\'s an issue with the selected model (opus-9). It may not exist or you may not have access to it.')).toBe('opus-9')
     expect(refusedModelOf('Model "gpt-9" not found')).toBe('gpt-9')
     expect(refusedModelOf('Working on the model list')).toBeUndefined()
+    // The agent's own error line, above its prompt box and footer (Claude, omp).
+    const box = '╭────╮\n│ >  │\n╰────╯\n  ? for shortcuts'
+    expect(refusedModelOf(`> Read the instructions\n  ⎿  There's an issue with the selected model (opus-9). It may not exist or you may not have access to it.\n${box}`)).toBe('opus-9')
+    expect(refusedModelOf(`Error: Model "gpt-9" not found\n${box}`)).toBe('gpt-9')
+    expect(refusedModelOf(`■ unexpected status 400 Bad Request: {"detail":"The 'gpt-9' model is not supported when using Codex with a ChatGPT account."}\n›\n  ? for shortcuts`)).toBe('gpt-9')
+    // Text about models in a diff, code or a test shown, or long scrolled away: not the agent's (WHR-831).
+    for (const shown of [
+      '  12 +    expect(refusedModelOf(\'Model "x" not found\')).toBe(\'x\')',
+      '│ -  // Claude: "There\'s an issue with the selected model (x)."',
+      '+ const why = `The \'x\' model is not supported`',
+      '    expect(refusedModelOf(\'There\\\'s an issue with the selected model (opus-9).\')).toBe(\'opus-9\')',
+      `Model "x" not found\n${'line\n'.repeat(15)}`,
+    ]) expect(refusedModelOf(`${shown}\n${box}`), shown).toBeUndefined()
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm-mech-'))
     try {
       const store = createPmStore(dir)
@@ -374,18 +413,26 @@ describe('what a task waits for', () => {
       const t = await store.addTask({ project: 'CO', title: 'Fix', type: 'feature' })
       await store.saveRun({ id: 'r4', task: t.id, role: 'worker', program: 'codex', model: 'sonnet', machine: '', worktree: '/w', branch: 'b', instructions: '', terminal: 'h/t6', attempt: 1, state: 'running', startedAt: Date.now() })
       await store.saveTask({ ...t, state: 'working', run: 'r4' })
-      const call = async (method: string) => {
-        if (method === 'terminal.list') return { terminals: [{ address: 'h/t6', status: { state: 'idle' } }] }
-        if (method === 'terminal.read') return { text: '› Read the instructions\n■ The \'sonnet\' model is not supported when using Codex with a ChatGPT account.\n›' }
-        return {}
-      }
+      const screen = '› Read the instructions\n■ The \'sonnet\' model is not supported when using Codex with a ChatGPT account.\n›'
+      // Working, its screen showing a refusal's wording: not flagged (WHR-831).
+      let state = 'working'
+      const call = async (method: string) => method === 'terminal.list' ? { terminals: [{ address: 'h/t6', status: { state } }] } : method === 'terminal.read' ? { text: screen } : {}
       const deps = { store, call } as unknown as Parameters<typeof syncWaits>[0]
+      await syncWaits(deps)
+      expect(await store.task(t.id)).toMatchObject({ state: 'working' })
+      state = 'idle'
       await syncWaits(deps)
       await syncWaits(deps)
       const why = 'The agent refused model sonnet (codex): start it again with another model.'
       expect(await store.task(t.id)).toMatchObject({ state: 'waiting', waiting: why })
       const wakes = await store.wakes()
       expect(wakes.map(w => [w.coordinator, w.kind, w.reasons])).toEqual([['CO', 'engine', [`${t.id} (Fix): ${why}`]]])
+      // Continue with the same model (a false refusal): working again where it stands, never flagged again.
+      const { continueModel } = await import('../server/utils/pmMechanic')
+      expect(await continueModel(store, t.id)).toMatchObject({ state: 'working', waiting: undefined })
+      await syncWaits(deps)
+      expect((await store.task(t.id))!.state).toBe('working')
+      await expect(continueModel(store, t.id)).rejects.toThrow('does not wait on a model refusal')
     } finally { await fs.rm(dir, { recursive: true, force: true }) }
   })
 })

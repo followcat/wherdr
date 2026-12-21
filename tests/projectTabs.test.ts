@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { BAR_ALL, barMachineSelection, barPick, type MachineGroup } from '../app/utils/machineBar'
-import { barShownMachines, countsTotal, projectPickGone, projectOnTab, projectsMatching, projectTabMachines, projectTabsOnTab, tabCounts, tabHolds } from '../app/utils/projectTabs'
+import { barShownMachines, countsTotal, focusSplit, projectFocusKeys, projectPickGone, projectOnTab, projectsMatching, projectTabMachines, projectTabsOnTab, tabCounts, tabHolds } from '../app/utils/projectTabs'
 import { readProjectTabs } from '../shared/settings'
 
 const groups: MachineGroup[] = [
@@ -149,5 +149,33 @@ describe('project tabs on a machine tab', () => {
     expect(projectPickGone('HOME', row(barMachineSelection('devbox', groups)))).toBe(true)
     expect(projectPickGone('HOME', [BAR_ALL, 'HOME'])).toBe(false)
     expect(projectPickGone(BAR_ALL, [])).toBe(false)
+  })
+})
+
+describe('Tasks to review under the project tabs (focusSplit)', () => {
+  const tasks = [{ id: 'WEB-1', p: 'WEB' }, { id: 'API-2', p: 'API' }, { id: 'DOC-3', p: 'DOC' }, { id: 'WEB-4', p: 'WEB' }, { id: 'API-5', p: 'API' }]
+  const gs = [{ id: '*pgroup:apps', projects: ['WEB', 'API'] }]
+  const coords = [{ project: 'WEB' }, { project: 'API' }, { project: 'DOC' }]
+  const ids = (xs: { id: string }[]) => xs.map(x => x.id)
+  const inFocus = (focus: Set<string> | null) => focus && ((x: { p: string }) => focus.has(x.p))
+  const split = (pick: string | null) => focusSplit(tasks, inFocus(projectFocusKeys(pick, gs, coords)), x => x.p)
+
+  it('a project tab: its tasks, the others grouped by project after them', () => {
+    const r = split('WEB')
+    expect(ids(r.focused)).toEqual(['WEB-1', 'WEB-4'])
+    expect(ids(r.others)).toEqual(['API-2', 'API-5', 'DOC-3'])
+  })
+  it('a group tab: the tasks of its projects', () => {
+    const r = split('*pgroup:apps')
+    expect(ids(r.focused)).toEqual(['WEB-1', 'API-2', 'WEB-4', 'API-5'])
+    expect(r.others.length).toBe(1)
+  })
+  it('All: every task, no others', () => {
+    expect(ids(split(BAR_ALL).focused)).toEqual(ids(tasks))
+    expect(split(null).others).toEqual([])
+  })
+  it('a project shown under another key (renamed) is in focus', () => {
+    const r = focusSplit([{ id: 'SITE-9', p: 'SITE' }], inFocus(projectFocusKeys('WEB', gs, [{ project: 'WEB', label: 'SITE' }])), x => x.p)
+    expect(r.others).toEqual([])
   })
 })

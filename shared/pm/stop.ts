@@ -100,9 +100,30 @@ export const notStarted = (task: Task, runs: { task: string }[]) =>
 // Why the task may not be removed, or undefined. In a wake, the coordinator
 // removes only a task its autopilot added. A task others wait for (after) is
 // refused, naming them: their chain is the user's or the coordinator's to fix first.
+// The open tasks that wait for this one (after, or merge after): it cannot be removed while any does.
+export const waitersOf = (id: string, tasks: Pick<Task, 'id' | 'step' | 'after' | 'mergeAfter'>[]) =>
+  tasks.filter(t => t.id !== id && !t.step?.done && [...afterIds(t), ...mergeAfterIds(t)].includes(id))
+// The ids some open task waits for, read once for a whole board.
+export const waitedOn = (tasks: Pick<Task, 'id' | 'step' | 'after' | 'mergeAfter'>[]) =>
+  new Set(tasks.filter(t => !t.step?.done).flatMap(t => [...afterIds(t), ...mergeAfterIds(t)].filter(id => id !== t.id)))
+
 export function removeRefusal(task: Task, runs: { task: string }[], tasks: Task[], by: Stopper): string | undefined {
   if (!notStarted(task, runs)) return `${task.id} has started: stop it, then archive it`
   if (by.who === 'coordinator' && by.wake && !autopilots(task)) return `In a wake, you remove only the tasks your autopilot added: ${task.id} is the user's`
-  const waiting = tasks.filter(t => t.id !== task.id && !t.step?.done && [...afterIds(t), ...mergeAfterIds(t)].includes(task.id))
-  if (waiting.length) return `${waiting.map(t => t.id).join(', ')} wait${waiting.length > 1 ? '' : 's'} for ${task.id} (after): remove ${waiting.length > 1 ? 'them' : 'it'} first`
+  return waitersRefusal(task.id, tasks)
+}
+
+// Delete's and the coordinator's archive's refusal while open tasks wait for this one.
+export function waitersRefusal(id: string, tasks: Task[]): string | undefined {
+  const waiting = waitersOf(id, tasks)
+  if (waiting.length) return `${waiting.map(t => t.id).join(', ')} wait${waiting.length > 1 ? '' : 's'} for ${id} (after): remove ${waiting.length > 1 ? 'them' : 'it'} first`
+}
+
+// task archive (the coordinator, on the user's words): a started task not done
+// yet, none waiting for it, in a turn that comes from the user only.
+export function archiveRefusal(task: Task, tasks: Task[], userTurn: boolean): string | undefined {
+  if (!userTurn) return 'task archive is only for a turn that comes from the user, not a wake'
+  if (task.step?.done) return `${task.id} is done`
+  if (task.state === 'todo' || !task.step?.started) return `${task.id} has not started: remove it (task remove)`
+  return waitersRefusal(task.id, tasks)
 }

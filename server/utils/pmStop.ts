@@ -2,10 +2,10 @@
 // stay), takes a stopped one up again, and removes one never started. Never
 // merges, never deletes a branch; Archive removes the worktree (pmCleanup.ts).
 import { HerdrError } from './herdr'
-import { startTask, type PmLaunchDeps } from './pmLaunch'
+import { sessionNow, startTask, type PmLaunchDeps } from './pmLaunch'
 import { cleanTask } from './pmCleanup'
 import { onEvent } from '../../shared/pm/steps'
-import { archivedStep, doneTurnRepair, stepShapeRepair, handoverText, removeRefusal, resumeRefusal, stopRefusal, stoppedTask, type Resume, type Stopper } from '../../shared/pm/stop'
+import { archiveRefusal, archivedStep, doneTurnRepair, stepShapeRepair, handoverText, removeRefusal, resumeRefusal, stopRefusal, stoppedTask, type Resume, type Stopper } from '../../shared/pm/stop'
 import { taskPlan, type Run, type Task } from '../../shared/pm/run'
 import { killTerminal } from './pmProcs'
 import { roomParked, roomPauseRefusal, roomResumeText } from '../../shared/pm/park'
@@ -90,11 +90,7 @@ export async function resumeTask(deps: PmLaunchDeps, id: unknown, how: Resume, b
   // Paused for room (park.ts): no longer once it goes on, whichever way.
   const room = task.parked?.room ? task.parked : undefined
   const going = { ...task, stopped: undefined, waiting: undefined, waitKind: undefined, ...(room ? { parked: undefined } : {}) }
-  if (how === 'archive') {
-    const archived = await store.logTask({ ...going, state: 'working', step: archivedStep(s) }, logBy, 'archived; its worktree goes, its branch stays')
-    void cleanTask(deps, task.id).catch(() => {})
-    return archived
-  }
+  if (how === 'archive') return archiveGoing(deps, going, logBy, 'archived; its worktree goes, its branch stays')
   if (how === 'as-is') {
     const r = onEvent(plan, s, { kind: 'skip' }, Date.now())
     if (r.refused) throw new HerdrError('refused', r.refused)
@@ -107,9 +103,30 @@ export async function resumeTask(deps: PmLaunchDeps, id: unknown, how: Resume, b
   const handover = plan[s.at]?.holder === 'worker' && worker ? handoverText(paused ?? task, plan, worker.branch, worker) : undefined
   // Paused, not stopped: still working, its worker started again (the same conversation when it can).
   if (paused) await store.saveTask(going)
-  let started = await startTask(deps, task.id, { handover, by: logBy, ...(paused ? { revive: true as const, ...(worker?.session ? { resume: { session: worker.session, text: roomResumeText(room!), program: worker.program } } : {}) } : {}) })
+  const session = paused && worker ? await sessionNow(deps, worker) : undefined
+  let started = await startTask(deps, task.id, { handover, by: logBy, ...(paused ? { revive: true as const, ...(session ? { resume: { session, text: roomResumeText(room!), program: worker!.program } } : {}) } : {}) })
   if (paused && started.state !== 'working') started = await store.saveTask({ ...started, parked: room })
   // It could not start: now a failure of its own, no longer the stop.
   if (started.stopped) started = await store.saveTask({ ...started, stopped: undefined })
   return store.logTask(started, logBy, started.state === 'working' ? `${plan[s.at]?.id ?? 'step'}: continued` : `could not continue: ${started.waiting ?? ''}`)
+}
+
+// Saved first (the engine's passes then leave it alone), its agents end, its worktree goes.
+async function archiveGoing(deps: PmLaunchDeps, going: Task, logBy: string, text: string) {
+  const archived = await endAgents(deps, await deps.store.logTask({ ...going, state: 'working', step: archivedStep(going.step!) }, logBy, text), 'stopped')
+  void cleanTask(deps, going.id).catch(() => {})
+  return archived
+}
+
+// The coordinator archives a task on the user's words (task archive, task stop --archive),
+// as the sheet's Archive does, stopping it first when it runs. Never merges anything.
+export async function archiveTask(deps: PmLaunchDeps, id: unknown, c: { said: string, why?: string, userTurn: boolean }, logBy: string): Promise<Task> {
+  const { task } = await load(deps, id)
+  const refused = archiveRefusal(task, await deps.store.tasks(), c.userTurn)
+  if (refused) throw new HerdrError('refused', refused)
+  const parked = task.parked?.room ? undefined : task.parked
+  // archived: off the board at once, in the Archived list (the sheet's Archive leaves it in Done until its delay).
+  const going = { ...task, stopped: undefined, waiting: undefined, waitKind: undefined, parked, archived: Date.now() }
+  const why = c.why?.trim() ? ` (${c.why.trim().slice(0, 300)})` : ''
+  return archiveGoing(deps, going, logBy, `archived on the user's message "${c.said.slice(0, 500)}"${why}; its worktree goes, its branch stays`)
 }

@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { mockNuxtImport, mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import { getQuery, getRequestHeader, readBody, sendNoContent, setResponseHeader } from 'h3'
 import BoardView from '~/components/BoardView.vue'
-import { desk, herdrState } from '~/composables/useHerdr'
+import { desk, herdrState, listDocked } from '~/composables/useHerdr'
 import { answerConfirm, confirmState, menuState } from '~/composables/useUi'
 import { boardColumns, cardOf, type Board } from '#shared/pm/board'
 import { boardTagPart, summaryOf } from '#shared/pm/boardSummary'
@@ -56,7 +56,9 @@ let hang = false // the board read never answers (a slow link)
 const boardAsks: string[] = []
 let doneHang = false // the done cards' read never answers
 let unchanged = 0 // reads answered 304: the board tags its answers (ETag), as the server does
-registerEndpoint('/api/pm/board', (e) => {
+let heldRead: Promise<void> | null = null // the next active read waits for it, answering the board as it was
+let heldAnswered = false
+registerEndpoint('/api/pm/board', async (e) => {
   const q = getQuery(e), part = q.cards ? String(q.cards) : undefined
   boardAsks.push(`${q.view}:${part}`)
   if (part !== 'done') boardReads++
@@ -65,6 +67,8 @@ registerEndpoint('/api/pm/board', (e) => {
   const out = summaryOf(board, Date.now(), true, part), tag = `W/"${[...JSON.stringify(boardTagPart(out))].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) | 0, 0)}"`
   setResponseHeader(e, 'etag', tag)
   if (getRequestHeader(e, 'if-none-match') === tag) { unchanged++; return sendNoContent(e, 304) }
+  const hold = part === 'active' && heldRead
+  if (hold) { heldRead = null; await hold; heldAnswered = true }
   return out
 })
 // Alfred has no autopilot: only a project's coordinator gets the header button.
@@ -175,6 +179,54 @@ it('To review counts what Tasks to review lists and opens it; neutral when nothi
   await vi.waitFor(() => expect(empty.findAll('[data-testid="board-card"]')).toHaveLength(2))
   expect(empty.find('[data-testid="board-review"]').text()).toBe('To review')
   expect(empty.find('[data-testid="board-review-n"]').exists()).toBe(false)
+})
+
+it('To review hides beside the docked sidebar, whose Tasks to review card does it', async () => {
+  listDocked.value = true
+  try {
+    const w = await mount()
+    expect(w.find('[data-testid="board-review"]').exists()).toBe(false)
+  }
+  finally { listDocked.value = false }
+})
+
+it('a header too narrow for its filters keeps one line: one Filters button with the count of filters on, which opens them', async () => {
+  // No layout in jsdom: a 390 px header, each control 100 px wide.
+  const spies = [vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(390), vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(100), vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(300)]
+  try {
+    const w = await mount()
+    const button = () => w.find('[data-testid="board-filters-button"]')
+    await vi.waitFor(() => expect(button().text()).toBe('Filters'))
+    await pick(w, 'board-tag', 'client')
+    expect(button().text()).toBe('Filters · 1')
+    await pick(w, 'board-project', 'CO')
+    expect(button().text()).toBe('Filters · 2')
+    await button().trigger('click')
+    const sheet = w.findAllComponents({ name: 'AppSheet' }).find(c => c.props('title') === 'Filters')!
+    await vi.waitFor(() => expect(sheet.props('open')).toBe(true))
+    // Teleported: found as components.
+    expect(sheet.findAllComponents({ name: 'USelect' }).map(c => c.vm.$attrs['data-testid'])).toEqual(['board-filter-project', 'board-filter-tag'])
+    expect(sheet.findAllComponents({ name: 'UButton' }).map(c => c.text())).toContain('Machines')
+  }
+  finally { spies.forEach(s => s.mockRestore()) }
+})
+
+it('a setup button arriving after the board measures the header again: the filters go behind Filters', async () => {
+  // No layout in jsdom: a 390 px header, each control 60 px, the filters 100 px: they fit until the setup button comes.
+  const spies = [vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(390), vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(60), vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(100)]
+  let late!: () => void
+  const held = new Promise<void>((resolve) => { late = resolve })
+  const answer = () => late()
+  overview = () => held.then(pmOn)
+  try {
+    const w = await mount()
+    expect(w.find('[data-testid="setup-button"]').exists()).toBe(false)
+    expect(w.find('[data-testid="board-filters-button"]').exists()).toBe(false)
+    answer()
+    await vi.waitFor(() => expect(w.find('[data-testid="setup-button"]').exists()).toBe(true))
+    await vi.waitFor(() => expect(w.find('[data-testid="board-filters-button"]').exists()).toBe(true))
+  }
+  finally { spies.forEach(s => s.mockRestore()) }
 })
 
 it('the project picker: All projects without groups; Follow machine tab once groups exist, in step with the home tab; the pick is kept', async () => {
@@ -496,9 +548,10 @@ it('an accepted merge leaves Your turn, Merging loading with its queue place, un
 
 // The archived tasks the Done column's footer lists, and the searches asked.
 const archived: ReturnType<typeof coTask>[] = [], asked: string[] = [], cardReads: string[] = []
-registerEndpoint('/api/pm/archived', (e) => {
+let cardHeld: Promise<void> | null = null // card reads wait for it (a slow link)
+registerEndpoint('/api/pm/archived', async (e) => {
   const id = getQuery(e).id
-  if (id) { cardReads.push(String(id)); return { card: [...board.cards, ...archived].find(c => c.id === id) ?? null } }
+  if (id) { cardReads.push(String(id)); if (cardHeld) await cardHeld; return { card: [...board.cards, ...archived].find(c => c.id === id) ?? null } }
   const q = String(getQuery(e).q ?? ''), cards = archived.filter(c => archivedMatch(c, q))
   asked.push(q)
   return { cards, total: cards.length }
@@ -588,4 +641,38 @@ it('a poll answered 304 keeps the board\'s data object as it is', async () => {
   await vi.waitFor(() => expect(unchanged).toBe(2)) // active, then done
   await nextTick()
   expect(vm.data).toBe(before)
+})
+
+// WHR-815: the sheet opens at once on the summary's title and id, skeletons until its card is read.
+it('a tap on a board card shows its sheet at once, even on a slow link', async () => {
+  board.cards[2] = coTask(task('CO-8', at(1))) // never read before
+  const w = await mount()
+  let release!: () => void
+  cardHeld = new Promise((r) => { release = r })
+  await card(w, 'CO-8').trigger('click')
+  await vi.waitFor(() => expect(document.querySelector('[data-testid="task-sheet-loading"]')).not.toBeNull(), { timeout: 1000 })
+  expect(document.querySelector('[data-testid="task-sheet-loading"]')!.closest('[role="dialog"]')!.textContent).toContain('Task CO-8')
+  cardHeld = null
+  release()
+  await vi.waitFor(() => expect(document.querySelector('[data-testid="task-sheet"]')).not.toBeNull())
+  expect(document.querySelector('[data-testid="task-sheet-loading"]')).toBeNull()
+})
+
+// WHR-815: a read answering after a newer one started is dropped (a 200: a 304 returns the newest data).
+it('a board read sent before a delete never brings the deleted task back', async () => {
+  const w = await mount()
+  await vi.waitFor(() => expect(boardAsks).toContain('summary:done'))
+  board.cards[2]!.title = 'Renamed' // the board changes: the held read is a 200
+  let release!: () => void
+  heldRead = new Promise((r) => { release = r })
+  heldAnswered = false
+  taskSheetTick.value++ // a read, slow to reach the page
+  await vi.waitFor(() => expect(heldRead).toBeNull())
+  board.cards.splice(0, 1) // VIB-1 deleted, the board read again
+  taskSheetTick.value++
+  await vi.waitFor(() => expect(card(w, 'VIB-1').exists()).toBe(false))
+  release()
+  await vi.waitFor(() => expect(heldAnswered).toBe(true))
+  await new Promise(r => setTimeout(r, 50))
+  expect(card(w, 'VIB-1').exists()).toBe(false)
 })

@@ -1,16 +1,12 @@
 // permessage-deflate on /ws/events and /ws/term.
 //
-// /ws/events: the full state is sent on every change (15 KB of JSON for a
-// handful of agents): compressed, the first frame is about 2.3 KB, and the next
-// ones, which repeat most of it, about 150 B thanks to the window each
-// connection keeps (context takeover).
+// /ws/events: the whole state (about 1 KB of JSON per agent) is sent on connect,
+// then only the panes that changed (shared/stateFrames.ts). Each frame compresses
+// against the window each connection keeps (context takeover).
 //
 // /ws/term: an agent at work repaints its TUI — spinners, a streaming answer,
-// redrawn footers — and those frames are large (about 5.6 KB on a working
-// Devin) and repetitive. A passive capture on the phone measured 764 KB in 56 s
-// over 135 frames on this socket. Typed-key echo and cursor moves are small
-// frames, dozens of bytes: they are sent with `compress: false`, so no zlib
-// runs for a keystroke.
+// redrawn footers — and those frames are large and repetitive. Typed-key echo
+// and cursor moves are small frames, sent with `compress: false`.
 //
 // Nitro has no option for the `ws` server it creates: the plugin
 // (server/plugins/wsCompression.ts) sets crossws' `serverOptions` before the
@@ -26,9 +22,9 @@ export const TERM_WS_PATH = '/ws/term'
 export const WS_DEFLATE = {
   // Smaller frames are sent as they are (eventSendOptions, termSendOptions).
   threshold: 1024,
-  // Full 32 KB window: a whole state or terminal frame fits, the next one
-  // compresses against it. memLevel 7 takes 64 KB less than the default for
-  // the same output on these frames.
+  // Full 32 KB window: recent frames, which repeat the same panes' fields,
+  // compress against it. memLevel 7 takes 64 KB less than the default for the same
+  // output on these frames.
   zlibDeflateOptions: { memLevel: 7 },
   // No clientMaxWindowBits: iOS Safari drops the socket when the answer limits
   // its window (client_max_window_bits=N), and the app stays offline on

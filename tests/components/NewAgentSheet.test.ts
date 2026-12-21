@@ -19,7 +19,7 @@ const created: Record<string, unknown>[] = []
 registerEndpoint('/api/agents', async (event) => {
   const { readBody } = await import('h3')
   created.push(await readBody(event as never))
-  return { pane_id: 'w1:p9' }
+  return { pane_id: 'w1:p9', tab_id: 'w1:t1' }
 })
 
 const stubs = { AppSheet: { template: '<section><slot /><slot name="footer" /></section>' } }
@@ -104,4 +104,38 @@ it('names the host with its HOST badge and preselects a machine of the current t
   configMachines = undefined
   machineGroups.value = []
   lastMachine.value = ''
+})
+
+it('asks in a new agent: the source pane\'s program, folder and quote; a phone opens the new conversation, a computer the tab', async () => {
+  const { splitAgentPane, newAgentQuote } = await import('~/composables/useSpaces')
+  const { desk } = await import('~/composables/useHerdr')
+  const src = { id: 'w1:p1', workspace: 'w1', tab: 'w1:t1', tabLabel: null, agent: 'codex', name: null, label: null, status: 'idle' as const, title: null, cwd: '/repos/api', agentSession: null }
+  herdrState.value = { ok: true, workspaces: [{ id: 'w1', label: 'api', number: 1, status: null, worktree: false }], panes: [src] }
+  const text = '↳ Quote point 11:37 ~k3f : Rate limiting is per IP —\n> Rate limiting is per IP\n\n'
+  const titled = { AppSheet: { props: ['title'], template: '<section><h2>{{ title }}</h2><slot /><slot name="footer" /></section>' } }
+  const w = await mountSuspended(NewAgentSheet, { global: { stubs: titled } })
+  for (const computer of [false, true]) {
+    desk.value = computer
+    newAgentQuote.value = text
+    splitAgentPane.value = src
+    newAgentOpen.value = true
+    await flushPromises()
+    expect(w.get('h2').text()).toBe('Ask in a new agent')
+    expect(w.get('.agent-kinds .on').attributes('data-kind')).toBe('codex')
+    expect((w.get('#newPrompt').element as HTMLTextAreaElement).value).toBe(text)
+    await w.get('.launch-btn').trigger('click')
+    await vi.waitFor(() => expect(created).toHaveLength(1))
+    expect(created[0]).toMatchObject({ kind: 'codex', cwd: '/repos/api', beside: 'w1:p1', prompt: text })
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith(computer ? { path: '/t/w1%3At1', query: { pane: 'w1:p9' } } : '/a/w1%3Ap9'))
+    expect(newAgentQuote.value).toBeNull()
+    created.length = 0
+    navigate.mockClear()
+  }
+  // Split with agent… afterwards: no quote left in the field.
+  splitAgentPane.value = src
+  newAgentOpen.value = true
+  await flushPromises()
+  expect((w.get('#newPrompt').element as HTMLTextAreaElement).value).toBe('')
+  desk.value = false
+  w.unmount()
 })

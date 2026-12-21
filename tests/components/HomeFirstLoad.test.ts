@@ -1,7 +1,8 @@
 // WHR-329: the home list's first load. Skeletons until every section's first
 // read is in (Alfred, coordinators, tasks to handle, task agents), then the
 // whole list in one paint; a later refresh keeps the data shown. The state kept
-// on this device does not open the gate; a failed read shows Try again.
+// on this device does not open the gate; a failed read shows the others with an
+// error naming it and Try again (WHR-783).
 import { afterEach, expect, it, vi } from 'vitest'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import HomeView from '~/components/HomeView.vue'
@@ -85,15 +86,17 @@ it('shows skeletons until every section is read, then the whole list at once, an
   w.unmount()
 })
 
-it('a failed first read shows an error and Try again, not the list without its section', async () => {
+it('a failed first read shows the sections that loaded, an error naming it and Try again', async () => {
   coordinatorsFail = true
   const w = await home()
   await open('alfred')
   await open('handle')
   await open('agents')
   await vi.waitFor(() => expect(w.find('[data-testid="load-error"]').exists()).toBe(true))
-  expect((w.get('[data-testid="home-sections"]').element as HTMLElement).style.display).toBe('none')
-  // Try again reads what is missing: the whole list at once.
+  expect(w.get('[data-testid="load-error"]').text()).toContain('Coordinators did not load.')
+  expect((w.get('[data-testid="home-sections"]').element as HTMLElement).style.display).toBe('')
+  expect(w.find('[data-testid="tasks-to-review"]').exists()).toBe(true)
+  // Try again reads what is missing.
   coordinatorsFail = false
   await w.get('[data-testid="load-retry"]').trigger('click')
   await open('coordinators')

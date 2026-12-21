@@ -31,7 +31,10 @@ export default defineNuxtConfig({
   // its own instead (made-up screenshots).
   ...(demo ? { serverDir: 'demo-without-server', dir: { public: 'app/demo/public' } } : {}),
   css: ['~/assets/css/main.css'],
-  typescript: { strict: true },
+  // .vue files listed in the app tsconfig too: without them, the bundler finds
+  // no tsconfig that owns a .vue file and climbs past the repository, so a clone
+  // nested in another checkout fails on that checkout's tsconfig.json.
+  typescript: { strict: true, tsConfig: { include: ['../app/**/*.vue'] } },
   devtools: { enabled: false },
   telemetry: false,
 
@@ -152,6 +155,11 @@ export default defineNuxtConfig({
   hooks: {
     'nitro:config'(config) {
       for (const dir of config.publicAssets || []) if (dir?.baseURL === '/_nuxt/') dir.fallthrough = true
+    },
+    // PDF.js (330 KB, PdfPreview.vue) is fetched when a PDF opens, never preloaded
+    // or prefetched by a page that shows none.
+    'build:manifest'(manifest) {
+      for (const m of Object.values(manifest)) if (/^pdf(\.worker)?\.min\./.test(m.file)) { m.preload = false; m.prefetch = false }
     },
   },
 

@@ -1,0 +1,45 @@
+
+ [38;5;174m▐[48;5;16m▛███▛█[49m [39m  [1mClaude Code [0m[38;5;248mv2.1.353[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mOpus 5.5 with medium effort · Claude API[39m
+[38;5;248m [38;5;174m▝▝   ▝▝   [38;5;248m~/project[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mUse the AskUserQuestion tool to ask me one single-choice question: which fruit I prefer, options Apple, [39m
+  [38;5;231mPear, Banana, each with a short description. Nothing else.[39m
+
+[38;5;248m[49m⏺ [39mAnswered Claude's questions:
+  [38;5;248m⎿  · Which fruit do you prefer? → Kiwi[39m
+
+[38;5;231m⏺ [39mNoted: you prefer kiwi.
+
+[38;5;248m✻ Baked for 2s · done 11:48 PM[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mNow use AskUserQuestion with one multiSelect question: which pets I like, options Cat, Dog, Fish, each with[39m
+  [38;5;231ma short description. Nothing else.[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+[49m──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [1mAsk [0m[38;5;248m· [39mPets
+
+  Which pets do you like?
+  [38;5;153m❯ [38;5;248m1. [39m[ ] [38;5;153mCat[39m
+           [38;5;248mIndependent, curious and cuddly on its own terms[39m
+[38;5;248m    2. [39m[ ] Dog
+           [38;5;248mLoyal, playful and always up for a walk[39m
+    [38;5;248m3. [39m[ ] Fish
+           [38;5;248mCalm, quiet and soothing to watch[39m
+    [38;5;248m4. [39m[ ] [38;5;248mType something else[39m
+[38;5;248m       [1m[39mSubmit[0m
+
+  [38;5;248m↑/↓ to navigate · space to toggle · esc to cancel[39m

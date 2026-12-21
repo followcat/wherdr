@@ -147,6 +147,26 @@ describe('FilesView', () => {
     expect(w.find('.files-text').exists()).toBe(false)
   })
 
+  it('shows a file tapped at once, Back and its toolbar in view, before it is read', async () => {
+    const scrolled: Element[] = []
+    vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(function (this: HTMLElement) { scrolled.push(this) })
+    const w = await mountTree()
+    let release = () => {}
+    hold = new Promise((r) => { release = r })
+    await w.findAll('.tree-row')[2]!.trigger('click')
+    await flushPromises()
+    expect(w.find('.files-split').classes()).toContain('previewing')
+    expect(w.find('.files-preview').text()).toContain('Reading files…')
+    expect(scrolled).toContain(w.find('.changes-inner').element)
+    // Back drops the late answer: the folder stays.
+    await w.find('button[aria-label="Back to folder"]').trigger('click')
+    expect(w.find('.files-preview').exists()).toBe(false)
+    release()
+    await new Promise(r => setTimeout(r, 100))
+    await flushPromises()
+    expect(w.find('.files-preview').exists()).toBe(false)
+  })
+
   it('downloads the file it shows', async () => {
     // Nuxt uses happy-dom's response Blob but keeps Node's URL API, which
     // rejects that Blob. Model the browser object URL boundary explicitly.

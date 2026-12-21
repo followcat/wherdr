@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest'
-import { createModelCtl, createModelRefresh, type ModelCtlDeps } from '../server/utils/modelctl'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+import { createModelCtl, createModelRefresh, currentModel, opencodeModel, type ModelCtlDeps } from '../server/utils/modelctl'
+import { createPaneModels } from '../server/utils/paneModels'
 import type { ModelInfo, ModelList, Pane } from '../shared/types'
 
 const pane = (agent: string | null, machine = '') => ({ id: 'w1:p1', agent, machine } as Pane)
@@ -178,5 +182,55 @@ describe('createModelRefresh (poll-side p.model)', () => {
     expect(changes).toBe(2) // A → B
     r.apply(p)
     expect(p.model).toMatchObject({ label: 'B' })
+  })
+})
+
+const ocPane = (id: string, agent: string, cwd: string): Pane =>
+  ({ id, workspace: 'w1', tab: 'w1:t1', tabLabel: null, agent, name: null, label: null, status: 'idle', title: null, cwd, agentSession: null, coreAddress: id }) as Pane
+const ocModel = (id: string): ModelInfo => ({ id, label: id, effort: null, at: null })
+
+describe('OpenCode config model', () => {
+  it('shows the provider/model of the first config that names one, as it is', () => {
+    expect(opencodeModel(['{"$schema":"https://opencode.ai/config.json"}', '', '{\n  // default\n  "model": "anthropic/claude-sonnet-4-5",\n}']))
+      .toEqual(ocModel('anthropic/claude-sonnet-4-5'))
+    expect(opencodeModel(['{"model":"opencode/big-pickle"}', '{"model":"anthropic/claude-sonnet-4-5"}'])!.label).toBe('opencode/big-pickle')
+  })
+
+  it('has none when no config names one', () => {
+    expect(opencodeModel(['', 'not json', '{"autoupdate":false}'])).toBeNull()
+  })
+})
+
+describe('the model in an OpenCode pane’s state', () => {
+  it('reaches the pane from the folder’s opencode.json, with no transcript', async () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'hw-oc-project-'))
+    writeFileSync(path.join(project, 'opencode.json'), '{"model":"opencode/big-pickle"}')
+    const changed = vi.fn()
+    const models = createPaneModels({ read: p => currentModel(p), changed })
+    const first = [ocPane('w1:p1', 'opencode', project), ocPane('w1:p2', 'claude', project)]
+    models.apply(first)
+    expect(first[0]!.model).toBeUndefined()
+    await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(1))
+    const next = [ocPane('w1:p1', 'opencode', project), ocPane('w1:p2', 'claude', project)]
+    models.apply(next)
+    expect(next[0]!.model).toEqual(ocModel('opencode/big-pickle'))
+    expect(next[1]!.model).toBeUndefined()
+  })
+
+  it('reads again after 30 s, keeps the model on a failed read, starts over in another folder', async () => {
+    const clock = { at: 0 }
+    const read = vi.fn(async (p: Pane) => ocModel(`opencode/${path.basename(p.cwd!)}`))
+    const models = createPaneModels({ read, now: () => clock.at })
+    const fill = async (cwd: string) => { const ps = [ocPane('w1:p1', 'opencode', cwd)]; models.apply(ps); await Promise.resolve(); await new Promise(r => setTimeout(r)); return ps[0]!.model }
+    await fill('/srv/a')
+    expect((await fill('/srv/a'))?.label).toBe('opencode/a')
+    expect(read).toHaveBeenCalledTimes(1)
+    clock.at += 30_000
+    read.mockRejectedValueOnce(new Error('machine asleep'))
+    await fill('/srv/a')
+    expect(read).toHaveBeenCalledTimes(2)
+    expect((await fill('/srv/a'))?.label).toBe('opencode/a')
+    expect(await fill('/srv/b')).toBeUndefined()
+    expect((await fill('/srv/b'))?.label).toBe('opencode/b')
   })
 })

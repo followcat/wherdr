@@ -467,7 +467,7 @@ body.short-bottom { --safe-bottom: 0px; }
 }
 .stat { padding: 12px 12px 11px; min-width: 0; }
 .stat + .stat { border-left: 1px solid var(--line); }
-.stat b { display: block; font: 850 30px/1 var(--display); letter-spacing: -.04em; color: var(--text); }
+.stat b { display: block; font: 850 30px/1 var(--display); letter-spacing: -.04em; font-variant-numeric: tabular-nums; color: var(--text); }
 .stat .stat-skel { width: .8em; height: 1em; }
 .stat span {
   display: block; margin-top: 8px;
@@ -881,6 +881,8 @@ body.short-bottom { --safe-bottom: 0px; }
 .phone-keybar-toggle.on { color: var(--accent); border-color: var(--accent); }
 /* The last line of the chat (its time on the right) stays clear of the toggle. */
 .phone-chrome:has(.phone-keybar-controls) .chat-list { padding-bottom: 48px; }
+/* The terminal too: its rows end above the toggle (8px + 36px), never under it. */
+.phone-chrome:has(.phone-keybar-controls) #term { bottom: 44px; }
 .phone-keybar-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* File dragged from the Finder / file explorer: drop zone over the whole view. */
 .file-drop {
@@ -965,7 +967,7 @@ body.short-bottom { --safe-bottom: 0px; }
 .files-sep { color: var(--dim); }
 /* Tree beside the file shown when the panel has room; else the file in its place (Back). */
 .files-view { container-type: inline-size; }
-.files-split { display: grid; gap: 16px; }
+.files-split { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .files-split.previewing .files-tree { display: none; }
 .files-preview { min-width: 0; }
 .files-tree .folder-tree { max-height: calc(100dvh - 200px); }
@@ -1075,6 +1077,9 @@ body.short-bottom { --safe-bottom: 0px; }
 .ui-open-x:hover { color: var(--text); }
 /* The "questions unanswered" chip floats above the message field: room for it under the card. */
 .ui-open-row:has(+ .composer .composer-ask-anchor) { padding-bottom: 42px; }
+/* The usage limit card (LimitDock.vue), in the message field's gutters. */
+.limit-dock { margin: 6px 12px 0; }
+.limit-dock:has(+ .composer .composer-ask-anchor) { margin-bottom: 42px; }
 .ui-show-top { display: flex; align-items: stretch; flex: none; min-height: 56px; border-bottom: 1px solid var(--line); }
 .ui-show-head { display: flex; flex-direction: column; justify-content: center; gap: 3px; flex: 1; min-width: 0; padding: 8px 16px; }
 .ui-show-head h2 { font: 700 16px/1.2 var(--sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1730,6 +1735,8 @@ button.omp-tool-head:hover .omp-tool-chev { color: var(--text-strong); }
 .choices-list > button:hover { background: var(--surface-2); }
 .choices-list > button:active { background: var(--surface-3); }
 .choices-list > button:disabled { opacity: .5; }
+/* The option tapped, while the server answers: marked, not dimmed with the others. */
+.choices-list > button.picked { opacity: 1; z-index: 1; border-color: color-mix(in srgb, var(--rose) 60%, transparent); background: color-mix(in srgb, var(--rose) 10%, var(--bg-2)); }
 .choices-list .n { font: 600 12px/1.55 var(--mono); color: var(--rose); flex: none; min-width: 14px; }
 .choices-list .l { font-size: 15px; font-weight: 500; line-height: 1.4; }
 .choices-list small { display: block; font-size: 12.5px; color: var(--muted); font-weight: 400; margin-top: 2px; white-space: pre-line; overflow-wrap: anywhere; }
@@ -3143,6 +3150,7 @@ body.kb .interactive-terminal { top: var(--vv-top, 0px); bottom: auto; height: v
   .md { font-size: 15.5px; }
   .msg-user .msg-c { max-width: 78%; }
   .choices, .composer { padding-left: max(12px, calc((100% - var(--read)) / 2 + 12px)); padding-right: max(12px, calc((100% - var(--read)) / 2 + 12px)); }
+  .limit-dock { margin-left: max(12px, calc((100% - var(--read)) / 2 + 12px)); margin-right: max(12px, calc((100% - var(--read)) / 2 + 12px)); }
   /* An agent's opened place: in the reading column, as wide as the message field. */
   .ui-open-row { padding-left: max(12px, calc((100% - var(--read)) / 2 + 12px)); padding-right: max(12px, calc((100% - var(--read)) / 2 + 12px)); }
   /* Reading column framed by thin lines. */
@@ -3213,6 +3221,7 @@ body.kb .interactive-terminal { top: var(--vv-top, 0px); bottom: auto; height: v
   .cell-view .queued-list, .cell-view .chat-status { max-width: none; padding-left: 16px; padding-right: 16px; }
   .cell-view .md { font-size: 14px; }
   .cell-view .choices, .cell-view .composer { padding-left: 10px; padding-right: 10px; }
+  .cell-view .limit-dock { margin-left: 10px; margin-right: 10px; }
   .cell-view .composer { padding-bottom: 10px; }
   .cell-view .ui-open-row { padding-left: 10px; padding-right: 10px; }
   /* A cell keeps a solid background, without the column lines or the grid. */
@@ -3394,15 +3403,22 @@ body.kb .interactive-terminal { top: var(--vv-top, 0px); bottom: auto; height: v
 .msg-wake[data-kind="card"] { --wake: var(--done); }
 /* Floating "Reply" button near a selected passage. */
 .sel-reply {
-  position: fixed; z-index: 60; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px;
-  font: 500 10px/1 var(--mono); letter-spacing: .06em; text-transform: uppercase;
-  color: var(--text); background: var(--bg-2); border: 1px solid var(--line); border-left: 2px solid var(--accent); border-radius: 0;
-  box-shadow: 0 4px 14px rgb(0 0 0 / .18); cursor: pointer; -webkit-user-select: none; user-select: none;
+  position: fixed; z-index: 60; display: inline-flex; height: 36px;
+  background: var(--bg-2); border: 1px solid var(--line); border-left: 2px solid var(--accent); border-radius: 0;
+  box-shadow: 0 4px 14px rgb(0 0 0 / .18); -webkit-user-select: none; user-select: none;
 }
+/* Reply | New agent: one cell each, a 1 px rule between, a 44 px hit height. */
+.sel-reply > button {
+  position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px;
+  font: 500 10px/1 var(--mono); letter-spacing: .06em; text-transform: uppercase; white-space: nowrap;
+  color: var(--text); background: none; border: 0; border-radius: 0; cursor: pointer;
+}
+.sel-reply > button + button { border-left: 1px solid var(--line); }
+.sel-reply > button::after { content: ""; position: absolute; inset: -5px 0; }
+.sel-reply > button:hover, .sel-reply > button:focus-visible { background: color-mix(in srgb, var(--accent) 10%, transparent); outline: none; }
 .sel-reply { animation: sel-reply-in 120ms ease-out; }
 @keyframes sel-reply-in { from { opacity: 0; transform: translateY(3px); } }
 @media (prefers-reduced-motion: reduce) { .sel-reply { animation: none; } }
-.sel-reply:hover, .sel-reply:focus-visible { border-color: var(--accent); }
 .sel-reply .iconify, .sel-reply svg { width: 13px; height: 13px; color: var(--accent); }
 /* Reply targets of an agent reply (utils/questionReply.ts): a button after
    each question (`.q-reply`, its words in `.q-text`) and at the end of each
@@ -3795,12 +3811,16 @@ button.msg-ref:is(:hover, :focus-visible) { border-color: color-mix(in srgb, var
 .home-next-leave-from, .home-prev-leave-from { transform: translateX(var(--home-release, 0px)); }
 .home-prev-leave-to { transform: translateX(100%); opacity: 0; }
 .home-next-leave-to { transform: translateX(-100%); opacity: 0; }
-.home-returning > .scroll:not([class*="-active"]) { transition: transform 260ms cubic-bezier(.22,.68,0,1); }
-.home-dragging > .scroll { transform: translateX(var(--home-touch)); transition: none !important; }
+/* Project tabs slide only what is under their row: the leaving and entering panels share one grid cell;
+   .home-content clips them. */
+.project-panes { display: grid; }
+.project-panes > .home-pane { grid-area: 1 / 1; min-width: 0; }
+.home-returning > .home-pane:not([class*="-active"]) { transition: transform 260ms cubic-bezier(.22,.68,0,1); }
+.home-dragging > .home-pane { transform: translateX(var(--home-touch)); transition: none !important; }
 .home-next-leave-active, .home-prev-leave-active { pointer-events: none; }
 @media (prefers-reduced-motion: reduce) {
   .machine-bar-indicator { transition: none; }
-  .home-content > .scroll { transition: none !important; transform: none !important; opacity: 1 !important; }
+  .home-pane { transition: none !important; transform: none !important; opacity: 1 !important; }
 }
 
 .phone-chrome .mode-btn { border: 1px solid transparent; border-radius: 0; }
@@ -3845,3 +3865,28 @@ a.board-chip { color: var(--accent); text-decoration: none; }
 .chat-status-open { max-width: 100%; min-width: 0; }
 .chat-status-job { display: flex; min-width: 0; white-space: pre; }
 .chat-status-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+/* .hit-44: by touch, a control drawn smaller than 44 × 44 px gets an invisible
+   hit area of at least 44 × 44 px centred on it; the drawn box stays as on the
+   desktop (docs/design.md). Settings' mouse-sized controls use it: the Back
+   button, a machine's icons and Reconnect, Add buttons, New group and Reset,
+   the ⠿ handles and arrows, A− / A+, Install and Copy command, the Conversation
+   tabs, Add this device. ::before, as some of them draw with ::after. */
+@media (pointer: coarse) {
+  .hit-44, .settings-top .icon-btn,
+  :is(.machine-actions, .machine-sub, .pm-actions, .claude-quotas-actions) > :is(button, a),
+  :is(.add-machine, .named-agent-add, .new-machine-group, .bar-pref-reset, .bar-pref-grip, .key-order-step, .settings-action),
+  .settings-stepper button, .settings-tabs > button { position: relative; }
+  :is(.hit-44, .settings-top .icon-btn,
+  :is(.machine-actions, .machine-sub, .pm-actions, .claude-quotas-actions) > :is(button, a),
+  :is(.add-machine, .named-agent-add, .new-machine-group, .bar-pref-reset, .bar-pref-grip, .key-order-step, .settings-action),
+  .settings-stepper button, .settings-tabs > button)::before {
+    content: ''; position: absolute; left: 50%; top: 50%; width: max(100%, 44px); height: max(100%, 44px); transform: translate(-50%, -50%);
+  }
+  /* A segmented choice's cells touch each other: a narrow end cell reaches
+     outwards to 44 px instead (its ::after already gives the height). */
+  .hw-seg [data-slot="item"]:first-child::after { left: min(0px, calc(100% - 44px)); }
+  .hw-seg [data-slot="item"]:last-child::after { right: min(0px, calc(100% - 44px)); }
+  .phone-other { position: relative; }
+  .phone-other::after { content: ''; position: absolute; inset: -14px 0; }
+}

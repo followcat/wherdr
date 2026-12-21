@@ -1,21 +1,26 @@
-// The slash commands and skills an omp or Claude Code terminal really has, asked of the agent
-// itself: which skills it loaded (user and project folders, imported Claude folders, plugins),
-// which commands, MCP prompts and built-ins it offers is only known to the agent that runs.
+// The slash commands and skills an omp, Claude Code, OpenCode or pi terminal really has, asked of
+// the agent itself: which skills it loaded (user and project folders, imported Claude folders,
+// plugins), which commands, prompt templates, MCP prompts and built-ins it offers is only known
+// to the agent that runs.
 //  - omp: `omp --mode rpc` answers the `get_available_commands` request;
 //  - Claude Code: `claude -p --input-format stream-json` answers the `initialize` control
-//    request (the listing its SDK reads).
-// Neither is a model call: no turn, no cost, no conversation file. Both run on the terminal's
+//    request (the listing its SDK reads);
+//  - OpenCode: `opencode serve` started for a moment answers `GET /command` (its commands, MCP
+//    prompts and skills; a TUI without --port listens on nothing, so the running one cannot be asked);
+//  - pi: `pi --mode rpc --no-session --no-extensions --no-mcp` answers the `get_commands` request.
+// None is a model call: no turn, no cost, no conversation file. All four run on the terminal's
 // machine (machine.exec, so a remote machine answers for itself), in the terminal's folder
 // (its project skills and commands count), with the PATH the machine's terminals have.
 // What the agent keeps to its own screen (omp's /new, /resume, /settings…, Claude's /resume,
-// /permissions, /help…) is in neither listing: a short hand-kept list (agentBuiltins.ts) follows
+// /permissions, /help…, OpenCode's /models, /sessions, /undo…, pi's /tree, /reload…) is in no listing: a short hand-kept list (agentBuiltins.ts) follows
 // the agent's own, which wins on a clash. Not covered: a project's file-based commands when
 // the folder is gone.
 import type { Pane } from '../../shared/types'
 import type { SlashAgent, SlashCommand, SlashKind, SlashList } from '../../shared/slashCommands'
 import { hasSlashList } from '../../shared/slashCommands'
 import { USER_PATH_SETUP } from './agentAvailability'
-import { coreShell, machineOfAddress } from './coreTranscripts'
+import { coreShell, machineOfAddress, agentDescendants, processInfo } from './coreTranscripts'
+import { collectPiProc, isPiArgv, parsePiArgs, parsePiEnviron, PI_ENVIRON_SH } from './piTranscripts'
 import { withBuiltins } from './agentBuiltins'
 import { HerdrError } from './herdr'
 import type { ShellExec } from './fsx'
@@ -29,12 +34,13 @@ export interface AgentCommandsDeps {
 
 type Agent = SlashAgent
 
-// Both agents start slowly on a cold machine (settings sync, extensions): well beyond the ~1 s of a warm one.
+// These agents start slowly on a cold machine (settings sync, extensions): well beyond the ~1 s of a warm one.
 const TIMEOUT_MS = 25_000
 const MAX_BYTES = 4 * 1024 * 1024
 // A listing is kept this long per machine, agent and folder; a failure for less, so a missing
 // install or a sleeping machine is tried again soon.
 const OK_TTL_MS = 60_000
+const DIR_TTL_MS = 15_000
 const FAIL_TTL_MS = 10_000
 const MAX_ENTRIES = 100
 const MAX_DESC = 240
@@ -43,6 +49,8 @@ const REQUEST_ID = 'cmds'
 const REQUEST: Record<Agent, string> = {
   omp: `{"id":"${REQUEST_ID}","type":"get_available_commands"}\n`,
   claude: `{"type":"control_request","request_id":"${REQUEST_ID}","request":{"subtype":"initialize"}}\n`,
+  opencode: '',
+  pi: `{"id":"${REQUEST_ID}","type":"get_commands"}\n`,
 }
 
 // The terminal's PATH (the one its agent was found on), mise's shims after it. The terminal's
@@ -65,6 +73,55 @@ const SCRIPT: Record<Agent, string> = {
 DISABLE_AUTOUPDATER=1 omp --mode rpc --no-session --no-extensions 2>/dev/null | grep -a '"type":"response"'`,
   claude: `${HEAD}command -v claude >/dev/null 2>&1 || exit 127
 DISABLE_AUTOUPDATER=1 claude -p --input-format stream-json --output-format stream-json --verbose --no-session-persistence --settings '{"disableAllHooks":true}' --strict-mcp-config 2>/dev/null | grep -a '"type":"control_response"'`,
+  opencode: `${HEAD}command -v opencode >/dev/null 2>&1 || exit 127
+command -v curl >/dev/null 2>&1 || exit 4
+pw=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n')
+out=$(mktemp) || exit 3
+OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_SERVER_PASSWORD="$pw" opencode serve --pure --port 0 </dev/null >"$out" 2>/dev/null &
+pid=$!
+url=; i=0
+while [ $i -lt 200 ]; do
+  url=$(grep -o 'http://[0-9.:]*' "$out" | head -n 1); [ -n "$url" ] && break
+  kill -0 $pid 2>/dev/null || break
+  sleep 0.1; i=$((i+1))
+done
+[ -n "$url" ] && curl -s --max-time 15 -u "opencode:$pw" "$url/command"; echo
+kill $pid 2>/dev/null; rm -f "$out"`,
+  // pi stays alive if its stdin stays open across machine.exec, so stop it once the "cmds" line arrives.
+  pi: `${HEAD}command -v pi >/dev/null 2>&1 || exit 127
+d=$(mktemp -d "\${TMPDIR:-/tmp}/pi-cmds.XXXXXX") || exit 1
+fifo="$d/out"
+mkfifo "$fifo" || { rm -rf "$d"; exit 1; }
+pid=
+cleanup() {
+  rc=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  if [ -n "$pid" ]; then
+    if kill -TERM "$pid" 2>/dev/null; then
+      for delay in 0.01 0.04 0.05 0.1 0.1 0.1 0.1; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep "$delay" || break
+      done
+      kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+    fi
+    wait "$pid" 2>/dev/null || :
+  fi
+  rm -rf "$d"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+ad="$2"
+case "$ad" in "~") ad="$HOME" ;; "~/"*) ad="$HOME/\${ad#??}" ;; esac
+if [ -n "$ad" ]; then set -- --agent-dir "$ad"; else set --; fi
+exec 3<&0
+( export PI_OFFLINE=1 DISABLE_AUTOUPDATER=1; exec pi --mode rpc --no-session --no-extensions --no-mcp "$@" ) <&3 3<&- >"$fifo" 2>/dev/null &
+pid=$!
+exec 3<&-
+grep -a -m 1 -E '"type":"response".*"id":"${REQUEST_ID}"|"id":"${REQUEST_ID}".*"type":"response"' <"$fifo"`,
 }
 
 const objects = (stdout: string): Record<string, unknown>[] => stdout.split('\n').flatMap((line) => {
@@ -93,9 +150,10 @@ function aliasesOf(v: unknown, name: string): string[] | undefined {
 }
 
 // omp: `{"type":"response","command":"get_available_commands","data":{"commands":[{name,
-// description,input:{hint},aliases,source}]}}`. Skills are listed as "skill:<name>" (what is
-// typed), MCP prompts as "<server>:<prompt>".
-export function parseOmpCommands(stdout: string): SlashCommand[] | null {
+// description,input:{hint},aliases,source}]}}`. pi: `get_commands` returns the same envelope with
+// `source` in `"extension" | "prompt" | "skill"`. Skills are listed as "skill:<name>" (what is
+// typed), MCP prompts / pi prompt templates as prompt entries.
+function parseRpcCommands(stdout: string, includeMeta: boolean): SlashCommand[] | null {
   for (const m of objects(stdout)) {
     if (m.type !== 'response' || m.id !== REQUEST_ID) continue
     const list = asRecord(m.data)?.commands
@@ -104,14 +162,17 @@ export function parseOmpCommands(stdout: string): SlashCommand[] | null {
       const c = asRecord(entry)
       if (!c || !validName(c.name)) return []
       const source = c.source
-      const kind: SlashKind = source === 'skill' ? 'skill' : source === 'mcp_prompt' ? 'prompt' : 'command'
+      const kind: SlashKind = source === 'skill' ? 'skill' : source === 'mcp_prompt' || source === 'prompt' ? 'prompt' : 'command'
       // Custom commands all say "arguments": nothing to learn from it.
-      const hint = text(asRecord(c.input)?.hint, 60)
-      return [{ name: c.name, kind, aliases: aliasesOf(c.aliases, c.name), desc: text(c.description), hint: hint === 'arguments' ? undefined : hint }]
+      const hint = includeMeta ? text(asRecord(c.input)?.hint, 60) : undefined
+      return [{ name: c.name, kind, aliases: includeMeta ? aliasesOf(c.aliases, c.name) : undefined, desc: text(c.description), hint: hint === 'arguments' ? undefined : hint }]
     }))
   }
   return null
 }
+
+export const parseOmpCommands = (stdout: string): SlashCommand[] | null => parseRpcCommands(stdout, true)
+export const parsePiCommands = (stdout: string): SlashCommand[] | null => parseRpcCommands(stdout, false)
 
 // A Claude description starts with the plugin ("(figma) …") or ends with where the command
 // lives ("… (user)", "… (project)", "… (claude.ai sync)"): that is not what it does.
@@ -146,10 +207,31 @@ export function parseClaudeCommands(stdout: string): SlashCommand[] | null {
   return null
 }
 
-const PARSE: Record<Agent, (stdout: string) => SlashCommand[] | null> = { omp: parseOmpCommands, claude: parseClaudeCommands }
+// OpenCode: `GET /command` answers `[{name,description,source:"command"|"mcp"|"skill",hints,
+// template…}]`, one line. A hint of a template that takes all that is typed ("$ARGUMENTS") says
+// nothing; positional ones ("$1", "$2") are shown.
+export function parseOpencodeCommands(stdout: string): SlashCommand[] | null {
+  for (const line of stdout.split('\n')) {
+    if (!line.startsWith('[')) continue
+    let list: unknown
+    try { list = JSON.parse(line) } catch { return null }
+    if (!Array.isArray(list)) return null
+    return finish(list.flatMap((entry): SlashCommand[] => {
+      const c = asRecord(entry)
+      if (!c || !validName(c.name)) return []
+      const kind: SlashKind = c.source === 'skill' ? 'skill' : c.source === 'mcp' ? 'prompt' : 'command'
+      const hints = Array.isArray(c.hints) ? c.hints.filter((h): h is string => typeof h === 'string' && h !== '$ARGUMENTS') : []
+      return [{ name: c.name, kind, aliases: undefined, desc: text(c.description), hint: text(hints.join(' '), 60) }]
+    }))
+  }
+  return null
+}
 
-async function ask(exec: ShellExec, agent: Agent, cwd: string): Promise<SlashList> {
-  const r = await exec(SCRIPT[agent], [cwd], { input: Buffer.from(REQUEST[agent]), timeoutMs: TIMEOUT_MS, maxBytes: MAX_BYTES })
+const PARSE: Record<Agent, (stdout: string) => SlashCommand[] | null> = { omp: parseOmpCommands, claude: parseClaudeCommands, opencode: parseOpencodeCommands, pi: parsePiCommands }
+
+async function ask(exec: ShellExec, agent: Agent, cwd: string, agentDir = ''): Promise<SlashList> {
+  const args = agent === 'pi' && agentDir ? [cwd, agentDir] : [cwd]
+  const r = await exec(SCRIPT[agent], args, { input: Buffer.from(REQUEST[agent]), timeoutMs: TIMEOUT_MS, maxBytes: MAX_BYTES })
   const commands = r.code === 127 ? null : PARSE[agent](r.stdout.toString('utf8'))
   if (commands) return { agent, commands: withBuiltins(agent, commands) }
   // 127: not on the machine's PATH; 255: the machine (or herdr-core) did not answer (see coreShell).
@@ -160,11 +242,76 @@ export interface AgentCommands {
   list: (paneId: string) => Promise<SlashList>
 }
 
+type CoreDetail = Parameters<typeof processInfo>[0] & { created_ms?: number }
+const isPiProc = (e: { name?: string, argv?: readonly string[] }) => (e.argv?.length ? isPiArgv(e.argv) : e.name === 'pi')
+
 export function createAgentCommands(deps: AgentCommandsDeps): AgentCommands {
   const now = deps.now ?? Date.now
-  // Settled answers by machine, agent and folder; `ttl` is unbounded while one is being asked
-  // (a second request waits for it instead of starting the agent again).
+  // Settled answers by machine, agent, folder (and pi agentDir when forwarded); `ttl` is
+  // unbounded while one is being asked (a second request waits for it instead of starting the
+  // agent again).
   const entries = new Map<string, { at: number, ttl: number, list: Promise<SlashList> }>()
+  // Short per-pane cache of resolved pi agentDir so repeated "/" lookups skip terminal.get / ps.
+  const paneDirs = new Map<string, { at: number, ttl: number, dir: Promise<string | null> }>()
+  const procDirs = new Map<string, { at: number, dir: string }>()
+
+  async function resolvePiAgentDir(shell: ShellExec, machine: string, address: string): Promise<string | null> {
+    const d = await deps.call<CoreDetail>('terminal.get', { terminal: address }, 4000).catch(() => null)
+    if (!d) return null
+    const info = processInfo(d).process_info
+    const procs = info.foreground_processes
+    let proc = collectPiProc(info)
+    if (!procs.some(isPiProc) && !isPiProc({ argv: proc.argv }) && !proc.inlineEnv?.PI_CODING_AGENT_DIR && typeof d.pid === 'number') {
+      const psR = await shell('ps -e -o pid=,ppid=,args=', [], { timeoutMs: 4000, maxBytes: 131_072 }).catch(() => null)
+      if (psR?.code !== 0) return null
+      const ps = psR.stdout.toString('utf8')
+      const desc = agentDescendants(ps, d.pid).filter(isPiProc)
+      if (desc.length) {
+        const fgPid = d.foreground && typeof d.foreground.pid === 'number' && d.foreground.pid !== d.pid ? d.foreground.pid : null
+        const underFg = fgPid ? new Set(agentDescendants(ps, fgPid).map(p => p.pid)) : null
+        const beforeFg = underFg ? desc.filter(p => underFg.has(p.pid)) : desc
+        const afterFg = underFg ? desc.filter(p => !underFg.has(p.pid)) : []
+        procs.splice(0, 0, ...beforeFg)
+        if (afterFg.length) procs.splice(beforeFg.length + 1, 0, ...afterFg)
+        proc = collectPiProc(info)
+      }
+    }
+    if (proc.failClosed) return null
+    const parsed = parsePiArgs(proc.argv)
+    if (parsed.agentDir) return parsed.agentDir
+    if (proc.inlineEnv?.PI_CODING_AGENT_DIR) return proc.inlineEnv.PI_CODING_AGENT_DIR
+    if (!proc.pid) return ''
+    const pKey = [machine, address, proc.pid, d.created_ms ?? ''].join('\0')
+    const pHit = procDirs.get(pKey)
+    if (pHit && now() - pHit.at < OK_TTL_MS) return pHit.dir
+    const envR = await shell(PI_ENVIRON_SH, [String(proc.pid)], { timeoutMs: 4000, maxBytes: 8192 }).catch(() => null)
+    if (envR?.code !== 0) return null
+    const dir = parsePiEnviron(envR.stdout.toString('utf8')).PI_CODING_AGENT_DIR || ''
+    procDirs.delete(pKey)
+    procDirs.set(pKey, { at: now(), dir })
+    if (procDirs.size > MAX_ENTRIES) procDirs.delete(procDirs.keys().next().value!)
+    return dir
+  }
+
+  async function piAgentDir(shell: ShellExec, machine: string, address: string, bornAt?: number): Promise<string> {
+    const key = [machine, address, bornAt ?? ''].join('\0')
+    const hit = paneDirs.get(key)
+    if (hit && now() - hit.at < hit.ttl) return (await hit.dir) ?? ''
+    const asked = resolvePiAgentDir(shell, machine, address).catch(() => null)
+    const entry = { at: now(), ttl: Infinity, dir: asked }
+    void asked.then((dir) => {
+      if (dir === null) {
+        if (paneDirs.get(key) === entry) paneDirs.delete(key)
+      } else {
+        entry.at = now()
+        entry.ttl = DIR_TTL_MS
+      }
+    })
+    paneDirs.delete(key)
+    paneDirs.set(key, entry)
+    if (paneDirs.size > MAX_ENTRIES) paneDirs.delete(paneDirs.keys().next().value!)
+    return (await entry.dir) ?? ''
+  }
 
   async function list(paneId: string): Promise<SlashList> {
     const p = deps.pane(paneId)
@@ -173,11 +320,13 @@ export function createAgentCommands(deps: AgentCommandsDeps): AgentCommands {
     const agent = p.agent
     const machine = machineOfAddress(p.coreAddress)
     const cwd = p.cwd || ''
-    const key = [machine, agent, cwd].join('\0')
+    // A local terminal (no machine in its address) runs on the machine of herdr-core itself.
+    const shell = coreShell(deps.call, machine || null)
+    const agentDir = agent === 'pi' ? await piAgentDir(shell, machine, p.coreAddress, p.bornAt) : ''
+    const key = agent === 'pi' && agentDir ? [machine, agent, cwd, agentDir].join('\0') : [machine, agent, cwd].join('\0')
     const hit = entries.get(key)
     if (hit && now() - hit.at < hit.ttl) return hit.list
-    // A local terminal (no machine in its address) runs on the machine of herdr-core itself.
-    const asked = ask(coreShell(deps.call, machine || null), agent, cwd).catch((): SlashList => ({ agent, commands: [], error: 'unavailable' }))
+    const asked = ask(shell, agent, cwd, agentDir).catch((): SlashList => ({ agent, commands: [], error: 'unavailable' }))
     const entry = { at: now(), ttl: Infinity, list: asked }
     void entry.list.then((l) => { entry.at = now(); entry.ttl = l.error ? FAIL_TTL_MS : OK_TTL_MS })
     entries.delete(key)

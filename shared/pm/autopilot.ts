@@ -10,6 +10,7 @@ import { escalated, recovering } from './incident'
 import { due, parseSchedule } from './schedule'
 import type { PaceVerdict } from './pacing'
 import { pacedStart, paceRefusal } from './pace'
+import { HOOK_STARTS_PER_DAY } from './hooks'
 
 // Routine events, each switched in the Autopilot tab: a new project starts
 // with done and stuck on (NEW_AUTOPILOT), so the coordinator chains the next
@@ -66,6 +67,7 @@ export const MAX_PER_DAY = 1000
 // 2 at once; a new one is saved with no daily limit and Auto: the account's pace
 // and the machines' room still hold its automatic work.
 export const DEFAULT_AUTOPILOT: Autopilot = { on: false, goal: '', events: [], perDay: 10, atOnce: 2 }
+const NO_LIMITS: Autopilot = { ...DEFAULT_AUTOPILOT, perDay: null, atOnce: null }
 export const NEW_AUTOPILOT: Autopilot = { ...DEFAULT_AUTOPILOT, events: ['done', 'stuck'], perDay: null, atOnce: null }
 // Saved before routine events went off by default (WHR-161): the old default
 // events, done and stuck, are dropped once (CoordinatorRecord.quiet marks it;
@@ -103,7 +105,8 @@ export function cleanAutopilot(raw: unknown): { autopilot: Autopilot } | { error
   if (!events.every(e => (AUTOPILOT_EVENTS as readonly unknown[]).includes(e))) return { error: `events: ${AUTOPILOT_EVENTS.join(', ')}` }
   // Tasks / day left empty: no daily limit (null).
   const perDay = o.perDay === null || o.perDay === '' ? null : int(o.perDay, MAX_PER_DAY), atOnce = o.atOnce === null ? null : int(o.atOnce, 20)
-  if ((perDay === null && o.perDay !== null && o.perDay !== '') || (atOnce === null && o.atOnce !== null)) return { error: `perDay (0-${MAX_PER_DAY}, or null for no limit) and atOnce (0-20, or null for Auto) are whole numbers` }
+  if (perDay === null && o.perDay !== null && o.perDay !== '') return { error: `perDay: a whole number, 0-${MAX_PER_DAY}, or null for no limit` }
+  if (atOnce === null && o.atOnce !== null) return { error: 'atOnce: a whole number, 0-20, or null for Auto' }
   const lookPerDay = o.lookPerDay === undefined ? undefined : int(o.lookPerDay, 20)
   if (lookPerDay === null) return { error: 'lookPerDay: a whole number, 0-20' }
   const h = o.hours as { from?: unknown, to?: unknown } | undefined
@@ -206,6 +209,8 @@ export const WAKE_RETRIES = 2
 // coordinator reaches may be one: WHR-724); else `tasks`, the limits' own.
 export function coordinatorStartRefusal(ap: Autopilot | undefined, task: Task, tasks: Task[], runs: Run[], now: number, wake: boolean, { pace, engine, holds, every }: { pace?: PaceVerdict, engine?: boolean, holds?: SlotOf, every?: Task[] } = {}): string | undefined {
   if (task.kind === 'feature') return `${task.id} is a feature: it runs no agent`
+  if (task.hook?.setAside && !task.step?.started) return `${task.id} was set aside by the webhook check (${task.hook.setAside}): only the user starts it`
+  if (task.hook?.userStart && !task.step?.started) return `${task.id} came from a webhook that does not start tasks automatically: only the user starts it`
   const stopped = task.state === 'waiting' && !task.waitKind && !task.step?.done
   if (task.state !== 'todo' && !stopped) return `${task.id} is not to do (${taskStatus(task)})`
   // Starts, not attempts: an agent that exits at once gets a second run in the same start.
@@ -215,6 +220,9 @@ export function coordinatorStartRefusal(ap: Autopilot | undefined, task: Task, t
   if (chain !== 'go') return chain && 'wait' in chain ? chain.wait : chain ? resumeWait(chain.resumes) : `${task.id} starts after ${task.after}, which is not done`
   if (wake && !ap?.on) return 'A task starts only on a request from the user, sent from wherdr, or in a wake with the autopilot on'
   if (!wake && !engine) return
+  // A webhook's task: a low daily limit of its own, even with no perDay (or a high one).
+  if (task.origin === 'webhook' && limitsLeft(NO_LIMITS, tasks.filter(x => x.origin === 'webhook'), runs, now).started >= HOOK_STARTS_PER_DAY)
+    return `Today's limit for webhook tasks is reached (${HOOK_STARTS_PER_DAY} started)`
   const paced = pacedStart(task, engine ? 'engine' : 'wake')
   return startRefusal(ap ?? DEFAULT_AUTOPILOT, tasks, runs, now, paced ? pace : undefined, holds)
 }

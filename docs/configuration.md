@@ -52,7 +52,7 @@ unit: see [Installation](installation.md#keep-it-running)), read at each start.
 | `HERDR_WEB_ALLOWED_HOSTS` | *(empty)* | Other private hostnames or IP addresses wherdr answers under, comma-separated, besides `APP_URL`, this machine's addresses and what `tailscale serve` publishes. Restart wherdr after a change. See [Security](security.md#security). |
 | `TAILNET_REFRESH_MS` | `30000` | How often wherdr reads again what `tailscale serve` publishes for its port. |
 | `PASSKEY_USER` | `wherdr` | User name stored with the passkeys. |
-| `DATA_DIR` | `./data` | VAPID keys, push subscriptions, passkeys, recent folders, and `settings.json`: the display settings that follow you across devices (theme, machine tabs and groups, home list, file browser preferences). Screen-dependent ones (content width, sidebar width, terminal size and rendering), the last tab or filter and drafts stay in each browser. |
+| `DATA_DIR` | `./data` | VAPID keys, push subscriptions, passkeys, recent folders, and `settings.json`: the display settings that follow you across devices (theme, machine tabs and groups, home list, file browser preferences). Screen-dependent ones (content width, sidebar width, terminal size and rendering), the last tab or filter and drafts stay in each browser. Every file is replaced whole and flushed to disk, so a crash or power cut leaves the previous version, never an empty file. One wherdr server per data folder: a second one started on the same folder stops at once (`server.lock` holds the running server's pid; a lock left by a server that died is taken over). |
 | `AGENT_KINDS` | all known agents | Agents offered in **New** (only installed ones are shown). |
 | `UPLOAD_DIR` | `~/.cache/herdr-web/uploads` | Where photos sent to agents are stored (deleted after 7 days). |
 | `ATTACH_DIR` | `~/.cache/herdr-web/files` | Where other files attached to messages are stored, on the agent's machine (mode 600, deleted after 7 days). |
@@ -78,7 +78,7 @@ session pool. `HC_SOCKETS` remains useful only for sockets outside the primary r
 In the app, **Settings** has these sections: Appearance, Conversation, Terminal, Agents
 (Machines, Claude quotas), Notifications, Plugins, Phone, Security, Shortcuts (computer)
 and About. **Settings** holds display preferences such as theme, typing effect and what the
-home screen shows; these follow you across devices through `settings.json`. Notifications, terminal text size and renderer remain device-specific. The passkey lock is
+home screen shows; these follow you across devices through `settings.json`, and reach the other tabs and windows of the same browser at once. Notifications, terminal text size and renderer remain device-specific; a change still reaches the browser's other open windows at once. The passkey lock is
 managed under Settings › Security.
 
 <a id="settings-beside-the-conversation"></a>On a computer window at least 1280 px wide, **Settings** opened from a conversation (the

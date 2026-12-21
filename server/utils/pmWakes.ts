@@ -2,7 +2,7 @@
 // (a coordinator step that starts or rechecks, the autopilot's events, its
 // interval and fixed times with the health lines, skipped when there is nothing
 // to report and nothing to do, nothing it could act on changed, or the worker's account is ahead of its pace) into
-// the persisted queue, then each coordinator's queue ticks (shared/pm/wakes.ts): delivery once it is idle and the user is quiet, the
+// the persisted queue, then each coordinator's queue ticks (shared/pm/wakes.ts): delivery once it is idle, off a usage limit, and the user is quiet, the
 // end of an open wake, a missed ack tried again, then a push to the user.
 import { randomUUID } from 'node:crypto'
 import { MAIN, coordinatorBy, coordinatorWake } from '../../shared/pm/coordinator'
@@ -19,7 +19,7 @@ import type { Run, Task } from '../../shared/pm/run'
 import type { Template } from '../../shared/pm/workflow'
 import type { CoreAdminDeps } from './coreCreate'
 import type { PmStore } from './pmStore'
-import { noteTurn } from './pmCoordinator'
+import { noteTurn } from './coordinatorTurn'
 import { pushSend } from './push'
 import { projectNotificationAllowed } from './notificationRules'
 import { HerdrError } from './herdr'
@@ -27,8 +27,13 @@ import { projectOf, shownKey, showIds } from '../../shared/pm/projectKey'
 import { coordinatorKey, handledBy } from '../../shared/pm/workspace'
 import { typingInto } from './terminalTurns'
 import { noticeLines } from './pmReply'
+import { noControls } from '../../shared/pm/hooks'
 
 export interface WakeDeps extends CoreAdminDeps { store: PmStore, notify?: (title: string, body: string, project: string) => Promise<unknown> }
+// Is this coordinator terminal on a usage limit (wakeHeld)? Set by
+// server/plugins/pm.ts from the panes and the resume-at-reset arms.
+let limitHeld: (terminal: string, now: number) => boolean = () => false
+export const holdWakesOnLimit = (fn: typeof limitHeld) => { limitHeld = fn }
 const newId = () => randomUUID().replace(/-/g, '').slice(0, 8)
 
 const pushNotify = async (title: string, body: string, project: string) =>
@@ -183,7 +188,10 @@ export async function wakeTick(deps: WakeDeps, now = Date.now()) {
     // idle, so the wake is not queued behind it and taken by Claude in the same turn.
     const status = c?.terminal && typingInto(c.terminal) ? 'working' : await statusOf(deps, c?.terminal)
     if (!status) continue
-    const r = tickWakes(queue, key, { status, lastUserAt: c?.userAt, now })
+    // Webhook wakes follow the pace: read only when one waits.
+    const hooked = queue.some(w => w.coordinator === key && w.kind === 'webhook' && w.deliveredAt === undefined && !w.ended)
+    const paced = hooked && (await projectPace(store, key, undefined, now).catch(() => undefined))?.verdict.go === false
+    const r = tickWakes(queue, key, { status, lastUserAt: c?.userAt, now, held: !!c?.terminal && limitHeld(c.terminal, now), paced })
     if (r.deliver) {
       await noteTurn(store, key, 'wake', undefined, r.deliver.reasons.some(x => x.includes(LOOK_REASON)))
       // Other coordinators' actions on this project since its last wake (reach.ts), said once.
@@ -192,7 +200,9 @@ export async function wakeTick(deps: WakeDeps, now = Date.now()) {
       const { lines: user, ids } = noticeLines(await store.replies(key)), said = new Set(ids)
       const told = visits.length || user.length ? { ...r.deliver, reasons: [...r.deliver.reasons, ...user, ...(visits.length ? [`Other coordinators acted on your project since your last wake (each action is in its task's or the project's log): ${visits.map(v => `${v.by}: ${v.what}`).join('; ')}.`] : [])] } : r.deliver
       try {
-        await deps.call('terminal.send', { terminal: c!.terminal, text: showIds(projects, wakeText(told, key !== MAIN && !!c?.autopilot?.on)) }, 30000)
+        // No control character but newline and tab reaches the terminal: a webhook's ESC
+        // could otherwise rebuild a paste's end and type what follows as keystrokes.
+        await deps.call('terminal.send', { terminal: c!.terminal, text: noControls(showIds(projects, wakeText(told, key !== MAIN && !!c?.autopilot?.on))) }, 30000)
         // Sent: drops what it said, as it is now (a reply recorded meanwhile stays).
         if (last) await store.updateCoordinator(key, f => ({ ...f, visits: f.visits?.filter(v => v.at > last) }))
         if (said.size) await store.updateReplies(key, list => list.filter(e => !said.has(e.id)))

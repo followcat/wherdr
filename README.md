@@ -1,61 +1,66 @@
-# wherdr v3
+# wherdr
 
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/ky36WYmtVE)
 
-wherdr is an unofficial, self-hosted web client for coding agents. **v3 runs on
-[herdr-core](https://github.com/herdrdev/herdr-core)** (`hc`): start Claude Code, Codex or a plain
-terminal on your machines, follow their work and reply from your phone or browser. Nothing is
-copied and nothing runs in the cloud: wherdr talks to the hc session on your computer.
+**Many projects, many agents, one place, wherever you are.** Run Claude Code, Codex, OpenCode,
+Pi, Gemini CLI and more on all your machines, and follow, answer and steer them from your
+browser or your phone. Self-hosted: nothing runs in the cloud.
 
-> [!NOTE]
-> This is the `v3` branch. For wherdr v2, which runs on [Herdr](https://herdr.dev), see the
-> [v2 README](https://github.com/afloury/wherdr/blob/main/README.md) on `main`, and
-> [Migrate from a 1.x Docker install](docs/migrate-from-1.x-docker.md) for old v1 containers.
+- **A coordinator per project**: an agent plans your tasks, hands them to other agents and moves
+  them through review and PR. Autopilot keeps going while you're away.
+- **Any agent, any machine**: 10 agent CLIs, on this computer and on every machine you reach
+  over SSH, in one list with their state (Your turn, Working, Ready).
+- **Anywhere**: a web app you can install on your phone, with push notifications and one-tap
+  answers, over a private network such as Tailscale.
+
+**[Try the live demo in your browser](https://wherdr.dev/demo/)**: no install, fictional data.
 
 <p align="center">
-  <img src="assets/wherdr-readme.webp" width="720" alt="Animated demonstration of wherdr v3: on a computer, Home, Alfred listing what waits, a project coordinator planning two tasks, Tasks to review approving a task from its screenshots, and the board moving it to Done; then the same session on a phone, answering an agent's question with one tap. Real app, fictional demo data.">
+  <a href="https://wherdr.dev/demo/"><img src="assets/wherdr-hero.png" width="720" alt="wherdr on a computer: the home screen with Alfred, Tasks to review, two project coordinators and an agent waiting for an answer. Real app, fictional demo data."></a>
 </p>
-<p align="center"><sub>wherdr v3 from its browser demo: Alfred, a coordinator, Tasks to review and the board, then a phone.</sub></p>
+<p align="center"><sub>Click for the demo, or watch the <a href="assets/wherdr-readme.webp">36-second tour</a> (4 MB).</sub></p>
 
-## What v3 does
+## What it does
 
-- **Agents on herdr-core**: every hc terminal, on this machine and on the machines hc reaches,
-  grouped into spaces and tabs the way herdr-app shows them, with their state (Your turn,
-  Working, Ready; agents without a status count as Ready).
-- **Conversation** for Claude Code, Codex, Devin, Command Code, Antigravity, Cline, Hermes Agent and Pi: the real transcript, one-tap answers, queued
-  messages, quoted replies, attachments.
-- **Terminal**: the real terminal, shared with other viewers (phone, computer, herdr-app).
-- **Search** across agents and conversations.
-- **Projects**: tasks on a board, each going through its project's workflow (work, review, PR,
-  merge) with agents doing the steps; a **coordinator** agent per project, and an **autopilot**
-  that keeps the work going while you are away. Off until you turn it on.
+- **Conversation** for Claude Code, Codex, OpenCode, Gemini CLI, Pi, Devin, Command Code,
+  Antigravity, Cline, Hermes Agent and omp: the real transcript, one-tap answers, queued messages,
+  quotes, attachments.
+- **Terminal**: the real terminal, shared with your other devices.
+- **Projects**: tasks on a board, each through its workflow (work, review, PR, merge), with
+  agents doing the steps. Off until you turn it on.
 - **Alfred**, wherdr's assistant: sets up your projects with you and coordinates them on request,
   showing each change before making it.
-- **Claude and Codex quotas** for every machine.
-- **Machines as tabs** in the home screen; add, reconnect, rename or forget machines in Settings.
-- **Files**: browse, read and download the files of an agent's folder.
-- **Notifications**: Web Push when an agent needs you or finishes.
-- **Settings**: theme, home list, conversation, terminal, agents, notifications, phone and an
-  optional passkey lock.
+- **Machines as tabs**, **search**, **files**, **Claude and Codex quotas**, **Web Push
+  notifications** and an optional **passkey lock**.
 
 ## Quick start
 
-On the Linux or macOS computer running an **hc session**, with **Node.js 22**:
+wherdr runs on [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`), a small daemon that
+keeps your agents' terminals alive. On Linux or macOS, with Git and **Node.js 22**, from a plain
+shell (not inside a Claude Code session):
 
 ```sh
+curl -fsSL https://releases.herdr.dev/core/install.sh | sh   # hc, into ~/.local/bin
+~/.local/bin/hc server start
 git clone -b v3 https://github.com/afloury/wherdr.git
 cd wherdr
 npm ci
 npm run build
-HC_SOCKET=/path/to/hc.sock npm start
+npm start
 ```
 
-`HC_SOCKET` is the socket of your hc session (from your hc configuration); wherdr never starts
-or installs hc. Open **http://localhost:7683**. See [First launch](docs/quick-start.md).
+Open **http://localhost:7683** and start **Alfred**, who sets up your first project with you.
+`npm start` finds the default hc session; for another one, set `HC_SOCKET`
+([First launch](docs/quick-start.md)). On Linux, [`scripts/install.sh`](scripts/install.sh)
+does all of this and runs both as services ([Installation](docs/installation.md#installation));
+or give [Install with an agent](docs/install-with-an-agent.md) to Claude Code or Codex.
 
 **wherdr is a remote shell as your user.** Keep it on localhost or a private network such as
 Tailscale; never expose it to the public Internet. Read [Security](docs/security.md) before
 remote access.
+
+Coming from wherdr v2 (the Herdr plugin, on `main`)? See [Migrate from v2](docs/migrate-from-v2.md),
+and [Migrate from a 1.x Docker install](docs/migrate-from-1.x-docker.md) for old v1 containers.
 
 ## Documentation
 

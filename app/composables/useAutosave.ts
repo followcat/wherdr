@@ -5,13 +5,15 @@
 // the form's latest values (`send` reads them). An invalid group (`invalid`)
 // shows its message and holds every save until it is fixed; a failed save
 // shows the server's message on the groups it carried and keeps what was typed.
+// `dirty`: a save runs or a change waits to be sent (don't refill the form then).
 export type SaveState = '' | 'saving' | 'saved' | 'error'
 
 export function useAutosave(send: () => Promise<unknown>, invalid: () => Record<string, string> = () => ({}), delay = 800) {
   const state = reactive<Record<string, SaveState>>({})
   const errors = reactive<Record<string, string>>({})
-  const pending = new Set<string>()
+  const pending = reactive(new Set<string>())
   const busy = ref(false)
+  const dirty = computed(() => busy.value || pending.size > 0)
   let timer: ReturnType<typeof setTimeout> | undefined
   let again = false
 
@@ -52,5 +54,5 @@ export function useAutosave(send: () => Promise<unknown>, invalid: () => Record<
   }
 
   onBeforeUnmount(() => { if (pending.size) void flush() })
-  return { state, errors, busy, change, flush }
+  return { state, errors, busy, dirty, change, flush }
 }

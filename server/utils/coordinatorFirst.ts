@@ -13,6 +13,7 @@ import { programRuns, type CoreTerminal } from '../../shared/coreInventory'
 import { sendFirstMessage, type CoreAdminDeps } from './coreCreate'
 import { asksTrust } from './coreScreen'
 import type { PmStore } from './pmStore'
+import { firstTurnKind, noteTurn } from './coordinatorTurn'
 
 export type FirstDeps = CoreAdminDeps & { store: FirstStore, startGapMs?: number, dialogWatchMs?: number }
 export interface Undelivered { texts: string[], why: string, at: number, queued?: true }
@@ -123,6 +124,8 @@ export async function resendFirst(deps: FirstDeps, key: string, restart: () => P
   if (!rec.terminal || !programRuns(t)) return restart().then(() => ({ restarted: true, queued: rec.undelivered!.texts.length }))
   const { undelivered, ...rest } = rec
   await deps.store.saveCoordinator({ ...rest, undelivered: queuedFirst(undelivered.texts) })
+  // Sent again as at a start (startCoordinatorHeld): its first reply's workflow proposal follows the user's turn.
+  await noteTurn(deps.store, key, firstTurnKind(undelivered.texts), undelivered.texts.join('\n\n'))
   void deliverFirst(deps, key, rec.terminal!, undelivered.texts)
   return { queued: undelivered.texts.length }
 }

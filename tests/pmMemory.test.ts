@@ -98,7 +98,7 @@ describe('the memory hold', () => {
 })
 
 it('a store that cannot be read is never written over from empty', async () => {
-  const { readMemorySettings, setMemorySettings } = await import('../server/utils/pmMemory')
+  const { readMemorySettings, renameMemorySettings, setMemorySettings } = await import('../server/utils/pmMemory')
   const { setAccountName } = await import('../server/utils/accountNames')
   const { setPolicy } = await import('../server/utils/pacingPolicies')
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'wherdr-stores-'))
@@ -112,6 +112,10 @@ it('a store that cannot be read is never written over from empty', async () => {
     expect(await readMemorySettings(memory)).toEqual({})
     await fs.writeFile(memory, before)
     expect((await readMemorySettings(memory)).y?.maxAgents).toBe(3)
+    // A renamed machine keeps its settings under its new key (WHR-821).
+    await renameMemorySettings('y', 'z', memory)
+    expect(await readMemorySettings(memory)).toMatchObject({ z: { maxAgents: 3 } })
+    expect((await readMemorySettings(memory)).y).toBeUndefined()
     // EISDIR stands for EMFILE, EIO or EACCES.
     const names = path.join(dir, 'account-names.json'), pacing = path.join(dir, 'pacing.json')
     await fs.mkdir(names)

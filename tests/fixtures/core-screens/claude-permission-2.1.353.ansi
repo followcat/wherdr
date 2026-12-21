@@ -1,0 +1,45 @@
+
+ [38;5;174m▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code [0m[38;5;248mv2.1.353[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mOpus 5.5 with medium effort · Claude API[39m
+[38;5;248m [38;5;174m▝▝   ▝▝   [38;5;248m~/project[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mRun exactly this bash command and nothing else: mkdir -p out && date > out/now.txt[39m
+
+[49m  Creating out directory and writing current date to a file
+  [38;5;248m⎿  $ mkdir -p out && date > out/now.txt[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;153m──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ [1mBash command[0m
+[1m[38;5;153m [0m[38;5;248mCreate out directory and write current date to a file[39m
+
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ [39mmkdir -p out && date > out/now.txt
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ [39mDo you want to proceed?
+ [38;5;153m❯ [38;5;248m1. [38;5;153mYes[39m
+   [38;5;248m2. [39mYes, and don't ask again for [1mmkdir -p out [0mand [1mdate [0mcommands in
+      [1m~/project[0m
+   [38;5;248m3. [39mYes, and switch to auto mode [38;5;248m· auto mode handles these prompts for you[39m
+[38;5;248m   4. [39mNo
+
+ [38;5;248mtab to amend · ctrl+x r to report unwanted prompt · esc to cancel[39m

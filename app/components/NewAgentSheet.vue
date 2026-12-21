@@ -7,13 +7,20 @@
 // Several machines: choice of the machine, its folders and recent ones.
 // "New tab" (`newTabSpace`): a new terminal labelled for that space, on its
 // machine. "Split with agent…" (`splitAgentPane`): the new agent goes to the right of that
-// pane in its tab, on its machine, in its folder by default.
+// pane in its tab, on its machine, in its folder by default. "New agent" on a
+// selected passage (`newAgentQuote`, quote mode): the same split, "Ask in a new
+// agent", the source's program picked and the quote in the first message, drawn
+// as in the composer (utils/quoteMirror.ts); on a phone Launch opens the new
+// conversation instead of the tab.
 // On the phone it opens full screen, Launch pinned at the bottom.
 import type { MachineConfig, Pane, QueuedMessage } from '#shared/types'
 import { shortHome, type ProjectDraft } from '#shared/pm/newProject'
 import { machineOf } from '#shared/ids'
 import { selectedAgentKind, visibleAgentKinds } from '~/utils/agentChoices'
+import { newTerminalSize } from '~/utils/viewerGrid'
 import type { SplitResult } from '~/composables/useSpaces'
+import { quotesIn } from '~/utils/questionReply'
+import { attachQuoteMirror } from '~/utils/quoteMirror'
 
 const open = newAgentOpen
 const kind = ref<string>('')
@@ -36,13 +43,14 @@ const workspace = ref(false)
 const ws = reactive({ busy: false, error: '', browsing: false })
 const wsSide = computed(() => coordinator.value && workspace.value)
 const splitFrom = splitAgentPane
+const quote = newAgentQuote
 const canCoordinate = computed(() => !newTabSpace.value && !splitFrom.value && coordinators.value.length > 0)
 watch(canCoordinate, (can) => { if (!can && !newProjectOpen.value) coordinator.value = false })
 
 // Settings › Agents: the offered agents of this machine, in the user's order (the first is the default).
 const kinds = computed(() => visibleAgentKinds(machineCfg.value?.kinds || appConfig.value.kinds || [], hiddenAgents.value, agentOrder.value))
 const shell = computed(() => kind.value === 'shell')
-const canResume = computed(() => kind.value === 'claude' || kind.value === 'codex')
+const canResume = computed(() => kind.value === 'claude' || kind.value === 'codex' || kind.value === 'opencode')
 
 // ------------------------------------------------------------ tab to create
 const targetWs = computed(() => (newTabSpace.value ? herdrState.value.workspaces.find(w => w.id === newTabSpace.value) : undefined))
@@ -51,7 +59,10 @@ const fixedMachine = computed(() => newTabSpace.value || splitFrom.value?.worksp
 // Folder suggested for the new tab: that of a pane of its space.
 const spaceCwd = (ws: string) => herdrState.value.panes.find(p => p.workspace === ws && p.cwd)?.cwd || null
 watch(newAgentOpen, (o) => {
-  if (!o) { newTabSpace.value = null; splitFrom.value = null; newAgentMachine.value = null; newProjectOpen.value = false }
+  if (!o) {
+    if (quote.value !== null) prompt.value = ''
+    newTabSpace.value = null; splitFrom.value = null; quote.value = null; newAgentMachine.value = null; newProjectOpen.value = false
+  }
 })
 
 // ------------------------------------------------------------ machine
@@ -105,8 +116,13 @@ watch(newAgentOpen, async (open) => {
   draft.value = null
   workspace.value = false
   ws.browsing = false
-  // Each opening starts on the user's first agent, or on a new project.
-  kind.value = ''
+  // Each opening starts on the user's first agent, or on a new project; a
+  // quote on its source's program, the caret under the quote.
+  kind.value = (quote.value !== null && splitFrom.value?.agent) || ''
+  if (quote.value !== null) {
+    prompt.value = quote.value
+    void nextTick(caretAtEnd)
+  }
   if (newProjectOpen.value) coordinator.value = true
   if (!newTabSpace.value && !splitFrom.value) loadCoordinators()
   syncKind()
@@ -151,6 +167,25 @@ function chooseDir(d: string) {
   browsing.value = false
 }
 
+// ------------------------------------------------------------ quote mode
+// The first message's reference lines drawn as tokens, as in the composer.
+const promptBox = ref<HTMLElement | null>(null)
+const promptTa = () => promptBox.value?.querySelector('textarea') ?? null
+let mirror: ReturnType<typeof attachQuoteMirror> | null = null
+watch([() => quotesIn(prompt.value).length > 0, promptBox], ([on]) => {
+  const ta = promptTa()
+  if (mirror && (!on || !ta)) { mirror.destroy(); mirror = null }
+  if (on && ta && !mirror) mirror = attachQuoteMirror(ta)
+}, { flush: 'post' })
+watch(prompt, () => nextTick(() => mirror?.render()), { flush: 'post' })
+onBeforeUnmount(() => { mirror?.destroy(); mirror = null })
+function caretAtEnd() {
+  const ta = promptTa()
+  if (!ta) return
+  ta.focus()
+  ta.setSelectionRange(ta.value.length, ta.value.length)
+}
+
 function resetForm() {
   resume.value = false
   name.value = ''
@@ -181,6 +216,7 @@ async function launch() {
     // A new tab is a new terminal labelled for its space (no layout call).
     const sent = prompt.value
     const beside = splitFrom.value
+    const alone = quote.value !== null && !desk.value
     const r = await api<SplitResult & { first_message?: string | null, queued?: QueuedMessage }>('/api/agents', {
       ...(machine.value ? { machine: machine.value } : {}),
       kind: kind.value,
@@ -191,12 +227,13 @@ async function launch() {
       prompt: prompt.value,
       resume: resume.value && canResume.value,
       ...(proxyItems.value.length ? { proxy: proxy.value === 'none' ? '' : proxy.value } : {}),
+      ...newTerminalSize(beside ? 'right' : undefined),
     })
     afterFirstMessage(r, sent)
     resetForm()
     newAgentOpen.value = false
     haptic()
-    if (beside) splitDone(beside, r, 'right')
+    if (beside) splitDone(beside, r, 'right', stay, alone)
     else stay(() => navigateTo(panePath(r.pane_id)))
     loadConfig()
   } catch (err) {
@@ -208,7 +245,7 @@ async function launch() {
 </script>
 
 <template>
-  <AppSheet v-model:open="open" :title="newTabSpace ? t('Start in a new tab') : splitFrom ? t('Split with agent') : coordinator ? tl('Project', 'Projet') : t(shell ? 'New terminal' : 'New agent')" tall screen>
+  <AppSheet v-model:open="open" :title="newTabSpace ? t('Start in a new tab') : quote !== null ? t('Ask in a new agent') : splitFrom ? t('Split with agent') : coordinator ? tl('Project', 'Projet') : t(shell ? 'New terminal' : 'New agent')" tall screen>
     <!-- Kept mounted while browsing: the project form then sees the chosen folder. -->
     <div v-show="!browsing && !ws.browsing" class="sheet-form">
       <div v-if="newTabSpace" class="into-pane">
@@ -267,10 +304,12 @@ async function launch() {
         </label>
 
         <label class="field-label" for="newPrompt">{{ t(shell ? 'Command to run' : 'First message') }} <span class="muted">{{ t('(optional)') }}</span></label>
-        <UTextarea
-          id="newPrompt" v-model="prompt" :rows="2" autoresize size="xl" class="w-full" :class="{ mono: shell }"
-          :placeholder="t(shell ? 'E.g. npm run dev' : 'E.g. Summarize the project TODOs')"
-        />
+        <div ref="promptBox" class="contents">
+          <UTextarea
+            id="newPrompt" v-model="prompt" :rows="2" autoresize size="xl" class="w-full" :class="{ mono: shell }"
+            :placeholder="t(shell ? 'E.g. npm run dev' : 'E.g. Summarize the project TODOs')"
+          />
+        </div>
 
         <template v-if="!shell">
           <label class="field-label" for="newName">{{ t('Name') }} <span class="muted">{{ t('(optional)') }}</span></label>

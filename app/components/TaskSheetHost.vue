@@ -23,7 +23,9 @@ watchTaskAgents()
 onBeforeUnmount(() => clearInterval(timer))
 
 // By any key its project had, archived ones too.
-const card = useArchivedCard(() => id.value, () => true)
+const whole = useArchivedCard(() => id.value, () => true)
+// Until it is read, the sheet opens at once on its title, id and badge (cardHead).
+const card = computed(() => whole.value ?? (id.value ? cardHead(id.value, data.value?.cards) : null))
 const pane = computed(() => (card.value?.terminal ? herdrState.value?.panes.find(p => p.coreAddress === card.value!.terminal) : undefined))
 // The project's working branch, for the sheet's branch line.
 const projectBase = computed(() => data.value?.projects.find(p => p.key === card.value?.project)?.base)
@@ -31,5 +33,5 @@ const waits = computed(() => (card.value?.phase === 'todo' ? waitsFor(card.value
 </script>
 
 <template>
-  <TaskSheet v-if="card" :key="card.id" :card="card" :pane="pane" :waits-for="waits" :project-base="projectBase" :cards="data?.cards" @closed="closeTaskSheet" @changed="taskChanged" />
+  <TaskSheet v-if="card" :key="card.id" :card="card" :loading="!whole" :pane="pane" :waits-for="waits" :project-base="projectBase" :cards="data?.cards" @closed="closeTaskSheet" @changed="taskChanged" />
 </template>

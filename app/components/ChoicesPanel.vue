@@ -26,19 +26,25 @@ watch(() => props.prompt, () => { busy.value = false })
 
 const question = computed(() => props.prompt?.question)
 
+// The option tapped, marked at once while the server answers (instant
+// interaction): shown only while `busy`, so a new state or a failure clears it.
+const picked = ref<number | null>(null)
 async function pick(i: number, label: string) {
   busy.value = true
+  picked.value = i
   if (!(await choose(props.paneId, i, label, props.prompt?.identity))) busy.value = false
 }
 // Checkboxes (omp): Enter moves to the next question.
 async function next() {
   busy.value = true
+  picked.value = null
   if (!(await navKey(props.paneId, 'enter', props.prompt?.identity))) busy.value = false
 }
 // Dismiss: Esc to the agent, as the keyboard's Escape (closes the question
 // or refuses the permission; the agent then waits for a message).
 async function dismiss() {
   busy.value = true
+  picked.value = null
   if (!(await navKey(props.paneId, 'esc', props.prompt?.identity))) busy.value = false
 }
 // Claude's checkboxes come with their own Submit (an option without a box):
@@ -60,6 +66,7 @@ async function sendFree(i: number, label: string) {
   const text = freeText.value.trim()
   if (!text || disabled.value || sending.value) return
   busy.value = true
+  picked.value = i
   sending.value = true
   try {
     if (await choose(props.paneId, i, label, props.prompt?.identity, { text, question: props.prompt?.question ?? null })) {
@@ -137,12 +144,13 @@ useCardKeys(() => keyboard.value, () => ({ digits: Math.min(9, props.prompt?.opt
     <div v-if="prompt" class="choices-list" :class="{ multi: prompt.multi }">
       <template v-for="(o, i) in prompt.options" :key="i">
         <button
-          type="button" :class="{ cur: i === cursor, on: o.checked }"
+          type="button" :class="{ cur: i === cursor, on: o.checked, picked: busy && picked === i }"
           :aria-pressed="prompt.multi && !o.free ? Boolean(o.checked) : undefined"
           :aria-expanded="o.free ? freeAt === i : undefined"
           :disabled="disabled" @click="o.free ? (editing = prompt.typing || editing === i ? null : i) : pick(i, o.label)"
         >
-          <span v-if="prompt.multi && o.checked !== undefined" class="n"><UIcon :name="o.checked ? 'i-lucide-square-check' : 'i-lucide-square'" /></span>
+          <span v-if="busy && picked === i" class="n"><UIcon name="i-lucide-check" /></span>
+          <span v-else-if="prompt.multi && o.checked !== undefined" class="n"><UIcon :name="o.checked ? 'i-lucide-square-check' : 'i-lucide-square'" /></span>
           <span v-else class="n">{{ o.key || i + 1 }}</span>
           <span class="l">{{ o.label }}<small v-if="o.hint">{{ o.hint }}</small></span>
           <UIcon v-if="o.free" name="i-lucide-pencil-line" class="choices-free-icon" />

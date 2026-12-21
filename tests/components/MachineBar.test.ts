@@ -462,6 +462,33 @@ describe('project tabs (#1174)', () => {
     expect(cards(w).sort()).toEqual(['w1:p1', 'w2:p1'])
   })
 
+  it('each project tab reopens its last conversation; one gone falls back to the empty state (WHR-785)', async () => {
+    desk.value = true
+    localStorage.removeItem('projectConversations')
+    const at = (id: string) => `/a/${encodeURIComponent(id)}`
+    const w = track(await mountSuspended(HomeView, { route: at('w1:p1'), global: { stubs: { UContextMenu: pass, UTooltip: pass } } }))
+    const pickTab = (id: string) => w.find(`.project-bar-row [data-bar-id="${id}"]`).trigger('click')
+    // ABC holds its task's chat: it stays. APPS remembers nothing yet: the empty state.
+    await pickTab('ABC')
+    expect(navigate).not.toHaveBeenCalled()
+    await pickTab('APPS')
+    expect(navigate).toHaveBeenLastCalledWith('/', { replace: true })
+    await useRouter().push(at('w2:p1'))
+    await flushPromises()
+    await pickTab('ABC')
+    expect(navigate).toHaveBeenLastCalledWith(at('w1:p1'), { replace: true })
+    await useRouter().push(at('w1:p1'))
+    await flushPromises()
+    await pickTab('APPS')
+    expect(navigate).toHaveBeenLastCalledWith(at('w2:p1'), { replace: true })
+    expect(JSON.parse(localStorage.getItem('projectConversations')!)).toMatchObject({ ABC: { pane: 'w1:p1' }, APPS: { pane: 'w2:p1' } })
+    // APPS's conversation is gone: back to the empty state.
+    herdrState.value = { ...herdrState.value, panes: herdrState.value.panes.filter(p => p.id !== 'w2:p1') }
+    await pickTab('ABC')
+    await pickTab('APPS')
+    expect(navigate).toHaveBeenLastCalledWith('/', { replace: true })
+  })
+
   it('a project unchecked in Project tabs loses only its tab: its coordinator still shows under All; one project alone: no row', async () => {
     projectBarHidden.value = ['TV']
     const w = await mountHome()

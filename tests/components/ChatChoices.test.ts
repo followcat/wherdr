@@ -9,6 +9,7 @@ import { clearKeptChats } from '~/utils/chatKeep'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import ChatView from '~/components/ChatView.vue'
 import { cachedAt, herdrState } from '~/composables/useHerdr'
+import { claimSend } from '~/composables/useOutbox'
 import type { ChatItem, Pane } from '#shared/types'
 
 // Each test opens as a fresh page: nothing kept from a previous mount (utils/chatKeep.ts).
@@ -66,6 +67,51 @@ describe('choice buttons in the conversation', () => {
     } finally { w.unmount() }
   })
 
+  // WHR-802: cards of one message with no question before them each keep their own answer.
+  it('keeps each card of a message apart: answering one leaves the others live', async () => {
+    // The opening line has no question mark: the cards fall back on the message.
+    const text = 'Two things to settle.\n\n```wherdr\nchoices "Squash" | "Rebase"\n```\n\n```wherdr\nchoices "Tag now" | "Tag later"\n```\n\n```wherdr\nquestions\n1 "Which database?" | "Postgres" | "SQLite"\n```'
+    items.splice(0, items.length, { role: 'assistant', text, ts: '2026-01-01T09:00:00Z' })
+    herdrState.value = { ok: true, workspaces: [], panes: [pane] }
+    let w = await mount()
+    let sent = ''
+    try {
+      await expect.poll(() => w.findAll('.w-choices').length).toBe(2)
+      await w.findAll('.w-choices')[0]!.findAll('button')[1]!.trigger('click')
+      sent = w.emitted('choose')?.[0]?.[0] as string
+      await w.vm.$nextTick()
+      expect(live(w.findAll('.w-choices')[1]!)).toBe(true)
+    } finally { w.unmount() }
+
+    items.push({ role: 'user', text: sent, ts: '2026-01-01T09:01:00Z' })
+    w = await mount()
+    try {
+      await expect.poll(() => w.findAll('.w-choices').length).toBe(2)
+      const [first, second] = w.findAll('.w-choices')
+      await expect.poll(() => first!.classes()).toContain('done')
+      expect(first!.findAll('button').map(b => b.attributes('aria-pressed'))).toEqual(['false', 'true'])
+      expect(live(second!)).toBe(true)
+      await expect.poll(() => w.findAll('[data-testid="questions-card"]').length).toBe(1)
+      expect(w.find('[data-testid="questions-card"]').classes()).not.toContain('done')
+      // The second card's answer carries its rank.
+      await second!.findAll('button')[0]!.trigger('click')
+      sent = w.emitted('choose')?.[0]?.[0] as string
+      expect(sent.split('\n')).toEqual([expect.stringMatching(/^↳ Quote message .*#2.* : Two things to settle\. —$/), 'Tag now'])
+    } finally { w.unmount() }
+
+    // Its answer sent, the second card greys with it pressed; the first keeps its own.
+    items.push({ role: 'user', text: sent, ts: '2026-01-01T09:02:00Z' })
+    w = await mount()
+    try {
+      await expect.poll(() => w.findAll('.w-choices').length).toBe(2)
+      const [first, second] = w.findAll('.w-choices')
+      await expect.poll(() => second!.classes()).toContain('done')
+      expect(second!.findAll('button').map(b => b.attributes('aria-pressed'))).toEqual(['true', 'false'])
+      expect(first!.findAll('button').map(b => b.attributes('aria-pressed'))).toEqual(['false', 'true'])
+      expect(w.find('[data-testid="questions-card"]').classes()).not.toContain('done')
+    } finally { w.unmount() }
+  })
+
   // WHR-283: a single option is a one-click confirm.
   it('draws a single option as one button that sends its text', async () => {
     items.splice(0, items.length, { role: 'assistant', text: 'Shall I fix the test?\n\n```wherdr\nchoices "OK, fix the test"\n```', ts: '2026-01-01T09:00:00Z' })
@@ -99,10 +145,41 @@ describe('choice buttons in the conversation', () => {
       await w.setProps({ localQueued: [{ id: 'o1', text: sent[0]!, at: Date.now(), state: 'failed', local: true }] })
       await expect.poll(() => w.find('.w-choices').classes()).toContain('done')
       expect(w.findAll('.w-choices button').map(b => b.attributes('aria-pressed'))).toEqual(['true', 'false', 'false'])
+      // The send took the echo guard; Cancel gives it back: Send again really sends (WHR-801).
+      expect(claimSend(pane.id, sent[0]!)).toBe(true)
       const cancel = w.findAll('.queued-cancel').find(b => b.text().includes('Cancel'))!
       await cancel.trigger('click')
+      expect(claimSend(pane.id, sent[0]!)).toBe(true)
       await w.setProps({ localQueued: [] })
       await expect.poll(() => live(w.find('.w-choices'))).toBe(true)
+    } finally { w.unmount() }
+  })
+  it('locks a questions card while its reply waits, also after a reopen; Cancel makes it live again', async () => {
+    items.splice(0, items.length, { role: 'assistant', text: 'Two things.\n\n```wherdr\nquestions\n1 "Which database?" | "Postgres" | "SQLite"\n2 "Keep the old API?" | "Yes" | "No"\n```', ts: '2026-01-01T09:00:00Z' })
+    herdrState.value = { ok: true, workspaces: [], panes: [pane] }
+    const card = (w: Awaited<ReturnType<typeof mount>>) => w.find('[data-testid="questions-card"]')
+    let w = await mount()
+    let sent = ''
+    try {
+      await expect.poll(() => card(w).exists()).toBe(true)
+      await w.find('[data-testid="questions-opt-0-1"]').trigger('click')
+      await w.find('[data-testid="questions-send"]').trigger('click')
+      sent = w.emitted('choose')?.[0]?.[0] as string
+      expect(sent.split('\n').slice(1)).toEqual(['1B SQLite', '2 skip'])
+      expect(card(w).classes()).toContain('done')
+      await w.setProps({ localQueued: [{ id: 'o1', text: sent, at: Date.now(), state: 'failed', local: true }] })
+      await w.findAll('.queued-cancel').find(b => b.text().includes('Cancel'))!.trigger('click')
+      await w.setProps({ localQueued: [] })
+      await expect.poll(() => card(w).classes()).not.toContain('done')
+      expect(w.find<HTMLButtonElement>('[data-testid="questions-opt-0-0"]').element.disabled).toBe(false)
+    } finally { w.unmount() }
+
+    // Reopened while the reply still waits: locked, with the picks shown.
+    w = await mountSuspended(ChatView, { props: { pane, localQueued: [{ id: 'o2', text: sent, at: Date.now(), local: true }] }, global: { stubs: { UTooltip: { template: '<slot />' } } } })
+    try {
+      await expect.poll(() => card(w).exists()).toBe(true)
+      await expect.poll(() => card(w).classes()).toContain('done')
+      expect(w.find('[data-testid="questions-opt-0-1"]').attributes('aria-pressed')).toBe('true')
     } finally { w.unmount() }
   })
 })

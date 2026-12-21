@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.339
+▝▜██████▀  Opus 5.5 with medium effort · Claude API
+ ▝▝   ▝▝   ~/project
+
+⚠ Your login expires in 2 days · run /login to renew
+
+❯ Use AskUserQuestion with one multiSelect question: which pets I like, options Cat, Dog, Fish, each with a
+  short description. Nothing else.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Pets
+
+  Which pets do you like?
+  ❯ 1. [ ] Cat
+           Independent, low-maintenance companion
+    2. [ ] Dog
+           Loyal, active, needs walks
+    3. [ ] Fish
+           Quiet, calming aquarium pet
+    4. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · Space to toggle · Esc to cancel

@@ -55,7 +55,14 @@ Sources use local fonts and assets; telemetry and update checks are disabled.
 
 ## Refresh only the README animation
 
-The README has its own `assets/wherdr-readme.webp`. It uses the same stage and
+The README's hero is a still, `assets/wherdr-hero.png` (under 300 KB, linking to the live demo),
+taken from `wherdr-launch.mp4` once the app shows:
+
+```sh
+ffmpeg -ss 3.5 -i assets/wherdr-launch.mp4 -frames:v 1 -vf scale=720:720:flags=lanczos assets/wherdr-hero.png
+```
+
+Below it, the README links its own animated tour, `assets/wherdr-readme.webp`. It uses the same stage and
 captures, sampled at 15 fps directly in Chromium and encoded as a looping 720×720
 WebP (under 5 MiB). After installing the dependencies above and running
 `npm run build:demo`:

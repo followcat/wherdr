@@ -1,0 +1,45 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.339[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mOpus 5.5 with medium effort · Claude API[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m~/project[39m
+
+[38;5;220m⚠[39m [38;5;220mYour login expires in 2 days[38;5;246m · run /login to renew[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mUse AskUserQuestion with one multiSelect question: which pets I like, options Cat, Dog, Fish, each with a [39m
+  [38;5;231mshort description. Nothing else.[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[49m──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [1mAsk[0m[38;5;246m · [39mPets
+
+  Which pets do you like?
+  [38;5;153m❯[39m [38;5;246m1.[39m [ ] [38;5;153mCat[39m
+           [38;5;246mIndependent, low-maintenance companion[39m
+    [38;5;246m2.[39m [ ] Dog
+           [38;5;246mLoyal, active, needs walks[39m
+    [38;5;246m3.[39m [ ] Fish
+           [38;5;246mQuiet, calming aquarium pet[39m
+    [38;5;246m4. [39m[ ] [38;5;246mType something else[39m
+       [1mSubmit[0m
+
+  [38;5;246m↑/↓ to navigate · Space to toggle · Esc to cancel[39m

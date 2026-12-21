@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createPmStore, type PmStore } from '../server/utils/pmStore'
 import { FETCH_BRANCH_SCRIPT, START_BRANCH_SCRIPT, WORKTREE_SCRIPT, reconcileRuns, startTask, wherdrBase, type PmLaunchDeps } from '../server/utils/pmLaunch'
 import { uploadShot } from '../server/utils/pmBoard'
-import { agentLine, duplicateAgents, publicTask, reconcile, workerPlan, type Run, type Task } from '../shared/pm/run'
+import { agentEnv, agentLine, duplicateAgents, opencodeAllow, publicTask, reconcile, workerPlan, type Run, type Task } from '../shared/pm/run'
 import type { Template } from '../shared/pm/workflow'
 import { wherdr } from '../shared/pm/examples'
 import { planSteps } from '../shared/pm/steps'
@@ -13,6 +13,7 @@ import { dueText } from '../shared/pm/advance'
 import { startFileWaits } from '../server/utils/pmFiles'
 import { startHeld } from '../server/utils/pmMechanic'
 import { interruptTask, resumeInterrupted } from '../server/utils/pmRecovery'
+import { KEPT_WAIT_MS } from '../shared/pm/programResume'
 import { loginRestartText } from '../shared/pm/recovery'
 import { CoreError } from '../server/utils/core'
 import { PROBE_SCRIPT } from '../server/utils/pmFolder'
@@ -36,10 +37,27 @@ describe('worker plan and command line', () => {
     expect(workerPlan(template, task({ prefs: { model: 'haiku' } }))).toEqual({ program: 'claude', model: 'haiku' })
     expect(workerPlan(template, task({ type: 'talk' }))).toEqual({ reason: 'Task type "talk" has no worker step' })
     expect(workerPlan({ ...template, prefs: { agent: 'claude' } }, task())).toMatchObject({ reason: expect.stringMatching(/^No model set/) })
-    expect(workerPlan(template, task({ prefs: { agent: 'pi' } }))).toEqual({ reason: 'The engine cannot start "pi": claude, codex, omp or a named agent of Settings › Agents' })
+    expect(workerPlan(template, task({ prefs: { agent: 'pi' } }))).toEqual({ reason: 'The engine cannot start "pi": claude, codex, omp, opencode or a named agent of Settings › Agents' })
     // omp starts with a pinned model too (a provider/model name is a valid model).
     expect(workerPlan(template, task({ prefs: { agent: 'omp', model: 'anthropic/claude-sonnet-5-5' } }))).toEqual({ program: 'omp', model: 'anthropic/claude-sonnet-5-5' })
     expect(workerPlan(template, task({ prefs: { model: 'x; rm -rf ~' } }))).toMatchObject({ reason: expect.stringMatching(/^Invalid model/) })
+  })
+
+  it('starts OpenCode on a provider/model only', () => {
+    expect(workerPlan(template, task({ prefs: { agent: 'opencode', model: 'anthropic/claude-sonnet-4-5' } }))).toEqual({ program: 'opencode', model: 'anthropic/claude-sonnet-4-5' })
+    // Another family's bare name is refused, with the fix.
+    expect(workerPlan(template, task({ prefs: { agent: 'opencode', model: 'sonnet' } }))).toMatchObject({ misfit: true, reason: expect.stringMatching(/a Claude model; opencode needs a provider\/model id/) })
+    expect(workerPlan(template, task({ prefs: { agent: 'opencode', model: 'big-pickle' } }))).toMatchObject({ misfit: true, reason: expect.stringMatching(/not a provider\/model id/) })
+  })
+
+  it('launches OpenCode with its first message as --prompt, its port, and the task folder allowed', () => {
+    expect(agentLine('opencode', 'opencode/big-pickle', '/h/t/W-1/instructions.md', undefined, undefined, ['/h/ctx'], ['--port', '20001']))
+      .toBe(`exec opencode '--port' '20001' '--model' 'opencode/big-pickle' '--prompt' 'Read /h/t/W-1/instructions.md and follow it.'`)
+    expect(agentLine('opencode', 'opencode/big-pickle', '/h/i.md', { id: 'ses_1', resume: true })).toBe(`exec opencode '--model' 'opencode/big-pickle' '--session' 'ses_1'`)
+    const env = agentEnv('/w', { password: 'pw', allow: opencodeAllow('/h/t/W-1/instructions.md', ['/h/ctx']) })
+    expect(env).toMatchObject({ DISABLE_AUTOUPDATER: '1', OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_SERVER_USERNAME: 'opencode', OPENCODE_SERVER_PASSWORD: 'pw' })
+    expect(JSON.parse(env.OPENCODE_PERMISSION!)).toEqual({ external_directory: { '/h/t/W-1': 'allow', '/h/t/W-1/*': 'allow', '/h/ctx': 'allow', '/h/ctx/*': 'allow' } })
+    expect(agentEnv('/w')).not.toHaveProperty('OPENCODE_SERVER_PASSWORD')
   })
 
   it('quotes everything after the program', () => {
@@ -174,7 +192,7 @@ describe('startTask', () => {
       cwd: '/home/u/.wherdr/pm/worktrees/WEB-1', env: { DISABLE_AUTOUPDATER: '1', TMPDIR: '/home/u/.wherdr/pm/worktrees/WEB-1/.wherdr-tmp' }, no_parent: true,
       labels: { 'wherdr.install': install, 'wherdr.task': 'WEB-1', 'wherdr.run': t.run, 'wherdr.role': 'worker' },
     })
-    expect(runs[0]!.line).toContain(`exec claude '--model' 'opus' '--session-id' '${(await store.runs())[0]!.session}' 'Read /home/u/.wherdr/pm/tasks/WEB-1/instructions.md and follow it.'`)
+    expect(runs[0]!.line).toContain(`'--model' 'opus' '--session-id' '${(await store.runs())[0]!.session}' 'Read /home/u/.wherdr/pm/tasks/WEB-1/instructions.md and follow it.'`)
     expect(files['/home/u/.wherdr/pm/tasks/WEB-1/instructions.md']).toMatch(/# WEB-1: Fix it[\s\S]*Small commits\.\nRun the tests\./)
     expect((await store.runs())[0]).toMatchObject({ id: t.run, state: 'running', terminal: expect.stringMatching(/\/t1$/) })
     await expect(startTask(deps, 'WEB-1')).rejects.toMatchObject({ code: 'busy' })
@@ -420,6 +438,28 @@ describe('startTask', () => {
     expect(runs).toHaveLength(2)
   })
 
+  it('a kept terminal herdr-core never respawns (a bare shell, the restart\'s reason still set) is killed after a few minutes, and the worker starts again', async () => {
+    const { store, deps, runs, machine } = await setup()
+    const call = deps.call, killed: string[] = []
+    let list: unknown[] = []
+    deps.call = (async (m: string, p: Record<string, unknown>) => m === 'terminal.list' ? { terminals: list }
+      : m === 'terminal.kill' ? (killed.push(p.terminal as string), {}) : call(m, p)) as never
+    await startTask(deps, 'WEB-1')
+    const worker = (await store.runs())[0]!
+    const now = Date.now()
+    const [i] = await store.addIncidents([{ at: now, machine, label: machine, cause: 'restart', evidence: [], tasks: ['WEB-1'], runs: [worker.id] }])
+    await store.saveRun({ ...worker, state: 'ended', endedBy: 'lost' })
+    await interruptTask(deps, (await store.task('WEB-1'))!, i!, now)
+    list = [{ address: worker.terminal, labels: { 'wherdr.install': await store.install(), 'wherdr.run': worker.id }, state: 'live', reason: 'stopped_by_restart', foreground: { argv: ['bash'] }, status: null }]
+    // The wait counts from the first tick that sees it, not from the incident (a machine back after hours gets its few minutes too).
+    const later = now + 3600_000
+    for (const at of [later, later + 60_000]) expect((await resumeInterrupted(deps, at)).resumed).toEqual([])
+    expect([killed, runs.length]).toEqual([[], 1])
+    expect((await resumeInterrupted(deps, later + KEPT_WAIT_MS)).resumed).toEqual(['WEB-1'])
+    expect(killed).toEqual([worker.terminal])
+    expect(runs).toHaveLength(2)
+  })
+
   it('agents on the login prompt: one login incident, not a permission; restarted one by one once the credentials file changes', async () => {
     let mtime = 0
     const { store, deps, runs } = await setup({ screen: 'Login reached its time limit · Please run /login', exec: s => (s.includes('.credentials.json') ? String(mtime) : undefined) })
@@ -482,6 +522,31 @@ describe('startTask', () => {
     expect([t.held, t.waiting, t.sameFiles, t.machineWait]).toEqual([undefined, undefined, undefined, undefined])
     expect(t.log!.at(-1)!.text).toBe('started: a machine is back')
     expect(runs).toHaveLength(1)
+  })
+
+  it('herdr-core answers unavailable while the worker runs (its registry not saved): that terminal is the worker, never a second; none found, a refusal', async () => {
+    const { store, deps, runs } = await setup()
+    const call = deps.call
+    const started: { address: string, labels: Record<string, string> }[] = []
+    deps.call = (async (method: string, p: Record<string, unknown>, ...rest: unknown[]) => {
+      if (method === 'terminal.list') return { terminals: started.map(t => ({ ...t, state: 'running' })) }
+      const r = await (call as (...a: unknown[]) => Promise<{ address: string }>)(method, p, ...rest)
+      if (method !== 'terminal.run') return r
+      started.push({ address: r.address, labels: p.labels as Record<string, string> })
+      throw new CoreError('unavailable', 'could not save the registry')
+    }) as never
+    expect(await startTask(deps, 'WEB-1')).toMatchObject({ state: 'working' })
+    expect(runs).toHaveLength(1)
+    expect((await store.runs()).filter(r => r.state !== 'ended')).toMatchObject([{ state: 'running', terminal: started[0]!.address }])
+    // Nothing of its labels: it did not start, refused as before.
+    await store.addTask({ project: 'WEB', title: 'Other', type: 'simple' })
+    started.length = 0
+    deps.call = (async (method: string, p: Record<string, unknown>, ...rest: unknown[]) => {
+      if (method === 'terminal.list') return { terminals: [] }
+      if (method === 'terminal.run') throw new CoreError('unavailable', 'nope')
+      return (call as (...a: unknown[]) => unknown)(method, p, ...rest)
+    }) as never
+    expect(await startTask(deps, 'WEB-2')).toMatchObject({ state: 'waiting', waiting: expect.stringContaining('herdr-core refused') })
   })
 
   it('a program the shell cannot find is not started again', async () => {

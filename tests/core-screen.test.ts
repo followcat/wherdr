@@ -82,11 +82,11 @@ describe('enrich', () => {
     })
     return { screens, reads, tick: (ms: number) => { t += ms } }
   }
-  it('fills prompt, interaction and status; skips shells and working agents', async () => {
-    const { screens, reads } = setup({ 'm/a': bash, 'm/b': input })
+  it('fills prompt, interaction and status; skips shells and working agents (a working Codex only for a queued question)', async () => {
+    const { screens, reads } = setup({ 'm/a': bash, 'm/b': input, 'm/w': '• Working (3s • esc to interrupt)\n\n› Ask Codex to do anything' })
     const a = pane('a'), b = pane('b'), shell = pane('s', { agent: null }), busy = pane('w', { status: 'working', agent: 'codex' })
     await screens.enrich([a, b, shell, busy])
-    expect(reads.sort()).toEqual(['m/a', 'm/b'])
+    expect(reads.sort()).toEqual(['m/a', 'm/b', 'm/w'])
     expect(a).toMatchObject({ status: 'blocked', interaction: 'native' })
     expect(a.prompt?.options.length).toBe(4)
     expect(b).toMatchObject({ status: 'idle', interaction: 'input' })

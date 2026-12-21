@@ -324,13 +324,16 @@ describe('data/pastes.json', () => {
     const events: string[] = []
     const slow = Promise.withResolvers<void>()
     const name = (f: unknown) => (path.basename(String(f)) === 'pastes.json' ? 'pastes.json' : 'temp')
-    const write = fsp.writeFile.bind(fsp)
+    const open = fsp.open.bind(fsp)
     const rename = fsp.rename.bind(fsp)
-    vi.spyOn(fsp, 'writeFile').mockImplementation(async (f, data, o) => {
+    // The temporary file is opened to be written (the folder too, to be flushed).
+    vi.spyOn(fsp, 'open').mockImplementation(async (f, flags, mode) => {
+      if (!String(f).endsWith('.tmp')) return open(f, flags, mode)
       events.push(`write ${name(f)}`)
       await slow.promise
-      await write(f, data, o)
+      const handle = await open(f, flags, mode)
       events.push('written')
+      return handle
     })
     vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
       // The reader of the file always finds a whole list.

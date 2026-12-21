@@ -38,11 +38,17 @@ export default defineConfig({
       },
       await defineVitestProject({
         server: { fs: { allow: [root, modules] } },
+        // Nuxt's app tsconfig given by path: without it, oxc looks up the
+        // tsconfig of each test and .vue file, finds none that owns it here and
+        // climbs past the repository, so a clone nested in another checkout
+        // fails on that checkout's tsconfig.json (TSCONFIG_ERROR).
+        oxc: { tsconfig: fileURLToPath(new URL('.nuxt/tsconfig.app.json', import.meta.url)) } as Record<string, unknown>,
         test: {
           name: 'components',
           include: ['tests/components/**/*.test.ts'],
           environment: 'nuxt',
           environmentOptions: { nuxt: { domEnvironment: 'happy-dom' } },
+          setupFiles: ['tests/setup/webStorage.ts'],
           // The first mount builds the Nuxt app: slow on small machines.
           testTimeout: 20000,
           // Scoped CSS of the components whose test checks their look.

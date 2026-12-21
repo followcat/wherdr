@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.353
+▝▜██████▀  Opus 5.5 with medium effort · Claude API
+ ▝▝   ▝▝   ~/project
+
+
+❯ Use the AskUserQuestion tool to ask me one single-choice question: which fruit I prefer, options Apple,
+  Pear, Banana, each with a short description. Nothing else.
+
+⏺ Answered Claude's questions:
+  ⎿  · Which fruit do you prefer? → Kiwi
+
+⏺ Noted: you prefer kiwi.
+
+✻ Baked for 2s · done 11:48 PM
+
+❯ Now use AskUserQuestion with one multiSelect question: which pets I like, options Cat, Dog, Fish, each with
+  a short description. Nothing else.
+
+
+
+
+
+
+
+
+
+
+
+
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Pets
+
+  Which pets do you like?
+    1. [✔] Cat
+           Independent, curious and cuddly on its own terms
+    2. [ ] Dog
+           Loyal, playful and always up for a walk
+    3. [ ] Fish
+           Calm, quiet and soothing to watch
+  ❯ 4. [✔] Hamster
+       Submit
+
+  ↑/↓ to navigate · enter to confirm · ctrl+g to edit in Vim · esc to cancel

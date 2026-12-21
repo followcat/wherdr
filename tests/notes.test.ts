@@ -4,7 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { MAX_BODY, contentLines, machineScope, noteBody, noteLinks, noteMarkdown, noteTabs, notesShown, parseNotes, resolveScope, projectScopes, NOTES_FOLLOW, type Note } from '../shared/notes'
+import { MAX_BODY, contentLines, machineScope, noteBody, noteLinks, noteMarkdown, noteTabs, notesShown, parseNotes, projectNoteTabs, projectScope, resolveScope, projectScopes, NOTES_FOLLOW, type Note } from '../shared/notes'
 import { parseAlfredCommand } from '../shared/pm/alfredCli'
 import { parseCommand } from '../shared/pm/coordinator'
 import { notesStore, runNotes } from '../server/utils/notesStore'
@@ -12,18 +12,21 @@ import { notesStore, runNotes } from '../server/utils/notesStore'
 const groups = [{ id: '*group:work', name: 'Work', machines: ['mac'] }, { id: '*group:home', name: 'Home', machines: ['', 'pi'] }]
 const project = { key: 'WD', machine: '', machines: ['pi'] }
 const tabs = noteTabs(['*', ...groups.map(g => g.id)], groups, k => k)
+const projectGroups = [{ id: '*group:clients', name: 'Clients', projects: ['AC', 'WD'] }]
+const projects = [{ key: 'WD' }, { key: 'AC', label: 'ACME' }]
+const withWork = [...projects, { key: 'WORK' }] // WORK: also a machine tab's name (Work)
 let dir: string, settingsFile: string
 beforeEach(async () => {
   dir = await fs.mkdtemp(path.join(os.tmpdir(), 'notes-'))
   settingsFile = path.join(dir, 'settings.json')
-  await fs.writeFile(settingsFile, JSON.stringify({ v: 1, settings: { machineGroups: JSON.stringify(groups) } }))
+  await fs.writeFile(settingsFile, JSON.stringify({ v: 1, settings: { machineGroups: JSON.stringify(groups), projectGroups: JSON.stringify(projectGroups) } }))
 })
 afterEach(() => fs.rm(dir, { recursive: true, force: true }))
 
-const run = (argv: string[], input?: string, who: Parameters<typeof runNotes>[3] = { by: 'Alfred' }) => {
+const run = (argv: string[], input?: string, who: Parameters<typeof runNotes>[3] = { by: 'Alfred' }, ps = projects) => {
   const cmd = parseAlfredCommand(['notes', ...argv])
   if ('error' in cmd || cmd.name !== 'notes') throw new Error('error' in cmd ? cmd.error : cmd.name)
-  return runNotes(notesStore(path.join(dir, 'notes')), cmd.notes, input, who, settingsFile) as Promise<Record<string, any>>
+  return runNotes(notesStore(path.join(dir, 'notes')), cmd.notes, input, who, settingsFile, [], ps) as Promise<Record<string, any>>
 }
 
 describe('notes store', () => {
@@ -86,13 +89,13 @@ describe('note body', () => {
 })
 
 describe('notes scope rules', () => {
-  it('lets a coordinator list, edit, move and remove any note, adding to its project\'s tab by default', async () => {
+  it('lets a coordinator list, edit, move and remove any note, adding to its own project by default', async () => {
     expect(projectScopes(project, undefined, groups, tabs)).toEqual(['*group:home'])
     expect(projectScopes(project, '*', groups, tabs)).toEqual(['all', '*group:work', '*group:home'])
     expect(projectScopes(project, '*group:work', groups, tabs)).toEqual(['*group:work'])
     expect(projectScopes(project, undefined, [], [])).toEqual(['all'])
     const wd = { by: 'coordinator WD', project }
-    expect((await run(['add', 'Mine'], 'x', wd)).added.scope).toBe('Home')
+    expect((await run(['add', 'Mine'], 'x', wd)).added.scope).toBe('WD')
     await run(['add', 'Alfred\'s', '--scope', 'work'], 'x')
     expect((await run(['list'], undefined, wd)).notes.map((n: { id: string }) => n.id).sort()).toEqual(['alfred-s', 'mine'])
     expect((await run(['edit', 'alfred-s', '--title', 'Moved', '--scope', 'all'], 'y', wd)).edited).toMatchObject({ title: 'Moved', scope: 'all', body: 'y' })
@@ -102,15 +105,47 @@ describe('notes scope rules', () => {
     expect(log.map(l => `${l.by} ${l.action} ${l.what}`)).toEqual(['coordinator WD add mine', 'Alfred add alfred-s', 'coordinator WD edit alfred-s', 'coordinator WD add theirs', 'coordinator WD remove alfred-s'])
   })
 
+  it('takes a project or a project group as a scope, and Follow tab follows both rows', async () => {
+    const ptabs = projectNoteTabs(['*group:clients', 'WD', 'AC', 'WORK'], projectGroups, k => withWork.find(p => p.key === k)?.label ?? k)
+    expect(ptabs.map(t => t.name)).toEqual(['Clients', 'WD', 'ACME', 'WORK'])
+    expect(resolveScope('acme', tabs, ptabs)).toBe(projectScope('AC'))
+    expect(resolveScope('AC', tabs, ptabs)).toBe(projectScope('AC')) // its fixed key too
+    expect(resolveScope('clients', tabs, ptabs)).toBe(projectScope('*group:clients'))
+    expect(resolveScope('Home', tabs, ptabs)).toBe('*group:home')
+    // Work is a machine tab and WORK a project: refused, with the way to say which
+    expect(resolveScope('work', tabs, ptabs)).toEqual({ error: 'work is both a machine tab and a project: --scope tab:work or --scope project:work' })
+    expect(resolveScope('tab:work', tabs, ptabs)).toBe('*group:work')
+    expect(resolveScope('project:Work', tabs, ptabs)).toBe(projectScope('WORK'))
+    expect(resolveScope('project:Home', tabs, ptabs)).toMatchObject({ error: expect.stringContaining('Unknown scope') })
+
+    const n = (id: string, scope: string): Note => ({ id, title: id, scope, body: '', created: '', updated: '' })
+    const list = [n('every', 'all'), n('wd', projectScope('WD')), n('ac', projectScope('AC')), n('clients', projectScope('*group:clients')), n('other', projectScope('WORK')), n('home', '*group:home'), n('work', '*group:work')]
+    const ids = (filter: string, tab: string | null, project: string | null) => notesShown(list, filter, { tab, project }, groups, projectGroups).map(x => x.id)
+    // a project: its notes and its groups'; with a machine tab picked, that tab's too
+    expect(ids(NOTES_FOLLOW, null, projectScope('WD'))).toEqual(['every', 'wd', 'clients'])
+    expect(ids(NOTES_FOLLOW, '*group:home', projectScope('WD'))).toEqual(['every', 'wd', 'clients', 'home'])
+    // a group's tab: the group's and its projects'
+    expect(ids(NOTES_FOLLOW, null, projectScope('*group:clients'))).toEqual(['every', 'wd', 'ac', 'clients'])
+    // the project tab on All: as before
+    expect(ids(NOTES_FOLLOW, '*group:home', null)).toEqual(['every', 'home'])
+    expect(ids(projectScope('WORK'), '*group:home', projectScope('WD'))).toEqual(['every', 'other'])
+
+    // the CLI: a key, a group, or tab:/project: when a name is both
+    expect((await run(['add', 'For ACME', '--scope', 'acme'], 'x')).added.scope).toBe('ACME')
+    expect((await run(['add', 'For clients', '--scope', 'Clients'], 'x')).added.scope).toBe('Clients')
+    await expect(run(['add', 'Which', '--scope', 'Work'], 'x', undefined, withWork)).rejects.toThrow('--scope tab:Work or --scope project:Work')
+    expect((await run(['edit', 'for-acme', '--scope', 'project:work'], '', undefined, withWork)).edited.scope).toBe('WORK')
+  })
+
   it('takes a machine shown as its own tab as a scope, and shows its notes on that tab and on its group', async () => {
     const all = noteTabs(['*', '*group:work', 'laptop'], groups, k => (k === 'laptop' ? 'Laptop' : k))
     expect(all.map(t => t.name)).toEqual(['Work', 'Laptop'])
     expect(resolveScope('laptop', all)).toBe(machineScope('laptop'))
-    expect(resolveScope('Nope', all)).toEqual({ error: 'Unknown scope Nope: all, or a home tab (Work, Laptop)' })
+    expect(resolveScope('Nope', all)).toEqual({ error: 'Unknown scope Nope: all, a project or project group (none yet), or a machine tab (Work, Laptop)' })
     expect(projectScopes({ machine: 'laptop' }, undefined, groups, all)).toEqual([machineScope('laptop')])
     const n = (id: string, scope: string): Note => ({ id, title: id, scope, body: '', created: '', updated: '' })
     const list = [n('every', 'all'), n('lap', machineScope('laptop')), n('work', '*group:work'), n('home', '*group:home')]
-    const ids = (filter: string, followed: string | null, g = groups) => notesShown(list, filter, followed, g).map(x => x.id)
+    const ids = (filter: string, tab: string | null, g = groups) => notesShown(list, filter, { tab, project: null }, g).map(x => x.id)
     expect(ids(NOTES_FOLLOW, machineScope('laptop'))).toEqual(['every', 'lap'])
     expect(ids(machineScope('laptop'), null)).toEqual(['every', 'lap'])
     expect(ids(NOTES_FOLLOW, '*group:work')).toEqual(['every', 'work'])

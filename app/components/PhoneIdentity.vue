@@ -16,6 +16,8 @@ const title = computed(() => (badge.value?.coordinator || isAlfredPane(props.pan
 const kind = computed(() => kindLabel(props.pane.agent))
 // No " · omp" under a pane already titled "omp".
 const context = computed(() => props.pane.agent === 'omp' ? parseOmpContext(props.pane.ompStatus?.meters) : null)
+// OpenCode: the provider/model it runs (server/utils/paneModels.ts), after the kind.
+const model = computed(() => props.pane.agent === 'opencode' ? props.pane.model?.label : undefined)
 const showKind = computed(() => Boolean(props.pane.agent) && title.value.toLocaleLowerCase() !== kind.value.toLocaleLowerCase())
 const position = computed(() => `${panes.value.findIndex(p => p.id === props.pane.id) + 1}/${panes.value.length}`)
 const host = computed(() => machineInfo(props.pane.machine))
@@ -65,7 +67,7 @@ function tabStatus(e: typeof tabs.value[number]) {
   <button type="button" class="phone-identity" :aria-label="label" aria-haspopup="dialog" :aria-expanded="open" @click="open = true">
     <span class="phone-identity-copy" aria-hidden="true">
       <span class="phone-identity-title"><AlfredEmblem v-if="isAlfredPane(pane)" class="head-emblem" /><ProjectBadge v-if="badge" class="head-badge" :text="badge.text" :color="badge.color" />{{ title }}</span>
-      <span class="phone-identity-meta"><span v-if="stateLabel" class="pill" :class="tone"><i />{{ stateLabel }}</span><template v-if="showKind && !context"><span>·</span><span class="phone-identity-kind">{{ kind }}</span></template><template v-if="context"><span>·</span><OmpContext :pane="pane" variant="text" /></template></span>
+      <span class="phone-identity-meta"><span v-if="stateLabel" class="pill" :class="tone"><i />{{ stateLabel }}</span><template v-if="showKind && !context"><span>·</span><span class="phone-identity-kind">{{ kind }}</span></template><template v-if="context"><span>·</span><OmpContext :pane="pane" variant="text" /></template><template v-if="model"><span>·</span><span class="pill-model phone-identity-model">{{ model }}</span></template></span>
     </span>
     <UIcon v-if="paneNotificationsMuted(pane)" name="i-lucide-bell-off" mode="svg" class="phone-identity-muted" aria-hidden="true" />
     <!-- Drawn like the header's .icon-btn (terminal button): the whole identity stays the one tap target.
@@ -116,6 +118,7 @@ function tabStatus(e: typeof tabs.value[number]) {
    whole; short of room, the state is cut, never pushed under the chevron. */
 .phone-identity-meta > .pill { flex: 0 1 auto; min-width: 0; overflow: hidden; }
 .phone-identity-meta > * { flex: none; }
+.phone-identity-meta > .phone-identity-model { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .phone-identity-meta .pill, .menu-sub .pill { font-size: 11px; }
 .phone-identity-position { flex: none; font: 500 .625rem/1 var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
 .phone-identity-muted { width: 12px; height: 12px; flex: none; color: var(--muted); }

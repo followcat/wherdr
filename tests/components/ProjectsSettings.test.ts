@@ -31,14 +31,19 @@ const edit = (b: Record<string, unknown>, change: Partial<Project>) => {
 let gate: Promise<void> = Promise.resolve()
 let down = false
 registerEndpoint('/api/pm/overview', async (event) => {
+  const read = state // what the server had when the read came in
   await gate
-  if (!down) return state
+  if (!down) return read
   setResponseStatus(event, 503)
   return { error: 'Overview unavailable' }
 })
-let guards: Record<string, unknown> = { protected: ['main'] } // as saved
-registerEndpoint('/api/pm/project', (event) => {
+let saved: Record<string, unknown> = { protected: ['main'] } // the guards as saved
+// A read answers with the guards saved when it came in; held while `reads` is set (each waits for its own release).
+let reads: (() => void)[] | null = null
+registerEndpoint('/api/pm/project', async (event) => {
   const inherited = state.projects.find(p => p.key === getQuery(event).key)?.workspace // a member runs its workspace's
+  const guards = { ...saved }
+  if (reads) await new Promise<void>(r => reads!.push(r))
   return { project: state.projects[0], workflow: { id: 'web', steps: [], taskTypes: {}, guards, prefs: { agent: 'claude', model: 'sonnet' }, worktree: { share: [] } }, log: [], ...(inherited ? { inherited } : {}) }
 })
 registerEndpoint('/api/pm/branches', () => ({ branches: [], current: 'main', local: ['main'] })) // no origin
@@ -60,7 +65,14 @@ registerEndpoint('/api/pm/project-update', { method: 'POST', handler: async (eve
   setResponseStatus(event, 400)
   return { error: refuse }
 } })
-post('/api/pm/project-guards', (b) => { guards = b.guards as Record<string, unknown>; return {} })
+let saveGate: Promise<void> = Promise.resolve() // holds a guards save
+registerEndpoint('/api/pm/project-guards', { method: 'POST', handler: async (event) => {
+  const b = await readBody(event)
+  calls.push({ url: '/api/pm/project-guards', body: b })
+  await saveGate
+  saved = b.guards as Record<string, unknown>
+  return {}
+} })
 let coordinators: { project: string, name: string, proposal?: { diff: string, at: number, said?: string } }[] = []
 let coordinatorReads = 0
 registerEndpoint('/api/pm/coordinators', () => { coordinatorReads++; return coordinators })
@@ -76,7 +88,7 @@ post('/api/pm/project-visibility', b => edit(b, { visibility: { value: b.value a
 
 const inSheet = (id: string) => document.body.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 let mounted: { unmount: () => void } | null = null
-afterEach(() => { mounted?.unmount(); mounted = null; reset(); refuse = ''; guards = { protected: ['main'] }; newAgentOpen.value = false; newProjectOpen.value = false; gate = Promise.resolve(); down = false })
+afterEach(() => { mounted?.unmount(); mounted = null; reset(); refuse = ''; saved = { protected: ['main'] }; saveGate = Promise.resolve(); reads = null; newAgentOpen.value = false; newProjectOpen.value = false; gate = Promise.resolve(); down = false })
 
 // WHR-328: while the overview loads, no off switch and no empty list: skeletons,
 // the buttons disabled; a failed read shows its error and Try again.
@@ -105,6 +117,23 @@ it('loading shows skeletons, then the real values; a failed read shows Try again
   down = false
   await v.get('[data-testid="load-retry"]').trigger('click')
   await vi.waitFor(() => expect(v.findAll('[data-testid="pm-project"]')).toHaveLength(1))
+})
+
+// A late read never overrides a newer one: the list shows the newest answer.
+it('an older overview read answering last does not bring back the older project', async () => {
+  state = { ...state, enabled: true, projects: [{ ...web(), name: 'Website' }] }
+  const w = mounted = await mountSuspended(ProjectsSettings, { props: { active: true } })
+  await vi.waitFor(() => expect(w.get('[data-testid="pm-project"]').text()).toContain('Website'))
+  let open!: () => void
+  gate = new Promise((r) => { open = r })
+  newAgentOpen.value = true; await nextTick(); newAgentOpen.value = false; await nextTick() // read 1, held
+  state = { ...state, projects: [{ ...web(), name: 'Website 2' }] }
+  gate = Promise.resolve()
+  newAgentOpen.value = true; await nextTick(); newAgentOpen.value = false; await nextTick() // read 2
+  await vi.waitFor(() => expect(w.get('[data-testid="pm-project"]').text()).toContain('Website 2'))
+  open()
+  await new Promise(r => setTimeout(r, 50))
+  expect(w.get('[data-testid="pm-project"]').text()).toContain('Website 2')
 })
 
 it('switches project management on; Add project opens New › Project, no Set up a project', async () => {
@@ -173,6 +202,36 @@ it('opens the project sheet on the URL\'s tab; Guards saves a branch added; Gene
   inSheet('pm-visibility')!.querySelector<HTMLElement>('[data-value="private"]')!.click()
   await vi.waitFor(() => expect(w.find('[data-testid="pm-public"]').exists()).toBe(false))
   expect(calls[1]).toEqual({ url: '/api/pm/project-visibility', body: { key: 'WEB', value: 'private' } })
+})
+
+it('Guards keeps a branch added while another saves, and a late re-read of an older save does not bring the form back', async () => {
+  state = { ...state, enabled: true, projects: [web()] }
+  mounted = await mountSuspended(ProjectsSettings, { props: { active: true }, route: '/settings?section=projects&project=WEB&tab=guards' })
+  await vi.waitFor(() => expect(inSheet('guard-chip')?.textContent).toContain('main'))
+  const chips = () => [...document.body.querySelectorAll('[data-testid="guard-chip"]')].map(c => c.textContent!.trim())
+  const add = (b: string) => {
+    const input = (inSheet('guard-add')!.querySelector('input') ?? inSheet('guard-add')) as HTMLInputElement
+    input.value = b
+    input.dispatchEvent(new Event('input'))
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+  }
+  let release!: () => void
+  saveGate = new Promise((r) => { release = r })
+  reads = []
+  add('release')
+  await vi.waitFor(() => expect(calls).toHaveLength(1))
+  add('hotfix') // while release saves
+  await vi.waitFor(() => expect(chips()).toEqual(['main', 'release', 'hotfix']))
+  release()
+  saveGate = Promise.resolve()
+  // Both saves re-read the workflow: the newer answers first, the older (main, release) last.
+  await vi.waitFor(() => expect(reads).toHaveLength(2))
+  expect(calls.at(-1)!.body.guards).toMatchObject({ protected: ['main', 'release', 'hotfix'] })
+  reads[1]!()
+  await new Promise(r => setTimeout(r, 50))
+  reads[0]!()
+  await new Promise(r => setTimeout(r, 50))
+  expect(chips()).toEqual(['main', 'release', 'hotfix'])
 })
 
 it('a coordinator\'s proposal: badge on the row and on Workflow, the URL opens its review; answered once, it leaves; an outdated one shows the refusal', async () => {

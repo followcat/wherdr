@@ -5,11 +5,11 @@ import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import { readBody } from 'h3'
 import { useRouter } from '#app'
 import TaskPill from '~/components/TaskPill.vue'
-import type { Board, Card } from '#shared/pm/board'
+import type { Card } from '#shared/pm/board'
 
 const card = { id: 'CO-4', shown: 'CO-4', project: 'co', title: 'Fix login redirect', column: 'merge', phase: 'working', holder: 'none', yourTurn: 'Look at the screenshots, then merge', plan: [{ id: 'build' }, { id: 'ship' }], step: 'ship', state: { started: true, at: 1, yourTurn: { reason: 'user' } }, userLabel: 'Merge' } as unknown as Card
 const pressed: unknown[] = []
-registerEndpoint('/api/pm/board', (): Board => ({ projects: [], cards: [card] }))
+registerEndpoint('/api/pm/archived', () => ({ card }))
 registerEndpoint('/api/pm/step-user', { method: 'POST', handler: async (e) => { pressed.push(await readBody(e)); return { ok: true } } })
 
 it('opens the task actions from the pill: state, the step button, Open the task', async () => {

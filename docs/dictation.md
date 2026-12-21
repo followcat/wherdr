@@ -44,13 +44,13 @@ insertion are shared; only the engine behind the interface changes.
 | `app/utils/dictation/compose.ts` | Per-device engine choice, insertion at the caret, wave and clock text |
 | `app/utils/dictation/terms.ts` | `dictationTerms()`: pane words that bias recognition |
 | `app/utils/dictation/cloud.ts`, `cloudOptions.ts`, `wav.ts` | The online engine and its options |
-| `app/components/DictationCloudSettings.vue` | Settings › Dictation › Online (key, model, ZDR, terms, Test) |
+| `app/components/DictationCloudSettings.vue` | Settings › Conversation › Dictation › Online (key, model, ZDR, terms, Test) |
 | `app/utils/dictation/models.json`, `deviceModels.ts` | The on-device model catalog and its ratings |
 | `app/utils/dictation/modelStore.ts` | Model files in Cache Storage: resumable install, delete, space used |
-| `app/components/DictationDeviceSettings.vue` | Settings › Dictation › On this device (model list) |
+| `app/components/DictationDeviceSettings.vue` | Settings › Conversation › Dictation › On this device (model list) |
 | `server/utils/dictation.ts`, `server/api/dictation/*` | Key storage and the OpenRouter relay |
 | `shared/dictationRewrite.ts`, `app/utils/dictation/rewrite.ts` | The optional rewrite: prompt, dictionary, the call with its raw-text fallback |
-| `app/components/DictationRewriteSettings.vue` | Settings › Dictation › Rewrite (switch, model, prompt, dictionary) |
+| `app/components/DictationRewriteSettings.vue` | Settings › Conversation › Dictation › Rewrite (switch, model, prompt, dictionary) |
 | `server/utils/modelFiles.ts`, `server/routes/models/[...path].ts` | Serving `DATA_DIR/models/**` |
 | `scripts/dictation-files.mjs`, `scripts/fetch-dictation-files.mjs` | Pinned downloads into `DATA_DIR/models`, checked by sha256 (the code, and its CLI) |
 | `server/utils/dictationServerFiles.ts`, `server/api/dictation/prepare.post.ts` | The server fetching a model's missing files when Install asks |

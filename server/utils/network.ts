@@ -235,6 +235,8 @@ const needsUnlock = (p: string) => (p.startsWith('/api/') && !p.startsWith('/api
 // route checks the token.
 export function cliTokenCall(path: string, check: NetCheck, authorization: unknown): boolean {
   const local = check.ok && check.zone === 'local'
+  // A project's webhook (/api/pm/hook): its token, checked by the route, from this machine or the tailnet.
+  if (path === '/api/pm/hook') return /^Bearer whk_\S+$/.test(String(authorization || ''))
   return (path === '/api/pm/cli' || (path === '/api/alfred/cli' && local)) && /^Bearer [0-9a-f]{64}$/.test(String(authorization || ''))
 }
 

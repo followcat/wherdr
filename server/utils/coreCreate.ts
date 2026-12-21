@@ -16,8 +16,10 @@ import { toAgentName } from '../../shared/ids'
 import { cleanLabel } from '../../shared/spaceActions'
 import { fmt } from '../../shared/message'
 import { placementLabels, splitLabels } from '../../shared/coreLayout'
+import { machineKey } from '../../shared/coreState'
 import { codexInstalling, codexLine, EXIT_OR_BASH, quote } from '../../shared/codexLaunch'
 import { coreCapabilities, hasPort, type CoreCapabilities } from '../../shared/coreCapabilities'
+import { lingerOff } from '../../shared/coreState'
 import type { ChatItem, DirEntry, DirListing, MachineConfig, MachineInfo, Pane, QueuedMessage, Workspace } from '../../shared/types'
 import { uniqueBaseMachines } from './uniqueBaseMachines'
 
@@ -72,10 +74,24 @@ async function exec(deps: Pick<CoreAdminDeps, 'call'>, on: string | undefined, s
   } catch (e) { return failure(e) }
 }
 
-export async function homeOf(deps: Pick<CoreAdminDeps, 'call'>, on?: string, callFn = deps.call) {
-  const r = await exec(deps, on, 'printf %s "$HOME"', [], callFn)
-  return r.code === 0 ? r.stdout.trim() : ''
+// Each machine's home, read once (a sweep asks it for every done task, at the same
+// time); a failed or empty read is asked again next time.
+const homes = new Map<string, Promise<string>>()
+export function homeOf(deps: Pick<CoreAdminDeps, 'call'>, on?: string, callFn?: typeof deps.call): Promise<string> {
+  if (callFn && callFn !== deps.call) {
+    return exec(deps, on, 'printf %s "$HOME"', [], callFn).then(r => (r.code === 0 ? r.stdout.trim() : ''))
+  }
+  const key = on || ''
+  let home = homes.get(key)
+  if (!home) {
+    home = exec(deps, on, 'printf %s "$HOME"').then(r => (r.code === 0 ? r.stdout.trim() : ''))
+    homes.set(key, home)
+    void home.then((h) => { if (!h && homes.get(key) === home) homes.delete(key) }, () => homes.delete(key))
+  }
+  return home
 }
+// Tests: a fake home per test.
+export const forgetHomes = () => homes.clear()
 
 const kindsCache = new Map<string, { at: number, kinds: string[] }>()
 export async function kindsOf(deps: CoreAdminDeps, on?: string, callFn = deps.call, cacheKey = on || '') {
@@ -219,7 +235,15 @@ export async function sendAfterDialog(deps: CoreAdminDeps, address: string, text
 const launchLine = (kind: string, args: string[]) => (kind === 'codex' ? codexLine(args)
   : `t0=$(date +%s 2>/dev/null || echo 0); ${[agentBinary(kind), ...args].map(quote).join(' ')}; s=$?; ${EXIT_OR_BASH}`)
 
-export interface CreateBody { kind?: unknown, machine?: unknown, cwd?: unknown, name?: unknown, workspace?: unknown, prompt?: unknown, resume?: unknown, proxy?: unknown, beside?: unknown, run?: unknown }
+export interface CreateBody { kind?: unknown, machine?: unknown, cwd?: unknown, name?: unknown, workspace?: unknown, prompt?: unknown, resume?: unknown, proxy?: unknown, beside?: unknown, run?: unknown, size?: unknown }
+
+// The requesting viewer's grid (the browser's fitted terminal), within the bounds an
+// attach takes (server/utils/coreTerm.ts); anything else is ignored, never refused.
+export function viewerSize(size: unknown) {
+  const s = size as { cols?: unknown, rows?: unknown } | null | undefined
+  const ok = (n: unknown, lo: number, hi: number) => Number.isInteger(n) && (n as number) >= lo && (n as number) <= hi
+  return s && ok(s.cols, 10, 400) && ok(s.rows, 5, 200) ? { cols: s.cols as number, rows: s.rows as number } : null
+}
 
 const newId = (prefix: string) => prefix + crypto.randomBytes(16).toString('hex')
 // herdr-app placement: a new tab of the given space, else of the space holding the
@@ -242,6 +266,25 @@ async function besideLabels(deps: CoreAdminDeps, m: MachineInfo, paneId: string)
   if (!split) throw new HerdrError('not_found', 'Tab not found')
   if (split.relabel) await deps.call('terminal.label', { terminal: pane.coreAddress, labels: split.relabel }, 8000)
   return split.labels
+}
+
+// The live terminal that carries all these labels, or undefined (none, or the list failed).
+export async function labelled(call: CoreAdminDeps['call'], labels: Record<string, string>) {
+  const r = await call<{ terminals: { address: string, state?: string, labels?: Record<string, string> }[] }>('terminal.list', { labels }, 8000).catch(() => null)
+  return r?.terminals.find(t => t.state !== 'finished' && Object.entries(labels).every(([k, v]) => t.labels?.[k] === v))?.address
+}
+
+// terminal.run, its address. herdr-core 0.1.22+ answers `unavailable` while the program
+// already runs when it could not save its registry (a full disk): the terminal is looked
+// up by its labels before that answer is taken as a refusal, so it is never started twice.
+export async function runTerminal(call: CoreAdminDeps['call'], params: { labels: Record<string, string>, [k: string]: unknown }, ms = 30000) {
+  try {
+    return (await call<{ address: string }>('terminal.run', params, ms)).address
+  } catch (e) {
+    const found = e instanceof CoreError && e.kind === 'unavailable' ? await labelled(call, params.labels) : undefined
+    if (!found) throw e
+    return found
+  }
 }
 
 // Creates a terminal ('shell') or an agent CLI in a folder. The result is only
@@ -268,21 +311,26 @@ export async function coreCreate(deps: CoreAdminDeps, body: CreateBody) {
   // The proxy goes as env (HTTP(S)_PROXY…), never in the line: it stays out of
   // titles and argv, credentials included.
   const env = (await deps.proxyEnv?.(m.key, body.proxy)) || {}
+  // OpenCode submits its first message itself (--prompt): nothing to type once it is up.
+  const onLine = kind === 'opencode' && first !== ''
   const placement = body.beside ? await besideLabels(deps, m, String(body.beside)) : creationLabels(deps, m, cwd, body.workspace)
+  // Started at the viewer's size when core takes one (0.1.18+): the first paint is at the
+  // right width, not 200×120 then a resize. Not asked when no size came.
+  const asked = viewerSize(body.size)
+  const size = asked && (await coreCaps(deps))?.runSize ? asked : null
   const params = {
-    cwd, ...(on ? { on } : {}), ...(name ? { name } : {}), no_parent: true, wait: false,
+    cwd, ...(size ? { size } : {}), ...(on ? { on } : {}), ...(name ? { name } : {}), no_parent: true, wait: false,
     ...(Object.keys(env).length ? { env } : {}),
-    labels: { [REQUEST_LABEL]: request, ...placement }, ...(kind === 'shell' ? (run ? { line: `${PATH_SETUP}; "\${SHELL:-/bin/sh}" -lc ${shq(run)}; exec "\${SHELL:-/bin/sh}" -l` } : { rm: true }) : { line: `${PATH_SETUP}; ${launchLine(kind, body.resume === true ? RESUME_ARGS[kind] || [] : [])}` }),
+    labels: { [REQUEST_LABEL]: request, ...placement }, ...(kind === 'shell' ? (run ? { line: `${PATH_SETUP}; "\${SHELL:-/bin/sh}" -lc ${shq(run)}; exec "\${SHELL:-/bin/sh}" -l` } : { rm: true }) : { line: `${PATH_SETUP}; ${launchLine(kind, [...(body.resume === true ? RESUME_ARGS[kind] || [] : []), ...(onLine ? ['--prompt', shq(first)] : [])])}` }),
   }
   let address: string
   try {
-    address = (await deps.call<{ address: string }>('terminal.run', params, 30000)).address
+    address = await runTerminal(deps.call, params)
   } catch (e) {
     const kindOf = e instanceof CoreError ? e.kind : ''
     if (!['timeout', 'disconnected', 'protocol'].includes(kindOf)) return failure(e)
     // The program may exist: look for the request's label before saying anything.
-    const found = await deps.call<{ terminals: { address: string, labels?: Record<string, string> }[] }>('terminal.list', {}, 8000)
-      .then(r => r.terminals.find(t => t.labels?.[REQUEST_LABEL] === request)?.address, () => undefined)
+    const found = await labelled(deps.call, { [REQUEST_LABEL]: request })
     if (!found) throw new HerdrError('uncertain', 'herdr-core did not confirm: check the list before creating it again')
     address = found
   }
@@ -302,7 +350,8 @@ export async function coreCreate(deps: CoreAdminDeps, body: CreateBody) {
   // typed. A failure here must not undo the creation.
   let sent: 'sent' | 'skipped' | 'queued' | 'uncertain' | null = null
   let queued: QueuedMessage | undefined
-  if (first) {
+  if (onLine) sent = 'sent'
+  else if (first) {
     const r = await sendFirstMessage(deps, address, first).catch(() => 'skipped' as const)
     sent = r === 'dialog' || r === 'installing' ? 'queued' : r
     // Codex installing: held on the server, listed in the conversation, back into the field if Codex exits.
@@ -360,8 +409,9 @@ function remoteMachine(deps: CoreAdminDeps, key: unknown) {
   return m
 }
 
-// Renames a machine here only (addresses with the old name stop working).
-export async function coreRenameMachine(deps: CoreAdminDeps, body: { key?: unknown, name?: unknown }) {
+// Renames a machine here only (addresses with the old name stop working). Its key
+// comes from its name: `moveKey` then moves what was kept under the old key.
+export async function coreRenameMachine(deps: CoreAdminDeps, body: { key?: unknown, name?: unknown }, moveKey?: (from: string, to: string) => Promise<unknown>) {
   const m = remoteMachine(deps, body.key)
   const name = typeof body.name === 'string' ? body.name.trim() : ''
   if (!NAME_RE.test(name)) throw new HerdrError('bad_name', 'The name uses a-z, 0-9, - _ . (32 at most)')
@@ -369,7 +419,9 @@ export async function coreRenameMachine(deps: CoreAdminDeps, body: { key?: unkno
     if (e instanceof CoreError && e.kind === 'name_taken') throw new HerdrError('name_taken', 'A machine with this name already exists')
     return failure(e)
   }
+  const moved = await moveKey?.(m.key, machineKey(name)).then(() => null, (e: unknown) => (e instanceof Error ? e.message : String(e)))
   await deps.settle()
+  if (moved) throw new HerdrError('rename_partial', fmt('Renamed, but its projects and settings still use the old name: {why}', { why: moved }))
   return { ok: true }
 }
 
@@ -384,11 +436,11 @@ export async function coreForgetMachine(deps: CoreAdminDeps, key: unknown) {
 export async function coreStatus(deps: CoreAdminDeps) {
   try {
     const [s, caps] = await Promise.all([
-      deps.call<{ version: string, pid: number, uptime_ms: number, live: number, finished: number, core?: { name?: string } }>('server.status', {}, 8000),
+      deps.call<{ version: string, pid: number, uptime_ms: number, live: number, finished: number, core?: { name?: string }, keeps_running_after_logout?: boolean, logout_linger_user?: string }>('server.status', {}, 8000),
       coreCaps(deps),
     ])
     // hostPort: null when unknown (Add machine then lets the core answer).
-    return { version: s.version, pid: s.pid, uptimeMs: s.uptime_ms, live: s.live, finished: s.finished, name: s.core?.name ?? null, hostPort: caps?.hostPort ?? null }
+    return { version: s.version, pid: s.pid, uptimeMs: s.uptime_ms, live: s.live, finished: s.finished, name: s.core?.name ?? null, hostPort: caps?.hostPort ?? null, ...lingerOff(s) }
   } catch (e) { return failure(e) }
 }
 

@@ -31,10 +31,16 @@ const workspaceOpen = ref(false)
 
 const machineName = (key: string) => key ? (appConfig.value.machines?.find(m => m.key === key)?.label || key) : (appConfig.value.hostLabel || t('This machine'))
 
+// Only the newest answer lands: an older read never brings back older projects.
+let seq = 0
 async function load() {
+  const mine = ++seq
   loadError.value = ''
-  try { data.value = await api<PmOverview>('/api/pm/overview') }
-  catch (e) { (data.value ? error : loadError).value = (e as Error).message }
+  try {
+    const r = await api<PmOverview>('/api/pm/overview')
+    if (mine === seq) data.value = r
+  }
+  catch (e) { if (mine === seq) (data.value ? error : loadError).value = (e as Error).message }
 }
 watch(() => props.active, (on) => { if (on && !data.value) load(); if (on) loadCoordinators() }, { immediate: true })
 const proposes = (key: string) => projectCoordinators.value.some(c => c.project === key && c.proposal)
@@ -45,7 +51,11 @@ async function toggle(on: boolean) {
   if (busy.value) return
   busy.value = true
   error.value = ''
-  try { data.value = await api<PmOverview>('/api/pm/enabled', { enabled: on }) }
+  try {
+    const r = await api<PmOverview>('/api/pm/enabled', { enabled: on })
+    ++seq // newer than any read still on its way
+    data.value = r
+  }
   catch (e) { error.value = (e as Error).message }
   finally { busy.value = false }
 }

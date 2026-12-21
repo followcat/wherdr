@@ -71,7 +71,7 @@ describe('parseAlfredCommand', () => {
     expect(parseAlfredCommand(['project', 'add', 'WEB', '--path', '/x'])).toEqual({ error: 'usage: wherdr alfred project add <KEY> --machine <key> --path <folder> [--name <name>] [--template example:<id>] [--apply]' })
     expect(parseAlfredCommand(['project', 'add', 'WEB', '--machine', '', '--path', '/x', '--force', 'y'])).toEqual({ error: 'unknown option --force' })
     expect(parseAlfredCommand(['coordinator', 'start', 'WEB', '--program', 'omp'])).toMatchObject({ name: 'coordinator start', key: 'WEB', program: 'omp' })
-    expect(parseAlfredCommand(['coordinator', 'start', 'WEB', '--program', 'pi'])).toEqual({ error: '--program is claude, codex or omp' })
+    expect(parseAlfredCommand(['coordinator', 'start', 'WEB', '--program', 'pi'])).toEqual({ error: '--program is claude, codex, omp or opencode' })
     expect(parseAlfredCommand(['setting', 'set', 'password', 'x'])).toMatchObject({ error: /^password is not a setting Alfred changes/ })
     // Only a value the app reads: no theme "light", no list setting.
     expect(parseAlfredCommand(['setting', 'set', 'theme', 'light'])).toMatchObject({ error: /^light is not a value of theme: one of wherdr-titanium, wherdr-neon/ })

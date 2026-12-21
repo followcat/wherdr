@@ -42,6 +42,7 @@ Without --yes, prints the plan and changes nothing (--dry-run says so explicitly
   --hc-session <s>      herdr-core session (default: default); --hc-bin <path>
   --repo <url|path>     wherdr repository (default: package.json's repository); --branch <b> (${BRANCH})
   --skip-import         do not import from v2
+  --import-if-found     import from v2 only when one is found, else a plain v3 install (scripts/install.sh)
   --auto-deploy <url>   never build here: install prebuilt v3 builds from <url> (scripts/v3-builder.sh
                         on another machine) and keep up with them: <name>-deploy.timer, every 3 min
   v2 (default: found here): --v2-dir <dir> --v2-unit <file> --herdr-bin <path>
@@ -50,7 +51,7 @@ Without --yes, prints the plan and changes nothing (--dry-run says so explicitly
 
 export function parseArgs(argv, home = os.homedir()) {
   const o = { dir: path.join(home, DEFAULT_NAME), name: DEFAULT_NAME, port: '7684', httpsPort: null, hcSession: 'default', repo: REPO, branch: BRANCH }
-  const flags = { '--yes': 'yes', '--dry-run': 'dryRun', '--json': 'json', '--uninstall': 'uninstall', '--keep-data': 'keepData', '--no-tailscale': 'noTailscale', '--skip-import': 'skipImport', '--help': 'help', '-h': 'help' }
+  const flags = { '--yes': 'yes', '--dry-run': 'dryRun', '--json': 'json', '--uninstall': 'uninstall', '--keep-data': 'keepData', '--no-tailscale': 'noTailscale', '--skip-import': 'skipImport', '--import-if-found': 'importIfFound', '--help': 'help', '-h': 'help' }
   const values = { '--dir': 'dir', '--name': 'name', '--port': 'port', '--https-port': 'httpsPort', '--hc-session': 'hcSession', '--hc-bin': 'hcBin', '--repo': 'repo', '--branch': 'branch', '--v2-dir': 'v2Dir', '--v2-unit': 'unit', '--herdr-projects': 'herdrProjects', '--herdr-bin': 'herdrBin', '--auto-deploy': 'deploySource' }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -322,6 +323,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     // Data with no unit: v2 only if a v2 server answers on its port, else a leftover we ask about.
     if (v2.dataOnly && await (io.health || health)(`http://127.0.0.1:${v2.port}/api/health`)) Object.assign(v2, { found: true, dataOnly: false })
     say(describeV2(v2))
+    // A new user's machine (scripts/install.sh): nothing of v2 at all is a plain v3 install.
+    if (o.importIfFound && !v2.found && !v2.dataOnly && !o.skipImport) { o.skipImport = true; step('OK', 'no v2 found: plain v3 install, nothing to import') }
     summary.v2 = { found: v2.found, dataOnly: v2.dataOnly, unit: v2.unit, dir: v2.dir, dataDir: v2.dataDir, port: v2.port, https: v2.tailscale.v2Https, machines: v2.machines.length }
     const unclear = v2.dataOnly && !o.skipImport
       ? `v2 data found in ${v2.dataDir}, but no v2 service and no v2 answering on port ${v2.port}: is it your v2? To import from it, run again with --v2-dir ${v2.dir}; else --skip-import for a plain v3 install`

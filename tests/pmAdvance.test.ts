@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { DONE_CMD, READ_SEP, chainState, dueText, parseRead, proofsOf, runsNow, signalEvent, signalKept, type SignalRead } from '../shared/pm/advance'
 import { SIGNAL_READ_SCRIPT } from '../server/utils/pmAdvance'
@@ -430,6 +430,41 @@ describe('advanceTick (store and a fake herdr-core)', () => {
       expect(calls.filter(([m]) => m === 'terminal.run').map(([, p]) => p.line as string)).toEqual([expect.stringContaining(`exec codex '-c' 'check_for_update_on_startup=false' '--model' 'gpt-6.1-sol'`)])
       expect((await store.runs()).find(r => r.id === 'r3')).toMatchObject({ state: 'ended', endedBy: 'stopped' })
       expect((await store.task(t.id))!.log?.map(l => l.text)).toEqual(expect.arrayContaining(['review: Codex has quota again, the fallback reviewer (claude sonnet) ends', 'review: started the reviewer (codex gpt-6.1-sol)']))
+    }
+    finally { await fs.rm(dir, { recursive: true, force: true }) }
+  })
+
+  it('starts an OpenCode reviewer on its own port and keeps the session its API reports', async () => {
+    const { advanceTick } = await import('../server/utils/pmAdvance')
+    const { CURL_SCRIPT } = await import('../server/utils/opencodeApi')
+    const { createPmStore } = await import('../server/utils/pmStore')
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm-advance-'))
+    try {
+      const store = createPmStore(dir)
+      await store.setEnabled(true)
+      await store.saveTemplate({ ...github, prefs: { ...github.prefs, reviewAgent: 'opencode', reviewModel: 'opencode/big-pickle' } })
+      await store.addProject({ key: 'CO', machine: '', path: '/src', template: 'github' }, async (_m, p) => p)
+      const t = await store.addTask({ project: 'CO', title: 'Fix', type: 'simple' })
+      const at = planSteps(github, { type: 'simple' }).findIndex(s => s.id === 'review')
+      await store.saveRun({ id: 'r1', task: t.id, role: 'worker', program: 'claude', model: 'sonnet', machine: '', worktree: '/w', branch: 'task/CO-1', instructions: '/h/.wherdr/pm/tasks/CO-1/instructions.md', terminal: 'h/t1', attempt: 1, state: 'running', startedAt: 1 })
+      await store.saveTask({ ...(await store.task(t.id))!, state: 'working', run: 'r1', step: { at, started: true, since: 9, told: 5, proofs: {}, rounds: {} } })
+      const install = await store.install()
+      const calls: [string, Record<string, unknown>][] = []
+      const call = async (method: string, p: Record<string, unknown>) => {
+        calls.push([method, p])
+        if (method === 'terminal.list') return { terminals: [{ address: 'h/t1', labels: { 'wherdr.install': install, 'wherdr.task': t.id, 'wherdr.run': 'r1', 'wherdr.role': 'worker' } }] }
+        if (method === 'terminal.run') return { address: 'h/t2' }
+        if (method === 'machine.exec' && (p.argv as string[])[2] === CURL_SCRIPT)
+          return { code: 0, stdout: Buffer.from(JSON.stringify([{ id: 'ses_rev', directory: '/w', time: { created: Date.now() } }])).toString('base64') }
+        return method === 'machine.exec' ? { code: 0, stdout: '' } : {}
+      }
+      const deps = { store, call, quotas: async () => ({ claude: null, codex: null, accounts: [] }), machines: () => [{ key: '', local: true, label: 'host' }], launchWatchMs: 0 } as unknown as Parameters<typeof advanceTick>[0]
+      await advanceTick(deps)
+      const started = calls.find(([m]) => m === 'terminal.run')![1]
+      expect(started.line).toMatch(/exec opencode '--port' '\d+' '--model' 'opencode\/big-pickle' '--prompt' 'Read \/h\/.wherdr\/pm\/tasks\/CO-1\/review.md/)
+      expect(started.env).toMatchObject({ OPENCODE_SERVER_PASSWORD: expect.any(String) })
+      expect(started.line).not.toContain((started.env as Record<string, string>).OPENCODE_SERVER_PASSWORD)
+      await vi.waitFor(async () => expect((await store.runs()).find(r => r.role === 'reviewer')).toMatchObject({ program: 'opencode', session: 'ses_rev' }))
     }
     finally { await fs.rm(dir, { recursive: true, force: true }) }
   })

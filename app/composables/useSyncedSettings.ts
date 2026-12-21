@@ -4,20 +4,18 @@
 import type { Ref } from 'vue'
 import type { SyncedSetting } from '#shared/settings'
 import { createSettingsSync } from '~/utils/syncedSettings'
+import { safeStorage } from '~/utils/safeStorage'
 
 export const settingsSync = createSettingsSync({
-  local: {
-    get(k) { try { return localStorage.getItem(k) } catch { return null } },
-    set(k, v) { try { localStorage.setItem(k, v) } catch { /* storage unavailable */ } },
-    remove(k) { try { localStorage.removeItem(k) } catch { /* storage unavailable */ } },
-  },
+  local: safeStorage,
 })
 // The server side (`api`) is plugged in by useHerdr.ts, which imports this file.
+if (import.meta.client) window.addEventListener('storage', e => settingsSync.storage(e.key, e.newValue))
 
 // `read` turns the stored text into the value (the setting's own parser,
 // with its default for null); `write` turns the value back into text.
 export function syncedRef<T>(key: SyncedSetting, read: (raw: string | null) => T, write: (value: T) => string | null, opts: { deep?: boolean } = {}): Ref<T> {
-  const stored = () => { try { return localStorage.getItem(key) } catch { return null } }
+  const stored = () => safeStorage.get(key)
   const value = ref(read(stored())) as Ref<T>
   const unbind = settingsSync.bind(key, (raw) => { value.value = read(raw) })
   // A value just applied from the server reads back as the copy: not sent again.

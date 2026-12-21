@@ -58,7 +58,7 @@ const cases: [string, Card, string, string[]][] = [
   ['a stopped task', waiting({ yourTurn: 'Stopped by the user: wrong way', stopped: { by: 'the user', why: 'wrong way', at: 1 }, state: at(1) }), 'stopped', []],
   ['a step the user ends', waiting({ yourTurn: 'Deploy it', userLabel: 'Deployed', state: at(4, { yourTurn: { reason: 'user', badge: 'Deploy it' } }) }), 'step', ['step-user', 'todo-back']],
   ['an agent question', waiting({ yourTurn: 'Which port?', asks: { kind: 'question', text: 'Which port?' }, state: at(1) }), 'ask', []],
-  ['a refused merge', waiting({ yourTurn: 'Merge: merge: 2 check(s) failed', state: at(4, { yourTurn: { reason: 'action', badge: 'Merge: merge: 2 check(s) failed' } }) }), 'refused', ['task-retry', 'task-more']],
+  ['a refused merge', waiting({ yourTurn: 'Merge: merge: 2 check(s) failed', state: at(4, { yourTurn: { reason: 'action', badge: 'Merge: merge: 2 check(s) failed' } }) }), 'refused', ['todo-retry', 'task-more']],
   ['a blocked task', waiting({ yourTurn: 'WHR-2, which this task starts after, failed', phase: 'todo', state: undefined }), 'blocked', ['task-start']],
 ]
 
@@ -270,7 +270,7 @@ it('an approved merge keeps Merge loading with what it waits for, until it merge
   merged.unmount()
   // Failed, out of the queue: the user's again, Try again enabled with the reason in plain words.
   const failed = await mountSuspended(TaskSheet, { props: { card: approvedCard({ yourTurn: { reason: 'action', badge: 'Merge: merge: 2 check(s) failed', error: 'merge: 2 check(s) failed' } }) }, global: { stubs } })
-  expect(failed.get('[data-testid="task-retry"]').attributes('disabled')).toBeUndefined()
+  expect(failed.get('[data-testid="todo-retry"]').attributes('disabled')).toBeUndefined()
   expect(failed.get('[data-testid="task-badge"]').text()).toContain('2 check(s) failed')
   expect(failed.find('[data-testid="step-user-waits"]').exists()).toBe(false)
   failed.unmount()

@@ -28,6 +28,7 @@ export class FakeGithub {
   prs: Pr[] = []
   merged: string[] = [] // head branches, in merge order
   conflicts = new Set<string>() // head branches GitHub ever read DIRTY
+  calls = 0 // gh calls answered, for the calls per minute (WHR-796)
   private seen = new Map<string, number>()
   private hung: http.ServerResponse[] = []
   private server = http.createServer((req, res) => {
@@ -35,6 +36,7 @@ export class FakeGithub {
     req.on('data', (c) => { body += c })
     req.on('end', () => {
       const [, ...argv] = body.split('\x1f')
+      this.calls++
       let a: Answer
       try { a = this.answer(argv.slice(0, -1)) } catch (e) { a = { code: 1, out: (e as Error).message } }
       if (a) res.end(`${a.code}\n${a.out}`)
@@ -137,6 +139,13 @@ export class FakeGithub {
     if (cmd === 'pr' && sub === 'edit') { this.prs.find(p => p.url === argv[2])!.base = flag('--base')!; return ok('') }
     if (cmd === 'pr' && sub === 'merge') return this.merge(argv[2]!, flag('--match-head-commit')!)
     if (cmd === 'repo' && sub === 'view') return ok(flag('--json') === 'defaultBranchRef' ? 'main' : 'merge')
+    // The PR script's REST lookup by head: open, or closed (merged ones only, as its jq keeps).
+    const rest = cmd === 'api' && /\/pulls\?/.test(sub ?? '') ? new URLSearchParams(sub!.split('?')[1]) : undefined
+    if (rest) {
+      const head = rest.get('head')!.split(':').pop(), open = rest.get('state') === 'open'
+      const prs = this.prs.filter(p => p.head === head && (open ? !p.merged : !!p.merged))
+      return ok(prs.map(p => (open ? `${p.base} ${p.url}` : `${p.merged} ${p.url}`)))
+    }
     if (cmd === 'api') return ok('false')
     if (cmd === 'run') return ok('')
     return { code: 1, out: `fake gh: unknown call ${argv.join(' ')}` }

@@ -5,6 +5,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { hcSocketOrDefault } from './hc.mjs'
 import { temporaryInstall } from './runtime.mjs'
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -118,7 +119,8 @@ export function serverEnv(opts, env, home = os.homedir(), bin = BIN) {
   out.PORT = opts.port ?? env.PORT ?? DEFAULT_PORT
   out.HOST = opts.host ?? env.HOST ?? '127.0.0.1'
   out.DATA_DIR = path.resolve(expandHome(opts.dataDir ?? env.DATA_DIR ?? path.join(dir, 'data'), home))
-  const hc = opts.hcSocket ?? env.HC_SOCKET
+  // Neither given: the default hc session's socket, when that session runs.
+  const hc = opts.hcSocket ?? (env.HC_SOCKET || hcSocketOrDefault({ ...env, HC_SOCKET: '' }, home))
   if (hc) out.HC_SOCKET = path.resolve(expandHome(hc, home))
   const extraHc = opts.hcSockets ?? env.HC_SOCKETS
   if (extraHc !== undefined) {

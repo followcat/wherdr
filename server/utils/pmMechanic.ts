@@ -4,15 +4,16 @@
 // noted on the task before it runs, so it is never made twice. A move that
 // tries to fix a block counts (shared/pm/selfFix.ts): past its tries, or with
 // nothing left to try, the coordinator is woken once, with what was tried.
-import { CODE, SCRIPT, errorText, guardAction, readPrInfo, taskGuards, type PrInfo } from '../../shared/pm/actions'
-import { CATCH_UP_TRIES, catchUpGaveUp, ciOf, infraLog, nextMove, redCiText, type MechFacts, type Move } from '../../shared/pm/mechanic'
+import { CODE, PR_BATCH, SCRIPT, errorText, guardAction, limitNote, limitUntil, prBatchQuery, readPrBatch, readPrInfo, taskGuards, type PrInfo, type ShellResult } from '../../shared/pm/actions'
+import { CATCH_UP_TRIES, catchUpGaveUp, ciOf, infraLog, nextMove, prPace, redCiText, type MechFacts, type Move } from '../../shared/pm/mechanic'
 import { FIX_MOVE, blockOf, escalation, fixOf, mayTry, noteFix } from '../../shared/pm/selfFix'
 import { addSkip, wakesFor } from '../../shared/pm/wakes'
 import { MAIN } from '../../shared/pm/coordinator'
 import { inMergeQueue, mergeAfterWake, mergeOrder, ordinal, queueOut } from '../../shared/pm/mergeQueue'
 import { awaitsHolder } from '../../shared/pm/blocked'
+import { MODEL_REFUSED, modelRefusal } from '../../shared/pm/refusal'
 import { caughtUpSettled, onEvent, reviewedCommit, waitsToMerge, type PlannedStep, type StepEvent } from '../../shared/pm/steps'
-import { LABEL, isLoginPrompt, refusedModelOf, linkedPr, prLink, taskPlan, trustKeys, waitOf, type LabelledTerminal, type Run, type Task } from '../../shared/pm/run'
+import { LABEL, hookGuards, isLoginPrompt, refusedModelOf, linkedPr, prLink, taskPlan, trustKeys, waitOf, type LabelledTerminal, type Run, type Task } from '../../shared/pm/run'
 import { PATH_SETUP } from './coreCreate'
 import { HerdrError } from './herdr'
 import { CoreError } from './core'
@@ -42,6 +43,7 @@ import { isPaused, type Project } from '../../shared/pm/project'
 import { noteBack, noteStall } from './pmStall'
 import { asksTrust } from './coreScreen'
 import { askedQuestion } from './pmRead'
+import { OPENCODE_ASK, opencodeAt, opencodePending } from './opencodeApi'
 import { showIds, shownTaskId } from '../../shared/pm/projectKey'
 import { killTerminal } from './pmProcs'
 import { wakeCoordinators } from './pmWakes'
@@ -83,7 +85,7 @@ export async function syncWaits(deps: PmLaunchDeps) {
     const run = runs.find(r => r.id === task.run)
     const term = run?.terminal && run.state !== 'ended' ? terminals.find(x => x.address === run.terminal) : undefined
     if (!term || term.state === 'finished') continue
-    if (task.state === 'working' && await refusedModel(deps, task, run!)) continue
+    if (task.state === 'working' && await refusedModel(deps, task, run!, term)) continue
     const kind = waitOf(term) ?? (trustAsked.has(run!.id) ? 'permission' : undefined)
     // A login prompt, not a permission: one login incident for the machine's account, the task waits for the engine.
     if (kind === 'permission' && (task.state === 'working' || task.waitKind === 'permission')) {
@@ -99,7 +101,12 @@ export async function syncWaits(deps: PmLaunchDeps) {
     // answer or an archive did not change it during the reads above.
     const set = (change: Partial<Task>) => store.updateTask(task.id, x => (sameWait(x, task) ? { ...x, ...change } : null))
     if (task.state === 'waiting' && task.waitKind === 'question' && kind === 'question' && asked && !task.question) { await set({ question: asked.full, replied: undefined }); continue }
-    if (task.state === 'working' && kind) await set({ state: 'waiting', waiting: (kind === 'permission' && msg) || (asked ? `${WAITS.question}: ${asked.line}` : WAITS[kind]), waitKind: kind, question: asked?.full, waitAt: Date.now(), ...(asked ? { replied: undefined } : {}) })
+    // An OpenCode wherdr started: the id of the permission request shown, for the one-tap answer
+    // (pmPermission); another one asked since then, the wait shows that one.
+    const api = kind === 'permission' && run!.program === 'opencode' ? opencodeAt(run!.terminal) : undefined
+    const shown = api ? (await opencodePending(api))?.identity?.slice(OPENCODE_ASK.length) : undefined
+    if (task.state === 'working' && kind) await set({ state: 'waiting', waiting: (kind === 'permission' && msg) || (asked ? `${WAITS.question}: ${asked.line}` : WAITS[kind]), waitKind: kind, waitAsk: shown, question: asked?.full, waitAt: Date.now(), ...(asked ? { replied: undefined } : {}) })
+    else if (task.state === 'waiting' && task.waitKind === 'permission' && shown && shown !== task.waitAsk) await set({ waiting: msg || WAITS.permission, waitAsk: shown })
     else if (!kind) await clearWait(store, task)
   }
 }
@@ -107,7 +114,7 @@ export async function syncWaits(deps: PmLaunchDeps) {
 // The agent's question or permission gone from its terminal: its task works
 // again; the answered question gone, the next one wakes the coordinator again.
 const goneWait = (task: Task): Partial<Task> | undefined =>
-  task.state === 'waiting' && (task.waitKind === 'question' || task.waitKind === 'permission') ? { state: 'working', waiting: undefined, waitKind: undefined, waitAt: undefined, answered: undefined, question: undefined }
+  task.state === 'waiting' && (task.waitKind === 'question' || task.waitKind === 'permission') ? { state: 'working', waiting: undefined, waitKind: undefined, waitAsk: undefined, waitAt: undefined, answered: undefined, question: undefined }
     : task.answered && task.state === 'working' ? { answered: undefined } : undefined
 const clearWait = async (store: PmStore, task: Task) => {
   const change = goneWait(task)
@@ -143,17 +150,29 @@ const sameWait = (fresh: Task, read: Task) => fresh.state === read.state && fres
 // the quick-exit retry never fires: the task waits with why, its coordinator
 // woken once (none: the user's). No retry, the same model would be refused again.
 const refused = new Set<string>() // runs already said to have refused their model
-async function refusedModel(deps: PmLaunchDeps, task: Task, run: Run, now = Date.now()) {
-  if (refused.has(run.id) || now - run.startedAt > 10 * 60_000) return false
+// Only an agent at rest (idle, done): a working one is not refusing, whatever its screen shows (WHR-831).
+async function refusedModel(deps: PmLaunchDeps, task: Task, run: Run, term: { status?: string | { state?: string } | null }, now = Date.now()) {
+  const state = typeof term.status === 'string' ? term.status : term.status?.state
+  if (state === 'working' || state === 'blocked' || refused.has(run.id) || now - run.startedAt > 10 * 60_000) return false
   const screen = String((await deps.call<{ text?: string }>('terminal.read', { terminal: run.terminal, lines: 30 }, 3000).catch(() => null))?.text || '')
   const named = refusedModelOf(screen)
   if (named === undefined) return false
   refused.add(run.id)
   const model = named || run.model || 'its default model'
-  const why = `The agent refused model ${model} (${run.program}): start it again with another model.`
+  const why = modelRefusal(model, run.program)
   const woken = await wakeCoordinators(deps, task, showIds(await deps.store.projects(), `${task.id} (${task.title}): ${why}`), now)
   await deps.store.logTask({ ...task, state: 'waiting', waiting: why, waitKind: undefined }, 'engine', `${why} ${woken.length ? `Woke ${woken.join(' and ')}.` : 'In Your turn.'}`)
   return true
+}
+
+// The user's Continue with the same model on a model refusal (often a false
+// one: the agent had done its work): the task works again where it stands, its
+// run never flagged again; a report it left is read as usual, so the next step runs.
+export async function continueModel(store: PmStore, id: string): Promise<Task> {
+  const task = await store.task(id)
+  if (!task || task.state !== 'waiting' || !MODEL_REFUSED.test(task.waiting ?? '')) throw new HerdrError('refused', 'The task does not wait on a model refusal')
+  if (task.run) refused.add(task.run)
+  return store.logTask({ ...task, state: 'working', waiting: undefined }, 'user', 'continued with the same model')
 }
 
 // A task with "after" starts once those tasks are done, within its
@@ -220,7 +239,8 @@ export async function startChained(deps: PmLaunchDeps, now = Date.now()) {
 // starts once a machine the project allows has room, one per machine and tick
 // (the next reading counts the new agent). Chained ones are startChained's. A wake's task
 // still holds to its autopilot (on, limits, hours, pace), an automation's to
-// the pace: over a limit it waits, with why; the autopilot off drops the hold.
+// the pace, a webhook's to the autopilot's limits and pace whether it is on or not:
+// over a limit it waits, with why; the autopilot off drops a wake's hold.
 export async function startHeld(deps: PmLaunchDeps, now = Date.now()) {
   const { store } = deps
   const projects = await store.projects(), started: string[] = [], machines = new Set<string>()
@@ -229,8 +249,10 @@ export async function startHeld(deps: PmLaunchDeps, now = Date.now()) {
     if (!p) return
     const pace = pacedStart(t, 'wake') ? await paceOf(store, p, t, now) : undefined
     // An engine start its machine was out of reach for: already decided, it only waits for a machine.
+    // A webhook's task: the engine's own start, held by the autopilot's limits and pace, its autopilot on or not.
+    const hooked = originOf(t) === 'webhook'
     const why = t.machineWait ? undefined : originOf(t) === 'automation' ? paceRefusal(pace?.verdict)
-      : await pilotOf(store, projects, p.key).then(o => coordinatorStartRefusal(o.ap, t, o.all, runs, now, true, { pace: pace?.verdict, holds: o.holds, every: o.every }))
+      : await pilotOf(store, projects, p.key).then(o => coordinatorStartRefusal(o.ap, t, o.all, runs, now, !hooked, { pace: pace?.verdict, engine: hooked, holds: o.holds, every: o.every }))
     if (why && /autopilot on/.test(why)) { await store.logTask({ ...t, held: undefined }, 'engine', `no longer held: ${why}`); return }
     const placed = why ? { hold: `Waits: ${why}` } : await placeFor(deps, t, { waits: pace?.waits })
     if ('hold' in placed) { if (placed.hold !== t.held) await store.saveTask({ ...t, held: placed.hold }); return }
@@ -455,7 +477,9 @@ export async function mechanicTick(deps: PmLaunchDeps, now = Date.now(), doing: 
   const projects = await store.projects(), runs = await store.runs()
   const made: { task: string, move: Move['kind'] }[] = []
   const seen: Seen[] = []
-  for (const each of await store.tasks()) {
+  const tasks = await store.tasks()
+  await prefetchPrs(deps, tasks, projects, runs, now).catch(() => {})
+  for (const each of tasks) {
     // One task's error is logged on it, once, and never stops the others' pass.
     const one = await followTask(deps, each, projects, runs, now).catch(async (e) => { await noteTaskError(store, each.id, e) })
     if (one) seen.push(one)
@@ -475,6 +499,7 @@ async function followTask(deps: PmLaunchDeps, task: Task, projects: Project[], r
   const { store } = deps
   if (task.state === 'todo' || task.step?.done) {
     prSeen.delete(task.id)
+    prReads.delete(task.id)
     if (task.queue) { const { queue: _, queueOut: __, ...t } = task; await store.saveTask(t) }
     return
   }
@@ -484,7 +509,7 @@ async function followTask(deps: PmLaunchDeps, task: Task, projects: Project[], r
   const p = projects.find(x => x.key === task.project)
   const t = p ? await store.workflow(p.key) : null
   if (!p || !t) { await noteCannotFollow(store, task, 'its project or workflow is missing'); return }
-  const run = runs.filter(r => r.task === task.id && r.role === 'worker').sort((a, b) => b.startedAt - a.startedAt)[0]
+  const run = workerOf(runs, task.id)
   if (!run) { await noteCannotFollow(store, task, 'it has no worker run'); return }
   const plan = taskPlan(t, task, p)
   // Before the machine is reached: work handed to a worker on a machine gone offline says so.
@@ -494,14 +519,18 @@ async function followTask(deps: PmLaunchDeps, task: Task, projects: Project[], r
   const sh = actionShell(deps, on)
   task = await noteIdle(deps, task, plan, runs, now)
   task = await noteFixWork(deps, task, plan, run, now)
-  const facts: MechFacts = { task, plan, guards: taskGuards(t, task.type), branch: run.branch, agentBusy: false, now }
+  const facts: MechFacts = { task, plan, guards: taskGuards(t, task.type, hookGuards(task)), branch: run.branch, agentBusy: false, now }
   if (task.state === 'waiting' && task.waitKind === 'auth') {
     facts.loggedIn = (await exec(deps, on, `${PATH_SETUP}\n${LOGIN_SCRIPT}`, [run.program]).catch(() => null))?.code === 0
-  } else if (task.step && plan.slice(0, task.step.at).some(s => s.action?.kind === 'github.pr')) {
-    const r = await sh(SCRIPT.prInfo, [run.worktree, run.branch])
+  } else if (readsPr(task, plan)) {
+    const r = await readPr(task, run, sh, now)
     const info = r.code === 0 ? readPrInfo(r.out) : undefined
     // Its action ran or started while the PR was read: this copy is old, the next tick follows it.
     if (await changed(deps, task)) return
+    // A GitHub rate limit: its card says when the PR is read again, its log says so once (and once when it passes).
+    const until = info ? undefined : limitUntil(r, now)
+    facts.task = task = await noteLimit(store, task, until)
+    if (until) { await noteCannotFollow(store, task); return }
     if (!info) { await noteCannotFollow(store, task, `could not read the PR: ${lastLine(r.out) || (r.code === 0 ? 'unreadable answer' : `exit ${r.code}`)}`); return }
     facts.pr = info.prs[0]
     facts.head = info.head
@@ -536,7 +565,7 @@ async function followTask(deps: PmLaunchDeps, task: Task, projects: Project[], r
   } else if (prLink(task)) {
     // A PR its worker opened (no PR step): read for its base only, the branch
     // line's; the one linked, not another PR of the branch. Not found: left as it was.
-    const link = prLink(task), r = await sh(SCRIPT.prInfo, [run.worktree, run.branch]).catch(() => null)
+    const link = prLink(task), r = await readPr(task, run, sh, now).catch(() => null)
     // Unreadable: read again next tick.
     const pr = linkedPr(r?.code === 0 ? readPrInfo(r.out)?.prs ?? [] : [], link)
     if (pr) facts.task = task = await keepPrBase(store, task, pr)
@@ -546,6 +575,94 @@ async function followTask(deps: PmLaunchDeps, task: Task, projects: Project[], r
   facts.task = task = await noteStall(deps, task, plan, runs, run.worktree, sh, now).catch(() => task)
   facts.task = task = await noteCannotFollow(store, task)
   return { facts, run, sh }
+}
+
+const workerOf = (runs: Run[], id: string) => runs.filter(r => r.task === id && r.role === 'worker').sort((a, b) => b.startedAt - a.startedAt)[0]
+// A task whose PR the engine follows: an earlier step of its workflow opens one.
+const readsPr = (task: Task, plan: PlannedStep[]) => !!task.step && plan.slice(0, task.step.at).some(s => s.action?.kind === 'github.pr')
+
+// The step's limited for a GitHub rate limit on the PR read (limitNote): saved
+// on the task as it is now, logged only when the wait starts or ends.
+async function noteLimit(store: PmStore, task: Task, until: number | undefined): Promise<Task> {
+  const n = task.step && limitNote(task.step.limited, until)
+  if (!n) return task
+  return (await store.updateTask(task.id, x => (x.step ? { ...x, step: { ...x.step, limited: n.limited } } : null), n.log ? { by: 'engine', text: n.log } : undefined)) ?? task
+}
+
+// Each task's last readable PR read, reused while its pace lasts (prPace) and
+// the task has not moved since: no new step, log line or branch. Work handed
+// to its agent is read each tick, to see the push. at: the tick it was read
+// (a read of this tick serves it, whatever its pace); same: reads in a row
+// that found the PR unchanged (print); group: its project and machine, whose
+// base tips (tips) say when a base moved.
+type Read = { at: number, until: number, mark: string, r: ShellResult, print: string, same: number, group?: string, base?: string }
+const prReads = new Map<string, Read>()
+const tips = new Map<string, string>()
+const markOf = (task: Task, run: Run) => JSON.stringify([task.step, task.log?.at(-1), run.worktree, run.branch])
+const fresh = (last: Read | undefined, task: Task, run: Run, now: number) =>
+  !!last && last.mark === markOf(task, run) && (last.at === now || (now < last.until && !task.step?.agent))
+function keepRead(task: Task, run: Run, r: ShellResult, now: number, group?: string) {
+  const info = r.code === 0 ? readPrInfo(r.out) : undefined
+  if (!info) return void prReads.delete(task.id)
+  const pr = info.prs[0], last = prReads.get(task.id)
+  const print = JSON.stringify([info.head, pr?.headRefOid, pr?.mergeStateStatus, pr?.baseRefName, pr?.merged, (pr?.statusCheckRollup ?? []).map(c => [c.name || c.context, c.status, c.conclusion, c.state])])
+  const same = last?.print === print ? last.same + 1 : 0
+  const pace = prPace(pr, info.head, Math.random(), { queue: task.queue, queueOut: task.queueOut, same })
+  prReads.set(task.id, { at: now, until: now + pace, mark: markOf(task, run), r, print, same, group: group ?? last?.group, base: pr?.baseRefName })
+}
+async function readPr(task: Task, run: Run, sh: Seen['sh'], now: number) {
+  const last = prReads.get(task.id)
+  if (fresh(last, task, run, now)) return last!.r
+  const r = await sh(SCRIPT.prInfo, [run.worktree, run.branch])
+  keepRead(task, run, r, now)
+  return r
+}
+
+// Before the tasks' pass (WHR-854): every task PR due this tick read in one
+// GraphQL call per project and machine (PR_BATCH branches a call), instead of
+// one gh pr list each. A branch with no open PR there, or a call that fails,
+// is read by readPr as before (prInfo: a merged PR, the commit it holds). A
+// base whose tip moved (a merge of the queue) has its other PRs read too, in a
+// second batch of the same tick: they never fall back to one read each.
+type Due = { task: Task, run: Run }
+async function prefetchPrs(deps: PmLaunchDeps, tasks: Task[], projects: Project[], runs: Run[], now: number) {
+  const groups = new Map<string, { sh: Seen['sh'], all: Due[] }>()
+  for (const task of tasks) {
+    if (task.state === 'todo' || !task.step?.started || task.step.done || task.parked || task.waitKind === 'auth' || actionRunning(task.id)) continue
+    const p = projects.find(x => x.key === task.project), t = p ? await deps.store.workflow(p.key) : null, run = workerOf(runs, task.id)
+    if (!p || !t || !run || !readsPr(task, taskPlan(t, task, p))) continue
+    let on: string | undefined
+    try { on = runOn(deps, run) } catch { continue }
+    const key = `${on ?? ''}|${task.project}`, g = groups.get(key) ?? { sh: actionShell(deps, on), all: [] }
+    g.all.push({ task, run })
+    groups.set(key, g)
+  }
+  for (const [key, g] of groups) {
+    const tried = new Set<string>()
+    const due = () => g.all.filter(x => !tried.has(x.task.id) && !fresh(prReads.get(x.task.id), x.task, x.run, now))
+    // Round 1: those due; round 2: those a base move made due in round 1.
+    for (let round = 0, todo = due(); round < 2 && todo.length; round++, todo = due()) {
+      for (const x of todo) tried.add(x.task.id)
+      for (let i = 0; i < todo.length; i += PR_BATCH) await batchPrs(g.sh, key, todo.slice(i, i + PR_BATCH), now)
+    }
+  }
+}
+async function batchPrs(sh: Seen['sh'], key: string, part: Due[], now: number) {
+  const r = await sh(SCRIPT.prBatch, [part[0]!.run.worktree, prBatchQuery(part.length), ...part.map(x => x.run.branch)]).catch(() => null)
+  const prs = r?.code === 0 ? readPrBatch(r.out, part.length) : undefined
+  for (const [j, { task, run }] of part.entries()) {
+    const found = prs?.[j]
+    if (!found) continue
+    const h = await sh(SCRIPT.head, [run.worktree]).catch(() => null)
+    if (h?.code !== 0) continue
+    const { baseTip, ...pr } = found, tip = `${key}|${pr.baseRefName}`
+    // The base moved: the PRs on it read earlier are due again (until 0), for round 2.
+    if (baseTip && tips.has(tip) && tips.get(tip) !== baseTip) {
+      for (const [id, read] of prReads) if (read.group === key && read.base === pr.baseRefName && !part.some(x => x.task.id === id)) prReads.set(id, { ...read, until: 0, same: 0 })
+    }
+    if (baseTip) tips.set(tip, baseTip)
+    keepRead(task, run, { code: 0, out: `${lastLine(h.out)}\n${JSON.stringify([pr])}` }, now, key)
+  }
 }
 
 // The task moved on since this copy was read (its step action started, ran or

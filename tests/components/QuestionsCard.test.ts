@@ -1,6 +1,7 @@
 // WHR-467: a `questions` card: one pick per question (or the user's own
 // words, or a key), then one Send for all; once answered, the reply shown.
 import { expect, it } from 'vitest'
+import { nextTick } from 'vue'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import QuestionsCard from '~/components/QuestionsCard.vue'
 
@@ -26,6 +27,25 @@ it('picks one answer per question, by tap, key or words, and sends them in one m
 
   expect(w.emitted('send')).toEqual([['1A Postgres\n2B No, remove it\n3 kernel']])
   expect(send().exists()).toBe(false) // no second Send
+  w.unmount()
+})
+
+// WHR-804: a letter pressed while Send has the focus (after the last pick)
+// changes the last question, never question 1.
+it('applies a letter typed on Send to the last question', async () => {
+  const two = items.slice(0, 2)
+  const w = await mountSuspended(QuestionsCard, { attachTo: document.body, props: { items: two, live: true, given: null } })
+  const key = async (key: string) => {
+    (document.activeElement as HTMLElement).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }))
+    await nextTick()
+  }
+  ;(w.find('[data-testid="questions-opt-0-0"]').element as HTMLElement).focus()
+  await key('a')
+  await key('b')
+  expect(document.activeElement).toBe(w.find('[data-testid="questions-send"]').element)
+  await key('a')
+  expect(w.find('[data-testid="questions-opt-0-0"]').attributes('aria-pressed')).toBe('true')
+  expect(w.find('[data-testid="questions-opt-1-0"]').attributes('aria-pressed')).toBe('true')
   w.unmount()
 })
 

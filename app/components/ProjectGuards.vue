@@ -16,7 +16,7 @@ const form = reactive({ protected: [] as string[], merge: { ...DEFAULT_MERGE } }
 const adding = ref('')
 let filling = false
 const reset = (g: Guards = {}) => { filling = true; Object.assign(form, { protected: [...(g.protected ?? [])], merge: { ...DEFAULT_MERGE, ...g.merge } }); filling = false }
-watch(() => props.workflow.guards, g => reset(g), { immediate: true })
+
 
 // The guards the form says, keeping what it does not show (contributorPrs).
 const draft = computed<Guards>(() => ({ ...props.workflow.guards, protected: [...form.protected], merge: { ...form.merge } }))
@@ -42,6 +42,8 @@ const auto = useAutosave(async () => {
   await api('/api/pm/project-guards', { key: props.project.key, guards: draft.value })
   emit('changed')
 })
+// The workflow read again: refills the form, but never while a save runs or waits (it would drop a newer change).
+watch(() => props.workflow.guards, (g) => { if (!auto.dirty.value) reset(g) }, { immediate: true })
 watch(() => JSON.stringify(form.protected), () => { if (!filling) auto.change('protected', true) }, { flush: 'sync' })
 for (const r of ROWS) watch(() => form.merge[r.k], () => { if (!filling) auto.change(`merge-${r.k}`, true) }, { flush: 'sync' })
 </script>

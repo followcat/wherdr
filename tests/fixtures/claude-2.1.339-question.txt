@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.339
+▝▜██████▀  Opus 5.5 with medium effort · Claude API
+ ▝▝   ▝▝   ~/project
+
+⚠ Your login expires in 2 days · run /login to renew
+
+❯ Use the AskUserQuestion tool to ask me one single-choice question: which fruit I prefer, options Apple,
+  Pear, Banana, each with a short description. Nothing else.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Fruit
+
+  Which fruit do you prefer?
+  ❯ 1. Apple
+       Crisp and sweet-tart, good for snacking.
+    2. Pear
+       Soft and juicy, with a mild, sweet flavor.
+    3. Banana
+       Creamy and sweet, easy to eat on the go.
+    4. Type something else
+
+  ↑/↓ to navigate · Enter to select · Esc to cancel

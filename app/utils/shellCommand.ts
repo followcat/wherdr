@@ -58,8 +58,8 @@ export function inlineCommand(code: string): string | null {
 }
 
 // Agents whose input runs "!"-prefixed text as a shell command in their own
-// terminal: Claude Code (bash mode), Codex and omp ("$" is omp's Python).
-const BANG_AGENTS: Record<string, true> = { claude: true, codex: true, omp: true }
+// terminal: Claude Code (bash mode), Codex, omp ("$" is omp's Python) and pi.
+const BANG_AGENTS: Record<string, true> = { claude: true, codex: true, omp: true, pi: true }
 export const canRunCommands = (agent: string | null | undefined) => Boolean(BANG_AGENTS[agent || ''])
 
 // Message that runs the command in the agent's shell mode, or null when the

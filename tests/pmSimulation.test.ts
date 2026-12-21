@@ -110,6 +110,8 @@ describe('engine simulation', () => {
     expect(main('src/shared.txt').split('\n').sort()).toEqual(['from WH-2', 'from WH-3', 'shared'])
     expect(main('src/d.txt')).toBe('fixed')
     expect(main('docs/llms.txt')).toContain('[A](docs/a.md)')
+    // GitHub's quota: about two gh calls a minute for four tasks (WHR-796).
+    expect(world.gh.calls / ticks).toBeLessThan(2.5)
     // Never without an owner, a running action or a written reason past the sentinel's limit.
     for (const id of ids) expect(worst[id], `${id} unowned`).toBeLessThanOrEqual(SENTINEL_MS + TICK)
     // Its log never silent while it waits longer than an action may hold it (the hung merge), and a tick to say so.

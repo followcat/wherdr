@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { DATA_DIR } from './env'
+import { writeFileAtomicSync } from './atomicWrite'
 
 export interface Submitting { id: string, terminal: string, machine?: string, pane?: string, text: string, at: number }
 export const SUBMITTING_TTL_MS = 120_000
@@ -22,10 +23,7 @@ function load(): Submitting[] {
 
 function save(list: Submitting[]) {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true })
-    const tmp = `${FILE}.${process.pid}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(list), { mode: 0o600 })
-    fs.renameSync(tmp, FILE)
+    writeFileAtomicSync(FILE, JSON.stringify(list))
   } catch { /* a note lost only means no resume after a restart */ }
 }
 

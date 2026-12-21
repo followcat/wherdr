@@ -1,11 +1,15 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPmStore } from '../server/utils/pmStore'
 import { startTask, type PmLaunchDeps } from '../server/utils/pmLaunch'
 import { mechanicTick } from '../server/utils/pmMechanic'
 import { sentinelTick } from '../server/utils/pmSentinel'
+import { actionRunning, actionsSettled, startAction } from '../server/utils/pmBoard'
+import { resetGhBudget } from '../server/utils/ghBudget'
+import { cardOf, cardStatus } from '../shared/pm/board'
+import { taskPlan } from '../shared/pm/run'
 import { READ_HOLD, SENTINEL_MS } from '../shared/pm/sentinel'
 import type { Task } from '../shared/pm/run'
 import type { Template } from '../shared/pm/workflow'
@@ -25,7 +29,8 @@ describe('engine liveness', () => {
   afterEach(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
 
   // Two tasks at their merge step; prInfo(branch) answers each task's PR read.
-  async function setup(prInfo: (branch: string) => { code: number, text: string } = () => ({ code: 1, text: '' })) {
+  // batch(branches): the batched read's answer (SCRIPT.prBatch), when given; head: the worktrees' commit.
+  async function setup(prInfo: (branch: string) => { code: number, text: string } = () => ({ code: 1, text: '' }), batch?: (branches: string[]) => string, head = '') {
     const store = createPmStore(dir)
     await store.setEnabled(true)
     await store.saveTemplate(flow)
@@ -35,7 +40,9 @@ describe('engine liveness', () => {
     const call = async (method: string, p: Record<string, unknown>) => {
       if (method === 'machine.exec') {
         const [, , script, , , branch] = p.argv as string[]
+        if (batch && script!.includes('-F owner=')) return out(0, batch((p.argv as string[]).slice(6)))
         if (script!.includes('gh pr list')) { const r = prInfo(String(branch)); return out(r.code, r.text) }
+        if (head && /git rev-parse HEAD$/.test(script!)) return out(0, head)
         if (script!.includes('command -v')) return out(0, 'claude')
         if (script!.includes('$HOME')) return out(0, '/home/u')
         return out(0, '')
@@ -66,6 +73,31 @@ describe('engine liveness', () => {
     expect((await log('WH-1')).filter(l => l.includes('the engine hit an error on this task: herdr-core went away'))).toHaveLength(1)
     expect((await store.task('WH-2'))!.held).toBe(`${READ_HOLD}could not read the PR: gh: HTTP 502`)
     expect((await log('WH-2')).filter(l => l.startsWith(READ_HOLD))).toHaveLength(1)
+  })
+
+  // WHR-854: the tasks' PRs are read in one batched call; a base that moves
+  // has its quiet PRs read in a second batch of the same tick, never one by one.
+  it('reads the PRs whose base moved in a second batch of the same tick, not one gh read each', async () => {
+    resetGhBudget()
+    let tip = 'tip1'
+    const calls: string[] = []
+    const node = (branch: string) => ({ url: `https://pr/${branch}`, baseRefName: 'v3', headRefOid: 'abc', mergeStateStatus: 'BLOCKED', baseRef: { target: { oid: tip } },
+      // WH-1's checks run (read each tick); WH-2 is green and quiet (read every few minutes).
+      tip: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [branch.endsWith('WH-1') ? { name: 'ci', status: 'IN_PROGRESS' } : { name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }] } } } }] } })
+    const batch = (branches: string[]) => {
+      calls.push(`batch ${branches.map(b => b.slice(-4)).join(' ')}`)
+      return JSON.stringify({ data: { repository: Object.fromEntries(branches.map((b, i) => [`p${i}`, { nodes: [node(b)] }])) } })
+    }
+    const { deps } = await setup((branch) => { calls.push(`prInfo ${branch.slice(-4)}`); return { code: 1, text: '' } }, batch, 'abc')
+    const t0 = Date.now()
+    for (let i = 0; i < 3; i++) await mechanicTick(deps, t0 + i * 1000) // the queue's log lines settle
+    calls.length = 0
+    await mechanicTick(deps, t0 + 3000)
+    expect(calls).toEqual(['batch WH-1']) // only the PR whose checks run is due
+    calls.length = 0
+    tip = 'tip2' // a merge moved v3
+    await mechanicTick(deps, t0 + 4000)
+    expect(calls).toEqual(['batch WH-1', 'batch WH-2'])
   })
 
   it('gives back a spent merge move once, backs off, and wakes the coordinator once', async () => {
@@ -103,5 +135,47 @@ describe('engine liveness', () => {
       expect(after.log!.at(-1)!.text).toContain('cleared its running mark (running its action again failed: refused)')
     }
     expect((await store.task('WH-2'))!.step!.tries?.merge).toBe(1)
+  })
+
+  it('leaves a merge waiting out a long GitHub rate limit alone past its 30-minute hold: no wake, no rerun, the card says when it goes on', async () => {
+    resetGhBudget()
+    let limited = true
+    const merged = `abc\n${JSON.stringify([{ url: 'https://pr/1', baseRefName: 'v3', headRefOid: 'abc', merged: true }])}`
+    const { store, deps, at } = await setup(() => (limited ? { code: 1, text: 'You have exceeded a secondary rate limit. Retry-After: 2400' } : { code: 0, text: merged }))
+    await at('WH-2', { state: 'waiting', waiting: 'asked' })
+    await at('WH-1', { step: { ...(await store.task('WH-1'))!.step!, acting: true } })
+    // The store's writes are real (fsync): each fake millisecond leaves them a few real ones.
+    const realTimeout = globalThis.setTimeout
+    const until = async (done: () => Promise<boolean> | boolean) => {
+      for (let i = 0; i < 1000 && !await done(); i++) { await new Promise(r => realTimeout(r, 5)); await vi.advanceTimersByTimeAsync(1) }
+    }
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    try {
+      const t0 = Date.now()
+      startAction(deps, 'WH-1')
+      // Asleep once the limit is on its card (its save done).
+      await until(async () => !!(await store.task('WH-1'))!.step!.limited)
+      await until(() => vi.getTimerCount() > 0)
+      await vi.advanceTimersByTimeAsync(31 * 60_000)
+      expect(actionRunning('WH-1')).toBe(true)
+      const woken: string[] = []
+      expect(await sentinelTick(deps, Date.now() + SENTINEL_MS, { wake: async (_t, why) => { woken.push(why); return ['c'] } })).toEqual([])
+      await mechanicTick(deps)
+      const task = (await store.task('WH-1'))!
+      expect(task.held).toBeUndefined()
+      expect(task.step!.limited! - t0).toBeGreaterThanOrEqual(2_400_000)
+      expect(task.step!.limited! - t0).toBeLessThan(2_460_000)
+      expect(cardStatus(cardOf(task, taskPlan(flow, task), []))?.text).toMatch(/^Waiting for GitHub's limit, retries at \d\d:\d\d$/)
+      // The limit over: it goes on by itself and ends merged, the card's line gone.
+      limited = false
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      let settled = false
+      void actionsSettled().then(() => { settled = true })
+      await until(() => settled)
+      const done = (await store.task('WH-1'))!
+      expect(done.step!.at).toBe(4)
+      expect(done.step!.limited).toBeUndefined()
+      expect(woken).toEqual([])
+    } finally { vi.useRealTimers() }
   })
 })

@@ -1,6 +1,7 @@
 // Global app state: live agents (WebSocket /ws/events), device
 // settings, lock, API calls. Module singletons (client app).
 import { createSocketProbe } from '~/utils/socketProbe'
+import { backoff } from '~/utils/backoff'
 import { DESK_QUERY, SIDE_PANEL_QUERY, SLIM_QUERY, TABLET_QUERY, provesHardwareKeyboard } from '~/utils/layoutMode'
 import type { AppConfig, AuthStatus, HerdrState, MachineConfig, MachineInfo, Pane, Quotas } from '#shared/types'
 import { LOCAL, splitId } from '#shared/ids'
@@ -14,6 +15,7 @@ import { leaseFromStatus, mayReadOffline, readOfflineAccess, setOfflineAccess, t
 import { activeTerminalRenderer, parseTerminalRenderer } from '~/utils/terminalRenderer'
 import type { ActiveTerminalRenderer } from '~/utils/terminalRenderer'
 import { settleState } from '#shared/stateReady'
+import { applyPanesFrame, isPanesFrame } from '#shared/stateFrames'
 import { READY_SORTS, type ReadySort } from '#shared/spaces'
 import { DEADLINE_WARNING_MS } from '#shared/sessionLimit'
 import { effectiveTypingSpeed, encryptedTextActive, parseTypingSettings } from '~/utils/typewriter'
@@ -33,24 +35,12 @@ import { flag, settingsSync, syncedRef } from './useSyncedSettings'
 import type { SettingsMap } from '#shared/settings'
 import type { QuotaDisplay } from '~/utils/quotas'
 import type { ContentWidth } from '~/utils/contentWidth'
+import { safeStorage } from '~/utils/safeStorage'
 import { PHONE_KEY_HIDDEN_KEY, PHONE_KEY_ORDER_KEY, readHiddenKeys, readKeyOrder, writeHiddenKeys, writeKeyOrder, type PhoneKeyId } from '~/utils/keybarOrder'
 import { smoothTouchDefault } from '~/utils/smoothTouch'
 import { terminalIdentity, terminalPark } from '~/utils/terminalPark'
 
-const ls = {
-  get(k: string) {
-    try { return localStorage.getItem(k) }
-    catch { return null }
-  },
-  set(k: string, v: string) {
-    try { localStorage.setItem(k, v) }
-    catch { /* stockage indisponible */ }
-  },
-  remove(k: string) {
-    try { localStorage.removeItem(k) }
-    catch { /* storage unavailable */ }
-  },
-}
+const ls = safeStorage
 
 export const herdrState = shallowRef<HerdrState>({ ok: false, workspaces: [], panes: [] })
 let fullState: HerdrState = herdrState.value
@@ -205,6 +195,7 @@ export function refreshTerminalRenderStatus() {
 }
 if (import.meta.client) {
   window.addEventListener('storage', (event) => {
+    if (event.key === 'fontSize') fontSize.value = Number(event.newValue) || 12
     if (event.key === 'smoothTouchScrolling') smoothTouchScrolling.value = smoothTouchDefault(event.newValue, coarsePointer)
     if (event.key === PHONE_KEY_ORDER_KEY) phoneKeyOrder.value = readKeyOrder(event.newValue)
     if (event.key === PHONE_KEY_HIDDEN_KEY) phoneKeyHidden.value = readHiddenKeys(event.newValue)
@@ -258,6 +249,9 @@ watch(herdrState, (s) => {
 // (utils/layoutMode.ts).
 export const desk = ref(false)
 export const slim = ref(false)
+// The list docked as a full sidebar (HomeView.vue): its Tasks to review card is on screen, so
+// the board hides its own To review button.
+export const listDocked = ref(false)
 // Room for Settings beside the conversation (≥ 1280 px, utils/settingsPanel.ts).
 export const sidePanelRoom = ref(false)
 // The panel's "Open full page": the next move to /settings stays a page.
@@ -505,6 +499,8 @@ export async function loadConfig() {
 
 // ---------------------------------------------------------------- live state
 let evWs: WebSocket | null = null
+// The last state received on this socket, as sent: the next panes frame applies to it.
+let evRaw: HerdrState | null = null
 let evRetry = 0
 // Reconnection after a cut: the server may have restarted (see settleState).
 let everOpen = false
@@ -554,8 +550,9 @@ function normalize(s: HerdrState): HerdrState {
   // A question on screen (e.g. Codex's folder trust, which Herdr
   // sees as "idle"): for the user, the agent is waiting for their answer.
   // Same for a recognized waiting screen (Codex hooks, login…).
-  for (const p of s.panes) if (((p.prompt && p.prompt.options) || knownScreen(p)) && p.status !== 'working') p.status = 'blocked'
-  return s
+  // A copy: the state received stays as sent, the next frame applies to it.
+  const blocked = (p: Pane) => ((p.prompt && p.prompt.options) || knownScreen(p)) && p.status !== 'working'
+  return { ...s, panes: s.panes.map(p => (blocked(p) ? { ...p, status: 'blocked' as const } : p)) }
 }
 
 // Each push carries every pane. A pane whose content did not change keeps its
@@ -616,6 +613,7 @@ export function connectEvents() {
   eventProbe.cancel()
   const ws = new WebSocket(`${wsBase()}/ws/events`)
   evWs = ws
+  evRaw = null
   // A CONNECTING socket fires nothing: no open, no close, no retry. If the
   // network is not actually back yet, the handshake hangs and the app would
   // sit offline forever -- close it on a deadline so onclose retries.
@@ -660,7 +658,14 @@ export function connectEvents() {
       if (docEvents.receive(data)) return
       // Lock turned off: the server dropped every push subscription, this device posts its own again.
       if (data?.type === 'push-resubscribe') { syncPushLanguage().catch(() => {}); return }
-      const got = paneReuse.reuse(normalize(data) as HerdrState)
+      // After the whole state on connect, only what changed (shared/stateFrames.ts).
+      if (isPanesFrame(data)) {
+        if (!evRaw) { reconnectEvents(); return }
+        evRaw = applyPanesFrame(evRaw, data)
+      }
+      else if (Array.isArray(data?.panes)) evRaw = data as HerdrState
+      else return
+      const got = paneReuse.reuse(normalize(evRaw))
       // Server just restarted, state still partial: we keep the whole
       // display, the "reconnecting" banner stays in place.
       const state = settleState(lastStateAt ? fullState : null, got, Date.now() < settleUntil)
@@ -688,7 +693,7 @@ export function connectEvents() {
     if (locked.value) return
     setNetDown(true)
     // A restarting server is retried every half second, to be back as soon as it is.
-    evTimer = setTimeout(connectEvents, restarting() ? 500 : Math.min(8000, 500 * 2 ** evRetry++))
+    evTimer = setTimeout(connectEvents, restarting() ? 500 : backoff(500, 8000, evRetry++))
   }
 }
 export function retryEvents() {

@@ -2,16 +2,15 @@
 // link to in folders (plans/x.md), and .log.jsonl, every change with who made
 // it. `wherdr alfred notes …` and `wherdr pm notes …` run here: Alfred and
 // every coordinator read and write every scope; a coordinator's default scope
-// is the home tab its project shows in (shared/notes.ts).
-import { randomUUID } from 'node:crypto'
+// is its own project (shared/notes.ts).
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { MAX_FILE, filePath, noteBody, noteId, noteLinks, noteTabs, noteText, projectScopes, readNote, resolveScope, scopeName, slug, type Note, type NoteScope, type NotesCommand } from '../../shared/notes'
-import { groupedBarItems, readBarList, readMachineGroups } from '../../app/utils/machineBar'
-import { readProjectTabs } from '../../shared/settings'
+import { MAX_FILE, filePath, noteBody, noteId, noteLinks, noteTabs, noteText, projectNoteTabs, projectScope, readNote, resolveScope, scopeName, slug, type Note, type NoteScope, type NotesCommand } from '../../shared/notes'
+import { groupedBarItems, readBarList, readMachineGroups, readProjectGroups } from '../../app/utils/machineBar'
 import type { Project } from '../../shared/pm/project'
 import type { MachineInfo } from '../../shared/types'
 import { DATA_DIR } from './env'
+import { writeFileAtomic } from './atomicWrite'
 import { HerdrError } from './herdr'
 import { loadSettings, readSettings } from './settings'
 
@@ -31,18 +30,9 @@ export function notesStore(folder = path.join(DATA_DIR, 'notes')) {
     if (!full.startsWith(dir + path.sep)) throw new HerdrError('bad_input', 'Outside the notes folder')
     return full
   }
-  // A whole file at once, through a temporary file of its own. fresh: only
-  // when the file does not exist yet (false when it does).
-  const write = async (rel: string, text: string, fresh = false) => {
-    const full = at(rel), tmp = `${full}.${randomUUID()}.tmp`
-    await fs.mkdir(path.dirname(full), { recursive: true })
-    await fs.writeFile(tmp, text)
-    try {
-      if (!fresh) { await fs.rename(tmp, full); return true }
-      try { await fs.link(tmp, full); return true }
-      catch (e) { if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false; throw e }
-    } finally { await fs.rm(tmp, { force: true }) }
-  }
+  // A whole file at once, durably (atomicWrite.ts). fresh: only when the file
+  // does not exist yet (false when it does).
+  const write = (rel: string, text: string, fresh = false) => writeFileAtomic(at(rel), text, { mode: 0o666, exclusive: fresh })
   const exists = (rel: string) => fs.access(at(rel)).then(() => true, () => false)
   const log = async (by: string, action: string, what: string) => {
     await fs.mkdir(dir, { recursive: true })
@@ -115,7 +105,7 @@ export type NotesStore = ReturnType<typeof notesStore>
 
 // Who runs the command: Alfred, or a project's coordinator (its project sets
 // the default scope of notes add).
-export interface NotesWriter { by: string, project?: Pick<Project, 'key' | 'machine' | 'machines' | 'paused'> }
+export interface NotesWriter { by: string, project?: Pick<Project, 'key'> }
 
 // machines: Herdr's machines, for the machines shown as their own home tab
 // (the bar's items the user has not taken off it).
@@ -133,22 +123,20 @@ export async function homeTabs(settingsFile?: string, machines: readonly Machine
   return { s, groups, label, tabs }
 }
 
-export async function runNotes(store: NotesStore, cmd: NotesCommand, input: unknown, who: NotesWriter, settingsFile?: string, machines: readonly MachineInfo[] = []) {
-  const { s, groups, label, tabs } = await homeTabs(settingsFile, machines, loadSettings)
-  const name = (scope: string) => scopeName(scope, tabs, label)
+// projects: every project (its fixed key, its shown one), for the project tabs
+// a note may be scoped to, each project and project group.
+export async function runNotes(store: NotesStore, cmd: NotesCommand, input: unknown, who: NotesWriter, settingsFile?: string, machines: readonly MachineInfo[] = [], projects: readonly Pick<Project, 'key' | 'label'>[] = []) {
+  const { s, label, tabs } = await homeTabs(settingsFile, machines, loadSettings)
+  const projectGroups = readProjectGroups(s.projectGroups ?? null)
+  const projectTabs = projectNoteTabs([...projectGroups.map(g => g.id), ...projects.map(p => p.key)], projectGroups, k => projects.find(p => p.key === k)?.label ?? k)
+  const name = (scope: string) => scopeName(scope, [...tabs, ...projectTabs], label)
   const scopeOf = (raw: string) => {
-    const r = resolveScope(raw, tabs)
+    const r = resolveScope(raw, tabs, projectTabs)
     if (typeof r !== 'string') throw new HerdrError('bad_input', r.error)
     return r
   }
-  // The default: all for Alfred; for a coordinator, the home tab its project
-  // shows in (all when it shows in every tab or none); several: it names one.
-  const defaultScope = () => {
-    if (!who.project) return 'all'
-    const mine = projectScopes(who.project, readProjectTabs(s.projectTabs)[who.project.key], groups, tabs)
-    if (mine.length <= 1 || mine[0] === 'all') return mine[0] ?? 'all'
-    throw new HerdrError('bad_input', `Name the scope: --scope ${mine.map(name).join('|')}`)
-  }
+  // The default: all for Alfred, its own project for a coordinator.
+  const defaultScope = () => (who.project ? projectScope(who.project.key) : 'all')
   const shown = (n: Note) => ({ ...n, scope: name(n.scope) })
   const lines = async () => {
     const body = noteBody(input)

@@ -32,7 +32,17 @@ export function viewportMoving(withinMs: number) {
   return Date.now() - movedAt < withinMs
 }
 
-export function layout() {
+// A field the on-screen keyboard can be open for.
+function editable(el: Element | null): boolean {
+  if (!(el instanceof HTMLElement)) return false
+  if (el.isContentEditable || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return true
+  return el.tagName === 'INPUT'
+    && !/^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/.test((el as HTMLInputElement).type)
+}
+
+// resync: no field holds the focus, so no keyboard whatever a stale visual
+// viewport still says.
+export function layout(resync = false) {
   const vv = window.visualViewport
   const h = vv ? vv.height : window.innerHeight
   const top = vv ? vv.offsetTop : 0
@@ -45,7 +55,7 @@ export function layout() {
     fullH.h = 0
   }
   fullH.h = Math.max(fullH.h, h, window.innerHeight)
-  const kb = fullH.h - h > 120
+  const kb = fullH.h - h > 120 && !(resync && !editable(document.activeElement))
   kbOpen.value = kb
   // A shrink this large only resembles a soft-keyboard open — it cannot be
   // told apart from one here, so geometry must stay bookkeeping and never
@@ -93,6 +103,18 @@ export function checkShortBottom() {
     standalone && portrait && !kb && safeTop > 20 && missing >= safeTop - 4)
 }
 
+// iOS resumes a web app from the background, or closes its keyboard, without
+// always firing a visualViewport resize, and updates the viewport late: re-read
+// it now, on the next frame and once the keyboard's animation is over. Not at
+// once on a focusout: the focus may be on its way to the next field.
+let resyncTimer: ReturnType<typeof setTimeout> | undefined
+function resync(now = true) {
+  if (now) layout(true)
+  requestAnimationFrame(() => layout(true))
+  clearTimeout(resyncTimer)
+  resyncTimer = setTimeout(() => layout(true), 300)
+}
+
 let installed = false
 export function installViewport() {
   if (installed) return
@@ -100,9 +122,15 @@ export function installViewport() {
   checkShortBottom()
   layout()
   window.addEventListener('resize', checkShortBottom)
-  window.addEventListener('resize', layout)
+  const relayout = () => layout()
+  window.addEventListener('resize', relayout)
   if (window.visualViewport) {
-    window.visualViewport.addEventListener('resize', layout)
-    window.visualViewport.addEventListener('scroll', layout)
+    window.visualViewport.addEventListener('resize', relayout)
+    window.visualViewport.addEventListener('scroll', relayout)
   }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') resync()
+  })
+  window.addEventListener('pageshow', () => resync())
+  document.addEventListener('focusout', e => { if (editable(e.target as Element)) resync(false) })
 }

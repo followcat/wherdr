@@ -11,15 +11,12 @@ import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { ChatItem, ChatResponse, ModelInfo } from '../../shared/types'
-import { excerpt, matchAt } from '../../shared/searchText'
 import { type MachineFs, localFs } from './fsx'
-import { HerdrError } from './herdr'
 import { HERMES_POLICY_PREFIX, type HermesMessage, type HermesSession, hermesLineage, hermesVisible, parseHermes } from './hermesParse'
 import { HERMES_ENVIRON_SH, type HermesEnv, hermesHome, hermesNodeEnviron, hermesToolbarSession, hermesTuiSession, parseEnviron } from './hermesSessions'
-import { ompModelLabel } from './models'
 import { type DatabaseSyncCtor, SQLITE_UNSUPPORTED, databaseSyncCtor, decodeSqliteText, isSqliteUnsupported, sqliteTextAsBlob } from './sqliteDb'
-import { type PageOptions, type PageStep, hash12, pageSteps } from './stepPages'
-import { isMissing } from './transcripts'
+import { type PageOptions, type PageStep, hash12 } from './stepPages'
+import { createChatReplies, isMissing, modelInfo, remember, searchSteps } from './transcriptReader'
 
 // A pane's conversation: its profile's database and the session id it shows;
 // `python` is the interpreter running that Hermes (remote reads), else python3.
@@ -28,7 +25,6 @@ export interface HermesLoc { db: string, session: string, python?: string }
 interface HermesDoc { steps: PageStep[], size: number, gen: string, model: string | null }
 type Query = [sql: string, params: unknown[]]
 
-const CACHE_ENTRIES = 8
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 
 // Sessions of the conversation (the session id, twice) plus the lineage of its
@@ -114,14 +110,8 @@ export function createHermesTranscripts({ fs = localFs, sqlite }: {
   sqlite?: DatabaseSyncCtor | null
 } = {}) {
   const docs = new Map<string, { stamp: string, doc: HermesDoc }>()
-  const lastGood = new Map<string, string>()
+  const reply = createChatReplies('Hermes')
   const oldSchema = new Set<string>()
-
-  function remember<T>(cache: Map<string, T>, key: string, value: T) {
-    cache.delete(key)
-    cache.set(key, value)
-    if (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value!)
-  }
 
   async function local(db: string, list: Query[]): Promise<unknown[][]> {
     if (sqlite === null) throw Object.assign(new Error('node:sqlite is not available'), { code: SQLITE_UNSUPPORTED })
@@ -208,45 +198,19 @@ export function createHermesTranscripts({ fs = localFs, sqlite }: {
     return doc
   }
 
-  async function chat(loc: HermesLoc, opts: PageOptions = {}): Promise<ChatResponse> {
-    const key = `${loc.db}|${loc.session}`
-    try {
-      const doc = await load(loc)
-      if (!doc) return { available: false, reason: 'not_found' }
-      const reply = { ...pageSteps(doc.steps, { file: loc.session, size: doc.size, gen: doc.gen }, opts), session: loc.session }
-      if (opts.before == null && reply.token) remember(lastGood, key, reply.token)
-      return reply
-    } catch (e) {
-      if (isMissing(e)) return { available: false, reason: 'not_found' }
-      if (isSqliteUnsupported(e)) return { available: false, reason: 'unsupported' }
-      // A read that failed (a busy or moving database): an unchanged client keeps its view.
-      if (opts.before == null && opts.since && lastGood.get(key) === opts.since) {
-        return { available: true, session: loc.session, file: loc.session, token: opts.since, unchanged: true }
-      }
-      throw new HerdrError('internal', 'Unable to read Hermes conversation')
-    }
-  }
+  // A read that failed (a busy or moving database): an unchanged client keeps its view.
+  const chat = (loc: HermesLoc, opts: PageOptions = {}): Promise<ChatResponse> =>
+    reply(`${loc.db}|${loc.session}`, { session: loc.session, file: loc.session }, opts, () => load(loc), e =>
+      isMissing(e) ? { available: false, reason: 'not_found' } : isSqliteUnsupported(e) ? { available: false, reason: 'unsupported' } : undefined)
 
   async function search(loc: HermesLoc, text: string, deadline: number) {
     const doc = Date.now() < deadline ? await load(loc).catch(e => { if (isMissing(e) || isSqliteUnsupported(e)) return null; throw e }) : null
-    const hits: { role: 'user' | 'assistant', text: string, excerpt: string, ts: string | null, offset: number }[] = []
-    const steps = doc?.steps || []
-    for (let i = steps.length - 1; i >= 0; i--) {
-      if (Date.now() >= deadline) return { hits, limited: true, kind: 'hermes' }
-      for (const item of steps[i]!.items) {
-        if (item.role !== 'user' && item.role !== 'assistant') continue
-        const at = matchAt(item.text || '', text)
-        if (at < 0) continue
-        hits.push({ role: item.role, text: item.text!.slice(0, 180), excerpt: excerpt(item.text!, at, 120, text), ts: item.ts ?? null, offset: steps[i]!.idx })
-        if (hits.length === 8) return { hits, limited: i > 0, kind: 'hermes' }
-      }
-    }
-    return { hits, limited: !doc && Date.now() >= deadline, kind: 'hermes' }
+    return doc ? searchSteps(doc.steps, text, deadline, 'hermes') : { hits: [], limited: Date.now() >= deadline, kind: 'hermes' }
   }
 
   async function model(loc: HermesLoc): Promise<ModelInfo | null> {
     const doc = await load(loc).catch(() => null)
-    return doc?.model ? { id: doc.model, label: ompModelLabel(doc.model) } : null
+    return modelInfo(doc?.model)
   }
 
   return { chat, search, model }

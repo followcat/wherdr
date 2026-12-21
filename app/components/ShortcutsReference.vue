@@ -2,11 +2,11 @@
 // Shared keyboard shortcut reference: those of the table
 // (utils/shortcuts.ts) and those a component owns, grouped by place.
 // `editable` (Settings › Shortcuts): Change / Reset per row of the table.
-import { type ShortcutId, FIXED_SHORTCUTS, bindingFromEvent, bindingKbds, findConflict, reservedReason, sameKeys, tableKbds, SHORTCUTS } from '~/utils/shortcuts'
+import { type ShortcutId, FIXED_SHORTCUTS, bindingFromEvent, bindingKbds, findConflict, isMacAgent, platformKbds, reservedReason, sameKeys, tableKbds, SHORTCUTS } from '~/utils/shortcuts'
 import { activeShortcuts, shortcutBindings, shortcutKbds, shortcutRecording } from '~/composables/useShortcuts'
 
 const props = defineProps<{ editable?: boolean }>()
-const mac = /Macintosh|Mac OS X|iPhone|iPad/.test(navigator.userAgent)
+const mac = isMacAgent(navigator.userAgent)
 const ARROWS = ['arrowleft', 'arrowright', 'arrowup', 'arrowdown']
 type Row = { label: string, keys: string[][], id?: ShortcutId, v2?: true }
 type Group = { title: string, rows: Row[] }
@@ -116,12 +116,12 @@ onBeforeUnmount(stop)
             {{ r.label }}
             <small v-if="props.editable && recording && recording === r.id" class="shortcut-note" :class="{ warn: problem }" role="status">{{ problem || tl('Press the new keys (Escape to cancel)') }}</small>
             <small v-else-if="props.editable && !changeable(r)" class="shortcut-note">{{ r.id === 'stop' ? tl('Reserved: Escape belongs to the agent and windows') : tl('Reserved') }}</small>
-            <small v-else-if="props.editable && isCustom(r.id)" class="shortcut-note">{{ tl('Default:') }} <UKbd v-for="k in defaultKbds(r.id!)" :key="k" :value="k" size="sm" /></small>
+            <small v-else-if="props.editable && isCustom(r.id)" class="shortcut-note">{{ tl('Default:') }} <UKbd v-for="k in platformKbds(defaultKbds(r.id!), mac)" :key="k" :value="k" size="sm" /></small>
           </dt>
           <dd>
             <template v-for="(combo, i) in r.keys" :key="i">
               <span v-if="i" class="sep">/</span>
-              <UKbd v-for="k in combo" :key="k" :value="k" />
+              <UKbd v-for="k in platformKbds(combo, mac)" :key="k" :value="k" />
             </template>
             <template v-if="props.editable && changeable(r)">
               <UButton v-if="recording === r.id" color="neutral" variant="ghost" size="sm" class="mono-btn shortcut-btn" @click="stop">{{ t('Cancel') }}</UButton>

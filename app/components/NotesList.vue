@@ -6,28 +6,44 @@
 // its place with a back arrow. A link that leads nowhere, or out of the
 // notes folder, is muted and does nothing.
 import { h, render } from 'vue'
-import { NOTES_FOLLOW, filterTab, noteBadges, noteMarkdown, noteTarget, notesShown, scopeName, type Note } from '#shared/notes'
+import { NOTES_FOLLOW, filterTabs, noteBadges, noteMarkdown, noteTarget, notesShown, projectNoteTabs, projectScope, scopeName, scopeProject, type FollowedTabs, type Note } from '#shared/notes'
+import { BAR_ALL } from '~/utils/machineBar'
 import { appRoute, isAppLink } from '#shared/appLinks'
 import NoteBadge from './NoteBadge.vue'
 
 const emit = defineEmits<{ leave: [] }>()
 const router = useRouter()
+// The project tabs (groups and projects shown as their own tab), in the bar's
+// order, and what Follow tab follows: the machine tab and the project tab picked.
+const notesProjectTabs = computed(() => projectNoteTabs(projectBarItems.value.filter(x => x.shown).map(x => x.id), projectGroups.value,
+  k => projectCoordinators.value.find(c => c.project === k)?.label ?? k))
+const notesFollowed = computed((): FollowedTabs => ({
+  tab: notesTab.value,
+  project: projectBarPick.value === null || projectBarPick.value === BAR_ALL ? null : projectScope(projectBarPick.value),
+}))
 const items = computed(() => [
   { label: tl('Follow tab'), value: NOTES_FOLLOW },
   { label: tl('All'), value: 'all' },
-  ...notesTabs.value.map(t => ({ label: t.name, value: t.scope })),
+  ...[...notesTabs.value, ...notesProjectTabs.value].map(t => ({ label: t.name, value: t.scope })),
 ])
 // A tab removed since it was picked: back to following the tab.
 const filter = computed({
   get: () => (items.value.some(i => i.value === notesFilter.value) ? notesFilter.value : NOTES_FOLLOW),
   set: (v: string) => { notesFilter.value = v },
 })
-const shown = computed(() => notesShown(notes.value ?? [], filter.value, notesTab.value, machineGroups.value))
-const scopeOf = (n: Note) => (n.scope === 'all' ? tl('All') : scopeName(n.scope, notesTabs.value, notesMachineName))
-// The tab the list shows (followed or picked) and whether it has notes of its own.
-const tab = computed(() => filterTab(filter.value, notesTab.value))
-const tabName = computed(() => (tab.value ? scopeName(tab.value, notesTabs.value, notesMachineName) : ''))
-const tabEmpty = computed(() => Boolean(tab.value && notes.value && !shown.value.some(n => n.scope === tab.value)))
+const shown = computed(() => notesShown(notes.value ?? [], filter.value, notesFollowed.value, machineGroups.value, projectGroups.value))
+const nameOf = (scope: string) => scopeName(scope, [...notesTabs.value, ...notesProjectTabs.value], notesMachineName)
+// A project's note shows its key badge (its shown key), the others their tab's name.
+const scopeOf = (n: Note) => (n.scope === 'all' ? tl('All') : nameOf(n.scope))
+const scopeKey = (n: Note) => {
+  const p = scopeProject(n.scope)
+  return p && !p.startsWith('*') ? projectBadgeOf(p)?.label ?? p : ''
+}
+// The tabs the list shows (followed or picked: a machine tab, a project tab or
+// both) and whether they have notes of their own.
+const tabs = computed(() => filterTabs(filter.value, notesFollowed.value))
+const tabName = computed(() => tabs.value.map(nameOf).join(' · '))
+const tabEmpty = computed(() => Boolean(tabs.value.length && notes.value && !shown.value.some(n => n.scope !== 'all')))
 
 // Each badge leaves a mark in the text, a slot in the HTML, then mounts there.
 const rendered = computed(() => shown.value.map((n) => {
@@ -166,15 +182,15 @@ async function onClick(e: MouseEvent) {
     </article>
     <div v-show="!file" class="notes-index">
       <USelect v-model="filter" :items="items" size="lg" class="notes-filter" :aria-label="tl('Notes shown')" data-testid="notes-filter" />
-      <p v-if="filter === NOTES_FOLLOW && tab" class="muted notes-following" data-testid="notes-following">{{ tl(`${tabName} · following the tab`) }}</p>
+      <p v-if="filter === NOTES_FOLLOW && tabs.length" class="muted notes-following" data-testid="notes-following">{{ tabs.length > 1 ? tl(`${tabName} · following the tabs`) : tl(`${tabName} · following the tab`) }}</p>
       <div ref="list" class="notes-list">
         <p v-if="tabEmpty" class="muted notes-empty notes-tab-empty" data-testid="notes-tab-empty">{{ tl(`No notes for ${tabName} yet`) }}</p>
         <article v-for="r in rendered" :id="`note-${r.note.id}`" :key="r.note.id" class="note" data-testid="note">
-          <h3><span>{{ r.note.title }}</span><small class="mono-label">{{ scopeOf(r.note) }}</small></h3>
+          <h3><span>{{ r.note.title }}</span><ProjectBadge v-if="scopeKey(r.note)" :text="scopeKey(r.note)" :color="projectBadgeOf(scopeKey(r.note))?.color" data-testid="note-scope-key" /><small v-else class="mono-label">{{ scopeOf(r.note) }}</small></h3>
           <!-- eslint-disable-next-line vue/no-v-html -- sanitized by md() (utils/markdown.ts) -->
           <div class="note-body md" v-html="r.html" />
         </article>
-        <p v-if="notes && !shown.length && !tab" class="muted notes-empty">{{ tl('No notes here. Agents write them: ask Alfred to add a reminder.') }}</p>
+        <p v-if="notes && !shown.length && !tabs.length" class="muted notes-empty">{{ tl('No notes here. Agents write them: ask Alfred to add a reminder.') }}</p>
       </div>
     </div>
   </div>

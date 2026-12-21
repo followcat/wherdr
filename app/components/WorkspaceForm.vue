@@ -44,8 +44,8 @@ function toggle(m: string, checked: boolean) {
   on.value = checked ? [...on.value.filter(x => x !== m), m] : on.value.filter(x => x !== m)
   if (checked && !roots.value[m]) roots.value = { ...roots.value, [m]: '~/work' }
 }
-// In the list's order, the home first: the first one checked.
-const picked = computed(() => machines.value.filter(m => on.value.includes(m.key)))
+// In the order they were checked (toggle): the first one is the home.
+const picked = computed(() => on.value.map(k => machines.value.find(m => m.key === k)).filter(m => !!m))
 
 // The coordinator's agent, as the Project form offers it.
 const choices = computed(() => offerCoordinators(undefined, 'NEW'))
@@ -113,7 +113,10 @@ async function create() {
     <p class="muted ws-hint">{{ tl('Where the repositories are cloned on each machine, such as ~/work. The first one is its home. Nothing is cloned for you.') }}</p>
     <div class="ws-machines">
       <div v-for="m in machines" :key="m.key" class="ws-machine" data-testid="add-workspace-machine">
-        <UCheckbox :model-value="on.includes(m.key)" :label="m.label" size="xl" @update:model-value="v => toggle(m.key, v === true)" />
+        <span class="ws-check">
+          <UCheckbox :model-value="on.includes(m.key)" :label="m.label" size="xl" @update:model-value="v => toggle(m.key, v === true)" />
+          <small v-if="on[0] === m.key" class="mono-label" data-testid="add-workspace-home">{{ tl('Home') }}</small>
+        </span>
         <div v-if="on.includes(m.key)" class="ws-root">
           <UInput v-model="roots[m.key]" size="xl" class="w-full mono" :aria-label="`${tl('Root folder')} · ${m.label}`" data-testid="add-workspace-root" />
           <UButton
@@ -139,6 +142,7 @@ async function create() {
 .ws-words { margin: 0 2px 10px; }
 .ws-machines { display: grid; gap: 10px; }
 .ws-machine { display: grid; gap: 6px; }
+.ws-check { display: flex; align-items: center; gap: 8px; }
 .ws-root { display: flex; gap: 8px; }
 .ws-root > :last-child { flex: none; width: 48px; justify-content: center; }
 </style>

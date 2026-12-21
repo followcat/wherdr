@@ -38,6 +38,7 @@ import BacklotStudioSheet from '~/backlot/BacklotStudioSheet.vue'
 import { subscribeDocEvents } from '~/composables/useHerdr'
 import { flag, syncedRef } from '~/composables/useSyncedSettings'
 import { sessionKeyForName } from '~/utils/sessionTabs'
+import { FIRST_LAUNCH_URL, coreNoticeHint } from '~/utils/coreNotice'
 const emit = defineEmits<{ search: [] }>()
 onMounted(loadUpdate)
 const homeRoute = useRoute()
@@ -56,6 +57,7 @@ watch(eventsOpen, (v) => { if (v) everOpen.value = true })
 // wherdr's own splits go with it (the cards' mini-maps).
 let shownState = { ...herdrState.value, splits: tabSplits.value }
 const st = computed(() => (homeShown.value ? (shownState = { ...herdrState.value, splits: tabSplits.value }) : shownState))
+const coreHint = computed(() => coreNoticeHint(st.value.errorKind))
 const agents = computed(() => withoutBacklotDaemons(st.value.panes))
 const homeState = computed(() => ({ ...st.value, panes: agents.value }))
 // Mounted only while the list is shown: mounting again reads at once.
@@ -72,12 +74,12 @@ useNotificationRekey()
 // Counters follow the selected machine or group; unreachable machines stay out.
 const baseOfPane = (p: Pane) => { const m = machineInfo(p.machine); return m ? m.baseKey ?? m.key : p.machine || '' }
 // First load (WHR-329, useHomeLoad): skeletons until every section's first read
-// is in, then the whole list in one paint; never back to skeletons after. A
+// has ended, then the whole list in one paint; never back to skeletons after. A
 // short load shows none (useDelayedFlag); herdr-core down shows its notice. A
-// failed read, or one pending past the deadline, shows an error and Try again.
+// failed read, or one pending past the deadline, opens the list too, with an
+// error naming that section and Try again above it (WHR-783).
 // The state kept on this device lacks those sections: shown alone only while
 // the network is down, without opening the gate.
-watchEffect(() => { if (!homeListReady.value && st.value.ok && !offlineView.value && homeSectionsLoaded()) homeListReady.value = true })
 const homeLate = ref(false)
 let homeDeadline: ReturnType<typeof setTimeout> | undefined
 const armHomeDeadline = () => { clearTimeout(homeDeadline); homeLate.value = false; homeDeadline = setTimeout(() => { homeLate.value = true }, HOME_LOAD_DEADLINE) }
@@ -87,7 +89,9 @@ onBeforeUnmount(() => clearTimeout(homeDeadline))
 const listShown = computed(() => homeListReady.value || (offlineView.value && netDown.value))
 // Only with the live link up: a read failed while the network was still down
 // (a reloaded page, the state kept offline) keeps the skeletons, not the error.
-const homeLoadError = computed(() => !listShown.value && linkShown.value && st.value.ok && (homeLoadFailed() || homeLate.value))
+// Shown while a section never loaded; its next successful read (a poll, a wake) clears it.
+const homeLoadError = computed(() => linkShown.value && st.value.ok && !homeSectionsLoaded() && (homeLoadEnded() || homeLate.value))
+watchEffect(() => { if (!homeListReady.value && st.value.ok && !offlineView.value && (homeSectionsLoaded() || homeLoadError.value)) homeListReady.value = true })
 function retryHomeLoad() {
   resetHomeLoad()
   armHomeDeadline()
@@ -98,12 +102,12 @@ function retryHomeLoad() {
   if (p.quotas !== 'ok') reloadQuotas()
   homeRetryTick.value++
 }
-// Until the list is ready, every section not in yet (failed, or still pending:
-// a read sent offline may fail only later) reads again when the live link
-// comes up and on every wake (visible, pageshow, online, focus): no Try again
-// and no wait for the next poll once the network is back.
+// Every section not in yet (failed, or still pending: a read sent offline may
+// fail only later) reads again when the live link comes up and on every wake
+// (visible, pageshow, online, focus): no Try again and no wait for the next
+// poll once the network is back.
 watch([linkShown, socketWake], ([up]) => {
-  if (up && homeShown.value && !homeListReady.value && !homeSectionsLoaded()) retryHomeLoad()
+  if (up && homeShown.value && !homeSectionsLoaded()) retryHomeLoad()
 })
 const homeSkeleton = useDelayedFlag(computed(() => !listShown.value && !homeLoadError.value && !(linkShown.value && !st.value.ok && !!st.value.error)))
 const counts = computed(() => tabCounts(...counted(projectFocus.value), machineBarSelection.value))
@@ -328,10 +332,13 @@ const projectEntries = computed<TabEntry[]>(() => projectBarShown.value.map((id)
   const label = group?.name ?? c?.name ?? id
   return { id, label, title: label, status: null, n, group: !!group, color: c?.color, workspace: !!c?.workspace, none: !n }
 }))
+// Each project tab reopens its last conversation, like the machine tabs (useMachineConversation.ts).
+const switchProjectConversation = useProjectConversation()
 function pickProject(id: string) {
   if (id === projectBarPick.value) homeScroll.value?.scrollTo({ top: 0 })
   haptic()
   projectBarSaved.value = id
+  switchProjectConversation()
 }
 // The project picked has nothing on this machine tab: where it runs instead.
 const projectHere = (id: string) => [...projectFocus.value ?? []].some(k => projectTabPlaces.value.has(k) && projectOnBarItem(k, id))
@@ -373,7 +380,12 @@ const listApi = computed(() => topApi.value || Boolean(oneMachine.value?.api))
 const machineQuotaBlocks = computed(() => quotaBlocks(onlineMachines.value.map(c => ({ key: c.m.key, name: c.name, quotas: c.quotas, api: c.api }))))
 const homeRoot = ref<HTMLElement | null>(null)
 const homeScroll = ref<HTMLElement | null>(null)
-const swipeDirection = useHomeSwipe(homeRoot, () => barEntries.value.map(b => b.id), () => machineBarPick.value, id => pickBar(id))
+// A swipe switches the tabs row right above where it starts: machines, or projects under their row.
+// Each row slides only its region: everything under the machine row, or what is under the project row.
+const swipeDirection = useHomeSwipe(homeRoot, [
+  { testid: 'machine-bar', region: '.home-content', ids: () => barEntries.value.map(b => b.id), current: () => machineBarPick.value, commit: id => pickBar(id) },
+  { testid: 'project-bar', region: '.project-panes', ids: () => projectEntries.value.map(b => b.id), current: () => projectBarPick.value, commit: pickProject },
+])
 function retireHomeContent(el: Element) {
   ;(el as HTMLElement).inert = true
   el.setAttribute('aria-hidden', 'true')
@@ -510,6 +522,7 @@ const drawerOpen = listDrawer
 const mode = computed(() => listMode({ desk: desk.value, slim: slim.value, collapsed: listCollapsed.value, drawerOpen: drawerOpen.value }))
 const rail = computed(() => mode.value === 'rail')
 const drawer = computed(() => mode.value === 'drawer')
+watch(mode, (m) => { listDocked.value = m === 'docked' }, { immediate: true })
 watch(() => homeRoute.fullPath, () => { drawerOpen.value = slim.value && atHome() }, { immediate: true })
 watch(slim, (v) => { drawerOpen.value = v && atHome() })
 function onDrawerKey(e: KeyboardEvent) {
@@ -643,16 +656,17 @@ function resetListWidth() {
     <AwakePending />
     <HomeTabRow v-if="barShown" :entries="barEntries" :pick="machineBarPick" :bar-style="machineBarStyle" :label="tl('Machines shown', 'Machines affichées')" testid="machine-bar" :menu="barMenuItems" @pick="pickBar" />
     <div class="home-content">
+    <!-- A new machine tab slides a new panel in; a project tab, only what is under its row (.project-panes). -->
     <Transition :name="swipeDirection < 0 ? 'home-next' : 'home-prev'" @before-leave="retireHomeContent">
-    <div :key="machineBarPick ?? BAR_ALL" ref="homeScroll" class="scroll">
+    <div :key="machineBarPick ?? BAR_ALL" ref="homeScroll" class="scroll home-pane">
       <OfflineNote v-if="(offlineView && cachedAt) || netDown" class="home-offline" :label="offlineView && cachedAt ? t('Last known state') : undefined" :at="cachedAt" date-style="medium" />
       <div v-if="linkShown && !st.ok" class="notice">
         {{ t('herdr-core is not responding') }}{{ st.error ? tl(`: ${t(st.error)}`, ` : ${t(st.error)}`) : '' }}.<br>
-        {{ t('Run hc server start for the configured core session.') }}
+        {{ t(coreHint.text) }}<template v-if="coreHint.link"> <a :href="FIRST_LAUNCH_URL" target="_blank" rel="noopener">{{ t(coreHint.link) }}</a>.</template>
       </div>
       <div v-if="showCounters && agents.length" class="stats">
         <div v-for="c in stats" :key="c.s" class="stat" :class="[c.s, { zero: !c.n }]">
-          <b v-if="listShown">{{ c.n }}</b><USkeleton v-else as="b" class="stat-skel" aria-hidden="true" />
+          <b v-if="listShown"><StatNumber :id="c.s" :value="c.n" /></b><USkeleton v-else as="b" class="stat-skel" aria-hidden="true" />
           <span><i />{{ c.label }}</span>
         </div>
       </div>
@@ -661,7 +675,7 @@ function resetListWidth() {
       <MachineQuotaBlocks v-if="!oneMachine" :blocks="machineQuotaBlocks" />
       </template>
 
-      <SettingsSkeleton v-if="homeLoadError" error="Part of the list did not load." @retry="retryHomeLoad" />
+      <SettingsSkeleton v-if="homeLoadError" :error="homeLoadErrorText()" @retry="retryHomeLoad" />
       <HomeSkeleton v-else-if="homeSkeleton" />
       <!-- Mounted while hidden: each section reads its data, shown once all have. -->
       <div v-show="listShown && !homeSkeleton" data-testid="home-sections">
@@ -669,6 +683,9 @@ function resetListWidth() {
       <AlfredRow v-if="st.ok" />
       <!-- Project tabs: a tap focuses everything under them on that project. -->
       <HomeTabRow v-if="st.ok && projectRowShown" :entries="projectEntries" :pick="projectBarPick" :bar-style="projectBarStyle" :label="tl('Projects shown')" testid="project-bar" @pick="pickProject" />
+      <div class="project-panes">
+      <Transition :name="swipeDirection < 0 ? 'home-next' : 'home-prev'" @before-leave="retireHomeContent">
+      <div :key="projectBarPick ?? BAR_ALL" class="home-pane">
       <div v-if="focusEmpty" class="focus-empty" data-testid="project-focus-empty">
         <p>{{ focusMessage }}</p>
         <div class="focus-empty-acts">
@@ -710,6 +727,9 @@ function resetListWidth() {
       <p v-else-if="onlineMachines.length && !stateGroups.length && !focusEmpty" class="machine-empty state-empty">{{ t('No agents yet.') }}</p>
       <!-- No agent row (Alfred and coordinators have their own): the first project's setup, while there is none. -->
       <HomeSetupHint v-if="st.ok && !stateGroups.length" />
+      </div>
+      </Transition>
+      </div>
       </div>
       <div v-if="stateAway.length" class="state-away" role="group" :aria-label="tl('Machines not connected', 'Machines non connectées')">
         <div v-for="a in stateAway" :key="a.m.key" class="state-away-item" :class="a.m.status" :data-machine="a.m.key || 'local'"

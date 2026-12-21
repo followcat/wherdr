@@ -6,9 +6,10 @@
 // step of the user and no guarded action put it on.
 import { PATH_SETUP, type CoreAdminDeps } from './coreCreate'
 import { EXEC_TIMEOUT_SECS, exec } from './pmLaunch'
+import { budgeted, type Priority } from './ghBudget'
 import type { PmStore } from './pmStore'
 import { mayMerge } from '../../shared/pm/guards'
-import { BB_STRATEGY, CODE, CORE_BUSY, RETRY_MS, SCRIPT, SLOW, SLOW_SECS, allText, bbReady, errorText, keepsBranch, commandState, guardAction, isTransient, leaks, outputTail, prReady, readPrInfo, receiptId, runsState, type ActionResult, type GhRun, type PrInfo, type ShellResult } from '../../shared/pm/actions'
+import { BB_STRATEGY, CODE, CORE_BUSY, LONG_LIMIT_MS, RATE_LIMITED, RETRY_MS, SCRIPT, SLOW, SLOW_SECS, allText, bbReady, errorText, keepsBranch, commandState, guardAction, isTransient, leaks, outputTail, prReady, readPrInfo, receiptId, retryWait, runsState, type ActionResult, type GhRun, type PrInfo, type ShellResult } from '../../shared/pm/actions'
 import type { ResolvedGuards } from '../../shared/pm/guards'
 import type { BbStatus } from '../../shared/pm/actions'
 import { actionField, isPrMerge, type MergeBy, type StepAction } from '../../shared/pm/workflow'
@@ -18,6 +19,9 @@ export interface ActionDeps {
   store: Pick<PmStore, 'receipt' | 'saveReceipt'>
   sh: Shell
   sleep?: (ms: number) => Promise<void>
+  // Each wait for a GitHub rate limit: when the action goes on by itself (long: the limit has lasted past
+  // LONG_LIMIT_MS, said on the card); undefined once a long one is over.
+  limited?: (until: number | undefined, long?: boolean) => unknown
 }
 export interface ActionJob {
   task: { id: string, title: string, description: string, project?: string }
@@ -36,9 +40,21 @@ export interface ActionJob {
   halted?: () => Promise<boolean> // the task was stopped meanwhile: no merge
 }
 
-// A merge cut by a restart (wherdr reloading after a merge, an update) asks
-// GitHub where its PR stands, at most this many times, then goes to the user.
-export const MERGE_RESUMES = 2
+// A PR or merge action cut (a restart of wherdr, an update) runs again: the PR
+// script looks for the branch's PR before opening one, a merge asks GitHub
+// where its PR stands. A PR or a Bitbucket merge at most this many times, then
+// it goes to the user. A GitHub merge as often as it is cut: most cuts come
+// while it only waits (a rate limit, its checks, a lagging push), and its PR,
+// read first, says merged (done), open (it goes on) or unreadable (the user).
+export const RESUMES = 2
+const RESUMABLE = new Set(['github.pr', 'github.merge', 'bitbucket.merge'])
+// The actions running now, by receipt, and those waiting to try again (a rate
+// limit's wait can outlast the hold, pmBoard.ts ACTION_LIMIT_MS): the same
+// one started again meanwhile joins it, no second PR or merge, no resume
+// spent. One stuck in a command is taken over, as a run cut by a restart (a
+// merge reads its PR first, never merging it blindly twice).
+const live = new Map<string, Promise<ActionResult>>()
+const waiting = new Set<string>()
 // The merges running now: a shutdown waits for them (server/plugins/pm.ts).
 const merging = new Set<Promise<unknown>>()
 export const mergesSettled = (ms: number) =>
@@ -46,8 +62,9 @@ export const mergesSettled = (ms: number) =>
 
 // The shell of a project's machine, through herdr-core. stdout and stderr
 // stay apart: a warning on stderr (ssh, gh) is never read as the result.
-export const actionShell = (deps: Pick<CoreAdminDeps, 'call'>, on: string | undefined): Shell =>
-  (script, args, input) => exec(deps, on, `${PATH_SETUP}\n${script}`, args, input, SLOW.has(script) ? SLOW_SECS : undefined)
+// Its gh scripts within GitHub's budget (ghBudget.ts); prio 'user': started by your gesture.
+export const actionShell = (deps: Pick<CoreAdminDeps, 'call'>, on: string | undefined, prio?: Priority): Shell =>
+  budgeted((script, args, input) => exec(deps, on, `${PATH_SETUP}\n${script}`, args, input, SLOW.has(script) ? SLOW_SECS : undefined), on, prio)
 
 // What moved in the task's own change (all its files, or its interface files)
 // from commit `from` to `to`: nothing but merges of its base (same), comments
@@ -107,12 +124,22 @@ export function whyFailed(out: string) {
 }
 const pause = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 
-export async function runAction(deps: ActionDeps, job: ActionJob): Promise<ActionResult> {
-  const { store } = deps
-  const id = receiptId(job.task.id, job.step, job.attempt)
-  const base = { id, task: job.task.id, step: job.step, action: job.action }
+export function runAction(deps: ActionDeps, job: ActionJob): Promise<ActionResult> {
   // A watch only reads: no receipt, each poll is a new one.
   if (job.action.kind === 'pipeline.watch') return watch(deps, job)
+  const id = receiptId(job.task.id, job.step, job.attempt)
+  const on = live.get(id)
+  if (on && waiting.has(id)) return on
+  const sleep = deps.sleep ?? pause
+  const p = runOnce({ ...deps, sleep: async (ms) => { waiting.add(id); try { await sleep(ms) } finally { waiting.delete(id) } } }, job, id)
+    .finally(() => { if (live.get(id) === p) live.delete(id) })
+  live.set(id, p)
+  return p
+}
+
+async function runOnce(deps: ActionDeps, job: ActionJob, id: string): Promise<ActionResult> {
+  const { store } = deps
+  const base = { id, task: job.task.id, step: job.step, action: job.action }
   const last = await store.receipt(id)
   if (last?.state === 'done') return last.result!
   // A merge that waited for its checks or GitHub's lag: this pass looks again, as new.
@@ -120,9 +147,11 @@ export async function runAction(deps: ActionDeps, job: ActionJob): Promise<Actio
   if (last?.by) job = { ...job, by: last.by }
   const merge = isPrMerge(job.action.kind)
   const resumes = prev ? (prev.resumes ?? 0) + 1 : 0
-  if (prev && (!merge || prev.state !== 'pending' || resumes > MERGE_RESUMES)) {
+  const resumable = RESUMABLE.has(job.action.kind)
+  const spent = resumable && job.action.kind !== 'github.merge' && resumes > RESUMES
+  if (prev && (!resumable || prev.state !== 'pending' || spent)) {
     await store.saveReceipt({ ...prev, state: 'uncertain' })
-    const why = merge && resumes > MERGE_RESUMES ? `interrupted ${MERGE_RESUMES + 1} times` : 'interrupted before its result was known'
+    const why = spent ? `interrupted ${RESUMES + 1} times` : 'interrupted before its result was known'
     return { ok: false, error: `${job.action.kind} was ${why}: check by hand, then try again` }
   }
   // No branch from the step or the project's working branch: the repository's default one.
@@ -161,16 +190,26 @@ const tried = (sh: Shell, script: string, args: string[], input?: string): Promi
 
 // Runs a script in the worktree; a transient error is tried again, a timeout
 // too unless `once` (a merge cut off may have gone through). halted: the task
-// stopped during a wait, no new try (null).
+// stopped during a wait, no new try (null). A GitHub rate limit waits as long
+// as GitHub says (the budget's "retry after N s", ghBudget.ts; retryWait), as
+// many tries as it lasts; past LONG_LIMIT_MS the card says when it goes on
+// (deps.limited).
 async function run(deps: ActionDeps, script: string, args: string[], input?: string, once?: boolean): Promise<ShellResult>
 async function run(deps: ActionDeps, script: string, args: string[], input: string | undefined, once: boolean, halted: ActionJob['halted']): Promise<ShellResult | null>
 async function run(deps: ActionDeps, script: string, args: string[], input?: string, once = false, halted?: ActionJob['halted']) {
-  for (let i = 0; ; i++) {
-    const r = await tried(deps.sh, script, args, input)
-    if (r.code === 0 || (once && r.code === null) || !isTransient(r.code, allText(r)) || i >= RETRY_MS.length) return r
-    await (deps.sleep ?? pause)(RETRY_MS[i]!)
-    if (await halted?.()) return null
-  }
+  let since: number | undefined, said = false
+  try {
+    for (let i = 0; ; i++) {
+      const r = await tried(deps.sh, script, args, input)
+      const text = allText(r), limit = r.code !== 0 && RATE_LIMITED.test(text)
+      if (r.code === 0 || (once && r.code === null) || !isTransient(r.code, text) || (i >= RETRY_MS.length && !limit)) return r
+      const now = Date.now(), ms = retryWait(i, text)
+      if (limit) since ??= now
+      if (limit) { const long = now + ms - since! > LONG_LIMIT_MS; said ||= long; await deps.limited?.(now + ms, long) }
+      await (deps.sleep ?? pause)(ms)
+      if (await halted?.()) return null
+    }
+  } finally { if (said) await deps.limited?.(undefined) }
 }
 
 // reached: the protected branch a guarded merge put the commit on.
@@ -211,16 +250,19 @@ async function perform(deps: ActionDeps, job: ActionJob, resumed = false): Promi
       // Waits for GitHub to show a fresh push, or for the checks: later, a later pass looks again.
       // unread: PR details that could not be read, tried again as a transient error.
       // cut: merges that timed out, after which GitHub is asked again first.
-      let pushed = false, synced = false, unread = 0, cut = 0
+      let pushed = false, synced = false, known = false, unread = 0, cut = 0
       const kept = new Set<string>()
+      // Cut before (resumed) and the PR not read yet: where GitHub left it is unknown, said plainly.
+      const unknown = (why: string) => ({ ok: false, error: `merge: interrupted, and GitHub's answer about its PR could not be read (${why || 'no answer'}): look at the PR on GitHub, then try again` })
       for (;;) {
         const r = await run(deps, SCRIPT.prInfo, [wt, branch])
-        if (r.code !== 0) return fail(r)
+        if (r.code !== 0) return resumed && !known ? unknown(whyFailed(errorText(r))) : fail(r)
         const info = readPrInfo(r.out)
         if (!info) {
           if (unread < RETRY_MS.length) { await (deps.sleep ?? pause)(RETRY_MS[unread++]!); continue }
-          return { ok: false, error: `merge: unreadable PR details: ${outputTail(r.out) || 'no output'}` }
+          return resumed && !known ? unknown(outputTail(r.out)) : { ok: false, error: `merge: unreadable PR details: ${outputTail(r.out) || 'no output'}` }
         }
+        known = true
         const head = info.head, pr: PrInfo | undefined = info.prs[0]
         // Merged on GitHub already (by hand, or a merge answered with an error): done.
         // Its base counts as reached only where this step could have merged:
@@ -277,9 +319,11 @@ async function perform(deps: ActionDeps, job: ActionJob, resumed = false): Promi
         const ready = prReady(pr, head.trim(), a.checks)
         if (!ready.ok) return { ok: false, error: `merge: ${ready.why}`, ...(ready.later ? { later: true } : {}) }
         if (await job.halted?.()) return { ok: false, error: 'merge: the task was stopped' }
-        const m = await run(deps, SCRIPT.merge, [wt, pr!.url, head.trim(), a.method ?? '', job.message ?? ''], undefined, true)
+        // Stopped or archived while it waits to try again (a rate limit): no new merge call.
+        const m = await run(deps, SCRIPT.merge, [wt, pr!.url, head.trim(), a.method ?? '', job.message ?? ''], undefined, true, job.halted)
+        if (!m) return { ok: false, error: 'merge: the task was stopped' }
         // Timed out: it may have merged. The PR is read again before any new try.
-        if (m.code === null && cut++ < MERGE_RESUMES) continue
+        if (m.code === null && cut++ < RESUMES) continue
         if (m.code === 0) return { ok: true, link: pr!.url, commit: head.trim(), base: pr!.baseRefName, reached: [pr!.baseRefName], ...keptNote(kept) }
         // GitHub's refusal ends with the commands to fix it: those are the agent's (the catch-up), not the error's.
         const stuck = CONFLICT.test(allText(m)) ? 'conflicts with' : /not up to date/i.test(allText(m)) ? 'is behind' : undefined
@@ -314,8 +358,10 @@ async function bitbucketMerged(deps: ActionDeps, wt: string, branch: string, tar
 // Bitbucket gives a commit's first 12 characters.
 async function bitbucketMerge(deps: ActionDeps, job: ActionJob, fail: (r: ShellResult) => ActionResult): Promise<Done> {
   const { action: a, worktree: wt, branch } = job
+  // The merge's POST: no new try once the task is stopped or archived during a wait.
   const api = async <T>(method: string, path: string, arg: string) => {
-    const r = await run(deps, SCRIPT.bitbucket, [wt, method, path, arg])
+    const r = method === 'POST' ? await run(deps, SCRIPT.bitbucket, [wt, method, path, arg], undefined, false, job.halted) : await run(deps, SCRIPT.bitbucket, [wt, method, path, arg])
+    if (!r) return { error: { ok: false, error: 'merge: the task was stopped' } }
     if (r.code !== 0) return { error: fail(r) }
     const lines = r.out.trim().split('\n'), status = Number(lines.pop())
     try { return { status, body: JSON.parse(lines.pop() || '{}') as T & { error?: { message?: string } } } }

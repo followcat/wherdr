@@ -25,6 +25,7 @@ case "$*" in
   "pr create"*) echo https://github.com/o/r/pull/1;;
   *"--state merged --json headRefOid -q"*) echo "$h";;
   "run list"*) printf '[{"databaseId":1,"status":"completed","conclusion":"success","headSha":"%s","url":"https://run/1"}]\\n' "$h";;
+  "api repos"*"/pulls?"*) ;;
   "api"*) echo false;; "repo view"*) echo main;;
 esac`)
 // ssh, simple variant (host, command): a warning, then the command run here.

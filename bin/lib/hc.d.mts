@@ -9,6 +9,8 @@ export class CoreError extends Error {
   constructor(kind: string, message: string, hint?: string)
 }
 export const MIGRATION_GUIDE: string
-export function missingHcSocket(env?: NodeJS.ProcessEnv): string
+export function defaultHcSocket(env?: NodeJS.ProcessEnv, home?: string): string
+export function hcSocketOrDefault(env?: NodeJS.ProcessEnv, home?: string, exists?: (file: string) => boolean): string
+export function missingHcSocket(env?: NodeJS.ProcessEnv, home?: string): string
 export function coreCall<T>(endpoint: string, method: string, params?: object, timeout?: number): Promise<T>
 export function checkCore(endpoint: string): Promise<{ version: string, generation: number }>

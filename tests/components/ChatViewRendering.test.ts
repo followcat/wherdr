@@ -41,6 +41,18 @@ describe('conversation rendering', () => {
     } finally { w.unmount() }
   })
 
+  // Alfred's start: its card notes are joined after the start prompt (pmCoordinator.ts), shown on their own row.
+  it('shows the card notes given with the start prompt as a From the card row, outside the collapsed start', async () => {
+    herdrState.value = { ok: true, workspaces: [], panes: [pane] }
+    items = [{ role: 'user', text: 'Follow "At start" in AGENTS.md.\n\nFrom the card: since your last conversation, on your cards: Applied: Theme', ts: '2026-01-01T00:00:00Z' }]
+    const w = await mountSuspended(ChatView, { props: { pane, localQueued: [] } })
+    try {
+      await expect.poll(() => w.find('[data-testid="card-note"]').exists()).toBe(true)
+      expect(w.find('[data-testid="card-note"]').text()).toContain('since your last conversation, on your cards: Applied: Theme')
+      expect(w.find('.chat').text()).toContain('Start instructions sent by wherdr')
+    } finally { w.unmount() }
+  })
+
   it('keeps an action awaiting approval live without a finished-turn line', async () => {
     herdrState.value = { ok: true, workspaces: [], panes: [pane] }
     items = [

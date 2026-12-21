@@ -1,0 +1,15 @@
+✦ I will ask you a few questions first.
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                  │
+│ Do you trust the files in this folder?                                                           │
+│                                                                                                  │
+│ Trusting a folder allows Gemini CLI to load its local configurations.                            │
+│                                                                                                  │
+│ ● 1. Trust folder (project)                                                                      │
+│   2. Trust parent folder (work)                                                                  │
+│   3. Don't trust                                                                                 │
+│                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ ~/project (main)                      no sandbox                       gemini-3-pro-preview

@@ -1,6 +1,10 @@
+import { execFileSync } from 'node:child_process'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { readyOf, readyRefusal, sameRepo } from '../shared/pm/ready'
-import { ensureReady, readiness } from '../server/utils/pmReady'
+import { READY_SCRIPT, readyOf, readyRefusal, sameRepo } from '../shared/pm/ready'
+import { ensureReady, lastReadiness, readiness } from '../server/utils/pmReady'
 import type { PmLaunchDeps } from '../server/utils/pmLaunch'
 import type { Project } from '../shared/pm/project'
 import type { Task } from '../shared/pm/run'
@@ -57,6 +61,30 @@ disk ok 1048576`
   })
 })
 
+describe('READY_SCRIPT', () => {
+  it('reads node and npm inside the clone, where a per-directory version manager picks the pinned version', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ready-'))
+    try {
+      const clone = join(root, 'clone'), bin = join(root, 'bin')
+      mkdirSync(clone); mkdirSync(bin)
+      writeFileSync(join(clone, 'package.json'), '{}')
+      writeFileSync(join(clone, '.nvmrc'), '22')
+      // Stand-ins for mise/asdf/volta shims: the pinned version inside the clone, the global default elsewhere.
+      // READY_SCRIPT runs here without PATH_SETUP: the check runs in a non-interactive sh -c, so nvm and fnm cd hooks never apply.
+      for (const [name, inside, outside] of [['node', 'v22.23.0', 'v26.1.0'], ['npm', '10.9.0', '11.6.0']]) {
+        writeFileSync(join(bin, name), `#!/bin/sh\ncase $PWD in "$CLONE"*) echo ${inside};; *) echo ${outside};; esac\n`)
+        chmodSync(join(bin, name), 0o755)
+      }
+      const out = execFileSync('sh', ['-c', READY_SCRIPT, 'sh', clone, '', '', '0', '0', '0'], {
+        cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: root, CLONE: clone, GIT_CEILING_DIRECTORIES: root },
+      })
+      expect(out).toContain('node ok v22.23.0 want=22\n')
+      expect(out).toContain('npm ok 10.9.0\n')
+      expect(readyRefusal(readyOf(out, ''))).not.toContain('node:')
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+})
+
 describe('sameRepo', () => {
   it('matches https, ssh and scp-like forms of one repository', () => {
     for (const u of ['git@github.com:Owner/project', 'ssh://git@github.com/owner/project.git', 'https://user@github.com/owner/project/'])
@@ -93,5 +121,27 @@ describe('ensureReady', () => {
     expect(await readiness(deps, project, template, plain, 'm')).toBe('')
     expect(await readiness(deps, project, template, relay, 'm')).toBe('browser relay: not registered')
     expect(checks).toEqual(['0', '1'])
+  })
+})
+
+describe('lastReadiness', () => {
+  it('reads the newest check: a passing check after a failed one of another kind clears the refusal', async () => {
+    const template = { id: 't', prefs: { agent: 'claude', model: 'sonnet' }, taskTypes: { work: { steps: [{ id: 'work', holder: 'worker', ends: 'report' }] } } } as unknown as Template
+    const project = { key: 'LAST', name: 'Project', machine: '', path: '/work/project' } as Project
+    let fail = true
+    const call = async (_: string, p: { argv: string[] }) => {
+      const lines = p.argv[2]!.includes('relay=$6') ? `clone ok ${ORIGIN}\n${fail ? 'disk ok 1048576' : ''}` : ORIGIN
+      return { code: 0, stdout: Buffer.from(lines).toString('base64') }
+    }
+    const deps = { call, machines: () => [{ key: '', label: 'Home', local: true, status: 'online' }, { key: 'm', label: 'M', local: true, status: 'online' }] } as unknown as PmLaunchDeps
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000)
+    try {
+      await expect(ensureReady(deps, project, template, { type: 'work' } as Task, 'm', '/work/project')).rejects.toThrow('disk space: 1.0 GB free, 5 GB needed')
+      fail = false
+      now.mockReturnValue(2_000)
+      await ensureReady(deps, project, template, { type: 'work', prefs: { browser: 'relay' } } as Task, 'm', '/work/project')
+      expect(lastReadiness('LAST', 'm')).toBe('')
+    }
+    finally { now.mockRestore() }
   })
 })

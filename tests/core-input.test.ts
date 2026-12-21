@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 // The send notes itself in DATA_DIR/submitting.json: a folder of this test's own.
 vi.hoisted(async () => { const { mkdtempSync } = await import('node:fs'); const { tmpdir } = await import('node:os'); process.env.DATA_DIR = mkdtempSync(`${tmpdir()}/wherdr-core-input-`) })
 import { CoreError } from '../server/utils/core'
-import { coreInput, coreInterrupt, failure, coreKeepGet, coreKeepSet, coreKill, coreSend, holdEnter, resumeSubmitting, type CoreInputDeps } from '../server/utils/coreInput'
+import { coreInput, coreInterrupt, failure, coreKeepGet, coreKeepSet, coreKill, coreSend, holdEnter, MENU_OPEN, resumeSubmitting, type CoreInputDeps } from '../server/utils/coreInput'
 import { fieldHolds, isBareBang } from '../shared/queuedMatch'
 import { takingTurns } from '../server/utils/terminalTurns'
 import { noteSubmitting, onSubmittingChange, sendingText, sendingTo } from '../server/utils/submitting'
@@ -154,6 +154,33 @@ describe('core input routes', () => {
     t.d.field = async () => { throw new CoreError('disconnected', 'closed') }
     await expect(coreSend(t.d, { pane_id: 't1', text: 'hi' })).rejects.toMatchObject({ code: 'unreachable', unconfirmed: true })
     expect(t.calls).toEqual([])
+  })
+
+  // WHR-765: a picker (/resume, /model) shows no field; typed, the text went into its search.
+  it('Claude shows a menu (no field): looked at again, then refused, never typed; an empty field types', async () => {
+    const t = deps(() => ({ started: true }))
+    t.d.settleMs = 1
+    let looks = 0
+    t.d.field = async () => { looks++; throw new HerdrError('no_field', 'menu') }
+    await expect(coreSend(t.d, { pane_id: 't1', text: 'hi' })).rejects.toMatchObject({ code: 'input_busy', message: MENU_OPEN })
+    expect(looks).toBeGreaterThan(1)
+    expect(t.calls).toEqual([])
+    t.d.field = async () => null
+    expect(await coreSend(t.d, { pane_id: 't1', text: 'hi' })).toEqual({ ok: true, started: true })
+    expect(t.calls.map(c => c[0])).toEqual(['terminal.send'])
+  })
+
+  it('a field gone after the send is no proof it was taken, unless a slash command opened that menu', async () => {
+    const run = async (text: string) => {
+      let sent = false
+      const t = deps((m) => { if (m === 'terminal.send') sent = true; return { started: false } })
+      t.d.settleMs = 1
+      t.d.photoWaitMs = 20
+      t.d.field = async () => { if (sent) throw new HerdrError('no_field', 'menu'); return null }
+      return coreSend(t.d, { pane_id: 't1', text })
+    }
+    await expect(run('hello')).rejects.toMatchObject({ code: 'not_submitted' })
+    expect(await run('/model')).toEqual({ ok: true, started: false })
   })
 
   it('stuck behind another writer: refused at its deadline, nothing typed, even once that writer ends', async () => {

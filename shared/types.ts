@@ -2,7 +2,8 @@
 import type { TabLayout } from './layout'
 import type { CodexStatus } from './codexStatus'
 import type { MaxSessionDays } from './sessionLimit'
-import type { UsageLimit } from './usageLimit'
+import type { PaneLimit } from './usageLimit'
+import type { ResumeShown } from './resumeAtReset'
 import type { ScreenInteraction } from './interactiveScreen'
 
 export type AgentStatus = 'working' | 'blocked' | 'done' | 'idle' | 'unknown'
@@ -13,7 +14,8 @@ export type AgentStatus = 'working' | 'blocked' | 'done' | 'idle' | 'unknown'
 // `n`: number shown before the option (numbered lists).
 // `key`: the literal key the option answers with (Cline's `[y] Approve`,
 // `[n] Deny`), instead of moving a cursor with arrows.
-export interface ChoiceOption { label: string, hint: string | null, checked?: boolean, free?: boolean, n?: number, key?: string }
+// keys: what answers this option, whatever the cursor (OpenCode's digit keys).
+export interface ChoiceOption { label: string, hint: string | null, checked?: boolean, free?: boolean, n?: number, key?: string, keys?: string[] }
 // What a permission request allows: the tool, its description, and the
 // full command (or tool input), or the file touched.
 export interface PromptDetail {
@@ -28,11 +30,11 @@ export interface PromptDetail {
 }
 // `multi`: checkboxes (omp); a choice checks or unchecks, Enter moves on.
 // `typing`: omp's free-text answer field is open (single option: `free`).
-// `form`: read from omp's HTML-form ask: a free row (Other, a text field) takes its text where the
-// cursor stands, no Enter before it.
+// `form`: read from omp's HTML-form ask, or Claude Code 2.1.339+'s question box and plan approval:
+// a free row (Other, a text field) takes its text where the cursor stands, no Enter before it.
 // `tabs`: tabs of omp's multi-question "Ask" box (the last one is Submit),
 // `tab` the one shown; ←/→ move between them.
-export interface Choices { identity?: string, unavailable?: boolean, question: string | null, cursor: number, options: ChoiceOption[], kind?: 'self-update', detail?: PromptDetail, multi?: boolean, typing?: boolean, form?: boolean, tabs?: string[], tab?: number }
+export interface Choices { identity?: string, unavailable?: boolean, question: string | null, cursor: number, options: ChoiceOption[], kind?: 'self-update', detail?: PromptDetail, multi?: boolean, typing?: boolean, form?: boolean, tabs?: string[], tab?: number, unseenCursor?: boolean }
 
 // Waiting screen of an agent (Codex at startup: hooks, folder trust,
 // login…). `other`: unrecognized screen,
@@ -137,6 +139,9 @@ export interface CoreDraft {
   lines: number
 }
 
+// A send the server pasted, from its paste (`from`) to its end (`to`), ms.
+export interface PastedSpan { id: string, from: number, to: number }
+
 export interface Pane {
   coreAddress?: string // Authoritative hc address; interface IDs are presentation only.
   // w1:p1 (local) ou <machine>~w1:p1 (distant, see shared/ids.ts).
@@ -185,9 +190,18 @@ export interface Pane {
   queued?: QueuedMessage[]
   // Ids of the app's messages the server typed there lately (server/utils/delivered.ts).
   delivered?: string[]
+  // Ids of server-held messages explicitly cleared (e.g. Pi Stop), so other devices drop them without phantom "Sending…".
+  cancelledHeld?: string[]
+  // The app's messages it pasted there whose send ended unconfirmed (an error
+  // after the paste, a restart mid-send): maybe typed, never retyped, with
+  // when that paste started and its send ended (delivered.ts `pasted`).
+  unconfirmed?: PastedSpan[]
   prompt?: Choices
-  // Live wait in this pane, independent of the account-wide quota gauges.
-  usageLimit?: UsageLimit
+  // Live usage limit on this pane's screen (server/utils/coreScreen.ts), cross-checked
+  // with the account reading; independent of the account-wide quota gauges.
+  usageLimit?: PaneLimit
+  // Snooze or resume set for this limit's reset (server/utils/resumeAtReset.ts).
+  resumeAt?: ResumeShown
   // Conservative presentation of the current terminal screen, not a command.
   interaction?: ScreenInteraction
   screen?: WaitScreen
@@ -282,6 +296,10 @@ export interface MachineInfo {
   local: boolean
   status: 'online' | 'connecting' | 'offline'
   error: string | null
+  // herdr-core waits for an SSH login there (it retries after 2, 5, then every 10 min).
+  needsLogin?: true
+  // Its agents stop at logout (systemd linger off): the user to pass to `loginctl enable-linger`, '' if unknown.
+  lingerOff?: string
   target?: string
   version?: string
   os?: string // `uname -s`: 'Darwin' (macOS), 'Linux'…
@@ -303,6 +321,8 @@ export interface HerdrState {
   // false: server just (re)started, state still partial (shared/stateReady.ts).
   ready?: boolean
   error?: string
+  // 'configuration': HC_SOCKET is not set, so starting hc alone does not help.
+  errorKind?: 'configuration'
   version?: string
   session?: string
   workspaces: Workspace[]

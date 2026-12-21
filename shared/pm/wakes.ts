@@ -8,6 +8,8 @@
 // is open until the coordinator acks it, stays idle 2 min, quits, or 1 h
 // passes; no other wake goes while one is open, except the user's "run now".
 // One still pending an hour after it was made, its coordinator gone, ends unsent.
+// Webhook wakes go after every other kind, only within the pace, and a hook's
+// pending ones go as one (each call is saved as its own record).
 // Not acked within 15 min (and its turn over): delivered once more, then the user is told.
 import { FIXES_PER_STEP, FIX_KINDS, FIX_TEXT, inHours, type Autopilot } from './autopilot'
 
@@ -16,14 +18,16 @@ import { FIXES_PER_STEP, FIX_KINDS, FIX_TEXT, inHours, type Autopilot } from './
 // timeout), the engine giving up on a block, or an incident (incidentWake.ts,
 // about: its id). Old wakes without one: the autopilot. 'health': the separate
 // health check of older versions, still read in the chat and the timeline.
-export type WakeKind = 'autopilot' | 'step' | 'engine' | 'health' | 'incident'
-export const WAKE_LABEL: Record<WakeKind, string> = { autopilot: 'Autopilot', step: 'Step check', engine: 'Engine', health: 'Health check', incident: 'Incident' }
+// 'webhook': a project's message webhook (about: its name).
+export type WakeKind = 'autopilot' | 'step' | 'engine' | 'health' | 'incident' | 'webhook'
+export const WAKE_LABEL: Record<WakeKind, string> = { autopilot: 'Autopilot', step: 'Step check', engine: 'Engine', health: 'Health check', incident: 'Incident', webhook: 'Webhook' }
 
 export interface Wake {
   id: string
   coordinator: string // project key
   kind?: WakeKind
   about?: string // a step check's task and step: "CO-1 (deploy)"
+  hook?: string // a webhook's id: its pending messages go as one (names may repeat across a workspace's members)
   reasons: string[]
   createdAt: number
   deliveredAt?: number
@@ -39,9 +43,9 @@ export interface Wake {
 export const WAKE = { QUIET_MS: 60_000, ACK_MS: 15 * 60_000, IDLE_MS: 2 * 60_000, TIMEOUT_MS: 3_600_000, TRIES: 2 } as const
 
 const mine = (q: Wake[], c: string) => q.filter(w => w.coordinator === c)
-const same = (a: Pick<Wake, 'kind' | 'about'>, b: Pick<Wake, 'kind' | 'about'>) => (a.kind ?? 'autopilot') === (b.kind ?? 'autopilot') && a.about === b.about
+const same = (a: Pick<Wake, 'kind' | 'about' | 'hook'>, b: Pick<Wake, 'kind' | 'about' | 'hook'>) => (a.kind ?? 'autopilot') === (b.kind ?? 'autopilot') && a.about === b.about && a.hook === b.hook
 const pendings = (q: Wake[], c: string) => mine(q, c).filter(w => w.deliveredAt === undefined && !w.ended)
-const pendingOf = (q: Wake[], c: string, like?: Pick<Wake, 'kind' | 'about'>) => pendings(q, c).find(w => !like || same(w, like))
+const pendingOf = (q: Wake[], c: string, like?: Pick<Wake, 'kind' | 'about' | 'hook'>) => pendings(q, c).find(w => !like || same(w, like))
 const isOpen = (w: Wake) => w.deliveredAt !== undefined && w.endedAt === undefined
 
 // New reasons join the coordinator's pending wake of the same kind (and step),
@@ -127,13 +131,15 @@ export const wakeText = (w: Wake, fixes = false) => [
 
 // What herdr-core says of the coordinator's terminal on this tick.
 export type CoordStatus = 'idle' | 'working' | 'gone'
-export interface TickInput { status: CoordStatus, lastUserAt?: number, now: number }
+// held: its pane is on a usage limit (wakeHeld in shared/resumeAtReset.ts): nothing is delivered.
+// paced: the worker's account is ahead of its pace: no webhook wake is delivered.
+interface TickInput { status: CoordStatus, lastUserAt?: number, now: number, held?: boolean, paced?: boolean }
 // changed: wakes to save. deliver: send now. notify: tell the user it does not answer.
-export interface TickResult { changed: Wake[], deliver?: Wake, notify?: Wake }
+interface TickResult { changed: Wake[], deliver?: Wake, notify?: Wake }
 
 // One tick for one coordinator: open wakes end, missed acks come back once,
 // then the next pending wake goes if the coordinator may get it now.
-export function tickWakes(q: Wake[], coordinator: string, { status, lastUserAt, now }: TickInput): TickResult {
+export function tickWakes(q: Wake[], coordinator: string, { status, lastUserAt, now, held, paced }: TickInput): TickResult {
   const changed = new Map<string, Wake>()
   const cur = () => mine(q, coordinator).map(w => changed.get(w.id) ?? w)
   const put = (w: Wake) => { changed.set(w.id, w); return w }
@@ -158,13 +164,18 @@ export function tickWakes(q: Wake[], coordinator: string, { status, lastUserAt, 
     if (other) put({ ...other, ended: 'merged', endedAt: now })
     put({ ...w, deliveredAt: undefined, idleSince: undefined, endedAt: undefined, ended: undefined, reasons: [...w.reasons, ...(other?.reasons ?? []).filter(r => !w.reasons.includes(r))], ...(other?.now ? { now: true as const } : {}), ...(other?.scheduled ? { scheduled: true as const } : {}) })
   }
-  // Never in the middle of a turn; not within a minute of the user's message,
-  // nor over an open wake, unless the user asked to run now.
-  const next = pendings(cur(), coordinator).find(w => w.now) ?? pendingOf(cur(), coordinator)
+  // Never in the middle of a turn nor on a usage limit; not within a minute of
+  // the user's message, nor over an open wake, unless the user asked to run now.
+  // A webhook's after any other kind, oldest first, and not while paced.
+  const waiting = pendings(cur(), coordinator)
+  const next = waiting.find(w => w.now) ?? waiting.find(w => w.kind !== 'webhook') ?? (paced ? undefined : waiting[0])
   let deliver: Wake | undefined
-  if (next && status === 'idle' && (next.now || ((lastUserAt === undefined || now - lastUserAt >= WAKE.QUIET_MS) && !cur().some(isOpen)))) {
+  if (next && status === 'idle' && !held && (next.now || ((lastUserAt === undefined || now - lastUserAt >= WAKE.QUIET_MS) && !cur().some(isOpen)))) {
     for (const w of cur().filter(isOpen)) put({ ...w, endedAt: now, ended: w.ackedAt !== undefined ? 'ack' : 'idle' })
-    deliver = put({ ...next, deliveredAt: now, tries: next.tries + 1, idleSince: undefined, now: undefined })
+    // The same hook's other pending messages go with it, in order.
+    const more = next.kind === 'webhook' ? waiting.filter(w => w !== next && same(w, next)) : []
+    for (const w of more) put({ ...w, ended: 'merged', endedAt: now })
+    deliver = put({ ...next, reasons: [...next.reasons, ...more.flatMap(w => w.reasons)], deliveredAt: now, tries: next.tries + 1, idleSince: undefined, now: undefined })
   }
   return { changed: [...changed.values()], ...(deliver ? { deliver } : {}), ...(notify ? { notify } : {}) }
 }

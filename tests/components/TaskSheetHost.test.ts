@@ -19,7 +19,13 @@ const branched: Card = { ...card, id: 'CO-5', title: 'Branched task', phase: 'wo
 // The board's summary (the project's working branch), and each card read on its own, archived ones too.
 registerEndpoint('/api/pm/board', (): Partial<BoardSummary> => ({ cards: [], projects: [{ key: 'CO', base: 'v3', name: 'Company', columns: [], types: [] }] }))
 const archivedCard: Card = { ...card, id: 'CO-7', title: 'Old login fix', phase: 'done', archived: 1 }
-registerEndpoint('/api/pm/archived', (e): { card: Card | null } => ({ card: [card, branched, archivedCard].find(c => c.id === getQuery(e).id) ?? null }))
+// held: card reads wait for it, answering the card as it was when asked (a slow link).
+let held: Promise<void> | null = null
+registerEndpoint('/api/pm/archived', async (e): Promise<{ card: Card | null }> => {
+  const found = [card, branched, archivedCard].find(c => c.id === getQuery(e).id), out = { card: found ? structuredClone(found) : null }
+  if (held) await held
+  return out
+})
 const sheet = () => document.querySelector('[data-testid="task-sheet"]')
 
 it('opens over the current page and closing returns to it', async () => {
@@ -64,6 +70,25 @@ it('shows the branch line with the project\'s working branch', async () => {
   const w = await mountSuspended(TaskSheetHost, { route: '/settings?task=CO-5' })
   await expect.poll(() => document.querySelector('[data-testid="branch-base"]')?.textContent).toBe('v3')
   expect(document.querySelector('[data-testid="branch-head"]')?.textContent).toBe('task/CO-5')
+  closeTaskSheet()
+  await expect.poll(sheet).toBeNull()
+  w.unmount()
+})
+
+// WHR-815: a read asked while another is in flight (after an action) is sent once it ends:
+// the older answer never stays shown.
+it('the sheet shows the task as it is after an action, even with a read in flight', async () => {
+  const w = await mountSuspended(TaskSheetHost, { route: '/settings?task=CO-4' })
+  await expect.poll(() => document.querySelector('[data-testid="task-sheet"]')?.closest('[role="dialog"]')?.textContent ?? '').toContain('Fix login redirect')
+  let release!: () => void
+  held = new Promise((r) => { release = r })
+  readCard('CO-4') // a poll's read, slow
+  card.title = 'Renamed login fix' // the action changes the task…
+  readCard('CO-4') // …and asks for it again
+  held = null
+  release()
+  await expect.poll(() => document.body.textContent).toContain('Renamed login fix')
+  card.title = 'Fix login redirect'
   closeTaskSheet()
   await expect.poll(sheet).toBeNull()
   w.unmount()

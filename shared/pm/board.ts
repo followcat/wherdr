@@ -55,7 +55,7 @@ export interface Card {
   plan: PlannedStep[]
   state?: StepState
   stopped?: Stopped // who stopped it and why: Continue, Take it as it is or Archive
-  removable?: true // never started (no agent, worktree or branch): the user may remove it
+  removable?: true // never started (no agent, worktree or branch) and no open task waits for it: the user may remove it
   after?: string[] // tasks of the same project it starts after
   parked?: { on: string, need: string, room?: string } // its worker waits for this task or repository, or (room) for room on this machine (park.ts)
   mergeAfter?: string[] // tasks of its project or workspace its PR merges after
@@ -113,7 +113,8 @@ export function boardColumns(plans: PlannedStep[][]): string[] {
   return out
 }
 
-export function cardOf(task: Task, plan: PlannedStep[], runs: Run[], now = Date.now()): Card {
+// waited: the ids open tasks wait for (stop.ts waitedOn): such a task is not offered for removal.
+export function cardOf(task: Task, plan: PlannedStep[], runs: Run[], now = Date.now(), waited: ReadonlySet<string> = new Set()): Card {
   const s = task.step
   const started = !!s?.started && !!plan.length
   // Working with no step recorded (started before the engine kept it): its worker's step.
@@ -183,7 +184,7 @@ export function cardOf(task: Task, plan: PlannedStep[], runs: Run[], now = Date.
     ...(task.sameFiles && task.state === 'todo' ? { sameFiles: task.sameFiles } : {}),
     ...(task.report ? { report: task.report } : {}),
     ...(task.tldrHeld ? { tldrWaits: true as const } : task.tldr?.text ? { tldr: task.tldr.text } : {}),
-    ...(notStarted(task, runs) ? { removable: true as const } : {}),
+    ...(notStarted(task, runs) && !waited.has(task.id) ? { removable: true as const } : {}),
     ...(task.after ? { after: afterIds(task) } : {}),
     ...(task.parked && !s?.done ? { parked: { on: task.parked.on, need: task.parked.need, ...(task.parked.room ? { room: task.parked.room } : {}) } } : {}),
     ...(task.mergeAfter ? { mergeAfter: mergeAfterIds(task) } : {}),
@@ -386,6 +387,12 @@ const ofPr = (pr: string): CardStatus => (pr === 'merged'
 // A done task merged by a step: 'merged', at the time it was done.
 export function cardStatus(c: Pick<Card, 'plan' | 'state' | 'stopped' | 'prNow' | 'held' | 'queue' | 'queueOut' | 'sameFiles'> & { log?: Card['log'] }): CardStatus | undefined {
   const s = c.state
+  // A GitHub rate limit waited out: a long one on a merge, or the engine's PR
+  // read (WHR-854); it goes on by itself (before any hold, which it outlasts).
+  if (s?.limited && !s.done && !c.stopped && (!s.acting || MERGES.includes(c.plan[s.at]?.action?.kind ?? ''))) {
+    const d = new Date(s.limited), hh = (n: number) => String(n).padStart(2, '0')
+    return { text: `Waiting for GitHub's limit, retries at ${hh(d.getHours())}:${hh(d.getMinutes())}`, tone: 'wait' }
+  }
   if (c.held) return { text: c.held, tone: 'wait' }
   if (c.sameFiles) return { text: sameFilesText(c.sameFiles), tone: 'wait' }
   if (!s?.started || c.stopped) return

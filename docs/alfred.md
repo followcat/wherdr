@@ -36,7 +36,7 @@ Changing (show, then do):
 | `wherdr alfred project machine add <KEY> <machine> --clone <folder>` | lets the project's tasks run on another machine (its key or label), in its clone of the repository there; once applied, the machine's [readiness check](project-management.md#board) runs and its result is in the answer |
 | `wherdr alfred project machine remove <KEY> <machine>` | the project's tasks no longer start on that machine (tasks already there stay) |
 | `wherdr alfred project machine home <KEY> <machine>` | [Make Home](project-management.md#general): another of the project's machines, online and checked *Ready*, becomes its Home; the coordinator's folder (memory, notes) is copied there, a running coordinator starts there in a new session on the same agent, the old Home stays an allowed machine; all or nothing. Not for a workspace |
-| `wherdr alfred coordinator start <KEY> [--program claude\|codex\|omp] [--resume]` | starts the project's coordinator; without `--program`, its default agent and model (as chosen in the setup window), else the user's first offered Claude or Codex (omp only when neither is offered; Settings › Agents) (a new conversation replaces a running one); `--resume` takes up its last conversation again, with the agent that ran it |
+| `wherdr alfred coordinator start <KEY> [--program claude\|codex\|omp\|opencode] [--resume]` | starts the project's coordinator; without `--program`, its default agent and model (as chosen in the setup window), else the user's first offered Claude or Codex (omp or OpenCode only when neither is offered; Settings › Agents) (a new conversation replaces a running one); `--resume` takes up its last conversation again, with the agent that ran it |
 | `wherdr alfred setting set <key> <value> [--propose]` | proposes a setting change, to one of the values `settings` lists for it (a theme id from the theme list, for instance): without `--propose` it is only shown; with it, Alfred's reply carries a [card you apply](conversation.md) (before → after, *Show me*, *Cancel*, *Apply*). Alfred never applies a setting itself, and only proposes one in a turn that follows your message; lists such as machine groups or hidden agents stay in Settings |
 | `wherdr alfred theme propose < theme.json` | proposes a [custom theme](configuration.md#custom-themes) you described ("a dark navy theme with orange accents"): the theme file on stdin, checked as an import is (format, `#rrggbb` colors, Dark and Light palettes, 8 KB); a refused file says why, so Alfred fixes it. Alfred's reply carries a card: the theme's name, its swatches and a sample in your current mode with the WCAG AA contrast check, then *Edit in editor* (opens the theme editor on it, unsaved), *Cancel* and *Apply* (saves it as a custom theme and picks it). With 10 custom themes already, *Apply* is off and the card says to delete one first. Alfred never saves or applies a theme itself, and only proposes one in a turn that follows your message |
 
@@ -51,7 +51,7 @@ machine, its coordinator), Alfred makes the change only when you asked for it. A
 coordinator needs no workflow to start: a project without one has the minimal default, and its
 coordinator's first conversation proposes one. No `wherdr alfred`
 command deletes anything but its own [notes](#notes) (removing a project's machine leaves its clone and tasks there): removing a project or a setting stays yours, in Settings.
-The one removal a coordinator has is `wherdr pm task remove`, for a task never started.
+The one removal a coordinator has is `wherdr pm task remove`, for a task never started; a started one it only archives on your words (`wherdr pm task archive`, branch kept).
 
 Proposing and delegating (no `--apply`):
 
@@ -155,15 +155,15 @@ decided or done. They live in wherdr's data folder (`notes/`), so every device
 sees the same ones: one Markdown file per note (a title, a few lines, a scope,
 its created and updated dates), plus the longer files they link to, such as
 `notes/plans/x.md`. Alfred and every coordinator may list, edit, move and remove any note;
-a coordinator adds to its project's home tab unless it names another scope. Every change is
+a coordinator adds to its own project unless it names another scope. Every change is
 written to `notes/.log.jsonl` with who made it.
 
 | Command | Does |
 | --- | --- |
-| `wherdr alfred notes list [--scope all\|<tab>]` | the notes (id, title, scope, dates) and the linked files |
+| `wherdr alfred notes list [--scope <scope>]` | the notes (id, title, scope, dates) and the linked files |
 | `wherdr alfred notes show <id\|path>` | one note, or one linked file |
-| `wherdr alfred notes add "<title>" [--scope all\|<tab>] < lines.md` | adds a note: at most 12 content lines and 1500 characters (blank lines, `---` separators and `#` to `####` headings do not count toward the 12), checkboxes (`- [ ]`) and links allowed; scope `all` (every tab, the default) or one home tab (a tab group or a machine shown as its own tab), by name |
-| `wherdr alfred notes edit <id> [--title "<title>"] [--scope all\|<tab>] [--if-updated <iso>] < lines.md` | changes a note; new lines on stdin replace its own, empty stdin keeps them; `--if-updated` refuses the change if the note was updated since that date |
+| `wherdr alfred notes add "<title>" [--scope <scope>] < lines.md` | adds a note: at most 12 content lines and 1500 characters (blank lines, `---` separators and `#` to `####` headings do not count toward the 12), checkboxes (`- [ ]`) and links allowed; scope `all` (every tab, the default), a project (its key) or a project group, or a machine tab (a tab group or a machine shown as its own tab), by name. A name that is both a machine tab and a project is refused: `tab:<name>` or `project:<name>` says which |
+| `wherdr alfred notes edit <id> [--title "<title>"] [--scope <scope>] [--if-updated <iso>] < lines.md` | changes a note; new lines on stdin replace its own, empty stdin keeps them; `--if-updated` refuses the change if the note was updated since that date |
 | `wherdr alfred notes remove <id>` | removes a note |
 | `wherdr alfred notes file put <folder/name.md> < file.md` | writes a linked file under a folder of the notes, for anything too long for a note |
 | `wherdr alfred notes file remove <folder/name.md>` | removes a linked file |
@@ -181,8 +181,7 @@ A note links to another note (`[Plan](other-note.md)`), a linked file
 A link that would leave the notes folder (`..`, an absolute path) is refused, and
 the answer lists the links that lead nowhere yet. Coordinators have the same
 commands as `wherdr pm notes …`, on every note whatever its scope; left out, `--scope`
-of `notes add` is the home tab their project shows in (`all` when it shows in every
-tab or there is none).
+of `notes add` is their own project.
 
 ## Suggestions
 

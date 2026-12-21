@@ -3,9 +3,9 @@
 // does not prove the text or key did not reach the program.
 import { CoreError } from './core'
 import { HerdrError } from './herdr'
-import { keepPastes } from './pastes'
+import { keepPastes, pastesAt } from './pastes'
 import { fieldGap, fieldHolds, fieldHoldsRawPhoto, isBareBang, isSlashCommand, PASTE_TAG, pasteCollapses, uploadNames, withoutUploads } from '../../shared/queuedMatch'
-import { corePaint, pasting, readDraft, sameText } from './coreDraft'
+import { corePaint, noField, pasting, readDraft, sameText } from './coreDraft'
 import { noteSubmitting, type Submitting } from './submitting'
 import { clearKeys } from './unqueue'
 import { inTurn, typingInto } from './terminalTurns'
@@ -23,7 +23,7 @@ export interface CoreInputDeps {
   refresh: () => void
   /** After a Stop from the conversation: the prompt Claude put back into its field, taken out of it. */
   takeBack?: (p: Pane) => Promise<{ text: string, lost: number } | null>
-  /** Claude: text in its input field now (its gray suggestion left out), null when empty. */
+  /** Claude: text in its input field now (its gray suggestion left out), null when empty; throws `no_field` while a menu covers it. */
   field?: (p: Pane) => Promise<string | null>
   /** Claude: its plain screen, to tell an empty field from a Claude reading nothing (see `unread`). */
   screen?: (p: Pane) => Promise<string | undefined>
@@ -36,7 +36,7 @@ export interface CoreInputDeps {
   startByMs?: number
   /** What was typed, by the app's message id (delivered.ts). */
   delivered?: DeliveredMemory
-  held?: Pick<ReturnType<typeof createHeld>, 'find' | 'hold'>
+  held?: Pick<ReturnType<typeof createHeld>, 'find' | 'hold'> & Partial<Pick<ReturnType<typeof createHeld>, 'list' | 'takeHeld' | 'putBack' | 'wasCancelled'>>
   /** Quiet time after a send before the next writer of the terminal (see terminalTurns.ts). */
   turnSettleMs?: number
   /** Devin's /usage, /context, /session-stats: the send, and the card read off the screen after it (devinCards.ts). */
@@ -68,6 +68,8 @@ export function coreInputDeps(paneIdOrHeld?: unknown, heldArg?: CoreInputDeps['h
       if (typed && sameText(typed.text, seen.text)) return typed.text
       // Empty while Claude takes in a paste: not read yet, the text is coming.
       if (pasting(plain)) throw new HerdrError('pasting', 'Claude is still pasting')
+      // A picker or menu (/resume, /model…) is no empty field: never typed into (WHR-765).
+      if (noField(plain)) throw new HerdrError('no_field', MENU_OPEN)
       return null
     },
     screen: async (p) => {
@@ -173,8 +175,13 @@ export function suppliedClientId(raw: unknown): string | null {
 interface SendOptions {
   beforeSend?: () => Promise<void>
   holdWhileInstalling?: boolean
+  holdWhileWorking?: boolean
   /** Only the held worker can advance its queue entry to a send. */
   held?: QueuedMessage
+  /** Runs inside inTurn() right before typing a held message; may abort before any paste. */
+  beforeType?: () => void
+  /** Runs right before pasting a held message. */
+  onPaste?: () => void
 }
 
 export async function coreSend(deps: CoreInputDeps, b: { pane_id?: unknown, text?: unknown, pastes?: unknown, client_id?: unknown, force?: unknown }, options: SendOptions = {}) {
@@ -204,30 +211,42 @@ export async function coreSend(deps: CoreInputDeps, b: { pane_id?: unknown, text
     if (waiting.queued.state === 'failed') throw unconfirmedDelivery()
     return { ok: true, queued: waiting.queued }
   }
+  if (id && !options.held && deps.held?.wasCancelled?.(terminal, id)) {
+    throw new HerdrError('cancelled', 'This queued message was cleared by Stop')
+  }
   if (!text.trim() || isBareBang(text)) throw new HerdrError('empty', 'Empty message')
   if (text.length > MAX_TEXT) throw new HerdrError('too_large', 'Message too large')
-  if (options.holdWhileInstalling && p.installing && deps.held) {
-    if (mem) checkRepeat(mem, terminal, text, b.force, p.queued)
+  const liveHeld = deps.held?.list?.(terminal) ?? p.queued
+  const holdPi = Boolean(
+    options.holdWhileWorking &&
+    p.agent === 'pi' &&
+    (p.status === 'working' || p.status === 'blocked' || liveHeld?.some(q => q.state === 'held')),
+  )
+  if (!options.held && deps.held && ((options.holdWhileInstalling && p.installing) || holdPi)) {
+    if (mem) checkRepeat(mem, terminal, text, b.force, liveHeld)
     keepPastes(text, b.pastes)
-    const queued = deps.held.hold(p, text, id)
+    const kept = pastesAt(text, b.pastes)
+    const queued = deps.held.hold(p, text, id, false, kept.length ? kept : undefined)
     deps.refresh()
     return { ok: true, queued }
   }
-  if (!id || !mem) return sendOnce(deps, p, text, b.pastes, options.beforeSend)
-  const check = () => checkRepeat(mem, terminal, text, b.force)
+  if (!id || !mem) return sendOnce(deps, p, text, b.pastes, options.beforeSend, options.beforeType || options.onPaste ? { check: () => { options.beforeType?.() }, paste: () => { options.onPaste?.() }, none: () => {}, done: () => {} } : undefined)
+  const check = () => { options.beforeType?.(); checkRepeat(mem, terminal, text, b.force) }
   check()
   const at = Date.now()
   const run = sendOnce(deps, p, text, b.pastes, options.beforeSend, {
     check,
-    paste: () => mem.begin(terminal, id, text),
+    paste: () => { options.onPaste?.(); mem.begin(terminal, id, text) },
     none: () => mem.drop(id),
     done: () => mem.record(terminal, id, text),
-  }).finally(() => sending.delete(id))
+  }).finally(() => { sending.delete(id); mem.end(id) })
   sending.set(id, { terminal, text, at, run })
   return run
 }
 const unconfirmedDelivery = () => Object.assign(new HerdrError('delivery_unconfirmed', 'Delivery was not confirmed: check the terminal before sending again'), { unconfirmed: true })
 const sending = new Map<string, { terminal: string, text: string, at: number, run: ReturnType<typeof sendOnce> }>()
+// Still being sent here (its record `sending` is not over yet).
+export const isSending = (id: string) => sending.has(id)
 
 // Read only the evidence tied to this ID and terminal. The pane's current
 // status and its transcript do not link a turn or a reply to a client ID.
@@ -303,6 +322,8 @@ export const holdEnter = (text: string) => (uploadNames(text).length && !pasteCo
 // pasted again without it rather than sent with it.
 const hidesHold = (field: string, text: string) => PASTE_TAG.test(field) && holdEnter(text) !== text
 
+export const MENU_OPEN = 'Claude is showing a menu: close it, then send again.'
+
 // Behind another writer (or just after it), Claude may still be taking its
 // text out of the field: a few looks before calling the field busy.
 const BUSY_LOOKS = 5
@@ -333,8 +354,9 @@ async function typeIn(deps: CoreInputDeps, p: Pane, text: string, pastes: unknow
   for (let i = 0; field; i++) {
     const seen = await field(p).then(t => (t ? 'text' : null), (e: unknown) => e)
     if (seen === null) break
-    if (Date.now() >= startBy) throw new HerdrError('input_busy', 'Claude’s input could not be confirmed empty in time: nothing was typed, send again.')
+    if (Date.now() >= startBy) throw new HerdrError('input_busy', (seen as HerdrError)?.code === 'no_field' ? MENU_OPEN : 'Claude’s input could not be confirmed empty in time: nothing was typed, send again.')
     if (seen === 'text' ? !waited || i >= BUSY_LOOKS : i >= BUSY_LOOKS) {
+      if ((seen as HerdrError)?.code === 'no_field') throw new HerdrError('input_busy', MENU_OPEN)
       if (seen === 'text' || (seen as HerdrError)?.code === 'pasting') throw new HerdrError('input_busy', 'Claude’s input still holds text that was not sent: send it or clear it first, then send again.')
       failure(seen)
     }
@@ -463,10 +485,13 @@ async function submitLeftInput(deps: CoreInputDeps, p: Pane, field: (p: Pane) =>
   const deadline = started + waitMs
   let last: string | undefined
   let raw = false
+  const slash = isSlashCommand(text)
   const look = async (times = 1) => {
     await new Promise(res => setTimeout(res, settle * times))
-    // A failed read is no empty field: not taken, no Enter on it either.
-    const now = await field(p).catch(() => undefined)
+    // A failed read is no empty field: not taken, no Enter on it either. Nor is
+    // a missing field (a menu opened), except after a slash command: the
+    // command itself opened that menu, so it was taken (WHR-765).
+    const now = await field(p).catch((e: unknown) => (slash && (e as HerdrError)?.code === 'no_field' ? null : undefined))
     if (now) last = now
     return now === '' ? null : now
   }
@@ -610,6 +635,10 @@ export async function coreInput(deps: CoreInputDeps, b: { pane_id?: unknown, tex
 // Stop button: the stop key, then what core observed. Never escalates to a kill.
 export async function coreInterrupt(deps: CoreInputDeps, b: { pane_id?: unknown, restore?: unknown }) {
   const p = target(deps, b.pane_id)
+  // Clear Pi's server-held follow-ups before interrupting so the idle transition
+  // caused by Stop cannot drain them into the stopped agent; put them back only
+  // when the interrupt failed before reaching core.
+  const cleared = p.agent === 'pi' ? (deps.held?.takeHeld?.(p.coreAddress!) ?? []) : []
   try {
     const r = await deps.call<{ outcome: string }>('terminal.interrupt', { terminal: p.coreAddress, timeout: 10 }, 15000)
     const stopped = r.outcome === 'stopped' || r.outcome === 'exited'
@@ -618,8 +647,22 @@ export async function coreInterrupt(deps: CoreInputDeps, b: { pane_id?: unknown,
     const back = stopped && b.restore === true && p.agent === 'claude' && deps.takeBack ? await deps.takeBack(p).catch(() => null) : null
     // Never processed: its receipt goes, so sending it again is no repeat.
     if (back) deps.delivered?.forget(p.coreAddress!, back.text)
-    return { ok: true, outcome: r.outcome, stopped, background: 0, shell: !p.agent, ...(back ? { restored: back.text, ...(back.lost ? { lost: back.lost } : {}) } : {}) }
-  } catch (e) { failure(e) } finally { deps.refresh() }
+    return {
+      ok: true,
+      outcome: r.outcome,
+      stopped,
+      background: 0,
+      shell: !p.agent,
+      ...(back ? { restored: back.text, ...(back.lost ? { lost: back.lost } : {}) } : {}),
+      ...(cleared.length ? { cleared: cleared.map(q => ({ id: q.id, text: q.text, ...(q.pasted?.length ? { pasted: q.pasted } : {}) })) } : {}),
+    }
+  } catch (e) {
+    const definiteBeforeCore = e instanceof CoreError && e.kind !== 'timeout' && e.kind !== 'disconnected'
+    if (cleared.length && definiteBeforeCore) {
+      deps.held?.putBack?.(p.coreAddress!, cleared, p.agent ? { agent: p.agent, ...(p.bornAt !== undefined ? { bornAt: p.bornAt } : {}) } : undefined)
+    }
+    failure(e)
+  } finally { deps.refresh() }
 }
 
 // Close: ends the program (hangup, terminate, kill). A group ends each of its

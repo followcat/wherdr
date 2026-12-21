@@ -21,6 +21,9 @@ function simple(when: string) {
 const whenOf = (days: string[], time: string) => `${days.length === 7 ? 'daily' : DAYS.filter(d => days.includes(d)).join(',')} ${time}`
 const picked = computed(() => simple(r.value.when))
 const advanced = ref(!picked.value && !!r.value.when)
+// The cron box's own last value: a change from elsewhere (Cancel) picks the mode again.
+let typed: string | undefined
+watch(() => r.value.when, (w) => { if (w !== typed) advanced.value = !simple(w) && !!w })
 const days = computed(() => picked.value?.days ?? DAYS)
 const time = computed(() => picked.value?.time ?? '09:00')
 const patch = (p: Partial<Routine>) => { r.value = { ...r.value, ...p } }
@@ -58,7 +61,7 @@ const label = computed(() => {
           <UInput type="time" :model-value="time" size="xl" class="mono rt-time" :aria-label="tl('Time')" data-testid="routine-time" @update:model-value="patch({ when: whenOf(days, String($event) || '09:00') })" />
         </div>
       </template>
-      <UInput v-else :model-value="r.when" size="xl" class="w-full mono" placeholder="0 8 * * 1-5" maxlength="60" autocapitalize="none" autocorrect="off" :spellcheck="false" :aria-label="tl('When (cron)')" data-testid="routine-cron" @update:model-value="patch({ when: String($event) })" />
+      <UInput v-else :model-value="r.when" size="xl" class="w-full mono" placeholder="0 8 * * 1-5" maxlength="60" autocapitalize="none" autocorrect="off" :spellcheck="false" :aria-label="tl('When (cron)')" data-testid="routine-cron" @update:model-value="patch({ when: typed = String($event) })" />
       <USwitch :model-value="advanced" size="lg" :label="tl('Advanced')" :description="tl('A cron (minute hour day month weekday) or a list like mon,thu 09:00.')" data-testid="routine-advanced" @update:model-value="setAdvanced" />
       <UTextarea :model-value="r.goal" :rows="1" autoresize :maxrows="4" size="xl" class="w-full" :maxlength="500" :aria-label="tl('Routine goal')" data-testid="routine-goal"
         :placeholder="tl('What the coordinator does then, e.g. Summarise the night\'s work for me')" @update:model-value="patch({ goal: String($event) })" />

@@ -8,7 +8,8 @@ import path from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { PANE_RE, machineOf, splitId } from '../shared/ids'
 import { type ShellExec, createShellFs, LIST_DIRS_SCRIPT, localFs, parseDirList, parseStatLine, shq } from '../server/utils/fsx'
-import { createTranscripts, isMissing } from '../server/utils/transcripts'
+import { createTranscripts } from '../server/utils/transcripts'
+import { isMissing } from '../server/utils/transcriptReader'
 import { FsError } from '../server/utils/fsx'
 
 const fx = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8')

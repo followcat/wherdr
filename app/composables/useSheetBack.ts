@@ -8,7 +8,8 @@
 // Vue Router does not see these entries: its listeners are paused for a pop that
 // stays on its own entry (an internal RouterHistory method, absent from its types;
 // without it, that pop is a same-URL navigation). A navigation started while a
-// window closes waits for its entry to be taken back, so it never lands under it.
+// window closes waits for its entry to be taken back, so it never lands under it
+// (and Vue Router's listeners are paused before that back, never cancel it).
 // The task sheet has its own entry (?task), the image viewer its own marker.
 import type { Router } from 'vue-router'
 
@@ -28,6 +29,9 @@ const posOf = (state: unknown) => Number((state as { position?: number } | null)
 
 function finish() {
   backing = false
+  settle()
+}
+function settle() {
   if (dirty) return void nextTick(reconcile)
   const s = sync
   sync = null
@@ -48,6 +52,9 @@ function reconcile() {
     for (let d = top + 1; d <= want; d++) history.pushState({ ...history.state, [KEY]: d }, '')
     return finish()
   }
+  // Paused before the back, not on its popstate: Vue Router's listener may run
+  // first (Chromium), and a pop it sees cancels a navigation waiting here.
+  pause()
   backing = true
   history.go(want - top)
   setTimeout(() => { if (backing) finish() }, 500) // a back the browser ignored
@@ -64,13 +71,18 @@ function schedule() {
   nextTick(reconcile)
 }
 
+const pause = () => (router?.options.history as { pauseListeners?: () => void } | undefined)?.pauseListeners?.()
+
 function onPop(e: PopStateEvent) {
+  // Ours, paused already. Settled once this popstate is through: a navigation
+  // waiting on it must not push before Vue Router's listener has seen the pop.
+  if (backing) {
+    backing = false
+    return void setTimeout(settle)
+  }
   const routerState = router?.options.history.state as { position?: number } | undefined
   // Same router entry (only marked entries between): not a navigation.
-  if (e.state && routerState && e.state.position === routerState.position) {
-    (router!.options.history as { pauseListeners?: () => void }).pauseListeners?.()
-  }
-  if (backing) return finish()
+  if (e.state && routerState && e.state.position === routerState.position) pause()
   if (!e.state) return
   const pos = posOf(e.state)
   const depth = depthOf(e.state)

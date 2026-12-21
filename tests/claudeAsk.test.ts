@@ -6,7 +6,7 @@
 // made-up transcript with the pending call behind those screens.
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { CLAUDE_CHAT, CLAUDE_FREE, completeClaudeAsk, keysFor, parseChoices, pendingClaudeAsk, screenChoices } from '../server/utils/choices'
+import { CLAUDE_CHAT, CLAUDE_FREE, completeClaudeAsk, keysFor, parseChoices, pendingClaudeAsk, screenChoices, type ClaudeAsked } from '../server/utils/choices'
 
 const fx = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8')
 const asked = () => pendingClaudeAsk(fx('claude-ask.jsonl').split('\n'))
@@ -237,5 +237,159 @@ describe('AskUserQuestion below a numbered list in an earlier reply', () => {
   it('still reads a list right under its question', () => {
     const text = 'Pick one\n\n  1. Alpha\n❯ 2. Beta\n  3. Gamma\n\nEnter to select · ↑/↓ to navigate · Esc to cancel'
     expect(parseChoices(text)!.options.map(o => o.label)).toEqual(['Alpha', 'Beta', 'Gamma'])
+  })
+})
+
+// Claude Code 2.1.339+ (recorded on 2.1.353, made-up content): "Ask" header, the free answer last
+// and typed in place (`form`), no "Chat about this", "Next" in a form of several questions.
+describe('AskUserQuestion of Claude Code 2.1.339+', () => {
+  const core = (name: string) => fx(`core-screens/${name}.txt`)
+  const FRUIT: ClaudeAsked = { call: 'toolu_1', question: 'Which fruit do you prefer?', multi: false, options: ['Apple', 'Pear', 'Banana'].map(label => ({ label, description: null })) }
+  const PETS: ClaudeAsked = { call: 'toolu_2', question: 'Which pets do you like?', multi: true, options: ['Cat', 'Dog', 'Fish'].map(label => ({ label, description: null })) }
+  const DRINKS: ClaudeAsked = { call: 'toolu_3', question: 'Which drinks do you like?', multi: true, options: ['Tea', 'Coffee', 'Juice'].map(label => ({ label, description: null })) }
+
+  it('reads a single choice: options, the free answer last, typed in place', () => {
+    const c = parseChoices(core('claude-question-2.1.353'))!
+    expect(c).toMatchObject({ question: 'Which fruit do you prefer?', cursor: 0, form: true })
+    expect(c.options.map(o => [o.n, o.label, o.free])).toEqual([[1, 'Apple', undefined], [2, 'Pear', undefined], [3, 'Banana', undefined], [4, CLAUDE_FREE, true]])
+    expect(c.options[0]!.hint).toBe('Crisp and refreshing, sweet to tart')
+    // A fixed option: arrows then Enter; the free row: arrows only (the text then goes there).
+    expect(keysFor(c, 2)).toEqual(['down', 'down', 'enter'])
+    expect(keysFor(c, 3)).toEqual(['down', 'down', 'down'])
+    // The text typed in place replaces the placeholder.
+    expect(parseChoices(fx('claude-ask-2.1.353-typed.txt'))!.options[3]).toMatchObject({ label: CLAUDE_FREE, hint: 'Kiwi', free: true })
+    // The tabs header of several questions reads the same.
+    expect(parseChoices(fx('claude-ask-2.1.353-tabs-1.txt'))).toMatchObject({ question: 'What is your favourite colour?', form: true })
+  })
+
+  it('reads a multiSelect question: boxes, the free box, Submit (Next in a form)', () => {
+    const c = parseChoices(core('claude-question-multi-2.1.353'))!
+    expect(c).toMatchObject({ multi: true, form: true, cursor: 0 })
+    expect(c.options.map(o => [o.n, o.label, o.checked, o.free])).toEqual([
+      [1, 'Cat', false, undefined], [2, 'Dog', false, undefined], [3, 'Fish', false, undefined], [4, CLAUDE_FREE, false, true], [5, 'Submit', undefined, undefined],
+    ])
+    expect(keysFor(c, 1)).toEqual(['down', 'space'])
+    expect(keysFor(c, 3)).toEqual(['down', 'down', 'down'])
+    expect(keysFor(c, 4)).toEqual(['down', 'down', 'down', 'down', 'enter'])
+    const typed = parseChoices(fx('claude-ask-2.1.353-multi-typed.txt'))!
+    expect(typed.options.filter(o => o.checked).map(o => [o.label, o.hint])).toEqual([['Cat', 'Independent, curious and cuddly on its own terms'], [CLAUDE_FREE, 'Hamster']])
+    const next = parseChoices(fx('claude-ask-2.1.353-tabs-next.txt'))!
+    expect(next.options[next.cursor]).toMatchObject({ n: 5, label: 'Next' })
+    expect(next.options.map(o => o.checked)).toEqual([true, false, false, false, undefined])
+  })
+
+  it('reads the last step of several questions: the answers under Submit answers', () => {
+    const c = parseChoices(fx('claude-ask-2.1.353-review.txt'))!
+    expect(c.question).toBeNull()
+    expect(c.form).toBeUndefined()
+    expect(c.options.map(o => [o.label, o.hint])).toEqual([['Submit answers', 'Colour: Red · Drinks: Tea'], ['Cancel', null]])
+  })
+
+  it('completes from the transcript without "Chat about this"', () => {
+    const c = completeClaudeAsk(parseChoices(fx('claude-ask-2.1.353-typed.txt'))!, [FRUIT])
+    expect(c.options.map(o => [o.n, o.label, o.hint])).toEqual([[1, 'Apple', null], [2, 'Pear', null], [3, 'Banana', null], [4, CLAUDE_FREE, 'Kiwi']])
+    expect(c).toMatchObject({ cursor: 3, form: true })
+    const m = completeClaudeAsk(parseChoices(core('claude-question-multi-2.1.353'))!, [PETS])
+    expect(m.options.map(o => o.label)).toEqual(['Cat', 'Dog', 'Fish', CLAUDE_FREE, 'Submit'])
+    const n = completeClaudeAsk(parseChoices(fx('claude-ask-2.1.353-tabs-next.txt'))!, [FRUIT, DRINKS])
+    expect(n.options.map(o => o.label)).toEqual(['Tea', 'Coffee', 'Juice', CLAUDE_FREE, 'Next'])
+    expect(n.identity).toBeTruthy()
+  })
+
+  it('keeps the 2.1.339+ layout once the "Ask" header scrolled out (short pane)', () => {
+    const tail = (s: string, n: number) => s.replace(/\s+$/, '').split('\n').slice(-n).join('\n')
+    for (const screen of [core('claude-question-2.1.353'), fx('claude-ask-2.1.353-typed.txt')]) {
+      const c = completeClaudeAsk(parseChoices(tail(screen, 11))!, [FRUIT])
+      expect(c.form).toBe(true)
+      expect(c.options.map(o => o.label)).toEqual(['Apple', 'Pear', 'Banana', CLAUDE_FREE])
+      expect(keysFor({ ...c, cursor: 0 }, 3)).toEqual(['down', 'down', 'down'])
+    }
+    const m = completeClaudeAsk(parseChoices(tail(core('claude-question-multi-2.1.353'), 11))!, [PETS])
+    expect(m.form).toBe(true)
+    expect(m.options.map(o => o.label)).toEqual(['Cat', 'Dog', 'Fish', CLAUDE_FREE, 'Submit'])
+  })
+
+  it('reads the plan approval: its feedback typed in place', () => {
+    const c = parseChoices(core('claude-plan-2.1.353'))!
+    expect(c).toMatchObject({ question: 'Would you like to proceed?', form: true })
+    expect(c.options.map(o => [o.label, o.hint, o.free])).toEqual([['Yes, and use auto mode', null, undefined], ['Yes, manually approve edits', null, undefined], ['Tell Claude what to change', null, true]])
+    expect(keysFor(c, 1)).toEqual(['down', 'enter'])
+    expect(keysFor(c, 2)).toEqual(['down', 'down'])
+    expect(parseChoices(fx('claude-plan-2.1.353-typed.txt'))!.options[2]).toMatchObject({ label: 'Tell Claude what to change', hint: 'name it hi.txt', free: true })
+    // A feedback too long for one row wraps at the hint's column, in front of the hint
+    // (built by hand from the recording: no real wrapped screen yet).
+    const wrapped = parseChoices(fx('claude-plan-2.1.353-typed.txt').replace('3. name it hi.txt\n', '3. name it hi.txt and put a second line in it, then\n        print it\n'))!
+    expect(wrapped.options[2]).toMatchObject({ label: 'Tell Claude what to change', hint: 'name it hi.txt and put a second line in it, then print it', free: true })
+    expect(keysFor(wrapped, 2)).toEqual([])
+    // Past the 300-character cut of a hint, still the free answer.
+    const rows = Array.from({ length: 6 }, (_, i) => `        row ${i} of a long feedback that keeps going on and on`).join('\n')
+    const long = parseChoices(fx('claude-plan-2.1.353-typed.txt').replace('3. name it hi.txt\n', `3. name it hi.txt and more\n${rows}\n`))!
+    expect(long.options[2]).toMatchObject({ label: 'Tell Claude what to change', free: true })
+    expect(long.options[2]!.hint).toMatch(/^name it hi\.txt and more row 0/)
+    expect(long.options[2]!.hint!.length).toBeLessThanOrEqual(300)
+    expect(keysFor(long, 2)).toEqual([])
+  })
+})
+
+// Every screen of the new layout on the first changed version (2.1.339) and the newest one
+// recorded (2.1.353), plain text and ANSI (escapes removed): the same cards.
+describe('Claude Code 2.1.339 and 2.1.353 recordings, plain and ANSI', () => {
+  const FILES: Record<string, Record<string, string>> = {
+    '2.1.339': Object.fromEntries(['question', 'question-multi', 'form', 'form-next', 'form-review', 'plan', 'permission'].map(k => [k, `claude-2.1.339-${k}`])),
+    '2.1.353': {
+      'question': 'core-screens/claude-question-2.1.353', 'question-multi': 'core-screens/claude-question-multi-2.1.353',
+      'form': 'claude-ask-2.1.353-tabs-1', 'form-next': 'claude-ask-2.1.353-tabs-next', 'form-review': 'claude-ask-2.1.353-review',
+      'plan': 'core-screens/claude-plan-2.1.353', 'permission': 'core-screens/claude-permission-2.1.353',
+    },
+  }
+  // eslint-disable-next-line no-control-regex
+  const plain = (ansi: string) => ansi.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+  const rows = Object.entries(FILES).flatMap(([version, files]) => Object.entries(files).flatMap(([screen, file]) =>
+    (['txt', 'ansi'] as const).map(ext => ({ version, screen, ext, file }))))
+
+  it.each(rows)('$version $screen ($ext)', ({ screen, ext, file }) => {
+    const text = fx(`${file}.${ext}`)
+    const c = parseChoices(ext === 'ansi' ? plain(text) : text)!
+    const labels = c.options.map(o => o.label)
+    const free = c.options.findIndex(o => o.free)
+    switch (screen) {
+      case 'question':
+      case 'form':
+        expect(c).toMatchObject({ form: true, cursor: 0 })
+        expect(labels.slice(-1)).toEqual([CLAUDE_FREE])
+        expect(keysFor(c, free)).toEqual(Array(free).fill('down'))
+        expect(keysFor(c, 1)).toEqual(['down', 'enter'])
+        if (screen === 'form') expect(c.question).toBe('What is your favourite colour?')
+        break
+      case 'question-multi':
+        expect(c).toMatchObject({ form: true, multi: true, question: 'Which pets do you like?' })
+        expect(labels.slice(-2)).toEqual([CLAUDE_FREE, 'Submit'])
+        expect(keysFor(c, 0)).toEqual(['space'])
+        expect(keysFor(c, free)).toEqual(Array(free).fill('down'))
+        break
+      case 'form-next':
+        expect(c).toMatchObject({ form: true, multi: true, question: 'Which drinks do you like?' })
+        expect(c.options[c.cursor]).toMatchObject({ label: 'Next', n: 5 })
+        expect(c.options[0]!.checked).toBe(true)
+        expect(keysFor(c, c.cursor)).toEqual(['enter'])
+        break
+      case 'form-review':
+        expect(c.question).toBeNull()
+        expect(labels).toEqual(['Submit answers', 'Cancel'])
+        expect(c.options[0]!.hint).toMatch(/^Colour: \w+ · Drinks: Tea$/)
+        expect(keysFor(c, 0)).toEqual(['enter'])
+        break
+      case 'plan':
+        expect(c).toMatchObject({ question: 'Would you like to proceed?', form: true })
+        expect(labels).toEqual(['Yes, and use auto mode', 'Yes, manually approve edits', 'Tell Claude what to change'])
+        expect(keysFor(c, 2)).toEqual(['down', 'down'])
+        break
+      case 'permission':
+        expect(c.question).toBe('Do you want to proceed?')
+        expect(c.detail).toMatchObject({ tool: 'Bash command', command: 'mkdir -p out && date > out/now.txt' })
+        expect(c.detail!.description).toMatch(/^Create out directory and write current date to/)
+        expect(keysFor(c, 3)).toEqual(['down', 'down', 'down', 'enter'])
+        break
+    }
   })
 })

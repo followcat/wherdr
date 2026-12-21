@@ -21,19 +21,30 @@ async function load() {
   try { set(await api<{ rows: PaceRow[] }>('/api/pacing')) }
   catch (e) { error.value = (e as Error).message }
 }
+// A name being typed is kept: it follows the server only while it shows the last name read (or its save).
+const shownNames: Record<string, string> = {}
 function set(v: { rows: PaceRow[] }) {
   rows.value = v.rows
-  for (const r of v.rows) if (r.account) names[r.account.key] = r.account.name ?? ''
+  for (const r of v.rows) {
+    if (!r.account) continue
+    const k = r.account.key, name = r.account.name ?? ''
+    if (names[k] === undefined || names[k] === shownNames[k] || names[k]!.trim() === name) names[k] = name
+    shownNames[k] = name
+  }
 }
 watch(() => props.active, (on) => { if (on) load() }, { immediate: true })
 
-async function run(what: string, fn: () => Promise<void>) {
-  if (busy.value) return
-  busy.value = what
-  error.value = ''
-  try { await fn() }
-  catch (e) { error.value = (e as Error).message }
-  finally { busy.value = '' }
+// One change at a time: one made while another saves is sent after it, never dropped.
+let queue = Promise.resolve()
+function run(what: string, fn: () => Promise<void>) {
+  queue = queue.then(async () => {
+    busy.value = what
+    error.value = ''
+    try { await fn() }
+    catch (e) { error.value = (e as Error).message }
+    finally { busy.value = '' }
+  })
+  return queue
 }
 const change = (key: string, policy: Partial<Omit<PacePolicy, 'burn'>> & { burn?: PacePolicy['burn'] | null }) => run(key, async () => set(await api<{ rows: PaceRow[] }>('/api/pacing', { key, policy })))
 function rename(r: PaceRow) {

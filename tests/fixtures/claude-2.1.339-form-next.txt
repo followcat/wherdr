@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.339
+▝▜██████▀  Opus 5.5 with medium effort · Claude API
+ ▝▝   ▝▝   ~/project
+
+⚠ Your login expires in 2 days · run /login to renew
+
+❯ Use AskUserQuestion with one multiSelect question: which pets I like, options Cat, Dog, Fish, each with a
+  short description. Nothing else.
+
+⏺ Declined to answer Claude's questions:
+  ⎿  · Which pets do you like? (Cat / Dog / Fish)
+
+❯ Now use AskUserQuestion once with two questions in the same call: 1) favourite colour (single choice: Red,
+  Green, Blue), 2) which drinks I like (multiSelect: Tea, Coffee, Juice). Short descriptions. Nothing else.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Colour ✔   Drinks ✔   Submit
+
+  Which drinks do you like?
+    1. [✔] Tea
+           Hot or iced leaf brew
+    2. [ ] Coffee
+           Roasted bean brew
+    3. [ ] Juice
+           Fresh fruit drink
+    4. [ ] Type something else
+  ❯    Next
+
+  ↑/↓ to navigate · Enter to confirm · Esc to cancel

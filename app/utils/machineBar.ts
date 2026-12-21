@@ -61,6 +61,7 @@ export function readBarPick(raw: string | null | undefined): string | null {
 
 // Group IDs use the same reserved namespace as All, never a machine key. A
 // group of projects (the project tabs) has `projects` in place of `machines`.
+export const newGroupId = () => `*group:${crypto.randomUUID()}`
 export interface MachineGroup { id: string, name: string, machines: string[] }
 export interface ProjectGroup { id: string, name: string, projects: string[] }
 function readGroups<F extends 'machines' | 'projects'>(raw: string | null, field: F): ({ id: string, name: string } & Record<F, string[]>)[] {

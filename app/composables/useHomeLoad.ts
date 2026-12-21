@@ -1,17 +1,25 @@
 // The home list's first load (WHR-329): each section it draws from its own
 // read (the quotas, Alfred, the coordinators, the tasks to handle, the task
-// agents) marks here how that read first ended. Until all have answered, the
-// list shows skeletons (HomeSkeleton) instead of the sections that happen to be
-// in, then draws everything at once. Latched: later refreshes keep the last
-// data. A failed first read, or one still pending at the deadline, shows an
-// error and Try again, never the list without that section.
+// agents) marks here how that read first ended. Until all have ended, the list
+// shows skeletons (HomeSkeleton) instead of the sections that happen to be in,
+// then draws everything at once. Latched: later refreshes keep the last data.
+// A failed first read, or one still pending at the deadline, no longer holds
+// the others (WHR-783: a slow quota read after a restart hid the whole list):
+// the list shows what came, with an error naming what did not and Try again.
 type HomeSection = 'quotas' | 'alfred' | 'coordinators' | 'handle' | 'agents'
 type LoadState = 'pending' | 'ok' | 'failed'
 const pending = (): Record<HomeSection, LoadState> => ({ quotas: 'pending', alfred: 'pending', coordinators: 'pending', handle: 'pending', agents: 'pending' })
 export const homeFirstLoad = reactive(pending())
 export const homeListReady = ref(false)
 export const homeSectionsLoaded = () => Object.values(homeFirstLoad).every(s => s === 'ok')
-export const homeLoadFailed = () => Object.values(homeFirstLoad).some(s => s === 'failed')
+export const homeLoadEnded = () => Object.values(homeFirstLoad).every(s => s !== 'pending')
+// The error under the counters: which part did not load, so a report says it.
+const SECTION_NAMES: Record<HomeSection, string> = { quotas: 'Quotas', alfred: 'Alfred', coordinators: 'Coordinators', handle: 'Tasks to review', agents: 'Task agents' }
+export function homeLoadErrorText() {
+  const names = (Object.keys(homeFirstLoad) as HomeSection[]).filter(k => homeFirstLoad[k] !== 'ok').map(k => SECTION_NAMES[k])
+  const list = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0] ?? 'Part of the list'
+  return `${list} did not load.`
+}
 // A section's read ended; a failure after a success changes nothing.
 export function markHomeLoad(section: HomeSection, ok: boolean) {
   if (ok) homeFirstLoad[section] = 'ok'
@@ -36,3 +44,11 @@ export const HOME_LOAD_DEADLINE = 10_000
 // Each first read gives up after this: a read lost while the phone slept fails
 // instead of holding its section until the deadline, and is read again.
 export const homeReadSignal = () => AbortSignal.timeout(8000)
+// A section's first read: marks how `read` ends (never rejects).
+export function homeTrack(section: HomeSection, read: Promise<unknown>) {
+  const mark = homeLoadMark(section)
+  return read.then(() => mark(true), () => mark(false))
+}
+// GET `url` with the first-read deadline, hand its answer to `use`, mark the section.
+export const homeRead = <T>(section: HomeSection, url: string, use: (v: T) => void) =>
+  homeTrack(section, api<T>(url, undefined, homeReadSignal()).then(use))

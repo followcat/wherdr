@@ -37,6 +37,14 @@ export function wheelGesture() {
   }
   return Object.assign(feed, { cancel: () => { used = true } })
 }
+// Which tabs row a Home swipe switches: the one right above where it starts
+// (the lowest row whose bottom is at or above it), by each row's bottom edge
+// top to bottom (null: not shown). Above every row: the first one shown.
+export function swipeRowAt(y: number, bottoms: (number | null)[]) {
+  let pick = -1
+  bottoms.forEach((b, i) => { if (b !== null && b <= y && (pick < 0 || b >= bottoms[pick]!)) pick = i })
+  return pick >= 0 ? pick : bottoms.findIndex(b => b !== null)
+}
 // Where a Home swipe may not start: fields, the tabs row and its picker (a
 // swipe there scrolls the row), and anything that scrolls sideways itself.
 export const SWIPE_SKIP = 'input, textarea, select, [contenteditable], [role="slider"], .machine-bar-wrap, .machine-bar, .machine-bar-picker'

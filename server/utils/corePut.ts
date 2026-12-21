@@ -1,6 +1,9 @@
 // Photos and files for an agent on herdr-core: terminal.put writes them beside
 // the terminal, on its own machine (local or remote), and returns the path to
 // put in the draft. Never retried: a timeout does not prove nothing was written.
+// To another machine, a core 0.1.22+ sends it on in acknowledged pieces itself, so
+// a big file does not hold up that machine's link; terminal.put_begin/chunk are
+// between cores only (`terminal` "on this core"), not for wherdr to call (WHR-794).
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'

@@ -16,7 +16,7 @@ import type { Run, Task } from '../../shared/pm/run'
 import { machineOn } from './coreCreate'
 import { HerdrError } from './herdr'
 import { limitOf, readAccounts, type IncidentDeps } from './pmIncidents'
-import { exec, startTask, type PmLaunchDeps } from './pmLaunch'
+import { exec, sessionNow, startTask, type PmLaunchDeps } from './pmLaunch'
 import { killTerminal } from './pmProcs'
 import { paceOf, placeFor } from './pmPlace'
 import { forgetMemory } from './pmMemory'
@@ -92,6 +92,10 @@ const liveTerminals = (deps: IncidentDeps) => deps.store.install()
   .then(install => deps.call<{ terminals: KeptTerminal[] }>('terminal.list', { all: true, labels: { [LABEL.install]: install } }, 8000))
   .then(l => l.terminals ?? [], () => [])
 
+// When each kept terminal still lost to the restart was first seen (run id):
+// in memory, a wherdr restart gives it its few minutes again (keptHolds).
+const keptSince = new Map<string, number>()
+
 export async function resumeInterrupted(deps: IncidentDeps, now = Date.now()) {
   const { store } = deps
   const runs = await store.runs(), projects = await store.projects(), machines = new Set<string>(), resumed: string[] = []
@@ -119,9 +123,10 @@ export async function resumeInterrupted(deps: IncidentDeps, now = Date.now()) {
     // is live again, the engine takes it back and starts no second one. Not a login:
     // that agent never left its terminal.
     const kept = worker && r.run === worker.id && worker.state === 'ended' && r.cause !== 'login' ? resumedByCore(worker, live ??= await liveTerminals(deps), install ??= await store.install()) : undefined
-    const holds = kept && worker ? keptHolds(worker, kept) : undefined
+    const holds = kept && worker ? keptHolds(worker, kept, now - (keptSince.get(worker.id) ?? now)) : undefined
     // Not respawned yet: a start now would make a second worker beside the one it resumes.
-    if (holds === 'wait') { busy.add(r.incident); continue }
+    if (holds === 'wait') { keptSince.set(worker!.id, keptSince.get(worker!.id) ?? now); busy.add(r.incident); continue }
+    if (worker) keptSince.delete(worker.id)
     // A plain shell where the worker was: it goes, and the worker starts again below.
     if (kept && holds === 'shell') await killTerminal(deps, kept.address).catch(() => {})
     const back = holds === 'agent' ? kept : undefined
@@ -167,7 +172,8 @@ export async function resumeInterrupted(deps: IncidentDeps, now = Date.now()) {
     const { plan } = await load(deps, t.id)
     // After a login incident, one message sets it going again: Claude's resumed conversation's first, else its handover's next step (as tell --fix).
     const said = r.cause === 'login' ? loginRestartText('worker') : undefined
-    const session = worker.program === 'claude' && worker.session ? { session: worker.session, text: said ?? resumeText(r, worker.instructions) } : undefined
+    const id = worker.program === 'claude' ? await sessionNow(deps, worker) : undefined
+    const session = id ? { session: id, text: said ?? resumeText(r, worker.instructions) } : undefined
     const handover = handoverText({ ...fresh, stopped: { by: 'the engine', why: interruptedWhy(r), at: now } }, plan, worker.branch)
       + (said && !session ? `\nWhat to do now:\n\n${said}\n` : '')
     const res = await startTask(deps, t.id, { handover, ...(session ? { resume: session } : {}) }).catch(async (e: Error) => {

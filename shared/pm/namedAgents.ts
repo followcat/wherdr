@@ -59,7 +59,7 @@ export function resolveAgent(name: string, named?: readonly NamedAgent[]): Agent
   const a = named?.find(x => x.name === name)
   if (a) return { program: a.program, agent: a.name, command: a.command }
   if (!named && AGENT_NAME_RE.test(name)) return { unknown: name }
-  return { reason: `The engine cannot start "${name}": claude, codex, omp or a named agent of Settings › Agents` }
+  return { reason: `The engine cannot start "${name}": ${PROGRAMS.join(', ')} or a named agent of Settings › Agents` }
 }
 
 // Why a machine cannot run the task's named agents (those it lacks), or undefined.

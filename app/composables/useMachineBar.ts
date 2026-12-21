@@ -6,11 +6,7 @@ import { readProjectTabs } from '#shared/settings'
 import { BAR_ALL, type BarStyle, groupedBarItems, readBarStyle, barMachineSelection, barPick, readBarList, readBarPick, readMachineGroups } from '~/utils/machineBar'
 import { projectTabMachines, tabHolds } from '~/utils/projectTabs'
 import { projectCoordinators } from './useCoordinators'
-
-const store = {
-  get(k: string) { try { return localStorage.getItem(k) } catch { return null } },
-  set(k: string, v: string) { try { localStorage.setItem(k, v) } catch { /* storage unavailable */ } },
-}
+import { safeStorage } from '~/utils/safeStorage'
 
 // The bar's settings and the groups follow the user across devices (kept on
 // the server, useSyncedSettings.ts); the item last tapped stays on the device.
@@ -20,8 +16,8 @@ export const machineBarStyle = syncedRef('machineBarStyle', readBarStyle, v => v
 export const machineBarOrder = syncedRef<string[]>('machineBarOrder', readBarList, v => JSON.stringify(v), { deep: true })
 export const machineBarHidden = syncedRef<string[]>('machineBarHidden', readBarList, v => JSON.stringify(v), { deep: true })
 // The item last tapped (BAR_ALL, a group's ID, or a machine's base key).
-export const machineBarSaved = ref<string | null>(readBarPick(store.get('machineBarPick')))
-watch(machineBarSaved, (v) => { store.set('machineBarPick', JSON.stringify(v)) })
+export const machineBarSaved = ref<string | null>(readBarPick(safeStorage.get('machineBarPick')))
+watch(machineBarSaved, (v) => { safeStorage.set('machineBarPick', JSON.stringify(v)) })
 
 export const machineGroups = syncedRef('machineGroups', readMachineGroups, v => JSON.stringify(v), { deep: true })
 
@@ -45,11 +41,6 @@ export const machineBarSelection = computed(() => barMachineSelection(machineBar
 export function pickMachineBar(id: string) {
   machineBarSaved.value = id
 }
-export function resetMachineBar() {
-  machineBarOrder.value = []
-  machineBarHidden.value = []
-  machineBarSaved.value = BAR_ALL
-}
 // What Settings › Machine tabs and › Project tabs edit (MachineBarSettings.vue):
 // the same block for both rows of tabs.
 export interface TabBarModel {
@@ -60,13 +51,17 @@ export interface TabBarModel {
   members: ComputedRef<string[]>
   items: ComputedRef<{ id: string, shown: boolean }[]>
   label: (id: string) => string
-  reset: () => void
+}
+// Its Reset: the default order, every item shown, All picked.
+export function resetTabBar(bar: Pick<TabBarModel, 'order' | 'hidden' | 'saved'>) {
+  bar.order.value = []
+  bar.hidden.value = []
+  bar.saved.value = BAR_ALL
 }
 export const machineBarModel: TabBarModel = {
   on: machineBarOn, style: machineBarStyle, order: machineBarOrder, hidden: machineBarHidden, saved: machineBarSaved,
   groups: machineGroups as TabBarModel['groups'], field: 'machines', members: barMachines, items: machineBarItems,
   label: id => machineName(machines.value.find(m => (m.baseKey ?? m.key) === id)?.key ?? id) || id || hostLabel.value || 'herdr',
-  reset: resetMachineBar,
 }
 
 // Which home tab shows each project (utils/projectTabs.ts): fixed project key -> group id or '*'.

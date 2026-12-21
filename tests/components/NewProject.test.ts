@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import { mockNuxtImport, mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
-import { readBody } from 'h3'
+import { readBody, setResponseStatus } from 'h3'
 import NewAgentSheet from '~/components/NewAgentSheet.vue'
 import { newAgentOpen } from '~/composables/useUi'
 import { appConfig, herdrState } from '~/composables/useHerdr'
@@ -34,8 +34,10 @@ registerEndpoint('/api/pm/coordinator-agent', { method: 'POST', handler: async (
   posts.push({ url: '/api/pm/coordinator-agent', body: await readBody(e) })
   return {}
 } })
-registerEndpoint('/api/pm/folder', (e) => {
+// ~/notes.txt: a file, refused late (after the next folder's answer).
+registerEndpoint('/api/pm/folder', async (e) => {
   const at = String(new URL(e.node.req.url!, 'http://x').searchParams.get('path')).replace(/^~/, '/repos')
+  if (at.endsWith('.txt')) { await new Promise(r => setTimeout(r, 500)); setResponseStatus(e, 400); return { error: 'This path is a file, not a folder' } }
   return { path: at, ...folders[at]! }
 })
 registerEndpoint('/api/pm/project', { method: 'POST', handler: async (e) => {
@@ -142,6 +144,17 @@ it('adds a project from a git repository, a new folder or a folder without git, 
   expect(posts[0]!.body).toEqual({ key: 'NA', name: 'Shop', machine: '', path: '/repos/new-app', plain: true, create: true, gitInit: true })
   expect(posts[1]!.body).toEqual({ project: 'NA', program: 'claude' })
   expect(posts[2]!.body).toEqual({ project: 'NA', program: 'claude' })
+  w.unmount()
+})
+
+it('a late folder check, for the path typed before, never overrides the folder typed after it', async () => {
+  const w = await openSheet([{ project: '_main', name: 'Main coordinator', main: true, agent: opus }])
+  await w.get('#projectPath').setValue('~/notes.txt')
+  await new Promise(r => setTimeout(r, 350)) // its check sent
+  await w.get('#projectPath').setValue('~/web')
+  await vi.waitFor(() => expect(w.find('[data-testid="project-folder"]').attributes('data-folder')).toBe('git'), { timeout: 2000 })
+  await new Promise(r => setTimeout(r, 400)) // the late refusal is in
+  expect(w.get('[data-testid="project-folder"]').text()).toContain('Git repository')
   w.unmount()
 })
 

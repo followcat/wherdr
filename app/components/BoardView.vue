@@ -15,6 +15,11 @@ import { shownTaskId, storedTaskId } from '#shared/pm/projectKey'
 import type { Pane } from '#shared/types'
 import { projectOption } from '~/utils/projectOption'
 import type { FunctionalComponent } from 'vue'
+import { createReusableTemplate } from '@vueuse/core'
+import { tabsFit } from '~/utils/fitTabs'
+
+// Back: the place the board was opened from, else the last conversation (useViewBack.ts).
+const back = useViewBack({ lastView: true })
 
 // Two summary reads: the active cards first (every lane but Done), so they paint at once, then the
 // done ones, in a read of their own once those painted. Archived tasks are only counted.
@@ -55,19 +60,24 @@ const open = ref<string | null>(typeof route.query.task === 'string' ? route.que
 watch(() => route.query.task, (id) => { if (typeof id === 'string') open.value = id })
 
 let reading = 0 // board reads in flight
+let latest = 0 // the newest read: an older one answering late (a poll's, before a delete) is dropped
 let stored: { active?: BoardSummary, done?: SummaryCard[] } = {} // what this view stored last
 async function load() {
+  const n = ++latest
   reading++
   if (open.value) readCard(open.value) // its sheet's card, read again with the lanes
   try {
-    active.value = await api<BoardSummary>('/api/pm/board?view=summary&cards=active'); error.value = ''; loadCoordinators()
+    const a = await api<BoardSummary>('/api/pm/board?view=summary&cards=active')
+    if (n !== latest) return
+    active.value = a; error.value = ''; loadCoordinators()
     await nextTick()
     const d = (await api<BoardSummary>('/api/pm/board?view=summary&cards=done')).cards
+    if (n !== latest) return
     // An unchanged read (304) returns the same objects: nothing to store again.
     if (active.value !== stored.active || d !== stored.done) storeBoard(stored = { active: active.value!, done: d })
     done.value = d
   }
-  catch (e) { error.value = (e as Error).message }
+  catch (e) { if (n === latest) error.value = (e as Error).message }
   finally { reading-- }
 }
 let timer: ReturnType<typeof setInterval> | undefined
@@ -182,9 +192,11 @@ const openId = computed(() => storedTaskId(data.value?.projects ?? [], open.valu
 // not among the shown cards): whole, with its Your turn even while its agent works (its actions, Report a problem).
 const whole = useArchivedCard(() => open.value, () => true)
 watch(open, (id) => { if (id) readCard(id) }) // again on each opening; the last card shows meanwhile
+// Until it is read, the sheet opens at once on the summary's title, id and badge (cardHead).
+const head = computed(() => (open.value ? cardHead(open.value, data.value?.cards, openId.value!) : null))
 const selected = computed(() => {
   const c = whole.value && agentTurn(whole.value)
-  return c?.kind === 'feature' ? featureCard(c, fullCards.value) : c
+  return c?.kind === 'feature' ? featureCard(c, fullCards.value) : c || head.value
 })
 // The Done column's footer: how many tasks of the shown projects are archived; it opens their list.
 const doneLane = computed(() => (columns.value ? columns.value.at(-1) : 'done'))
@@ -213,23 +225,77 @@ const openArchived = (c: Card) => { keepArchivedCard(c); show(c.id) }
 // To review: what Tasks to review lists under its own filter (useReview.ts); the button opens it.
 const reviewKnown = (v: string) => (v.startsWith('p:') ? known(v.slice(2)) : machineGroups.value.some(g => g.id === v))
 const toReview = computed(() => { const pick = reviewPick(reviewKnown); return (data.value?.cards ?? []).filter(c => reviewWaitsSummary(c) && reviewShows(pick, c.project)).length })
+// The header's filters (project, tag, Machines), Auto as the home tabs (useFitTabs.ts): inline while
+// the header holds them on one line, else one Filters button with the count of filters on, which opens
+// them in a sheet (phone) or a popover (computer). Behind the button the inline filters stay laid out,
+// hidden at their natural width (class `measure`), so the fit is measured, not guessed from a breakpoint.
+const [DefineFilters, ReuseFilters] = createReusableTemplate<{ panel?: boolean }>()
+const top = ref<HTMLElement | null>(null)
+const filtersRow = ref<HTMLElement | null>(null)
+const filtersFit = ref(true)
+const filtersOpen = ref(false)
+const filtersButton = computed(() => ({
+  icon: 'i-lucide-sliders-horizontal', color: 'neutral', variant: 'outline', size: 'lg', class: 'board-filters-btn', 'aria-haspopup': 'dialog', 'data-testid': 'board-filters-button',
+  label: filtersOn.value ? `${tl('Filters')} · ${filtersOn.value}` : tl('Filters'),
+} as const))
+const filtersOn = computed(() => (boardPick.value !== BOARD_ALL ? 1 : 0) + (tag.value ? 1 : 0))
+function measureFilters() {
+  const h = top.value, row = filtersRow.value
+  if (!h || !row) return
+  const css = getComputedStyle(h), gap = parseFloat(css.columnGap) || 0
+  // Every control in the line at its width, the filters at theirs instead of the Filters button.
+  const others = [...h.children].filter(el => el !== row && !el.matches('.board-filters-btn') && getComputedStyle(el).position !== 'absolute') as HTMLElement[]
+  const widths = [...others.map(el => el.offsetWidth), row.scrollWidth]
+  const natural = widths.reduce((a, w) => a + w, 0) + gap * (widths.length - 1)
+  filtersFit.value = tabsFit(filtersFit.value, natural, h.clientWidth - (parseFloat(css.paddingLeft) || 0) - (parseFloat(css.paddingRight) || 0))
+}
+// The header keeps its width when a control comes or goes (the setup button, read on its own after the
+// board), so its resize is not enough: a control added, removed or resized is measured again too.
+const headerSize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => measureFilters())
+const headerKids = typeof MutationObserver === 'undefined' ? null : new MutationObserver(() => { observeKids(); measureFilters() })
+function observeKids() {
+  headerSize?.disconnect()
+  for (const el of [top.value, filtersRow.value, ...(top.value?.children ?? [])]) if (el) headerSize?.observe(el)
+}
+watch([top, filtersRow], ([h]) => {
+  headerKids?.disconnect()
+  if (h) headerKids?.observe(h, { childList: true })
+  observeKids()
+  measureFilters()
+})
+watch([toReview, coordinator, () => tags.value.length, projectPick, tag, listDocked], () => nextTick(measureFilters))
+watch(filtersFit, (fit) => { if (fit) filtersOpen.value = false })
+onMounted(() => { document.fonts?.ready.then(measureFilters).catch(() => {}) })
+onBeforeUnmount(() => { headerSize?.disconnect(); headerKids?.disconnect() })
 </script>
 
 <template>
   <section id="board" data-wherdr="board" class="view board" data-testid="board">
-    <header class="board-top">
-      <UButton icon="i-lucide-chevron-left" color="neutral" variant="ghost" size="lg" class="icon-btn back" :aria-label="t('Back')" to="/" />
+    <DefineFilters v-slot="{ panel }">
+      <ProjectSelect v-model="projectPick" :items="projectItems" size="lg" class="board-select" :aria-label="tl('Project', 'Projet')" :data-testid="panel ? 'board-filter-project' : 'board-project'" />
+      <USelect v-if="tags.length || tag" v-model="tagPick" :items="tagItems" size="lg" class="board-select" :aria-label="tl('Tag', 'Étiquette')" :data-testid="panel ? 'board-filter-tag' : 'board-tag'" />
+      <UButton v-if="panel" icon="i-lucide-server" color="neutral" variant="outline" size="lg" class="board-filters-machines" :to="machinesLink" data-testid="board-filter-machines" @click="filtersOpen = false">{{ tl('Machines') }}</UButton>
+      <UButton v-else icon="i-lucide-server" color="neutral" variant="ghost" size="lg" class="icon-btn" :to="machinesLink" :aria-label="tl('Machines')" :title="tl('Machines')" data-testid="board-machines" />
+    </DefineFilters>
+    <header ref="top" class="board-top">
+      <UButton icon="i-lucide-chevron-left" color="neutral" variant="ghost" size="lg" class="icon-btn back" :aria-label="t('Back')" data-testid="board-back" @click="back" />
       <h1 class="display">{{ tl('Board', 'Tableau') }}</h1>
       <SetupButton />
-      <UButton :color="toReview ? 'warning' : 'neutral'" :variant="toReview ? 'solid' : 'outline'" size="lg" data-testid="board-review" @click="showReview()">
-        {{ tl('To review') }}<span v-if="toReview" class="mono-label board-review-n" data-testid="board-review-n">· {{ toReview }}</span>
+      <!-- On a computer the docked sidebar's Tasks to review card does it; on the phone the count only. -->
+      <UButton v-if="!listDocked" icon="i-lucide-inbox" :color="toReview ? 'warning' : 'neutral'" :variant="toReview ? 'solid' : 'outline'" size="lg" :aria-label="toReview ? `${tl('To review')} · ${toReview}` : tl('To review')" data-testid="board-review" @click="showReview()">
+        <span class="board-review-label">{{ tl('To review') }}</span><span v-if="toReview" class="mono-label board-review-n" data-testid="board-review-n"><span class="board-review-dot">· </span>{{ toReview }}</span>
       </UButton>
       <UButton icon="i-lucide-plus" color="neutral" variant="outline" size="lg" class="board-add" :aria-label="tl('Add a task', 'Ajouter une tâche')" :disabled="!data?.projects.length" data-testid="board-add" @click="adding = true">
         <span class="board-add-label">{{ tl('Add task', 'Ajouter') }}</span>
       </UButton>
-      <ProjectSelect v-model="projectPick" :items="projectItems" size="lg" class="board-select" :aria-label="tl('Project', 'Projet')" data-testid="board-project" />
-      <USelect v-if="tags.length || tag" v-model="tagPick" :items="tagItems" size="lg" class="board-select" :aria-label="tl('Tag', 'Étiquette')" data-testid="board-tag" />
-      <UButton icon="i-lucide-server" color="neutral" variant="ghost" size="lg" class="icon-btn" :to="machinesLink" :aria-label="tl('Machines')" :title="tl('Machines')" data-testid="board-machines" />
+      <div ref="filtersRow" class="board-filters" :class="{ measure: !filtersFit }" :inert="!filtersFit" :aria-hidden="!filtersFit || undefined"><ReuseFilters /></div>
+      <template v-if="!filtersFit">
+        <UButton v-if="sheetMenus" v-bind="filtersButton" @click="filtersOpen = true" />
+        <UPopover v-else v-model:open="filtersOpen" :content="{ side: 'bottom', align: 'end' }">
+          <UButton v-bind="filtersButton" />
+          <template #content><div class="board-filters-panel" role="group" :aria-label="tl('Filters')"><ReuseFilters :panel="true" /></div></template>
+        </UPopover>
+      </template>
       <CoordinatorButton v-if="coordinator" :c="coordinator" open />
     </header>
     <div class="board-body">
@@ -294,29 +360,46 @@ const toReview = computed(() => { const pick = reviewPick(reviewKnown); return (
       </section>
     </div>
     </div>
+    <AppSheet v-if="sheetMenus && !filtersFit" v-model:open="filtersOpen" :title="tl('Filters')">
+      <div class="board-filters-panel" data-testid="board-filters-sheet"><ReuseFilters :panel="true" /></div>
+    </AppSheet>
     <ArchivedSheet v-if="archiveOpen" :projects="shownKeys" @pick="openArchived" @closed="archiveOpen = false" />
     <AddTaskSheet v-if="adding && data" v-model:open="adding" :projects="data.projects" :cards="data.cards" :project="project" @added="added" />
-    <TaskSheet v-if="selected" :key="`${selected.id}:${stopping}:${checking}:${reporting}`" :card="selected" :waits-for="waiting(selected)" :cards="data?.cards" :pane="paneOf(selected)" :project-base="baseOf(selected)" :stopping="stopping" :checking="checking" :reporting="reporting" @closed="open = null; stopping = false; checking = false; reporting = false; closeTaskSheet()" @changed="taskChanged" />
+    <TaskSheet v-if="selected" :key="`${selected.id}:${stopping}:${checking}:${reporting}`" :card="selected" :loading="!whole" :waits-for="waiting(selected)" :cards="data?.cards" :pane="paneOf(selected)" :project-base="baseOf(selected)" :stopping="stopping" :checking="checking" :reporting="reporting" @closed="open = null; stopping = false; checking = false; reporting = false; closeTaskSheet()" @changed="taskChanged" />
   </section>
 </template>
 
 <style scoped>
 .board { color: var(--text); }
-.board-top { flex: none; display: flex; align-items: center; gap: 8px; min-height: calc(44px + var(--safe-top, 0px)); padding: var(--safe-top, 0px) 8px 0; border-bottom: 1px solid var(--line); }
-.board-top h1 { flex: 1; margin: 0; font-size: 20px; }
+.board-top { position: relative; flex: none; display: flex; align-items: center; gap: 8px; min-height: calc(44px + var(--safe-top, 0px)); padding: var(--safe-top, 0px) 8px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.board-top h1 { flex: none; margin: 0 auto 0 0; font-size: 20px; }
+.board-top > * { flex: none; }
+/* 40 px button (38 px padding box inside its 1 px border), 44 px hit area. */
+.board-top .back { position: relative; }
+.board-top .back::after { content: ''; position: absolute; inset: -3px; }
+.board-filters { display: flex; align-items: center; gap: 8px; }
+.board-filters :deep(.board-select) { max-width: 240px; }
+/* Behind the Filters button: laid out at their natural width, out of sight, to be measured. */
+.board-filters.measure { position: absolute; top: 0; left: 0; width: max-content; visibility: hidden; pointer-events: none; }
+.board-filters-panel { display: flex; flex-direction: column; gap: 8px; min-width: 260px; }
+.board-filters-panel :deep(.board-select), .board-filters-machines { width: 100%; }
+[data-slot="content"] > .board-filters-panel { padding: 12px; }
+/* 34 px drawn, 44 px to the finger: the hit area reaches the header's height. */
+@media (pointer: coarse) {
+  .board-top .board-filters-btn, .board-top [data-testid="board-review"] { position: relative; }
+  .board-top .board-filters-btn::after, .board-top [data-testid="board-review"]::after { content: ''; position: absolute; inset: -5px 0; }
+}
 .board-review-n { margin-left: 6px; color: inherit; }
 .board-top [data-testid="board-review"] { flex: none; white-space: nowrap; }
-/* Phone: Add is an icon, and the heading is for screen readers only, so the project picker keeps its room. */
+/* Phone: Add is an icon, To review its count, and the heading is for screen readers only. */
 @media (max-width: 899px) {
   .board-add { width: 44px; justify-content: center; }
   .board-add-label { display: none; }
   .board-top h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .board-top [data-testid="board-review"] { margin-right: auto; }
-  /* A picked project (its badge, then its name, cut with an ellipsis) and Autopilot crowd the
-     header: it wraps to a second row instead of running off the screen. */
-  .board-top:has(.project-select-value) { flex-wrap: wrap; row-gap: 4px; padding-bottom: 4px; }
+  .board-top [data-testid="board-review"] { margin-right: auto; min-width: 44px; justify-content: center; }
+  .board-review-label, .board-review-dot { display: none; }
+  .board-review-n { margin-left: 0; }
 }
-.board-top :deep(.board-select) { min-width: 0; flex: 0 1 auto; }
 .board-note { padding: 12px 16px; }
 .board-word { padding: 0 16px 12px; }
 .board-unfold { flex: none; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 16px; border-bottom: 1px solid var(--line); font-size: 13px; cursor: pointer; }

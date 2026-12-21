@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { gestureAxis, gestureCommits, gestureOffset, gestureTarget, swipeBlocked, wheelGesture } from '../app/utils/tabGesture'
+import { gestureAxis, gestureCommits, gestureOffset, gestureTarget, swipeBlocked, swipeRowAt, wheelGesture } from '../app/utils/tabGesture'
 import type { SwipeNode } from '../app/utils/tabGesture'
 import { barArrows } from '../app/utils/machineBar'
 
@@ -91,6 +91,18 @@ describe('home tab gestures', () => {
     expect(swipeBlocked(node('card', content), overflow)).toBe(false)
     expect(swipeBlocked(node('cell', node('table', content, true)), overflow)).toBe(true)
     expect(swipeBlocked(null, overflow)).toBe(false)
+  })
+  it('switches the tabs row right above where the swipe starts', () => {
+    // Machine row ends at 100, project row at 300.
+    expect(swipeRowAt(200, [100, 300])).toBe(0)
+    expect(swipeRowAt(400, [100, 300])).toBe(1)
+    // The project row scrolled up under the machine row: the machine row is right above.
+    expect(swipeRowAt(400, [100, 60])).toBe(0)
+    // One row shown: that row everywhere, above it too.
+    expect(swipeRowAt(400, [null, 300])).toBe(1)
+    expect(swipeRowAt(50, [null, 300])).toBe(1)
+    expect(swipeRowAt(50, [100, 300])).toBe(0)
+    expect(swipeRowAt(50, [null, null])).toBe(-1)
   })
   it('shows an overflow arrow only on a side with tabs hidden', () => {
     expect(barArrows(0, 300, 300)).toEqual({ left: false, right: false })

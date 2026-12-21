@@ -6,10 +6,15 @@
 // `noteObservedEffort`/`noteScreenEffort` so the pill shows it before the
 // transcript catches up. Everything is behind `createModelCtl(deps)`:
 // injected reads, no state import — unit tests run it in plain Node.
+import os from 'node:os'
+import path from 'node:path'
 import { hasTranscript } from '../../shared/agentKind'
 import type { ModelInfo, ModelList, Pane } from '../../shared/types'
-import { agyScreenModel, cleanModelName, claudeScreenEffort, claudeScreenModel, codexConfigModel, codexFooterModel, ompModelLabel, ompScreenEffort, ompScreenModel, sameModel } from './models'
+import { localFs } from './fsx'
+import { AGENT_MODEL_SETTINGS, agyScreenModel, cleanModelName, claudeScreenEffort, claudeScreenModel, codexConfigModel, codexFooterModel, ompModelLabel, ompScreenEffort, ompScreenModel, sameModel } from './models'
 import { devinStatusModel } from './devinMenu'
+import { transcripts } from './state'
+import { machineOfPane } from './machines'
 
 // DB/whole-document backed agents: periodic unviewed polls use screen footers
 // or last known models rather than copying or querying conversation stores.
@@ -243,4 +248,51 @@ export function createModelRefresh(deps: {
       if (md && md.info) p.model = md.info
     },
   }
+}
+
+// OpenCode's config files, the first that names a `model` wins: the folder's own
+// (project config overrides the user's), then the user's.
+const OPENCODE_PROJECT_FILES = ['opencode.json', 'opencode.jsonc', '.opencode/opencode.json']
+
+// OpenCode names its models `provider/model` ("anthropic/claude-sonnet-4-5"): shown as it is,
+// since the provider says who serves it.
+export function opencodeModel(texts: string[]): ModelInfo | null {
+  for (const t of texts) {
+    const id = AGENT_MODEL_SETTINGS.opencode!.read(t)
+    if (id) return { id, label: id, effort: null, at: null }
+  }
+  return null
+}
+
+async function readAll(read: (p: string) => Promise<string>, files: string[]): Promise<string[]> {
+  return Promise.all(files.map(f => read(f).catch(() => '')))
+}
+
+// Codex without a reply yet: the model from its config on the agent's machine.
+// OpenCode without a model read from its session: the one its config names.
+async function fallbackModel(p: Pane): Promise<ModelInfo | null> {
+  const m = machineOfPane(p.id)
+  const home = m?.home || (!p.machine ? os.homedir() : null)
+  const fs = m?.fs ?? (!p.machine ? localFs : null)
+  if (!home || !fs) return null
+  if (p.agent === 'opencode') {
+    const files = [
+      ...(p.cwd ? OPENCODE_PROJECT_FILES.map(f => path.posix.join(p.cwd!, f)) : []),
+      ...AGENT_MODEL_SETTINGS.opencode!.files.map(f => path.posix.join(home, f)),
+    ]
+    return opencodeModel(await readAll(f => fs.readFile(f), files))
+  }
+  if (p.agent !== 'codex') return null
+  try { return codexConfigModel(await fs.readFile(path.posix.join(home, '.codex/config.toml'))) }
+  catch { return null }
+}
+
+// historyModel: the model a daemon-backed history already read (codexDaemon.ts).
+export async function currentModel(p: Pane, historyModel?: ModelInfo | null): Promise<ModelInfo | null> {
+  if (!hasTranscript(p.agent) && p.agent !== 'opencode') return null
+  let fromTranscript: ModelInfo | null = null
+  if (hasTranscript(p.agent)) {
+    try { fromTranscript = await transcripts.model(p) } catch { fromTranscript = null }
+  }
+  return historyModel || fromTranscript || fallbackModel(p)
 }

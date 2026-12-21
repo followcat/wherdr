@@ -516,6 +516,19 @@ describe('installer', () => {
     expect(plan).toMatch(/settings: theme\b/)
   })
 
+  it('goes on as a plain v3 install with --import-if-found when nothing of v2 is there (scripts/install.sh)', async () => {
+    const home = tmp()
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const args = ['--json', '--port', '7699', '--no-tailscale', '--dir', path.join(home, 'v3')]
+    const run = async (extra: string[]) => { await main([...args, ...extra], { run: io(home).run, home, env: { XDG_RUNTIME_DIR: home }, health: async () => null }); return JSON.parse(log.mock.calls.at(-1)![0]) }
+    expect((await run([])).next.join('\n')).toContain('no v2 install found')
+    const plain = await run(['--import-if-found'])
+    expect(plain.next.join('\n')).not.toContain('no v2 install found')
+    expect(plain.steps).toContain('OK no v2 found: plain v3 install, nothing to import')
+    vi.spyOn(console, 'error').mockRestore()
+    log.mockRestore()
+  })
+
   it.runIf(process.platform === 'linux')('asks about v2 data with no service and no running v2, and refuses --yes', async () => {
     const home = tmp()
     fs.mkdirSync(path.join(home, 'wherdr', 'data'), { recursive: true })

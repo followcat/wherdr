@@ -54,7 +54,8 @@ The home has one machine-bar item per machine (this core and each `machine.list`
 entry, online or offline) with its counters. Terminals are placed like herdr-app
 places them: by their `herdr.space` / `herdr.tab` labels, else by the tab of the
 machine's `herdr-app` document whose layout holds them; the document (read only,
-never written) gives the space and tab names and the tab order. Terminals with no
+never written, read with a 5 s cache, which a core `doc` event clears, so a new herdr-app
+layout shows at once) gives the space and tab names and the tab order. Terminals with no
 such placement are grouped by machine and cwd, one tab and pane per terminal.
 "+" in a space's tab row (or header) starts at once a terminal like the space's current one (same kind, same folder; "New tab…" in the tab menu opens the sheet to choose). The header map button lists the space's terminals to switch between. The new terminal carries that
 space's `herdr.space`, a new `herdr.tab` and `herdr.seen=0`, so it also appears in
@@ -85,7 +86,9 @@ A viewer attaches at its own screen size, which fits the terminal to it, so core
 the screen at that width. When another viewer then sets its size, it follows that size
 and shows a banner, and does not resize the terminal again until the user takes control:
 typing in the terminal (or in the composer from the conversation view, never under the
-terminal), a key of the keybar, or "Fit to this screen".
+terminal), a key of the keybar, or "Fit to this screen". A watching viewer that
+reconnects by itself (sleep, network change) keeps watching. Taking control resizes the
+terminal once, to the height left without the banner.
 A watch-only viewer attaches at the terminal's current size.
 The terminal's own answers to a program's queries (cursor position, colors, DECRQSS…)
 are not typing: they never take control, and go as `AUTOMATIC_INPUT` when core's hello
@@ -102,15 +105,18 @@ The composer sends with `terminal.send` (never retried), Stop calls
 closing a pane ends its program with `terminal.kill`. Controls that core does not support
 yet are disabled or hidden.
 
-Reference: [published 0.1.16 protocol](https://github.com/herdrdev/herdr-core/blob/v0.1.16/schema/README.md).
+Reference: [published 0.1.23 protocol](https://github.com/herdrdev/herdr-core/blob/v0.1.23/schema/README.md)
+(0.1.23 is recommended; 0.1.16 to 0.1.22 still work, see the
+[0.1.16 protocol](https://github.com/herdrdev/herdr-core/blob/v0.1.16/schema/README.md)).
 Generation 1 and both advertised method lists must support the first v3 terminal
-milestone; later additive versions are accepted. Plain mode is used here;
+milestone; later additive versions are accepted. Newer features are detected from `hello`
+and `rpc.discover`, never from the version number. Plain mode is used here;
 terminal streams negotiate framed mode on their own connection. Probe connections close
 after each reply and have a three-second deadline and a 16 MiB reply limit.
 
 ## Conversations
 
-Claude Code, Codex, Devin, Command Code, Antigravity, Cline, Hermes Agent and Pi terminals open in conversation mode, as in v2, with the same
+Claude Code, Codex, omp, Devin, Command Code, Antigravity, Cline, Hermes Agent, OpenCode, Gemini CLI and Pi terminals open in conversation mode, as in v2, with the same
 conversation view, search, queued messages and quotas. The conversation file is found
 the way v2 does for Herdr panes, from what core gives: `terminal.get` supplies the
 foreground process and pid (Claude Code's `~/.claude/sessions/<pid>.json` names its
@@ -118,8 +124,11 @@ transcript), the process tree under the terminal's pid (`ps`, for an agent start
 shell), the folder and the start time (Codex claims the rollout created right after its
 terminal appeared). On a remote core machine the files are read with `machine.exec` on that
 machine. A terminal that is not an agent shows only its terminal. Claude Code must keep
-saving transcripts: a core started from inside a Claude Code session inherits
-`CLAUDE_CODE_CHILD_SESSION`, which turns saving off; start core from a plain shell.
+saving transcripts: a core started with an explicit `hc server start` from inside a Claude
+Code session, or any core older than 0.1.23 started from one, inherits
+`CLAUDE_CODE_CHILD_SESSION`, which turns saving off; start it from a plain shell. A core
+0.1.23 started on demand (the first `hc` call while none runs) takes the login environment
+instead.
 
 A local Codex attached to the shared app-server (`~/.codex/app-server-control/`) is read
 from that daemon's paginated history first, so an older thread selected there shows its
@@ -361,6 +370,126 @@ gets sidecars: it opens read-only in place only while Hermes' gateway holds
 (Node 22.13 or later); on another machine the same read runs there through
 Hermes' own Python, without copying the database.
 
+OpenCode (`opencode`, tested with 1.19.6 to 2.6.6) opens in Conversation view on the local
+machine and on another core machine. A machine where no OpenCode binary is
+found (for 2.x, or no `python3`) says *Conversation unavailable for this
+agent* with *View terminal*, and is asked again at most every 8 seconds. Its sessions live in one SQLite file for every
+project (`$XDG_DATA_HOME/opencode/opencode.db`, or `OPENCODE_DB`), and no file
+names the session of a process, so the terminal's session is picked, read-only,
+by `server/utils/opencodeSessions.ts`, never by a guess: the session `-s`
+names; with `-c`, the newest root session of the folder; else the one root
+session of the folder created since the terminal started, or the one among them
+whose title matches the terminal title (`OC | <title>`, cut past 40 characters;
+`OpenCode` while untitled). A session switched in place (`/new`, `/sessions`)
+is followed only through a title that names exactly one root session of the
+folder. Two untitled sessions in one folder give none. The database opens as
+Hermes' does: in place while OpenCode holds its sidecars, otherwise with
+`immutable=1`, never copied. `server/utils/opencodeTranscripts.ts` reads the
+session's `message` rows and their `part` rows in one statement (OpenCode 2.x:
+`session_message` and `session_part`, or the parts inline before 2.4.6, for a
+session in `session_v2`; a database upgraded from 1.x keeps its older
+sessions in the 1.x tables, read from there): text,
+reasoning (folded), tool calls with their output or error (a `question` tool
+with its answers), compaction and an assistant error as a
+notice; one page step per message. The session's own row count and last
+update say whether it changed, so other OpenCode sessions writing to the same
+file do not cause a re-read. The default database path is used
+(`~/.local/share/opencode/opencode.db`); `OPENCODE_DB` or `XDG_DATA_HOME` set
+only for the OpenCode process are not followed yet. On another machine the
+same session is read by OpenCode's own binary through `machine.exec`
+(`opencode db "<SELECT>" --format json`; no `sqlite3` or Python needed): the
+pane process's executable (`/proc/<pid>/exe`), else `opencode` on `PATH` or in
+`~/.opencode/bin`. That opens the database as every OpenCode start does (its
+migrations and a passive WAL checkpoint), so it is not a pure read. OpenCode
+2.x has no `opencode db`: there the machine's `python3` runs the same queries
+on the database read-only, opened as the local read opens it. Messages
+and parts are read in pages after a `rowid` cursor, each up to 1.5 MiB of data
+so every reply stays under the 4 MiB exec limit; a part over 64 KiB keeps only
+what the view shows, cut where the local read cuts it. A database and WAL
+whose size and modification time have not moved since a read made at least
+1.5 s after they were first seen spare starting OpenCode again (a later write
+within a whole-second mtime would not show in them).
+
+Alfred or a project's coordinator on OpenCode starts as
+`opencode [-m <provider/model>] [-c] --prompt '<first message>'`, with
+`OPENCODE_DISABLE_AUTOUPDATE=1`: its first message on the command line, `-c` to take up
+the last session of its own folder (a resume types any message once it is ready). A
+project's coordinator also gets `OPENCODE_PERMISSION` with `edit` denied (OpenCode then
+offers no edit or write tool; its shell can still write) and its repository allowed as an
+`external_directory`, so reading it asks nothing; a plain folder keeps edits. The New
+sheet's OpenCode takes `-c` for *Resume the last conversation* and its first message as
+`--prompt`.
+
+An OpenCode started by hand has no API port, so its questions and permission
+requests are read from its screen (`parseOpencodePrompt`). A single question
+with one answer becomes a choices card, each option answered by its digit key
+(OpenCode draws no cursor glyph, so the cursor never matters); its *Type your
+own answer* opens OpenCode's field, then sends the text. Several questions at
+once, checkboxes, or an answer field already open stay in the terminal. A
+permission (`△ Permission required`) offers **Allow once** and **Reject**.
+Reject is Esc. Allow once is Enter on the selected button, and the selection
+only shows in color: the card appears, and Allow once is sent, only while the
+colored screen shows *Allow once* still selected. A selection moved in the
+terminal, *Allow always* (which asks to confirm), a subagent's reason box after
+Reject, or any other layout leaves the prompt to the terminal, never a wrong key.
+
+An OpenCode that wherdr started as a task worker or reviewer has its local API
+(its own port and password, kept in the server's memory only, never sent to the
+app). While its screen shows a question or a permission request, wherdr asks the
+API for the request itself (`GET /question`, `GET /permission`) and shows it as
+the card, whatever the screen shows of it: a single question with one answer,
+its options and *Type your own answer*; a permission, **Allow once**, **Allow
+always** and **Reject** (no confirm box: the API takes the reply directly). The
+card answers through `POST /question/:id/reply` and `POST /permission/:id/reply`,
+to the request it was made for only (a request already answered is refused,
+never another one), and no key reaches the terminal. A task's one-tap allow or
+deny replies the same way to the permission request its wait shows (the engine
+keeps that request's id, and follows a newer one), never to another one: a
+request gone since then is refused. Several questions,
+checkboxes, an API that does not answer, or a wherdr restart (the password is
+gone) fall back to the screen as for one started by hand.
+
+Gemini CLI (`gemini`) opens in Conversation view, on this machine and on
+another one. Its process is recognised also as the node child it relaunches
+(`node --max-old-space-size=N …/bin/gemini`). Each session is one JSONL file,
+`~/.gemini/tmp/<project>/chats/session-<time>-<id>.jsonl` (`$GEMINI_CLI_HOME/.gemini`
+when set), written from the TUI's start; the folder is the one
+`~/.gemini/projects.json` gives the terminal's folder, else the one whose
+`.project_root` names it. `server/utils/geminiSessions.ts` picks the terminal's
+file, read-only and never by a guess: the one `--session-id` or `-r <id>` names;
+with `-r latest`, the one older session written since the terminal started (or,
+with none, the newest); else the session created since the terminal started.
+Sessions created since then (one per `/clear`) are followed only while each one
+was left before the next began: two at work at once give none, nor do two
+created within two seconds of the start without a `--session-id` (two Geminis
+started together in one folder), and `-r <n>` gives none. A session switched
+to with `/resume` is not followed yet, and a Gemini started later in the same
+folder, while the first one sits idle, reads as a `/clear`.
+`server/utils/geminiTranscripts.ts` reads the file the way Gemini replays it:
+a message appended again with the same id replaces the earlier one in its place,
+`$rewindTo` drops a message and those after it, `$patch` edits, removes or
+reorders messages. Only the bytes appended since the last read are read, in
+2 MiB chunks (one reply each from another machine), and a shrunk or replaced
+file is read again. The view shows your messages (not the hidden
+`<session_context>` one, nor those Gemini's own list hides), the replies with
+their thoughts folded, each tool call with its result (an edit's diff, a
+shell command's output) and Gemini's notices, with paging, search and the
+model; a session over 64 MB is not read, and a `GEMINI_CLI_HOME` set only in
+Gemini's own environment is not followed yet.
+
+Gemini's question, permission and folder-trust boxes become Your turn cards
+(`parseGeminiPrompt` in `server/utils/choices.ts`), answered with digit keys, which do not
+depend on where its `●` cursor stands. An `ask_user` question shows every option with its
+description, also those its scrolled list hides, from the pending call in the session file
+(the last copy of the message, its call still `scheduled`), and its last option, *Enter a
+custom value*, takes your own words. A checkbox question toggles with digits and ends on
+*Done* (↓ from the cursor, then Enter); several questions show their tabs, then the
+*Review* page is submitted with Enter. A permission offers *Allow once* (1), *Allow for
+this session* (2) and *No, suggest changes* (its digit), with the command the pending call
+names; *Modify with external editor* stays in the terminal. The folder trust question
+offers its three answers. A box laid out otherwise (a text question, no legend) stays in
+the terminal.
+
 Pi (`pi`, `pi-coding-agent`) is read on `herdr-core` from its tree-branched JSONL sessions under `~/.pi/agent/sessions/<encoded-cwd>/` (or `--agent-dir` / `--session-dir` and `/proc/<pid>/environ` allowlisted exclusively to `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`). Session matching checks the running `pi` process (including `MainThread` and ancestor shell wrappers) for `--no-session`, `--session`, `--session-id`, and `-c`/`--continue`/`-r`/`--resume`, never guessing past the creation-time slack when no resume flag is present. Transcript reads follow the `id`/`parentId` tree to the latest leaf via an incremental branch index so abandoned branches never leak into messages, search, model, or pending tools, and `compaction` / `branch_summary` entries render as conversation notices. Settings, keys, prompts (`auth.json`, `models.json`, `settings.json`, `prompts/`), and `~/.omp/agent/blobs/` are never accessed; live `pi` panes open in Conversation view with a read-only model status badge and serialized prompt input.
 
 Text left unsent in Claude Code's own input box (a draft or paste never submitted, or the
@@ -388,7 +517,11 @@ idle, a loaded machine) shows the same screen, and a second message typed behind
 would reach it in the same read, as one message. Nothing is typed when that screen cannot be
 read first. When the screen stays unchanged for those 18 seconds (or the send got no answer),
 the next message waits for Claude to draw again, and is refused (**Not sent**,
-with Retry) if it does not in time. Otherwise wherdr waits up to 18 seconds from the paste for the box to hold that
+with Retry) if it does not in time. A screen with no box at all (a picker or full-screen menu
+such as `/resume`, `/model` or `/config`) is never an empty box: nothing is typed into its
+search, the send is refused with *Claude is showing a menu: close it, then send again.*, and
+after a send a vanished box never counts as taken, unless the message was a slash command
+(it opened that menu itself). Otherwise wherdr waits up to 18 seconds from the paste for the box to hold that
 message alone, each photo as its placeholder (Claude draws the placeholders before the
 text; only their count is compared), presses Enter, and presses it again while the
 message is still there (up to ten times over about 16 seconds). A message with photos ends
@@ -448,7 +581,10 @@ records it as sent once it succeeds. One that fails after the paste, or that a w
 interrupts, may be in the terminal: its retry is refused with "check the terminal before sending
 again", never typed a second time. When
 only the answer was lost (the network, no answer in 120 s, a proxy's 502/503/504 or an answer
-that is not JSON while wherdr restarts), the bubble reads **Not confirmed** with Retry instead of **Not sent**. A new message with uploads or 200 characters or more whose
+that is not JSON while wherdr restarts), the app first asks the server for that message's receipt:
+typed, it shows as sent; otherwise the bubble reads **Not confirmed** with Retry instead of **Not sent**.
+A **Not confirmed** message goes once the conversation shows it, a photo Claude turned into an
+image included (also when the server pasted it but could not confirm the send, for a line written while that send ran). A new message with uploads or 200 characters or more whose
 text matches one typed there in the last three days is refused: its bubble reads **Already sent
 at HH:MM** with **Send anyway** and **Cancel** (Cancel puts it back in the field). Short repeats
 (*yes*, *continue*) always go. A message a Stop took back into the field, or one still in
@@ -539,11 +675,20 @@ evidence.
 
 New opens the usual sheet. A terminal or an agent CLI (Claude, Codex…) is started with
 `terminal.run` in the chosen folder, on this machine or on a core machine (`on`), with no
-inherited parent, `wait: false` and a request label. Agents run through the machine's shell
+inherited parent, `wait: false` and a request label. On a core whose `terminal.run` takes a
+`size` (it says so in `rpc.discover`, herdr-core 0.1.18+), New, "+" and the splits start it at
+the grid of the last terminal this browser fitted (half of it for a split), so its first screen
+is drawn at the right width instead of core's headless 200×120 then resized; an older core, or a
+browser that has shown no terminal yet, keeps core's default. A task's worker gets none. Agents run through the machine's shell
 with the usual user bin folders on `PATH`. Home, folders (browser, Git detection) and
 installed agents of any machine come from `machine.exec`; folders must stay under the
 machine's home. When core does not answer in time, the inventory is searched for the label:
 found means created, not found is shown as "not confirmed" and is never relaunched blindly.
+herdr-core 0.1.22+ may answer `unavailable` while the program already runs (it could not save
+its registry, a full disk): every `terminal.run` of wherdr (New, a task's worker or reviewer,
+a coordinator) then looks for a live terminal with its labels first (each start's own: the
+request, the run, or the coordinator's start label), and takes that one; only
+when none is found is the answer a refusal, so a worker or a coordinator never starts twice.
 Resuming the last conversation and a first message are offered: the first message is sent
 once the program is ready, waits while it shows a dialog (such as trusting the folder), and the
 app says when it was not sent. Worktrees are not offered with core.
@@ -572,7 +717,7 @@ the other hc clients:
   `rpc.discover`: terminal.run's `keep` names OSC 7577, herdr-core after 0.1.22). A Claude or Codex
   worker's line starts a small reporter beside the agent: once its conversation id is known, and
   again each time it changes (Claude's `/clear` or `/resume`, read from a SessionStart hook added
-  with `--settings` for that launch only; Codex's conversation, fresh or `/new`, from the rollout
+  with `--settings` for that launch only, on any core: wherdr's own resumes read it too; Codex's conversation, fresh or `/new`, from the rollout
   file it keeps open), it reports how to resume it with herdr-core's Program Resume Protocol
   (`ESC ] 7577 ; pid=…:time=…:argv=…:cwd=…:mac=… BEL`, signed with the terminal's
   `OSC7577_TOKEN`), and keeps its terminal once it has. After a reboot, a crash or a core stop, herdr-core
@@ -583,8 +728,14 @@ the other hc clients:
   task ([Project management](project-management.md#the-engine-resumes-the-work)).
 - **Answers** to a question (one-tap or typed) re-read the screen first; a question that changed
   meanwhile is refused instead of answered blindly. A choice is sent with `terminal.keys`.
+  A question Codex asks while it keeps working (`request_user_input_async`, shown under *Queued
+  follow-up inputs*) is Your turn with a notification, its turn still running: folded, its card
+  takes the options from the rollout and unfolds it (⇧←) before the answer; open, a digit answers,
+  and *Other* takes your own words. A Claude Code question whose `Ask` header scrolled out of a
+  short pane keeps its newer layout (no *Chat about this*, the free answer typed in place).
 - **Attachments** (photos and files) are copied to the agent's machine with `terminal.put`,
-  8 MB per file at most.
+  8 MB per file at most. To another machine, a herdr-core 0.1.22 or later sends the file on in
+  pieces itself, so a big file does not stall that machine's other terminals.
 - **Files**: the agent's folder is read on this machine, or with `machine.exec` on a core machine
   ([Files](files.md)).
 

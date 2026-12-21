@@ -5,15 +5,21 @@
 // read once more 300 ms later (a redraw, a transcript catching up).
 // A choice is terminal.keys; a free answer selects its option, waits for the
 // field to open, then pastes the text with terminal.send.
+// A card from OpenCode's local API (identity opencode:<request id>) is answered
+// through that API, to that request, never through the keyboard.
 import { HerdrError } from './herdr'
 import { failure, type CoreInputDeps } from './coreInput'
 import { readCoreScreen, withTranscript, type TranscriptDeps } from './coreScreen'
-import { keysFor, sameQuestion, sameOptionLabel, promptIdentity } from './choices'
+import { keysFor, sameQuestion, sameOptionLabel, promptIdentity, opencodeAllowLit } from './choices'
+import { answerOpencode, opencodeAt, OPENCODE_ASK } from './opencodeApi'
+import { unfoldKey } from './codexAsk'
 import type { Choices, Pane } from '../../shared/types'
 
 export interface CoreChooseDeps extends CoreInputDeps, TranscriptDeps {
   read: (p: Pane) => Promise<string>
   sleep?: (ms: number) => Promise<void>
+  /** Colored screen (corePaint): confirms a cursor the plain screen does not show. */
+  colors?: (p: Pane) => Promise<string>
 }
 type Body = { pane_id?: unknown, index?: unknown, label?: unknown, identity?: unknown, text?: unknown, question?: unknown }
 
@@ -48,12 +54,40 @@ export async function coreChoose(deps: CoreChooseDeps, b: Body) {
   const answer = typeof b.text === 'string' ? b.text.trim() : ''
   try {
     const i = Number(b.index)
+    if (typeof b.identity === 'string' && b.identity.startsWith(OPENCODE_ASK)) {
+      const api = opencodeAt(p.coreAddress)
+      if (!api) throw stale()
+      await answerOpencode(api, b.identity, i, b.label, answer)
+      return { ok: true }
+    }
     const now = await samePrompt(deps, p, b.identity, c => sameOptionLabel(c.options[i]?.label, b.label))
     const option = now.choices.options[i]!
     if ((answer && !option.free)
       || (option.free && !sameQuestion(now.choices.question, typeof b.question === 'string' ? b.question : null))) throw stale()
     if (option.free && !answer) throw new HerdrError('bad_text', 'Write your answer before sending it.')
-    const keys = keysFor(now.choices, i)
+    // OpenCode's Allow once is Enter on the highlighted button: refused once the user moved it.
+    if (now.choices.unseenCursor && !(deps.colors && opencodeAllowLit(await deps.colors(p).catch(() => '')))) {
+      throw new HerdrError('stale', 'The selection moved in the terminal — answer there.')
+    }
+    let keys = keysFor(now.choices, i)
+    // A folded Codex question (codexAsk) is unfolded first, the answer sent once it shows:
+    // Codex takes keys arriving together for typing (a digit only moves, an Enter is lost).
+    // The keys then come from the open question, whose cursor reopens where it was left.
+    // The bare "Open the question" (no transcript) only unfolds: the open question is another card.
+    const unfold = unfoldKey(now.choices)
+    if (unfold && keys[0] === unfold && keys.length > 1) {
+      await deps.call('terminal.keys', { terminal: p.coreAddress, keys: [unfold] }, 10000)
+      for (let tries = 0; ; tries++) {
+        await sleep(150)
+        const after = await readPrompt(deps, p)
+        const open = after.choices
+        if (open && open.identity === now.choices.identity && !unfoldKey(open) && sameOptionLabel(open.options[i]?.label, option.label)) {
+          keys = keysFor(open, i)
+          break
+        }
+        if (tries >= 6) throw new HerdrError('stale', 'The question did not open — check the current screen.')
+      }
+    }
     if (keys.length) await deps.call('terminal.keys', { terminal: p.coreAddress, keys }, 10000)
     if (option.free && now.choices.form) {
       // omp's form types in place: wait for the cursor to reach the row, then send the text.

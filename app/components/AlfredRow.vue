@@ -5,14 +5,13 @@
 // wherdr's machine, in the user's order; no model: the user changes it inside Alfred), remembered after. Its menu
 // (right click, or long press on a touch screen) restarts it with another
 // program: the same Alfred (home folder, identity, memory), the old session
-// stopped. As a banner (the board's All projects): the same one tap, no menu.
+// stopped.
 // In the list it is one line (#1174), in the coordinator rows' order: its state
-// square (its agent and state in the tooltip), its emblem, its name, a chevron
-// or, not started, a play icon.
+// square (its agent and state in the tooltip), its emblem, its name and, not started, a play icon
+// (no chevron: the whole card opens it, WHR-755).
 import { MAIN, canResume } from '#shared/pm/coordinator'
 import type { AlfredProgram } from '#shared/pm/alfred'
 
-const props = defineProps<{ banner?: boolean }>()
 const busy = ref(false)
 const error = ref('')
 const sheet = ref(false)
@@ -22,7 +21,7 @@ const name = computed(() => alfred.value?.name || 'Alfred')
 const current = computed(() => (alfredPane.value ? alfred.value?.ran : undefined) ?? alfred.value?.program)
 const choices = alfredPrograms
 // Its conversation is the one open: the same selected style as agent cards.
-const selected = computed(() => !props.banner && !!alfredPane.value && alfredPane.value.id === curPane.value)
+const selected = computed(() => !!alfredPane.value && alfredPane.value.id === curPane.value)
 const kind = computed(() => (current.value ? ` · ${kindLabel(current.value)}` : ''))
 const sub = computed(() => {
   if (busy.value) return tl('Starting…', 'Lancement…')
@@ -31,10 +30,10 @@ const sub = computed(() => {
 })
 // Its state square, as on agent cards: hollow when not started.
 const tone = computed(() => (busy.value ? 'working' : alfredPane.value ? statusKey(alfredPane.value) : 'inactive'))
-const menu = (): MenuItem[] => (props.banner ? [] : [{
+const menu = (): MenuItem[] => [{
   label: alfredPane.value ? tl('Restart with…', 'Relancer avec…') : tl('Start with…', 'Lancer avec…'),
   icon: 'i-lucide-refresh-cw', run: choose,
-}])
+}]
 const rowMenu = useRowMenu()
 
 function choose() {
@@ -75,23 +74,17 @@ onUnmounted(() => clearInterval(timer))
 </script>
 
 <template>
-  <div class="alfred-card press-row" :class="{ on: !!alfredPane, banner, sel: selected }">
-  <UContextMenu :disabled="sheetMenus || banner" :items="rowMenu.dropdown(menu)" :press-open-delay="700" :ui="{ content: 'hw-dropdown' }" @update:open="rowMenu.opened">
+  <div class="alfred-card press-row" :class="{ on: !!alfredPane, sel: selected }">
+  <UContextMenu :disabled="sheetMenus" :items="rowMenu.dropdown(menu)" :press-open-delay="700" :ui="{ content: 'hw-dropdown' }" @update:open="rowMenu.opened">
   <div class="alfred" data-testid="alfred" :class="{ on: !!alfredPane, sel: selected }" v-on="rowMenu.on(menu, name)">
     <button
       type="button" class="alfred-open" :disabled="busy" data-testid="alfred-open" :aria-current="selected ? 'page' : undefined"
-      :title="banner ? tl(KEY_WORDS.alfred.text) : `${tl(KEY_WORDS.alfred.text)}\n${sub}`" :aria-label="banner ? undefined : `${name}: ${sub}`" @click="open"
+      :title="`${tl(KEY_WORDS.alfred.text)}\n${sub}`" :aria-label="`${name}: ${sub}`" @click="open"
     >
-      <span v-if="!banner" class="card-state" :class="tone" :title="sub" data-testid="alfred-sub"><i /></span>
+      <span class="card-state" :class="tone" :title="sub" data-testid="alfred-sub"><i /></span>
       <span class="alfred-mark"><AlfredEmblem class="alfred-mark-emblem" /></span>
-      <span v-if="banner" class="alfred-text">
-        <span class="alfred-head"><b data-testid="alfred-name">{{ name }}</b><span v-if="!alfredPane && !busy" class="alfred-start">{{ tl('Start', 'Lancer') }}</span></span>
-        <small class="alfred-sub pill" :class="tone" data-testid="alfred-sub"><i aria-hidden="true" />{{ `${tl('All projects', 'Tous les projets')} · ${sub}` }}</small>
-      </span>
-      <template v-else>
-        <b class="alfred-name" data-testid="alfred-name">{{ name }}</b>
-        <UIcon :name="alfredPane ? 'i-lucide-chevron-right' : 'i-lucide-play'" class="alfred-go" :class="{ play: !alfredPane }" />
-      </template>
+      <b class="alfred-name" data-testid="alfred-name">{{ name }}</b>
+      <UIcon v-if="!alfredPane" name="i-lucide-play" class="alfred-go" />
     </button>
   </div>
   </UContextMenu>
@@ -130,35 +123,25 @@ onUnmounted(() => clearInterval(timer))
 .alfred-card.sel { background: color-mix(in srgb, var(--accent) 9%, var(--bg-2)); background-image: none; }
 .alfred-card::before { content: ''; position: absolute; z-index: 1; left: -1px; top: -1px; bottom: -1px; width: 2px; background: transparent; }
 .alfred-card.sel::before { background: var(--accent); }
-.alfred-card.banner { flex: none; margin: 0; border-width: 0 0 1px; background: var(--surface); }
-.alfred-card.banner .alfred-open { gap: 12px; min-height: 52px; padding: 8px 16px; }
 .alfred { display: flex; align-items: stretch; }
 .alfred-open { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; min-height: 30px; padding: 4px 10px 4px 12px; color: var(--text); text-align: left; cursor: pointer; }
 /* Touch: the row stays a 44 px target. */
 @media (pointer: coarse) { .alfred-open { min-height: 44px; } }
-/* Hover only where a pointer hovers (a tap leaves it stuck on a phone). */
-@media (hover: hover) { .alfred-card:not(.sel, .banner) .alfred-open:hover:not(:disabled) { background: var(--surface); } }
+/* The card owns its states, as a coordinator card (WHR-755): hover only where a
+   pointer hovers (a tap leaves it stuck on a phone), press, and the focus ring. */
+@media (hover: hover) { .alfred-card:not(.sel):hover:has(.alfred-open:not(:disabled)) { background: var(--surface); } }
+.alfred-card:active:has(.alfred-open:not(:disabled)) { background: var(--surface-2); }
 .alfred-open:disabled { cursor: progress; }
-.alfred-open:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.alfred-open:focus-visible { outline: none; }
+.alfred-card:has(.alfred-open:focus-visible) { outline: 1px solid var(--accent); outline-offset: -1px; }
 .alfred-mark { display: grid; flex: none; place-items: center; width: 18px; height: 18px; border: 1px solid var(--line); background: var(--surface); color: var(--text); }
 .alfred-card:not(.on) .alfred-mark { color: var(--muted); }
-.alfred-card.banner .alfred-mark { width: 32px; height: 32px; }
 .alfred-mark-emblem { width: 13px; }
-.alfred-card.banner .alfred-mark-emblem { width: 18px; }
 .alfred-name { flex: 0 1 auto; margin-right: auto; min-width: 0; overflow: hidden; font: 600 13.5px/1.25 var(--display); text-overflow: ellipsis; white-space: nowrap; }
 .alfred-card:not(.on) .alfred-name { color: var(--text-2); }
 .alfred-card.sel .alfred-name { color: var(--accent); }
-.alfred-text { display: grid; flex: 1; gap: 1px; min-width: 0; }
-.alfred-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
-.alfred-text b { overflow: hidden; font: 600 16px/1.25 var(--display); text-overflow: ellipsis; white-space: nowrap; }
-.alfred-card:not(.on) .alfred-text b { color: var(--text-2); }
-.alfred-text small { overflow: hidden; font: 12px/1.4 var(--mono); text-overflow: ellipsis; white-space: nowrap; }
-.alfred-sub.pill { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.alfred-go { flex: none; width: 16px; height: 16px; color: var(--dim); }
-.alfred-go.play { width: 14px; height: 14px; color: var(--text-2); }
-.alfred-start { flex: none; color: var(--mauve); font: 500 11px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; }
+.alfred-go { flex: none; width: 14px; height: 14px; color: var(--text-2); }
 .alfred-error { margin: -14px 0 14px; }
-.alfred-card.banner + .alfred-error { margin: 8px 16px; }
 .alfred-note { margin: 0 2px 14px; color: var(--text-2); font-size: 14px; }
 .alfred-hint { margin: 8px 2px 0; font-size: 13px; }
 .alfred-word { margin: -8px 2px 14px; }

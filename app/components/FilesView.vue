@@ -73,17 +73,26 @@ async function list(dir: string): Promise<TreeNode[]> {
 const visible = (n: TreeNode) => showHidden.value || !n.label.startsWith('.')
 // The folders from the top down to `dir`, all opened.
 const chain = (dir: string) => dir ? dir.split('/').map((_, i, parts) => parts.slice(0, i + 1).join('/')) : []
-function pick(n: TreeNode) {
-  if (!n.branch) openFile(n.key)
+// A file picked in the tree: its toolbar comes into view, even from low in a long tree.
+async function pick(n: TreeNode) {
+  if (n.branch) return
+  const read = openFile(n.key)
+  await nextTick()
+  top.value?.scrollIntoView({ block: 'start' })
+  await read
 }
 const fileQuery = (path: string) => props.task
   ? `task=${encodeURIComponent(props.task)}&path=${encodeURIComponent(path)}`
   : `pane=${pane()}&path=${encodeURIComponent(path)}${written.value ? '&from=chat' : ''}`
 // The file asked for last, as asked (a conversation's "~/…" stays so).
 let shown = ''
-function openFile(path: string) {
+// The file being read: its place (spinner, Back) shows at once, before the answer.
+const opening = ref<string | null>(null)
+async function openFile(path: string) {
   shown = path
-  return load<FilePreview>(`/api/files/read?${fileQuery(path)}`, (d) => { preview.value = d })
+  opening.value = path
+  await load<FilePreview>(`/api/files/read?${fileQuery(path)}`, (d) => { preview.value = d })
+  if (opening.value === path) opening.value = null
 }
 // A file opened from a link of a Markdown file: the anchor to show once it is
 // loaded, and the files to come back to (Back) when there is no folder around.
@@ -126,6 +135,7 @@ async function download() {
 function back() {
   request++
   loading.value = false
+  opening.value = null
   const previous = props.file ? trail.value.pop() : undefined
   if (previous) openFile(previous)
   else preview.value = null
@@ -290,7 +300,7 @@ function icon(e: FileEntry) {
       <Teleport defer :to="head ? `#${head}` : 'body'" :disabled="!file || !head">
         <div class="changes-toolbar files-bar">
           <nav class="files-crumbs" :aria-label="t('Folder')">
-            <UButton v-if="preview && (!file || trail.length)" icon="i-lucide-arrow-left" color="neutral" variant="ghost" size="sm" :aria-label="t('Back to folder')" @click="back" />
+            <UButton v-if="(preview || opening) && (!file || trail.length)" icon="i-lucide-arrow-left" color="neutral" variant="ghost" size="sm" :aria-label="t('Back to folder')" @click="back" />
             <span v-if="file" class="files-located" data-testid="files-located">{{ located }}</span>
             <template v-for="(c, i) in crumbs" :key="c.path">
               <span v-if="i" class="files-sep">/</span>
@@ -310,7 +320,7 @@ function icon(e: FileEntry) {
       </Teleport>
 
       <p v-if="error" class="changes-notice error" role="alert">{{ error }}</p>
-      <div class="files-split" :class="{ previewing: preview && !file }">
+      <div class="files-split" :class="{ previewing: (preview || opening) && !file }">
         <section v-if="!file" class="files-tree">
           <label class="changes-toggle"><input v-model="showHidden" type="checkbox"> <span>{{ t('Show hidden files') }}</span></label>
           <p v-if="truncated" class="changes-limit">{{ t('File list or diff limited to keep this view responsive.') }}</p>
@@ -318,7 +328,7 @@ function icon(e: FileEntry) {
             <template #trailing="{ node }"><span v-if="node.size != null" class="change-status">{{ fmtBytes(node.size as number) }}</span></template>
           </FolderTree>
         </section>
-        <section v-if="preview || (loading && file)" class="files-preview">
+        <section v-if="preview || opening || (loading && file)" class="files-preview">
           <p v-if="!preview" class="changes-notice"><span class="spinner" /> {{ t('Reading files…') }}</p>
           <template v-else>
             <p v-if="!file" class="changes-location">{{ preview.path }} · {{ fmtBytes(preview.size) }}</p>
@@ -332,7 +342,7 @@ function icon(e: FileEntry) {
             <button v-else-if="preview.kind === 'image'" type="button" class="files-image-open" :aria-label="t('Enlarge image')" @click="preview.dataUrl && openLightbox([preview.dataUrl])">
               <img class="files-image" :src="preview.dataUrl" :alt="preview.path">
             </button>
-            <PdfPreview v-else-if="preview.kind === 'pdf'" :key="`${inlineUrl}:${reloads}`" :src="inlineUrl" :title="preview.path" />
+            <LazyPdfPreview v-else-if="preview.kind === 'pdf'" :key="`${inlineUrl}:${reloads}`" :src="inlineUrl" :title="preview.path" />
             <template v-else-if="preview.kind === 'video'">
               <p v-if="videoFailed" class="changes-notice" role="alert">{{ t('This video cannot be played here. Use Open or Download.') }}</p>
               <!-- Streamed in pieces (Range); playsinline: no forced full screen on iPhone. -->

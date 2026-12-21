@@ -151,6 +151,8 @@ it.each([
   { name: 'cleared screen snapshot', paint: '\x1b[2J\x1b[H' },
 ])('waits for core paint: $name', async ({ paint }) => {
   vi.useFakeTimers()
+  // No reconnect jitter: the retry comes exactly 400 ms later.
+  const random = vi.spyOn(Math, 'random').mockReturnValue(0.5)
   const sockets: Socket[] = []
   class Socket {
     readyState = 0
@@ -241,6 +243,7 @@ it.each([
     vi.clearAllTimers()
     vi.useRealTimers()
     vi.unstubAllGlobals()
+    random.mockRestore()
   }
 })
 

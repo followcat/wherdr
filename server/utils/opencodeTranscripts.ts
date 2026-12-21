@@ -1,367 +1,290 @@
-// OpenCode conversation reader for core panes (A5). The pane's session was
-// already selected fail-closed by opencodeCore.ts; this module reads it
-// through the verified snapshot assembly (opencodeSnapshot.ts): every page
-// body arrives fingerprint-bound to the server generation, and an `expect`
-// meta revalidates a cached page with zero body bytes. The single
-// whitelisted write is the session-scoped model PATCH (A7): the helper
-// PATCHes the session's own fixed path and the re-read snapshot verifies
-// the result — no stream, no permission/inbox/shell endpoints, everything
-// else stays unwired by design.
-//
-// Cursor model: the shared chat API speaks numeric start/from/before where
-// an older page's start must be BELOW the cursor it was asked with. Native
-// page cursors are opaque strings, so this reader mints numeric ids —
-// decreasing from MAX_SAFE_INTEGER — that resolve back to {file, message
-// id}: a tail join looks the anchor up in the descending page walk, an
-// older slice is the messages strictly below its anchor. A cursor never
-// crosses a session's file identity (server generation, session, revert
-// token), so a stale id can only yield a fresh bottom, never another
-// conversation's items.
-import { createHash } from 'node:crypto'
-import type { ShellExec, MachineFs } from './fsx'
-import { opencodeSnapshots, type OpencodeSnapshot } from './opencodeSnapshot'
-import type { ChatItem, ChatResponse, ConversationHit, ModelInfo } from '../../shared/types'
-import type { Loc, TranscriptPane } from './transcripts'
-import { cleanModelName } from './models'
-import { excerpt, matchAt } from './conversationSearch'
+// OpenCode conversations, read from the user's opencode.db. 1.x (1.19.6): the
+// `message` rows of a session (JSON `data`: role, model, error) and their
+// `part` rows (JSON `data`: text, reasoning, tool…). 2.x (2.6.6): the
+// `session_message` rows (a `type`; a user's text, an assistant's model and
+// error), their parts in `session_part` (since 2.4.6) or inline in `content`,
+// mapped to 1.x's shape (opencodeV2Rows). A session in `session_v2` is read
+// from the 2.x tables, else from the 1.x ones. The database is never written
+// and gets no sidecars (see localOpencodeQuery). On another machine, 1.x's
+// own `opencode db`, else (2.x) python3, reads it (remoteOpencodeQuery), in
+// pages that each stay well under the exec reply limit.
+import type { ChatResponse, ModelInfo } from '../../shared/types'
+import { type MachineFs, localFs } from './fsx'
+import { opencodeQuery, opencodeTables } from './opencodeSessions'
+import { type DatabaseSyncCtor, isSqliteUnsupported } from './sqliteDb'
+import { type PageOptions, type PageStep, hash12 } from './stepPages'
+import { createChatReplies, firstLine, modelInfo, remember, searchSteps, str } from './transcriptReader'
+import { clip } from './transcriptText'
+
+// `pid`: the pane's OpenCode process, whose binary reads a remote database.
+export interface OpencodeLoc { db: string, session: string, pid?: number }
 
 type Json = Record<string, any>
-type Read = (home: string, request: Record<string, unknown>, opts?: { timeoutMs?: number }) => Promise<OpencodeSnapshot>
-type Write = Read
+interface Row { mid: string, mdata: string | Json, pdata: string | Json | null }
+interface V2Row { mid: string, type: string, mdata: string, pdata: string | null }
+interface Doc { steps: PageStep[], size: number, gen: string, model: string | null }
 
-const hash = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 24)
-const clip = (s: unknown) => typeof s === 'string' ? s.slice(0, 20000) : ''
-const tsOf = (m: Json) => Number.isFinite(m.time?.created) && Math.abs(m.time.created) <= 8.64e15 ? new Date(m.time.created).toISOString() : null
-// User attachments count as images when they carry inline data or a local
-// file:/data: URI — the reader resolves session-referenced URIs only.
-const imageFiles = (files: unknown): Json[] => Array.isArray(files) ? files.filter(f => /^image\/(png|jpeg|gif|webp|avif)$/.test(f?.mime) && (typeof f.data === 'string' || typeof f.uri === 'string')) : []
-const toolImages = (content: unknown): Json[] => Array.isArray(content) ? content.filter(f => f?.type === 'file' && /^image\/(png|jpeg|gif|webp|avif)$/.test(f.mime) && /^(?:file:|data:image\/)/.test(f.uri)) : []
-const toolText = (content: unknown) => typeof content === 'string' ? clip(content) : Array.isArray(content)
-  ? content.filter(p => p?.type === 'text').map(p => clip(p.text)).join('\n').slice(0, 20000) : ''
+// A remote stat stamp stands for the read only once it has held this long:
+// with whole-second (or coarse) mtimes a write later in the same tick, at the
+// same WAL size, leaves the stamp unchanged (as SETTLE_MS in transcripts.ts).
+const SETTLE_MS = 1500
+type Query = ReturnType<typeof opencodeQuery>
 
-// A synthetic shell job's text is `<shell id=".." state=".." command="…">`
-// wrapped around the captured output; the command is also on `description`.
-const SHELL_OPEN = /^<shell\b[^>]*>/
-const shellCommand = (m: Json) => {
-  if (typeof m.description === 'string' && m.description) return clip(m.description)
-  const c = /\bcommand="((?:[^"\\]|\\.)*)"/.exec(typeof m.text === 'string' ? m.text : '')
-  return c ? clip(c[1]!.replace(/\\(["\\])/g, '$1')) : ''
+// Remote pages: rows up to PAGE_BYTES of data (the JSON reply escapes it, at
+// most doubling it, under the 4 MiB exec limit). A part over ROW_BYTES keeps
+// only what the view shows, each text cut one character past clip().
+const PAGE_BYTES = 1536 * 1024
+const PAGE_ROWS = 1000
+const ROW_BYTES = 65536
+const cut = (p: string) => `substr(json_extract(data, '${p}'), 1, 20001)`
+const INPUT_KEYS = ['command', 'filePath', 'path', 'pattern', 'url', 'query', 'description', 'name']
+const PART = `CASE WHEN length(CAST(data AS BLOB)) <= ${ROW_BYTES} THEN data ELSE json_set(
+  json_remove(data, '$.text', '$.state.input', '$.state.output', '$.state.error', '$.state.title', '$.state.metadata'),
+  '$.text', ${cut('$.text')}, '$.state.output', ${cut('$.state.output')}, '$.state.error', ${cut('$.state.error')}, '$.state.title', ${cut('$.state.title')},
+  '$.state.input', json_object(${INPUT_KEYS.map(k => `'${k}', ${cut(`$.state.input.${k}`)}`).join(', ')},
+    'questions', json_array(json_object('question', ${cut('$.state.input.questions[0].question')}))),
+  '$.state.metadata', json_object('answers', json(json_extract(data, '$.state.metadata.answers')))) END`
+const MESSAGE = `json_object('role', json_extract(data, '$.role'), 'modelID', json_extract(data, '$.modelID'),
+  'providerID', json_extract(data, '$.providerID'), 'time', json_object('created', json_extract(data, '$.time.created')),
+  'error', CASE WHEN json_extract(data, '$.error') IS NULL THEN NULL
+    ELSE json_object('name', ${cut('$.error.name')}, 'data', json_object('message', ${cut('$.error.data.message')})) END)`
+// One page after rowid `?`: `n` counts the rows left, so a whole last page ends the read.
+const page = (cols: string, table: string) => `SELECT * FROM (SELECT *, sum(length(CAST(d AS BLOB))) OVER (ORDER BY r) AS acc,
+  length(CAST(d AS BLOB)) AS len, count(*) OVER () AS n FROM (SELECT rowid AS r, ${cols} FROM ${table} WHERE session_id = ? AND rowid > ?))
+  WHERE acc <= ${PAGE_BYTES} OR acc = len ORDER BY r LIMIT ${PAGE_ROWS}`
+const MESSAGES = page(`id AS mid, time_created AS t, ${MESSAGE} AS d`, 'message')
+const PARTS = page(`id AS pid, message_id AS mid, ${PART} AS d`, 'part')
+// 2.x: a part (of `session_part`, or of a message's inline `content`) over
+// ROW_BYTES keeps its text, a tool's input keys, joined output and error.
+const cutOf = (col: string, p: string) => `substr(json_extract(${col}, '${p}'), 1, 20001)`
+const PART_V2 = (col: string) => `CASE WHEN length(CAST(${col} AS BLOB)) <= ${ROW_BYTES} THEN ${col} ELSE json_set(
+  json_remove(${col}, '$.text', '$.native', '$.state.input', '$.state.content', '$.state.error', '$.state.metadata'),
+  '$.text', ${cutOf(col, '$.text')}, '$.state.error', json_object('message', ${cutOf(col, '$.state.error.message')}),
+  '$.state.content', json_array(json_object('type', 'text', 'text',
+    (SELECT substr(group_concat(json_extract(c.value, '$.text'), char(10)), 1, 20001) FROM json_each(${col}, '$.state.content') c))),
+  '$.state.input', json_object(${INPUT_KEYS.map(k => `'${k}', ${cutOf(col, `$.state.input.${k}`)}`).join(', ')},
+    'questions', json_array(json_object('question', ${cutOf(col, '$.state.input.questions[0].question')}))),
+  '$.state.metadata', json_object('answers', json(json_extract(${col}, '$.state.metadata.answers')))) END`
+const MESSAGE_V2 = `CASE WHEN length(CAST(data AS BLOB)) <= ${ROW_BYTES} THEN data ELSE json_set(
+  json_remove(data, '$.text', '$.content', '$.error', '$.summary', '$.native', '$.snapshot', '$.files'),
+  '$.text', ${cut('$.text')}, '$.error', CASE WHEN json_extract(data, '$.error') IS NULL THEN NULL
+    ELSE json_object('type', ${cut('$.error.type')}, 'message', ${cut('$.error.message')}) END,
+  '$.content', (SELECT json_group_array(json(${PART_V2('e.value')})) FROM json_each(data, '$.content') e)) END`
+const MESSAGES_V2 = page(`id AS mid, seq AS t, type, ${MESSAGE_V2} AS d`, 'session_message')
+const PARTS_V2 = page(`message_id AS mid, ordinal AS o, ${PART_V2('data')} AS d`, 'session_part')
+
+async function pages<T extends { r: number, n: number }>(query: Query, sql: string, session: string): Promise<T[]> {
+  const all: T[] = []
+  for (let after = -1; ;) {
+    const rows = await query<T>(sql, [session, after])
+    all.push(...rows)
+    if (!rows.length || rows.length >= rows[0]!.n) return all
+    after = rows.at(-1)!.r
+  }
 }
-const shellOutput = (m: Json) => {
-  const t = typeof m.text === 'string' ? m.text : ''
-  const open = SHELL_OPEN.exec(t)
-  if (!open) return clip(t)
-  const rest = t.slice(open[0].length)
-  return clip(rest.endsWith('</shell>') ? rest.slice(0, -8) : rest)
+
+// The rows of the local JOIN, in its order (message time and id, part id).
+async function remoteRows(query: Query, session: string): Promise<Row[]> {
+  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
+  const msgs = await pages<{ r: number, n: number, mid: string, t: number, d: string }>(query, MESSAGES, session)
+  const parts = await pages<{ r: number, n: number, pid: string, mid: string, d: string }>(query, PARTS, session)
+  const byMsg = new Map<string, typeof parts>()
+  for (const p of parts) byMsg.set(p.mid, [...byMsg.get(p.mid) || [], p])
+  return msgs.sort((a, b) => a.t - b.t || cmp(a.mid, b.mid)).flatMap((m): Row[] => {
+    const ps = (byMsg.get(m.mid) || []).sort((a, b) => cmp(a.pid, b.pid))
+    return ps.length ? ps.map(p => ({ mid: m.mid, mdata: m.d, pdata: p.d })) : [{ mid: m.mid, mdata: m.d, pdata: null }]
+  })
+}
+// The rows of the local 2.x JOIN, in its order (message seq, part ordinal).
+async function remoteV2Rows(query: Query, session: string, stored: boolean): Promise<V2Row[]> {
+  const msgs = await pages<{ r: number, n: number, mid: string, t: number, type: string, d: string }>(query, MESSAGES_V2, session)
+  const parts = stored ? await pages<{ r: number, n: number, mid: string, o: number, d: string }>(query, PARTS_V2, session) : []
+  const byMsg = new Map<string, typeof parts>()
+  for (const p of parts) byMsg.set(p.mid, [...byMsg.get(p.mid) || [], p])
+  return msgs.sort((a, b) => a.t - b.t).flatMap((m): V2Row[] => {
+    const ps = (byMsg.get(m.mid) || []).sort((a, b) => a.o - b.o)
+    const row = { mid: m.mid, type: m.type, mdata: m.d }
+    return ps.length ? ps.map(p => ({ ...row, pdata: p.d })) : [{ ...row, pdata: null }]
+  })
+}
+const parse = (s: string | Json | null): Json => {
+  if (s && typeof s === 'object') return s
+  try { const v = JSON.parse(s || ''); return v && typeof v === 'object' ? v : {} } catch { return {} }
+}
+const iso = (t: unknown) => (typeof t === 'number' && Number.isFinite(t) ? new Date(t).toISOString() : null)
+
+// What a tool call shows on its line: the command, OpenCode's own title (a
+// path relative to the project, a description), the first question, a target.
+export function opencodeToolSummary(tool: string, state: Json): string {
+  const input: Json = state.input && typeof state.input === 'object' ? state.input : {}
+  if (str(input.command).trim()) return firstLine(input.command)
+  if (str(state.title).trim()) return firstLine(state.title)
+  const question = Array.isArray(input.questions) ? str(input.questions[0]?.question) : ''
+  if (question.trim()) return firstLine(question)
+  for (const k of ['filePath', 'path', 'pattern', 'url', 'query', 'description', 'name']) if (str(input[k]).trim()) return firstLine(input[k])
+  return tool
 }
 
-// Native OpenCode messages -> shared items. user -> user, a shell job ->
-// bash, assistant text/reasoning -> assistant/thinking, assistant tool
-// parts -> tool, system/compaction/model-switched notices -> notice, and
-// status markers (idle) and unknown types -> nothing.
-export function parseOpenCode(messages: Json[]): ChatItem[] {
-  return messages.flatMap(m => {
-    if (!m || typeof m.id !== 'string') return []
-    const ts = tsOf(m)
-    const ref = (slot: string) => `oc:${m.id}:${slot}`
-    if (m.type === 'user') {
-      const images = imageFiles(m.files).length
-      return m.text || images ? [{ role: 'user', text: clip(m.text), ts, ref: ref('u'), ...(images ? { images } : {}) } as ChatItem] : []
-    }
-    if (m.type === 'shell') return [{ role: 'bash', text: clip(m.command), out: clip(m.output?.output), ts, ref: ref('s'), ...(m.exit || m.status === 'timeout' ? { error: true } : {}) } as ChatItem]
-    if (m.type === 'synthetic') {
-      if (m.metadata?.source !== 'shell') return m.text || m.description
-        ? [{ role: 'notice', text: clip(m.description || m.text), ts, ref: ref('n') } as ChatItem] : []
-      const failed = Number.isFinite(m.metadata?.exit) && m.metadata.exit !== 0
-        || ['failed', 'timeout', 'killed'].includes(String(m.metadata?.state))
-      return [{ role: 'bash', text: shellCommand(m), out: shellOutput(m), ts, ref: ref('s'), ...(failed ? { error: true } : {}) } as ChatItem]
-    }
-    if (m.type === 'system') return m.text || m.description
-      ? [{ role: 'notice', text: clip(m.description || m.text), ts, ref: ref('n') } as ChatItem] : []
-    if (m.type === 'compaction') return [{ role: 'notice', name: 'compaction', text: clip(m.summary) || 'Context compacted', ts, ref: ref('n') } as ChatItem]
-    if (m.type === 'model-switched') {
-      const id = typeof m.model?.id === 'string' ? m.model.id : ''
-      return id ? [{ role: 'notice', name: 'model', text: `Switched to ${id}`, ts, ref: ref('n') } as ChatItem] : []
-    }
-    if (m.type !== 'assistant') return []
-    const items: ChatItem[] = []
-    for (const [index, part] of (Array.isArray(m.content) ? m.content : []).entries()) {
-      if ((part?.type === 'text' || part?.type === 'reasoning') && part.text) items.push({ role: part.type === 'text' ? 'assistant' : 'thinking', text: clip(part.text), ts, ref: ref(`p${index}`) })
-      if (part?.type === 'tool' && typeof part.id === 'string') {
-        const input = part.state?.input || {}
-        const summary = typeof input === 'string' ? input : input.command || input.file_path || input.path || input.query || input.pattern || input.description || input.prompt || input.url || part.name
-        const output = toolText(part.state?.content) || clip(part.state?.error?.message)
-        items.push({ role: 'tool', name: clip(part.name), text: clip(summary), ts, ref: ref(`t${part.id}`),
-          ...(toolImages(part.state?.content).length ? { images: toolImages(part.state.content).length } : {}),
-          ...(output ? { out: output } : {}),
-          ...(part.state?.status === 'error' ? { error: true } : {}),
-          ...(Number.isFinite(part.time?.completed) && Number.isFinite(part.time?.created) ? { ms: part.time.completed - part.time.created } : {}) })
-      }
-    }
-    if (m.error?.message) items.push({ role: 'assistant', text: clip(m.error.message), ts, error: true, ref: ref('error') })
-    return items
+function toolOutput(tool: string, state: Json): { out?: string, error?: true } {
+  if (state.status === 'error') return { out: clip(str(state.error) || 'Error'), error: true }
+  if (state.status !== 'completed') return {}
+  const answers = tool === 'question' && Array.isArray(state.metadata?.answers) ? state.metadata.answers : null
+  const out = answers ? answers.map((a: unknown) => (Array.isArray(a) ? a.join(', ') : str(a))).join('\n') : str(state.output)
+  return out ? { out: clip(out) } : {}
+}
+
+// A 2.x part in 1.x's shape: a tool's `name`, `id`, output `content` and
+// `error.message`; a reasoning's `time.created`/`completed`.
+function v2Part(p: Json): Json {
+  if (p.type === 'reasoning') return { ...p, time: { start: p.time?.created, end: p.time?.completed } }
+  if (p.type !== 'tool') return p
+  const st: Json = p.state && typeof p.state === 'object' ? p.state : {}
+  const content = Array.isArray(st.content) ? st.content : []
+  const output = content.map((c: Json) => (c?.type === 'text' ? str(c.text) : '')).filter(Boolean).join('\n')
+  return { type: 'tool', tool: p.name, callID: p.id, time: { start: p.time?.created },
+    state: { ...st, output, error: str(st.error?.message) || output } }
+}
+
+// 2.x rows (one per message and stored part, in `seq` and `ordinal` order) as
+// 1.x rows: user and assistant messages and compactions; every other type
+// (idle, system, synthetic, agent or model switches…) shows nothing.
+export function opencodeV2Rows(rows: V2Row[]): Row[] {
+  return rows.flatMap((r): Row[] => {
+    const m = parse(r.mdata)
+    const time = { created: m.time?.created }
+    if (r.type === 'user') return [{ mid: r.mid, mdata: { role: 'user', time }, pdata: { type: 'text', text: str(m.text) } }]
+    if (r.type === 'compaction') return m.status === 'completed' ? [{ mid: r.mid, mdata: { role: 'assistant', time }, pdata: { type: 'compaction' } }] : []
+    if (r.type !== 'assistant') return []
+    const msg = { role: 'assistant', time, modelID: m.model?.id, providerID: m.model?.providerID,
+      error: m.error ? { name: m.error.type, data: { message: m.error.message } } : undefined }
+    const parts = r.pdata != null ? [parse(r.pdata)] : Array.isArray(m.content) ? m.content : []
+    return parts.length ? parts.map((p: Json) => ({ mid: r.mid, mdata: msg, pdata: v2Part(p) })) : [{ mid: r.mid, mdata: msg, pdata: null }]
   })
 }
 
-// The selection identity the transcripts layer hands back in Loc.file:
-// 'oc:' + server generation + session id.
-const OC_FILE = /^oc:([a-f0-9]{32}):([0-9A-Za-z_-]{1,128})$/
-const locOf = (file: string | undefined | null) => {
-  const m = file ? OC_FILE.exec(file) : null
-  return m ? { server: m[1]!, session: m[2]! } : null
+// One step per message, numbered from 1 in the session's order.
+export function opencodeSteps(rows: Row[]): { steps: PageStep[], model: string | null } {
+  const steps: PageStep[] = []
+  let model: string | null = null
+  let cur = null as { id: string, msg: Json, step: PageStep } | null
+  const flush = (done: typeof cur) => {
+    if (!done) return
+    const { msg, step } = done
+    const err = msg.role === 'assistant' && msg.error ? str(msg.error.data?.message) || str(msg.error.name) : ''
+    if (err) step.items.push({ role: 'notice', name: 'error', text: clip(err), ts: iso(msg.time?.created), ref: `${step.idx}:e`, error: true })
+    if (step.items.length) { step.fp = hash12(JSON.stringify(step.items)); steps.push(step) }
+  }
+  let n = 0
+  for (const r of rows) {
+    if (cur?.id !== r.mid) {
+      flush(cur)
+      const msg = parse(r.mdata)
+      if (msg.role === 'assistant' && str(msg.modelID)) model = msg.providerID ? `${msg.providerID}/${msg.modelID}` : msg.modelID
+      cur = { id: r.mid, msg, step: { idx: ++n, fp: '', items: [] } }
+    }
+    if (r.pdata == null) continue
+    const { msg, step } = cur
+    const part = parse(r.pdata)
+    const ts = iso(part.time?.start ?? msg.time?.created)
+    const ref = `${step.idx}:${step.items.length}`
+    const last = step.items.at(-1)
+    if (part.type === 'text' && !part.synthetic && !part.ignored && str(part.text).trim()) {
+      const role = msg.role === 'user' ? 'user' : 'assistant'
+      // A user message's text parts read as one message.
+      if (role === 'user' && last?.role === 'user') last.text = clip(`${last.text}\n\n${part.text}`)
+      else step.items.push({ role, text: clip(part.text), ts, ref })
+    } else if (part.type === 'reasoning' && str(part.text).trim()) {
+      const ms = Number(part.time?.end) - Number(part.time?.start)
+      step.items.push({ role: 'thinking', text: clip(part.text), ts, ref, ...(Number.isFinite(ms) && ms >= 0 ? { ms } : {}) })
+    } else if (part.type === 'tool') {
+      const tool = str(part.tool) || 'Tool'
+      const state: Json = part.state && typeof part.state === 'object' ? part.state : {}
+      step.items.push({ role: 'tool', name: tool, text: clip(opencodeToolSummary(tool, state)), ts, ref, ...(str(part.callID) ? { toolId: part.callID } : {}), ...toolOutput(tool, state) })
+    } else if (part.type === 'compaction') {
+      step.items.push({ role: 'system', text: 'Conversation compacted', ts, ref })
+    }
+  }
+  flush(cur)
+  return { steps, model }
 }
-export const ocFile = (server: string, session: string) => `oc:${server}:${session}`
 
-const parse = (body: Buffer): Json | null => {
-  try { const d = JSON.parse(body.toString('utf8')); return d && typeof d === 'object' && !Array.isArray(d) ? d : null }
-  catch { return null }
-}
+export function createOpencodeTranscripts({ fs = localFs, sqlite, now = Date.now }: {
+  fs?: MachineFs
+  now?: () => number
+  // The DatabaseSync class (tests); `null` simulates a Node without node:sqlite.
+  sqlite?: DatabaseSyncCtor | null
+} = {}) {
+  const docs = new Map<string, { stamp: string, seen: string, doc: Doc }>()
+  const reply = createChatReplies('OpenCode')
+  // Remote stat stamp of each database and when this server first saw it.
+  const observed = new Map<string, { seen: string, at: number }>()
 
-export function createOpencodeTranscripts({ exec, home, fs, snap, write }: { exec: ShellExec, home: string, fs?: MachineFs, snap?: Read, write?: Write }) {
-  const snaps = opencodeSnapshots(exec)
-  const read: Read = snap ?? snaps.read
-  const patch: Write = write ?? snaps.patch
-  // Per-pane caches: the selected session's record (fingerprinted), its
-  // native pages (fingerprinted) and every minted numeric cursor. A page's
-  // `expect` meta revalidates with zero body bytes, so an unchanged poll
-  // walks the same fingerprints the client already holds.
-  const sessions = new Map<string, { server: string, session: string, fp: string, info: Json, file: string, model: ModelInfo | null }>()
-  const pages = new Map<string, Map<string, { fp: string, body: Json }>>()
-  const cursors = new Map<number, { file: string, value: string }>()
-  let nextCursor = Number.MAX_SAFE_INTEGER - 1
-  const mint = (file: string, value: string) => {
-    const id = nextCursor--
-    cursors.set(id, { file, value })
-    if (cursors.size > 4096) cursors.delete(cursors.keys().next().value!)
-    return id
-  }
-
-  // A {status} reply is a proven absence (404 etc.): the session or page is
-  // gone — the pane's selection is stale, "no conversation" is honest. An
-  // {error} reply is a transport unknown (discovery failed, helper
-  // unreachable): nothing is proven — a read error, so the caller's view
-  // keeps what it has and the next poll retries.
-  const unknown = () => { throw new Error('opencode read unknown') }
-
-  async function sessionInfo(paneId: string, sel: { server: string, session: string }) {
-    const known = sessions.get(paneId)
-    const r = await read(home, { op: 'session', session: sel.session,
-      ...(known && known.server === sel.server && known.session === sel.session ? { expect: known.fp } : {}) })
-    if (!r.ok) return 'status' in r ? null : unknown()
-    if (r.server !== sel.server) return null
-    if (r.unchanged) return known ?? null
-    const d = parse(r.body)
-    const info = d?.data
-    if (!info || typeof info !== 'object' || info.id !== sel.session) return null
-    const file = 'opencode-' + hash(JSON.stringify([sel.server, sel.session, info.revert ?? null]))
-    const m = info.model
-    const model = typeof m?.id === 'string' ? { id: m.id, label: cleanModelName(m.id), ...(typeof m.variant === 'string' && m.variant ? { effort: m.variant } : {}) } : null
-    const rec = { server: sel.server, session: sel.session, fp: r.fingerprint, info, file, model }
-    sessions.set(paneId, rec)
-    if (sessions.size > 64) sessions.delete(sessions.keys().next().value!)
-    return rec
-  }
-
-  // One fingerprint-verified page body by native cursor key ('' = the
-  // newest page). A cached page revalidates through its `expect` meta; a
-  // changed one is refetched whole and its fingerprint re-proven.
-  async function page(paneId: string, sel: { server: string, session: string }, key: string) {
-    const known = pages.get(paneId)?.get(key)
-    const r = await read(home, { op: 'page', session: sel.session, ...(key ? { cursor: key } : {}), ...(known ? { expect: known.fp } : {}) })
-    if (!r.ok) return 'status' in r ? null : unknown()
-    if (r.server !== sel.server) return null
-    if (r.unchanged) return known?.body ?? null
-    const d = parse(r.body)
-    if (!d || !Array.isArray(d.data) || !(d.cursor && typeof d.cursor === 'object')) return null
-    let m = pages.get(paneId)
-    if (!m) pages.set(paneId, m = new Map())
-    m.set(key, { fp: r.fingerprint, body: d })
-    if (m.size > 40) m.delete(m.keys().next().value!)
-    return d
-  }
-  const pageFp = (paneId: string, key: string) => pages.get(paneId)?.get(key)?.fp
-
-  // The messages strictly older than `anchor` (a message id), newest-first,
-  // up to `limit`. The anchor's own page contributes its messages below the
-  // anchor; whole older pages follow until the limit or the history end.
-  async function older(paneId: string, sel: { server: string, session: string }, anchor: string, limit: number) {
-    let p = await page(paneId, sel, '')
-    if (!p) return null
-    let at = p.data.findIndex((m: Json) => m?.id === anchor)
-    let next = typeof p.cursor?.next === 'string' ? p.cursor.next : ''
-    let bytes = Buffer.byteLength(JSON.stringify(p.data))
-    const out: Json[] = []
-    for (let n = 0; at < 0; n++) {
-      if (!next || n >= 10 || bytes >= 24 * 1024 * 1024) return null
-      p = await page(paneId, sel, next)
-      if (!p) return null
-      at = p.data.findIndex((m: Json) => m?.id === anchor)
-      bytes += Buffer.byteLength(JSON.stringify(p.data))
-      next = typeof p.cursor?.next === 'string' ? p.cursor.next : ''
+  // Every OpenCode writes to the same database: the session's own rows (their
+  // count and last update, through OpenCode's indexes) say whether it moved.
+  async function load(loc: OpencodeLoc): Promise<Doc | null> {
+    const remote = fs !== localFs
+    const query = opencodeQuery(fs, loc.db, loc.pid, sqlite)
+    const key = `${loc.db}|${loc.session}`
+    // Remotely, a database and WAL that have not moved since a read made
+    // after their stamp settled spare starting OpenCode again.
+    let seen = ''
+    if (remote) {
+      const st = await fs.statMany([loc.db, `${loc.db}-wal`]).catch(() => [])
+      const stamp = st[0]?.isFile ? st.map(s => (s ? `${s.size}:${s.mtimeMs}` : '-')).join('|') : ''
+      const hit = docs.get(key)
+      if (stamp && hit?.seen === stamp) return hit.doc
+      const first = observed.get(loc.db)
+      if (first?.seen !== stamp) remember(observed, loc.db, { seen: stamp, at: now() })
+      else if (stamp && now() - first.at >= SETTLE_MS) seen = stamp
     }
-    out.push(...p.data.slice(at + 1))
-    let truncated = false
-    while (out.length < limit && next) {
-      p = await page(paneId, sel, next)
-      // A page that cannot be proven right now ends the walk honestly:
-      // "that's all" rather than a slice the next before would reset.
-      if (!p) { truncated = true; break }
-      next = typeof p.cursor?.next === 'string' ? p.cursor.next : ''
-      out.push(...p.data)
+    const tables = await opencodeTables(query)
+    const stampOf = async (sessions: string, messages: string, parts: string | null) => {
+      const count = (t: string) => `(SELECT count(*) || ':' || ifnull(max(time_updated), 0) FROM ${t} WHERE session_id = ?)`
+      const [head] = await query<{ s: number, m: string, p: string }>(`SELECT (SELECT count(*) FROM ${sessions} WHERE id = ?) AS s,
+        ${count(messages)} AS m, ${parts ? count(parts) : `''`} AS p`, parts ? [loc.session, loc.session, loc.session] : [loc.session, loc.session])
+      return head?.s ? `${head.m}|${head.p}` : null
     }
-    return { messages: out.slice(0, limit), more: !truncated && (out.length > limit || Boolean(next)) }
-  }
-
-  async function chat(pane: TranscriptPane, loc: Loc, opts: { since?: string, from?: number | null, before?: number | null } = {}): Promise<ChatResponse> {
-    const sel = locOf(loc.file)
-    if (!sel) return { available: false, reason: 'not_found' }
-    const s = await sessionInfo(pane.id, sel)
-    if (!s) return { available: false, reason: 'not_found' }
-    const base = { available: true, file: s.file, session: sel.session, guessed: true }
-    if (opts.before != null) {
-      const c = cursors.get(opts.before)
-      if (!c || c.file !== s.file) return { ...base, older: true, rewritten: true, items: [] }
-      const r = await older(pane.id, sel, c.value, 120)
-      if (!r) return { ...base, older: true, rewritten: true, items: [] }
-      const items = parseOpenCode([...r.messages].reverse())
-      return { ...base, older: true, items, ...(r.more && r.messages.length ? { start: mint(s.file, r.messages[r.messages.length - 1]!.id) } : {}) }
+    // A 2.x database (session_v2) may also hold the 1.x tables of an upgrade.
+    const v2Parts = tables.has('session_part')
+    let v2 = false
+    let stamp: string | null = null
+    if (tables.has('session_v2') && tables.has('session_message')) {
+      stamp = await stampOf('session_v2', 'session_message', v2Parts ? 'session_part' : null)
+      v2 = stamp != null
     }
-    const c = opts.from != null ? cursors.get(opts.from) : null
-    const valid = Boolean(c && c.file === s.file)
-    let p = await page(pane.id, sel, '')
-    if (!p) return { available: false, reason: 'not_found' }
-    const first = p
-    let all: Json[] = [...p.data]
-    let bytes = Buffer.byteLength(JSON.stringify(p.data))
-    let next = typeof p.cursor?.next === 'string' ? p.cursor.next : ''
-    // Follow native pages to the old tail anchor. Bound growth; if the
-    // anchor vanished after a revert/compaction, replace the tail rather
-    // than joining it.
-    for (let n = 0; valid && !all.some(m => m?.id === c!.value) && next && n < 11 && bytes < 24 * 1024 * 1024; n++) {
-      p = await page(pane.id, sel, next)
-      if (!p) break
-      all.push(...p.data)
-      bytes += Buffer.byteLength(JSON.stringify(p.data))
-      next = typeof p.cursor?.next === 'string' ? p.cursor.next : ''
-    }
-    const at = valid ? all.findIndex(m => m?.id === c!.value) : -1
-    const rewritten = opts.from != null && (!valid || at < 0)
-    const messages = (at >= 0 ? all.slice(0, at + 1) : [...first.data]).reverse()
-    const items = parseOpenCode(messages)
-    const start = valid && at >= 0 ? opts.from! : (messages[0]?.id ? mint(s.file, messages[0].id) : undefined)
-    // The token is content identity, not cursor identity: the same
-    // conversation re-read under a different join or a fresh numeric id is
-    // still unchanged — only its items and model count.
-    const token = `opencode:${s.file}:${hash(JSON.stringify([items, s.model]))}`
-    if (!rewritten && token === opts.since) return { ...base, token, unchanged: true }
-    return { ...base, token, ...(start !== undefined ? { start } : {}), items, ...(rewritten ? { rewritten: true } : {}) }
+    if (!v2 && tables.has('session')) stamp = await stampOf('session', 'message', 'part')
+    if (stamp == null) { docs.delete(key); return null }
+    stamp = `${v2 ? 2 : 1}|${stamp}`
+    const hit = docs.get(key)
+    if (hit?.stamp === stamp) { hit.seen = seen; return hit.doc }
+    // One statement: one consistent snapshot of the messages and their parts.
+    const rows = remote ? (v2 ? opencodeV2Rows(await remoteV2Rows(query, loc.session, v2Parts)) : await remoteRows(query, loc.session))
+      : v2 ? opencodeV2Rows(await query<V2Row>(v2Parts
+        ? `SELECT m.id AS mid, m.type AS type, m.data AS mdata, p.data AS pdata FROM session_message m
+          LEFT JOIN session_part p ON p.message_id = m.id WHERE m.session_id = ? ORDER BY m.seq, p.ordinal`
+        : `SELECT id AS mid, type, data AS mdata, NULL AS pdata FROM session_message WHERE session_id = ? ORDER BY seq`, [loc.session]))
+      : await query<Row>(`SELECT m.id AS mid, m.data AS mdata, p.data AS pdata FROM message m
+      LEFT JOIN part p ON p.message_id = m.id WHERE m.session_id = ? ORDER BY m.time_created, m.id, p.id`, [loc.session])
+    const { steps, model } = opencodeSteps(rows)
+    const doc = { steps, size: steps.at(-1)?.idx ?? 0, gen: hash12(steps.map(s => s.fp).join('|')), model }
+    remember(docs, key, { stamp, seen, doc })
+    return doc
   }
 
-  async function model(pane: TranscriptPane, loc: Loc): Promise<ModelInfo | null> {
-    const sel = locOf(loc.file)
-    if (!sel) return null
-    return (await sessionInfo(pane.id, sel))?.model ?? null
+  // A busy or moving database: an unchanged client keeps its view.
+  const chat = (loc: OpencodeLoc, opts: PageOptions = {}): Promise<ChatResponse> =>
+    reply(`${loc.db}|${loc.session}`, { session: loc.session, file: loc.session }, opts, () => load(loc), e =>
+      isSqliteUnsupported(e) ? { available: false, reason: 'unsupported' } : undefined)
+
+  async function search(loc: OpencodeLoc, text: string, deadline: number) {
+    const doc = Date.now() < deadline ? await load(loc).catch(e => { if (isSqliteUnsupported(e)) return null; throw e }) : null
+    return doc ? searchSteps(doc.steps, text, deadline, 'opencode') : { hits: [], limited: Date.now() >= deadline, kind: 'opencode' }
   }
 
-  // An image lives inside a page this reader can already verify: walk the
-  // newest pages until the message, then its user-file or tool-content
-  // entry by slot ('u' = user attachments, 't<partId>' = a tool part's
-  // image entries). Inline data returns directly; file:/data: URIs resolve
-  // locally — never a network fetch.
-  async function image(pane: TranscriptPane, loc: Loc, fileId: string | null, ref: string | null, index: number) {
-    const m = /^oc:([^:]+):(u|t.+)$/.exec(ref || '')
-    if (!m || !Number.isSafeInteger(index) || index < 0) return null
-    const sel = locOf(loc.file)
-    if (!sel) return null
-    const s = await sessionInfo(pane.id, sel)
-    if (!s || s.file !== fileId) return null
-    let key = ''
-    for (let n = 0; n < 10; n++) {
-      const p = await page(pane.id, sel, key)
-      if (!p) return null
-      const msg = p.data.find((x: Json) => x?.id === m![1])
-      if (msg) {
-        let img: Json | undefined
-        if (m![2] === 'u') img = imageFiles(msg.files)[index]
-        else {
-          const part = (Array.isArray(msg.content) ? msg.content : [])
-            .find((x: Json) => x?.type === 'tool' && typeof x.id === 'string' && `t${x.id}` === m![2])
-          img = part ? toolImages(part.state?.content)[index] : undefined
-        }
-        if (!img || !/^image\/(png|jpeg|gif|webp|avif)$/.test(img.mime)) return null
-        if (typeof img.data === 'string' && img.data.length <= 24 * 1024 * 1024) return { type: img.mime, body: Buffer.from(img.data, 'base64') }
-        const uri = typeof img.uri === 'string' ? img.uri : ''
-        if (uri.startsWith('data:image/')) {
-          const at = uri.indexOf(';base64,')
-          return at > 0 && uri.length - at - 8 <= 32 * 1024 * 1024 ? { type: img.mime, body: Buffer.from(uri.slice(at + 8), 'base64') } : null
-        }
-        if (uri.startsWith('file:') && fs) {
-          const target = uri.slice(5).replace(/^\/\//, '/')
-          try {
-            const st = await fs.stat(target)
-            return st.isFile && st.size <= 24 * 1024 * 1024 ? { type: img.mime, body: await fs.read(target, 0, st.size) } : null
-          } catch { return null }
-        }
-        return null
-      }
-      key = typeof p.cursor?.next === 'string' ? p.cursor.next : ''
-      if (!key) return null
-    }
-    return null
+  async function model(loc: OpencodeLoc): Promise<ModelInfo | null> {
+    const doc = await load(loc).catch(() => null)
+    return modelInfo(doc?.model)
   }
 
-  async function search(pane: TranscriptPane, loc: Loc, query: string, deadline: number) {
-    const hits: Omit<ConversationHit, 'pane' | 'agent' | 'title'>[] = []
-    const sel = locOf(loc.file)
-    if (!sel || Date.now() >= deadline) return { hits, limited: Date.now() >= deadline, kind: 'opencode' }
-    const s = await sessionInfo(pane.id, sel)
-    if (!s) return { hits, limited: false, kind: 'opencode' }
-    let key = ''
-    let bytes = 0
-    let off = 0
-    for (let n = 0; n < 40 && Date.now() < deadline && bytes < 8 * 1024 * 1024; n++) {
-      const p = await page(pane.id, sel, key)
-      if (!p) return { hits: [], limited: true, kind: 'opencode' }
-      bytes += Buffer.byteLength(JSON.stringify(p.data))
-      for (const i of parseOpenCode(p.data)) {
-        off++
-        if (i.role !== 'user' && i.role !== 'assistant') continue
-        const at = matchAt(i.text, query)
-        if (at >= 0) hits.push({ role: i.role, text: i.text.slice(0, 180), excerpt: excerpt(i.text, at, 120, query), ts: i.ts, offset: off })
-        if (hits.length >= 8) return { hits, limited: true, kind: 'opencode' }
-      }
-      key = typeof p.cursor?.next === 'string' ? p.cursor.next : ''
-      if (!key) return { hits, limited: false, kind: 'opencode' }
-    }
-    return { hits, limited: Boolean(key), kind: 'opencode' }
-  }
-
-  function forget(paneId: string) {
-    sessions.delete(paneId)
-    pages.delete(paneId)
-  }
-
-  // The model catalog (GET /api/model) — display names, ids, providers,
-  // variants. A server-wide read: no session is attached to the request.
-  async function models(): Promise<Record<string, any>[]> {
-    const r = await read(home, { op: 'models' })
-    if (!r.ok || !('body' in r)) return []
-    const d = parse(r.body)
-    return Array.isArray(d?.data) ? d.data : []
-  }
-
-  // The whitelisted write (A7): PATCH {model:{id,providerID[,variant]}} to
-  // the selected session's own fixed path, then the re-read session body is
-  // returned — the caller verifies id/providerID/variant itself. A server
-  // generation other than the selection's cannot stand in for it.
-  async function patchModel(loc: Loc, model: { id: string, providerID: string, variant?: string }): Promise<Json | null> {
-    const sel = locOf(loc.file)
-    if (!sel) return null
-    const r = await patch(home, { op: 'patch', session: sel.session, model })
-    if (!r.ok || r.server !== sel.server || !('body' in r)) return null
-    const d = parse(r.body)
-    return d?.data && typeof d.data === 'object' ? d.data : null
-  }
-
-  return { chat, model, image, search, forget, sessionInfo, pageFp, models, patchModel }
+  return { chat, search, model }
 }

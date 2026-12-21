@@ -12,10 +12,11 @@ import { offeredAgents, readAgentOrder, readHiddenAgents } from '../../shared/ag
 import { allowedMachines, cleanProjectInput, cleanProjectUpdate, machinesOf } from '../../shared/pm/project'
 import { keyClash, projectOf as findProject, shownKey } from '../../shared/pm/projectKey'
 import { HerdrError } from './herdr'
-import { alfredTokenOk, appendCoordinatorMemory, coordinatorsView, noteTurn, startCoordinator, v2Projects, type CoordinatorUrls } from './pmCoordinator'
+import { alfredTokenOk, appendCoordinatorMemory, coordinatorsView, startCoordinator, v2Projects, type CoordinatorUrls } from './pmCoordinator'
 import type { V2Candidate } from './v2Board'
 import type { CoreAdminDeps } from './coreCreate'
 import { resendFirst } from './coordinatorFirst'
+import { noteTurn } from './coordinatorTurn'
 import { lastWords } from './pmRead'
 import type { FolderCheck, PmStore } from './pmStore'
 import { namedAgents, readSettings } from './settings'
@@ -194,7 +195,7 @@ async function alfredCommand(deps: Deps, argv: unknown, input: unknown, card?: s
     case 'ui targets': return uiTargetsList()
     case 'groups': return alfredGroups(deps)
     case 'brief': return alfredBrief(deps, cmd)
-    case 'notes': return runNotes(deps.notes ?? notesStore(path.join(deps.dataDir ?? DATA_DIR, 'notes')), cmd.notes, input, { by: ALFRED }, deps.settingsFile, machines)
+    case 'notes': return runNotes(deps.notes ?? notesStore(path.join(deps.dataDir ?? DATA_DIR, 'notes')), cmd.notes, input, { by: ALFRED }, deps.settingsFile, machines, projects)
     case 'ui open': return openUi({ ...deps, clients: deps.clients ?? (() => []) }, { scope: MAIN, main: true, raw: cmd.link, turn: (await alfredTurn())?.kind ?? 'none', by: ALFRED })
     case 'settings': return { settings: await readSettings(deps.settingsFile), values: SETTING_VALUES, note: 'Alfred changes only the settings listed in values, to one of their values (1 = on, 0 = off)' }
     case 'setting set': {

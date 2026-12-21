@@ -17,6 +17,7 @@ import { deliveredMemory } from './delivered'
 import { takeBackInterrupted } from './interruptRestore'
 import { uploadNames } from '../../shared/queuedMatch'
 import { startingState } from '../../shared/stateReady'
+import { createStateFrames } from '../../shared/stateFrames'
 import { type TranscriptPane } from './transcripts'
 import { type CoreTranscripts, createCoreTranscripts } from './coreTranscripts'
 import { createCodexDaemonHistory } from './codexDaemon'
@@ -32,8 +33,10 @@ import { createCodexStatus, dirWritable } from './codexStatus'
 import { runLocal, setCodexKnownWeek } from './quotas'
 import { pmStore } from './pmStore'
 import { projectCoordinatorName } from '../../shared/pm/project'
-import { createHeld, heldFile } from './coreHeld'
-import { coreInputDeps, coreSend } from './coreInput'
+import { HeldCancelledError, createHeld, heldFile, readyForHeld } from './coreHeld'
+import { writeFileAtomic } from './atomicWrite'
+import { resumeAtReset } from './resumeAtReset'
+import { coreInputDeps, coreSend, isSending } from './coreInput'
 import { devinCards } from './devinCards'
 import { createModelCtl, createModelRefresh, type ModelRefreshOpts } from './modelctl'
 import { createCoreModelCtl } from './coreModelctl'
@@ -41,6 +44,7 @@ import { chatOut } from './chatOut'
 import { coreFilesMachine } from './coreFilesMachine'
 import { createShellFs } from './fsx'
 import { onSubmittingChange } from './submitting'
+import { createPaneModels } from './paneModels'
 import { loadSettings, onSettingsChange } from './settings'
 import type { CoreEvent } from '../../shared/coreEvents'
 
@@ -51,6 +55,7 @@ const configuredSockets = () => resolveConfiguredSockets({
   envSockets: process.env.HC_SOCKETS,
   settingsSockets: discoveredSockets,
 })
+const hcCall = <T>(method: string, params: object, timeout: number) => coreCall<T>(process.env.HC_SOCKET || '', method, params, timeout)
 
 const coreTranscriptsMap = new Map<string, CoreTranscripts>()
 const corePreviewsMap = new Map<string, ReturnType<typeof createCorePreviews>>()
@@ -288,17 +293,18 @@ export interface EventClient { send: (data: string) => void, pane: string | null
 export const eventClients = new Map<string, EventClient>()
 
 let state: HerdrState = startingState()
-let stateJson = JSON.stringify(state)
-export const getStateJson = () => stateJson
+// The whole state for a client that connects, then only what changed (shared/stateFrames.ts).
+const frames = createStateFrames(state)
+export const getStateJson = () => frames.full()
 export const getState = () => state
 export const findPane = (id: string | null | undefined) => {
   if (!id) return undefined
   return state.panes.find(p => p.id === id) ?? corePool.findPane(id)
 }
 
-function broadcastState() {
+function broadcastState(frame: string) {
   for (const c of eventClients.values()) {
-    try { c.send(stateJson) }
+    try { c.send(frame) }
     catch { /* client gone */ }
   }
 }
@@ -362,8 +368,7 @@ const codexStatus = createCodexStatus({
     const text = JSON.stringify(weeks) + '\n'
     // One write at a time, in order: the last one wins.
     codexWeekWrite = codexWeekWrite
-      .then(() => fsp.mkdir(DATA_DIR, { recursive: true }))
-      .then(() => fsp.writeFile(CODEX_WEEK_FILE, text, { mode: 0o600 }))
+      .then(() => writeFileAtomic(CODEX_WEEK_FILE, text))
       .catch(() => {})
   },
 })
@@ -398,13 +403,28 @@ export function takeBackFromClaude(p: Pane, io: { screen: () => Promise<string>,
 }
 
 // ---------------------------------------------------------------- held messages
-// Sent while Codex installs or updates itself: typed once it is ready (coreHeld.ts),
-// kept on disk so that a restart of wherdr resumes them.
+// Sent while Codex installs or updates itself, or queued as a Pi follow-up while
+// Pi is working: typed once ready (coreHeld.ts), kept on disk across restarts.
 // With the app's id (delivered.ts): typed once, listed as delivered. Checked
 // as a repeat when held (prompt.post.ts), never again when typed: the user chose.
-export const heldMessages: ReturnType<typeof createHeld> = createHeld((p, q) => coreSend(
-  coreInputDeps(p.id, heldMessages), { pane_id: p.id, text: q.text, client_id: q.id, force: true }, { held: q },
+export const heldMessages: ReturnType<typeof createHeld> = createHeld((p, q, hooks) => coreSend(
+  coreInputDeps(p.id, heldMessages),
+  { pane_id: p.id, text: q.text, client_id: q.id, force: true },
+  {
+    held: q,
+    beforeType: () => {
+      hooks?.beforeType()
+      const latest = findPane(p.id)
+      if (!latest || latest.coreAddress !== p.coreAddress || latest.agent !== p.agent || !readyForHeld(latest)) {
+        throw new HeldCancelledError()
+      }
+    },
+    onPaste: hooks?.onPaste,
+  },
 ), Date.now, heldFile(path.join(DATA_DIR, 'held.json')))
+
+// OpenCode panes' model (paneModels.ts); modelctl imports this file, so it is loaded on use.
+const paneModels = createPaneModels({ read: p => import('./modelctl').then(m => m.currentModel(p)), changed: () => wakeCorePoll() })
 
 // ---------------------------------------------------------------- poll
 async function enrichEntryState(entry: CoreEntry, es: HerdrState) {
@@ -437,12 +457,17 @@ async function pollEntry(entry: CoreEntry, publish = true) {
 
 function publishMergedState() {
   const next = corePool.state()
+  // enrichEntryState already enriched screens per entry before publishMergedState runs.
   if (next.ok !== false) heldMessages.apply(next.panes)
   // The app's messages typed there lately: their "Not sent" records go (delivered.ts).
   for (const p of next.panes) {
     const ids = p.coreAddress ? deliveredMemory().ids(p.coreAddress) : []
     if (ids.length) p.delivered = ids
+    const pasted = p.coreAddress ? deliveredMemory().pasted(p.coreAddress, isSending) : []
+    if (pasted.length) p.unconfirmed = pasted
   }
+  resumeAtReset().apply(next.panes)
+  paneModels.apply(next.panes)
   // A task's question or permission gone from its agent leaves Tasks to review now (pmMechanic.ts).
   if (next.ok !== false) { const panes = next.panes; void import('./pmMechanic').then(m => m.clearGoneWaits(pmStore(), panes)).catch(() => {}) }
   const alive = new Set(next.panes.map(p => p.id))
@@ -454,8 +479,8 @@ function publishMergedState() {
   state = next
   for (const id of lastCoreStatuses.keys()) if (!alive.has(id)) lastCoreStatuses.delete(id)
   notifyScreenQuestions(new Map(next.panes.map(p => [p.id, lastCoreStatuses.get(p.id)])))
-  const json = JSON.stringify(state)
-  if (json !== stateJson) { stateJson = json; broadcastState() }
+  const changed = frames.next(state)
+  if (changed) broadcastState(changed.frame)
 }
 
 export async function poll() {
@@ -608,12 +633,14 @@ const coordinatorAt = async (address: string) => {
 // folder added with --add-dir, at its start: WHR-648): core's alerts never see it, so its
 // push goes from here, once per question. Only once it stayed up SCREEN_ASK_MS: the box of
 // a folder wherdr made is answered by wherdr within that time (answerOwnTrust, syncWaits).
+// Also a Codex question queued mid-turn (codexAsk): core still reports the turn as working.
 const SCREEN_ASK_MS = 10_000
 const screenAsked = new Map<string, { asked: string, at: number, sent?: true }>()
 function notifyScreenQuestions(coreStatus: Map<string, string | null | undefined>, now = Date.now()) {
   for (const p of state.panes) {
     const core = coreStatus.get(p.id)
-    const asked = (!core || core === 'unknown') && p.status === 'blocked' && p.coreAddress && /\bone\s+you\s+trust\?/.test(p.prompt?.question || '') ? p.prompt!.identity || p.prompt!.question! : null
+    const trust = (!core || core === 'unknown') && /\bone\s+you\s+trust\?/.test(p.prompt?.question || '')
+    const asked = (trust || (p.agent === 'codex' && core === 'working')) && p.status === 'blocked' && p.coreAddress && p.prompt ? p.prompt.identity || p.prompt.question || '' : null
     let seen = screenAsked.get(p.id)
     if (asked === null) { screenAsked.delete(p.id); continue }
     if (seen?.asked !== asked) screenAsked.set(p.id, seen = { asked, at: now })

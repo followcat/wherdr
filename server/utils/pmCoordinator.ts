@@ -9,7 +9,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { projectPlace } from '../../shared/pm/places'
 import { notesStore, runNotes, type NotesStore } from './notesStore'
-import { COORDINATOR_PROGRAMS, FIRST_REPLY, MAIN, PREF_WORDS, canResume, canRunCoordinator, coordinatorBy, commandList, coordinatorArgs, updateNotice, isCoordinatorProgram, promptAsArg, promptArgOnResume, PROMPT_LEAD, withFirstMessage, mainRoleFiles, OWN_ROLE_FILES, parseCommand, roleFiles, ROOT_RULE_FILES, isPlainFolder, citedSpecChange, specChangeRefusal, specChangedText, specDiff, tellTarget, stepBackRefusal, stepDoneEvent, templateDiff, templateEditRefusal, type CoordinatorAgent, type CoordinatorProgram, type CoordinatorView, type Proposal, type ProposalAnswer, type ProposalOutcome, type Turn, type NotedTurn, PROPOSAL_ANSWERS, workCounts, workspaceView, type WorkCounts } from '../../shared/pm/coordinator'
+import { COORDINATOR_PROGRAMS, FIRST_REPLY, MAIN, PREF_WORDS, canResume, canRunCoordinator, coordinatorBy, commandList, coordinatorArgs, coordinatorEnv, updateNotice, isCoordinatorProgram, promptAsArg, promptArgOnResume, PROMPT_LEAD, withFirstMessage, mainRoleFiles, OWN_ROLE_FILES, parseCommand, roleFiles, ROOT_RULE_FILES, isPlainFolder, citedSpecChange, specChangeRefusal, specChangedText, specDiff, tellTarget, stepBackRefusal, stepDoneEvent, templateDiff, templateEditRefusal, type CoordinatorAgent, type CoordinatorProgram, type CoordinatorView, type Proposal, type ProposalAnswer, type ProposalOutcome, type Turn, type NotedTurn, PROPOSAL_ANSWERS, workCounts, workspaceView, type WorkCounts } from '../../shared/pm/coordinator'
 import { FEATURE, WORKSPACE_FIRST, coordinatorKey, handledBy, isWorkspace, membersOf, ownWorkflow } from '../../shared/pm/workspace'
 import { initialState, onEvent, planSteps, currentStep, durationMs, waitStep } from '../../shared/pm/steps'
 import { templateChanges } from '../../shared/pm/templateText'
@@ -25,13 +25,13 @@ import { automationLine, proposalLine, proposeAutomation } from '../../shared/pm
 import type { Template } from '../../shared/pm/workflow'
 import { allowedMachines, machineNamed, taskMachine, type Project } from '../../shared/pm/project'
 import { projectOf, showIds, shownKey, shownTaskId, storedTaskId } from '../../shared/pm/projectKey'
-import { modelRefusal, taskPlan, trustKeys, waitOf, type Task } from '../../shared/pm/run'
+import { effortText, modelRefusal, reviewerPlan, workerPlan, taskPlan, trustKeys, waitOf, type Task } from '../../shared/pm/run'
 import { HerdrError } from './herdr'
+import { firstTurnKind, noteTurn } from './coordinatorTurn'
 import { AGENT_MODEL_SETTINGS, settingsModel } from './models'
 import { cardNotesMessage, tellCardOutcome } from './cardOutcome'
-import { cardNoteOf } from '../../shared/uiActions'
 import { answeredTask, clearQuestion } from './pmAnswer'
-import { PATH_SETUP, homeOf, machineOn, type CoreAdminDeps } from './coreCreate'
+import { PATH_SETUP, homeOf, machineOn, runTerminal, type CoreAdminDeps } from './coreCreate'
 import { startFailure } from './coreInput'
 import { deliverFirst, queuedFirst, startTurn } from './coordinatorFirst'
 import { CREATE_SCRIPT, WRITE_SCRIPT, exec, launched, startTask } from './pmLaunch'
@@ -42,7 +42,7 @@ import { countedCards, userEvent, userStep } from './pmBoard'
 import { ensureVisibility } from './pmVisibility'
 import { refreshGit } from './pmFolder'
 import { boardOrder, orderTasks } from '../../shared/pm/boardOrder'
-import { endAgents, pauseForRoom, removeTask, resumeTask, stopTask } from './pmStop'
+import { endAgents, pauseForRoom, archiveTask, removeTask, resumeTask, stopTask } from './pmStop'
 import { checkOnGithub } from './pmGhCheck'
 import { noteBack } from './pmStall'
 import { reviveWorker } from './pmRelease'
@@ -136,21 +136,6 @@ export async function alfredTokenOk(store: PmStore, token: unknown) {
   return typeof token === 'string' && /^[0-9a-f]{64}$/.test(token) && /^[0-9a-f]{64}$/.test(h ?? '') && timingSafeEqual(Buffer.from(h!, 'hex'), sha(token))
 }
 
-// Called by whatever delivers a message to the coordinator: the user's
-// message from the interface (with its text) or an engine wake; relay and
-// card (shared/pm/coordinator.ts Turn) are refused by every user-only gate.
-// look: a look-for-new-work wake, whose turn counts the tasks it adds.
-// The user's message is kept whole (a long one too) for the proposal it may lead to;
-// a relay's or a card's, for the log only.
-const SAID_MAX = 8000
-// tab: the home tab the user has open (Alfred's `groups` and `brief` read it).
-export async function noteTurn(store: PmStore, key: string, kind: NotedTurn, said?: string, look = false, tab?: string) {
-  const c = await store.coordinator(key)
-  if (!c) throw new HerdrError('not_found', 'No coordinator for this project')
-  const at = Date.now()
-  await store.saveCoordinator({ ...c, turn: { kind, at, ...(kind !== 'wake' && said ? { said: said.slice(0, SAID_MAX) } : {}), ...(kind === 'wake' && look ? { look: true as const } : {}) }, ...(kind !== 'wake' ? { userAt: at } : {}), ...(tab ? { openTab: tab } : {}) })
-}
-
 const TURN_MS = 3_600_000
 
 // The task as it is, unless a check made at its write refused the change.
@@ -172,6 +157,14 @@ const planOf = (t: Template, task: Task, p?: Project) => taskPlan(t, task, p)
 const summary = (t: Template | null, task: Task, p?: Project) => {
   const step = t ? currentStep(planOf(t, task, p), task.step ?? initialState()) : undefined
   return { id: p ? shownTaskId([p], task.id) : task.id, title: task.title, type: task.type, state: task.step?.abandoned ? 'abandoned' : task.step?.done ? 'done' : task.stopped ? 'stopped' : task.state, ...(task.stopped ? { stopped: task.stopped } : {}), step: step?.id, holder: step?.holder, yourTurn: task.step?.yourTurn?.badge, tags: task.tags, links: task.links, ...(task.after ? { after: task.after } : {}), ...(task.parked ? { parked: { on: task.parked.on, need: task.parked.need } } : {}), ...(task.mergeAfter ? { mergeAfter: task.mergeAfter } : {}), ...(task.files ? { files: task.files } : {}), ...(task.sameFiles ? { sameFiles: task.sameFiles } : {}), ...(task.plan?.file ? { planFile: task.plan.file } : {}), ...(task.refs ? { refs: task.refs } : {}), ...(task.planTick ? { planTick: task.planTick } : {}) }
+}
+
+// The reasoning effort of a task's worker and reviewer, when one is set: its
+// level, or that its program ignores it.
+const effortsOf = (t: Template, task: Task, named: Parameters<typeof workerPlan>[2]) => {
+  const at = (r: ReturnType<typeof workerPlan>) => ('program' in r ? effortText(r.program, r.effort) : undefined)
+  const worker = at(workerPlan(t, task, named)), reviewer = at(reviewerPlan(t, task, undefined, named))
+  return worker || reviewer ? { effort: { ...(worker ? { worker } : {}), ...(reviewer ? { reviewer } : {}) } } : {}
 }
 
 // The machine a task runs on, by its name; before its first start, none yet.
@@ -310,7 +303,7 @@ async function command(deps: Deps, token: unknown, body: CliBody, visit: { on?: 
     case 'ui action': return addAction(store, { scope, turn, by: main ? ALFRED : `${shownKey(p ?? { key: scope })} coordinator`, kind: cmd.action, task: await taskOf(cmd.task) })
     case 'ui show': return showUi({ ...deps, clients: deps.clients ?? (() => []) }, { scope, turn, by: main ? ALFRED : `${shownKey(p ?? { key: scope })} coordinator`, ...(cmd.what === 'file' ? { what: cmd.what, path: cmd.path, taskOf: (id: string) => taskAs(storedTaskId(projects, id) ?? id, 'show'), ...(main ? { tasksDir: path.join(os.homedir(), pmDir(), 'tasks') } : {}) } : { what: cmd.what, task: await taskOf(cmd.task) }) })
     case 'ui open': return openUi({ ...deps, clients: deps.clients ?? (() => []) }, { scope, main, raw: cmd.link, turn, by: main ? ALFRED : `${scope} coordinator` })
-    case 'notes': return runNotes(deps.notes ?? notesStore(), cmd.notes, body.input, main ? { by: ALFRED } : { by, project: needProject() }, deps.settingsFile, deps.machines())
+    case 'notes': return runNotes(deps.notes ?? notesStore(), cmd.notes, body.input, main ? { by: ALFRED } : { by, project: needProject() }, deps.settingsFile, deps.machines(), projects)
     case 'list': {
       const ts = new Map(await Promise.all(projects.map(async x => [x.key, x ? await store.workflow(x.key) : null] as const)))
       // Archived tasks only with --archived, newest archived first.
@@ -318,7 +311,7 @@ async function command(deps: Deps, token: unknown, body: CliBody, visit: { on?: 
       // A feature's state is derived from its sub-tasks.
       return { tasks: (cmd.archived ? tasks.sort((a, b) => b.archived! - a.archived!) : boardOrder(tasks)).map(x => ({ ...summary(ts.get(x.project) ?? null, x, projects.find(y => y.key === x.project)), ...(x.kind === 'feature' ? { state: featureState(x, all) } : {}), ...(x.feature ? { feature: x.feature } : {}) })) }
     }
-    case 'show': { const task = await taskOf(cmd.task); return { task: { ...summary(t, task, p), weight: weightText(weightOf(t, task)), machine: machineOf(task, p, deps.machines()), description: task.description, log: task.log ?? [] }, plan: t ? planOf(t, task, p) : [] } }
+    case 'show': { const task = await taskOf(cmd.task); return { task: { ...summary(t, task, p), ...(t ? effortsOf(t, task, await namedAgents()) : {}), weight: weightText(weightOf(t, task)), machine: machineOf(task, p, deps.machines()), description: task.description, log: task.log ?? [] }, plan: t ? planOf(t, task, p) : [] } }
     case 'docs': return readDocs(findDocsDir(), cmd.page)
     case 'plan': return { template: t && { id: t.id, version: t.version }, ...await runsOf(p), workingBranch: workingBranch(p), plans: Object.fromEntries(Object.keys(needPlan().taskTypes).map(type => [type, planSteps(t!, { type }, p?.base)])) }
     case 'template show': return {
@@ -622,6 +615,10 @@ async function command(deps: Deps, token: unknown, body: CliBody, visit: { on?: 
       if (cmd.forRoom) return { task: await pauseForRoom(deps, task.id, cmd.reason, by), paused: 'it goes on by itself once its machine has room' }
       return { task: await stopTask(deps, task.id, { who: 'coordinator', wake: turn !== 'user' }, cmd.reason, by) }
     }
+    case 'task archive': {
+      const task = await taskOf(cmd.task)
+      return { task: await archiveTask(deps, task.id, { said: cmd.userSaid, why: cmd.reason, userTurn: turn === 'user' }, by) }
+    }
     case 'task remove': {
       const task = await taskOf(cmd.task)
       return removeTask(deps, task.id, { who: 'coordinator', wake: turn !== 'user' }, cmd.reason, by)
@@ -756,10 +753,10 @@ export async function answerProposal(deps: Deps, key: unknown, accept: unknown) 
 
 // A program, and its model when one is given (Claude, Codex and omp take one).
 const agentOf = (v: { program?: unknown, model?: unknown }): CoordinatorAgent | null => (isCoordinatorProgram(v.program)
-  ? { program: v.program, ...(typeof v.model === 'string' && validModel(v.program, v.model) && (v.program === 'claude' || v.program === 'codex' || v.program === 'omp') ? { model: v.model } : {}) }
+  ? { program: v.program, ...(typeof v.model === 'string' && validModel(v.program, v.model) && (v.program === 'claude' || v.program === 'codex' || v.program === 'omp' || v.program === 'opencode') ? { model: v.model } : {}) }
   : null)
 const BAD_AGENT = 'program: an agent that can coordinate (claude, codex, omp…)'
-const BAD_PROJECT_AGENT = 'program: claude, codex or omp (a project coordinator needs one that is kept out of the repository: by wherdr for Claude and Codex, by its tool list for omp)'
+const BAD_PROJECT_AGENT = 'program: claude, codex, omp or opencode (a project coordinator needs one that is kept out of the repository: by wherdr for Claude and Codex, by its tools for omp and OpenCode)'
 // No agent chosen yet: Claude, as before (the client sends the user's first agent).
 const FALLBACK: CoordinatorAgent = { program: 'claude' }
 
@@ -998,7 +995,7 @@ export async function prepareCoordinator(deps: Deps, key: string, program: Coord
   const resume = resumeAsked && (program !== 'omp' || !!session)
   // Alfred starts with its greeting (startPrompt); a resumed conversation had it already.
   const prompt = key === MAIN && !resume ? [startPrompt(first, await readAlfredName(deps), v2, none)] : []
-  return { on, folder, resume, argv: coordinatorArgs(program, folder, p?.path, isPlainFolder(p), session ?? resume, model), prompt, machine: p?.machine || '', env: { WHERDR_PM_TOKEN: token, WHERDR_URL: url, DISABLE_AUTOUPDATER: '1' } }
+  return { on, folder, resume, argv: coordinatorArgs(program, folder, p?.path, isPlainFolder(p), session ?? resume, model), prompt, machine: p?.machine || '', env: { WHERDR_PM_TOKEN: token, WHERDR_URL: url, DISABLE_AUTOUPDATER: '1', ...coordinatorEnv(program, p?.path, isPlainFolder(p)) } }
 }
 
 // Starts the coordinator in its folder, with its model (else its harness's default), token in its environment,
@@ -1006,8 +1003,25 @@ export async function prepareCoordinator(deps: Deps, key: string, program: Coord
 // first: messages it gets once ready, after its own start prompt.
 // resume: its last conversation again (after its machine restarted, say), with
 // the agent that ran it, instead of a new one.
-export async function startCoordinator(deps: Deps, key: unknown, agent: { program?: unknown, model?: unknown, resume?: unknown }, urls: CoordinatorUrls, first: string[] = []) {
+type StartAgent = { program?: unknown, model?: unknown, resume?: unknown }
+export async function startCoordinator(deps: Deps, key: unknown, agent: StartAgent, urls: CoordinatorUrls, first: string[] = []) {
   if (typeof key !== 'string') throw new HerdrError('not_found', 'Unknown project')
+  return coordinatorLock(key, () => startCoordinatorHeld(deps, key, agent, urls, first))
+}
+
+// One coordinator operation at a time per project (a start, a restart, Make Home):
+// each waits for the one before, ended or failed. A holder calls the *Held functions.
+const locks = new Map<string, Promise<unknown>>()
+export function coordinatorLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const mine = (locks.get(key) ?? Promise.resolve()).then(run)
+  const done = mine.catch(() => {})
+  locks.set(key, done)
+  void done.then(() => { if (locks.get(key) === done) locks.delete(key) })
+  return mine
+}
+
+// startCoordinator, its project's lock already held.
+export async function startCoordinatorHeld(deps: Deps, key: string, agent: StartAgent, urls: CoordinatorUrls, first: string[] = []) {
   const projects = await deps.store.projects()
   const ws = coordinatorKey(key, projects)
   if (ws !== key) throw new HerdrError('refused', `${key} is a member of workspace ${ws}, whose coordinator handles its tasks: it has none of its own`)
@@ -1020,7 +1034,7 @@ export async function startCoordinator(deps: Deps, key: unknown, agent: { progra
   if (!a) throw new HerdrError('bad_input', BAD_AGENT)
   if (!canRunCoordinator(a.program, key)) throw new HerdrError('bad_input', BAD_PROJECT_AGENT)
   const { program } = a
-  if (resumeAsked && !canResume(program)) throw new HerdrError('bad_input', 'Only a Claude, Codex, Devin, Cursor, Antigravity or omp conversation can be resumed: start a new one')
+  if (resumeAsked && !canResume(program)) throw new HerdrError('bad_input', 'Only a Claude, Codex, Devin, Cursor, Antigravity, omp or OpenCode conversation can be resumed: start a new one')
   const c = await prepareCoordinator(deps, key, program, urls, resumeAsked, a.model)
   const { resume } = c
   // What the user applied on its cards while it did not run, said once (a resume too).
@@ -1049,11 +1063,13 @@ export async function startCoordinator(deps: Deps, key: unknown, agent: { progra
   const up = await startTurn(deps)
   let address: string
   try {
-    address = (await deps.call<{ address: string }>('terminal.run', {
+    // wherdr.start: this start's own, so that an unavailable answer never takes the session before
+    // (still live with the same labels until it is killed below) for the new one.
+    address = await runTerminal(deps.call, {
       cwd: c.folder, ...(c.on ? { on: c.on } : {}), no_parent: true, wait: false, env: { ...c.env, ...await deps.proxyEnv?.(c.machine) },
-      labels: { 'wherdr.install': await deps.store.install(), 'wherdr.coordinator': key },
+      labels: { 'wherdr.install': await deps.store.install(), 'wherdr.coordinator': key, 'wherdr.start': randomBytes(6).toString('hex') },
       line: `${PATH_SETUP}; export PATH=${quote(`${c.folder}/bin`)}:"$PATH"; exec ${argv.map(quote).join(' ')}`,
-    }, 30000)).address
+    })
   } catch (e) { up(); startFailure(e) }
   // Its folder is wherdr's own, new at its first start: its trust dialog is answered here.
   void answerOwnTrust(deps, address, c.folder).catch(() => {})
@@ -1063,13 +1079,9 @@ export async function startCoordinator(deps: Deps, key: unknown, agent: { progra
   const { told: _told, cardNotes: _said, undelivered: _lost, ...rec } = (await deps.store.coordinator(key))!
   await deps.store.saveCoordinator({ ...rec, terminal: address, ran: a, version: wherdrVersion(), ...(key === MAIN ? { agent: a } : {}), ...(!asArg && prompt.length ? { undelivered: queuedFirst(prompt) } : {}) })
   // Its turn follows the user's clicks (issueToken cleared it): it may propose the next card.
-  // Its first reply's workflow proposal follows the user's start. A replayed message
-  // keeps no more than it can show it came with (WHR-512): the start's own proposal,
-  // the user's; card notes, a card's; anything else (a relay, a report), a relay's.
+  // Its first reply's workflow proposal follows the user's start (firstTurnKind).
   const said = [...proposes, ...pending, ...notes]
-  const startProposal = (x: string) => x === FIRST_REPLY || x === WORKSPACE_FIRST
-  const kind = [...proposes, ...pending].some(startProposal) ? 'user' : pending.every(x => cardNoteOf(x) !== null) ? 'card' : 'relay'
-  if (said.length) await noteTurn(deps.store, key, kind, said.join('\n\n'))
+  if (said.length) await noteTurn(deps.store, key, firstTurnKind([...proposes, ...pending]), said.join('\n\n'))
   // Typed one after another once the program is ready (in the background: it may wait
   // on a dialog), each outcome logged; saved first, so that a failure stays on its record.
   // The start queue (startTurn) moves on once its session is up.

@@ -5,7 +5,7 @@
 // (`curPane`; side by side, the active cell) registers its own actions: search,
 // conversation / terminal, Stop (usePaneShortcuts, AgentView).
 import type { Ref } from 'vue'
-import { type Bindings, type ShortcutContext, type ShortcutFocus, type ShortcutId, applyBindings, matchShortcut, parseBindings, tableKbds } from '~/utils/shortcuts'
+import { type Bindings, type ShortcutContext, type ShortcutFocus, type ShortcutId, applyBindings, isMacAgent, matchShortcut, parseBindings, platformKbds, tableKbds } from '~/utils/shortcuts'
 import { describeFocus } from '~/utils/cardKeys'
 import { stepAgent, stepTab } from '~/utils/stepNav'
 import { syncedRef } from './useSyncedSettings'
@@ -13,7 +13,8 @@ import { syncedRef } from './useSyncedSettings'
 // The user's keys (Settings › Shortcuts), synced; tooltips and the help read them here.
 export const shortcutBindings = syncedRef<Bindings>('shortcutBindings', parseBindings, b => (Object.keys(b).length ? JSON.stringify(b) : null))
 export const activeShortcuts = computed(() => applyBindings(shortcutBindings.value))
-export const shortcutKbds = (id: ShortcutId) => tableKbds(activeShortcuts.value, id)
+const macAgent = import.meta.client && isMacAgent(navigator.userAgent)
+export const shortcutKbds = (id: ShortcutId) => platformKbds(tableKbds(activeShortcuts.value, id), macAgent)
 // Settings › Shortcuts is recording keys: no shortcut fires.
 export const shortcutRecording = ref(false)
 
@@ -83,7 +84,7 @@ function run(id: Exclude<ShortcutId, 'search-all'>, overlay: boolean): boolean {
 type Layout = NonNullable<ShortcutContext['layout']>
 
 export function useShortcuts(searchOpen: Ref<boolean>) {
-  const mac = /Macintosh|Mac OS X|iPhone|iPad/.test(navigator.userAgent)
+  const mac = macAgent
   // Letters printed on the keys (Chromium): ⌘⌥W follows the layout on a Mac (W is KeyZ on
   // AZERTY). Read again when the window gets the focus: the layout may have changed.
   const keyboard = (navigator as Navigator & { keyboard?: { getLayoutMap?: () => Promise<Layout> } }).keyboard

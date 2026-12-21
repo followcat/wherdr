@@ -1,0 +1,31 @@
+  >_ OpenAI Codex (v0.165.0)
+     ~/project
+
+  Tip: Paste an image with Ctrl+V to attach it to your next message.
+
+
+› Test of the async question tool, do not touch any file. First call request_user_input_async with exactly
+  one question titled "Which fruit do you prefer?" and options ["Apple","Pear","Banana"]. Then, without
+  waiting for the answer, run the shell command: sleep 120. Then say done.
+
+
+• I’ll ask the question, then run sleep 120 without waiting for your answer. I won’t touch any files.
+
+• Which fruit do you prefer?
+
+  • Apple
+  • Pear
+  • Banana
+
+• Working (0s • esc to interrupt)
+
+• Queued follow-up inputs
+
+  Which fruit do you prefer?
+
+    1. Apple
+    2. Pear
+    3. Banana
+  › 4. Kiwi
+
+  enter submit   ⌃] skip   ⇧→ main prompt

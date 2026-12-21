@@ -104,11 +104,15 @@ export const firesOn = (a: Automation, e: TaskEvent) =>
   && (!a.filter || globMatch(a.filter, e.task.title) || globMatch(a.filter, e.task.branch ?? `task/${e.task.id}`))
 
 // The task a firing adds: its title says which automation and when.
-export function firingTask(a: Automation, project: string, firstType: string, now: number, cause?: string) {
+// Local time to the minute: 2026-11-05 04:17 (an automation's or a webhook's task title).
+export function minuteStamp(now: number) {
   const d = new Date(now), pad = (n: number) => String(n).padStart(2, '0')
-  const when = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+export function firingTask(a: Automation, project: string, firstType: string, now: number, cause?: string) {
   return {
-    project, title: `${a.name} · ${when}`.slice(0, 200), type: a.type || firstType, auto: a.id, origin: 'automation' as const, addedBy: 'automation',
+    project, title: `${a.name} · ${minuteStamp(now)}`.slice(0, 200), type: a.type || firstType, auto: a.id, origin: 'automation' as const, addedBy: 'automation',
     description: cause ? `${a.prompt}\n\nTriggered by ${cause}.` : a.prompt,
   }
 }

@@ -62,6 +62,15 @@ export function projectFocusKeys(pick: string | null, groups: readonly { id: str
   }
   return keys
 }
+// A list under the home tabs (Tasks to review's Follow tab): the items the tabs
+// show (inFocus, null = All: every item), and the others grouped by project, in
+// their order otherwise.
+export function focusSplit<T>(items: readonly T[], inFocus: ((item: T) => boolean) | null, projectOf: (item: T) => string | undefined) {
+  if (!inFocus) return { focused: [...items], others: [] as T[] }
+  const rest = items.filter(x => !inFocus(x))
+  const order = [...new Set(rest.map(x => projectOf(x) ?? ''))]
+  return { focused: items.filter(inFocus), others: order.flatMap(p => rest.filter(x => (projectOf(x) ?? '') === p)) }
+}
 // A task id's project key (as shown): WEB-7 → WEB.
 export const taskProject = (task?: string | null) => task?.replace(/-\d+$/, '') || undefined
 // The machines the machine tabs show: each machine tab and those of the group

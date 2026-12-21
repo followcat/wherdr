@@ -4,7 +4,7 @@
 import { isGitBranch, type Project } from './project'
 import { resolveAgent } from './namedAgents'
 import { reachLines } from './reach'
-import { WEIGHTS, isDefaultWorkflow, isWeight, isContextError, parseContext, validModel, type ContextSpec, type Holder, type Prefs, type Template, type Weight } from './workflow'
+import { EFFORTS, WEIGHTS, isDefaultWorkflow, isWeight, isContextError, parseContext, validModel, type ContextSpec, type Effort, type Holder, type Prefs, type Template, type Weight } from './workflow'
 import { SPEC_RULE, type Run, type Task } from './run'
 import { wasReleased } from './release'
 import { CODEX_NO_UPDATE } from '../codexLaunch'
@@ -53,15 +53,17 @@ export const isCoordinatorProgram = (v: unknown): v is CoordinatorProgram => COO
 // be held to that by wherdr. omp has no such rule: it is held by its tool list
 // (OMP_COORDINATOR_TOOLS), without edit or write tools. Like Claude's Edit
 // deny, that leaves the shell able to write: an omp coordinator is the opt-in,
-// never the default. The others start bare, so they run Alfred (its own home,
-// no repository) but not a project coordinator.
+// never the default. OpenCode is held the same way: its edit permission denied
+// (coordinatorEnv), so it has no edit or write tool (verified on 1.19.6: its
+// write tool is gone, its shell still writes). The others start bare, so they
+// run Alfred (its own home, no repository) but not a project coordinator.
 export const GUARDED_PROGRAMS = ['claude', 'codex'] as const satisfies readonly CoordinatorProgram[]
-export const TOOL_GUARDED_PROGRAMS = ['omp'] as const satisfies readonly CoordinatorProgram[]
+export const TOOL_GUARDED_PROGRAMS = ['omp', 'opencode'] as const satisfies readonly CoordinatorProgram[]
 export const canRunCoordinator = (program: unknown, key: string): program is CoordinatorProgram =>
   key === MAIN ? isCoordinatorProgram(program) : ([...GUARDED_PROGRAMS, ...TOOL_GUARDED_PROGRAMS] as readonly unknown[]).includes(program)
 // The program a project coordinator starts with when nobody chose one: the first
 // of the offered programs (the user's order) that wherdr itself guards, and only
-// when none is offered, the first tool-guarded one (omp is never the default).
+// when none is offered, the first tool-guarded one (omp and OpenCode are never the default).
 export function defaultProjectProgram(offered: readonly string[]): CoordinatorProgram | undefined {
   const among = (list: readonly CoordinatorProgram[]) => offered.find((p): p is CoordinatorProgram => (list as readonly string[]).includes(p))
   return among(GUARDED_PROGRAMS) ?? among(TOOL_GUARDED_PROGRAMS)
@@ -193,6 +195,7 @@ export type Command =
   | { name: 'task check', task: string }
   | { name: 'task stop', task: string, reason: string, forRoom?: true }
   | { name: 'task remove', task: string, reason: string }
+  | { name: 'task archive', task: string, userSaid: string, reason?: string }
   | { name: 'task order', task: string, tasks: string[] } // task: the first, for its project
   | { name: 'task add', title: string, type: string, after?: string, mergeAfter?: string, description?: string, weight?: Weight, files?: string[], fromBranch?: string, feature?: string, refs?: string[], context?: ContextSpec, prefs?: TaskAgentPrefs }
   | { name: 'pr merge', pr: number, userSaid: string, method?: MergeMethod }
@@ -231,12 +234,13 @@ export const COMMANDS: { usage: string, does: string }[] = [
   { usage: 'automation propose [<automation>] [--remove] < automation.json', does: 'propose a new automation (no id), a change to one (its id) or its removal (--remove, no input); only in a turn that comes from the user. The JSON: {"name", "prompt" (the task\'s description), "type"? (a task type, else the first), "schedule" (every 2h, daily 09:00, mon,thu 09:00 or a cron) or "event" (added, approval, review-failed, failed, needs-you, merged) with "filter"? (a title glob: docs*)}. The user accepts or refuses it from a card in your reply and in the project\'s Automations tab; an accepted new one starts switched on, and the user alone switches one on or off' },
   { usage: 'task start <task> [--on <machine>]', does: 'start a task to do, or one stopped on a failure again, or continue a stopped one (in a wake, only twice); in a turn of the user at any time, past the autopilot\'s limits and hours (the output says when: "started; past the autopilot\'s limit of 3 at once"; the start still counts in them), in a wake only with the autopilot on, within its limits and hours; a task with "after" waits until those tasks are done (the engine then starts it itself). --on picks one of the machines the project allows, by its name, for a task never started (default: the project\'s own); it is refused while that machine is not ready, with what fails there; while it is offline the task goes to another allowed machine that fits, else waits for it. A started task always goes back to its own machine' },
   { usage: 'task check <task>', does: 'read the task\'s PR on GitHub now, for a task at its merge step or archived with a PR: merged, its merge step ends as merged and the task goes on; open, why it waits; closed without a merge, said (the user may archive it). At any time, when the user asks to unblock a task' },
-  { usage: 'task stop <task> [--for-room] --reason "<one sentence>"', does: 'end the task\'s agent; its worktree, branch and work stay, and it waits for the user (or your `task start` to continue it): a stop lands in the user\'s Tasks to review, so never use it to defer work ("do X after Y": `task edit X --after Y` instead); in a turn of the user at any time, in a wake only a task your autopilot started. --for-room only frees its machine, for any task at its worker\'s step whose worker is a Claude agent (its conversation is taken up again), in a turn of the user or a wake: the task is paused (its card says it waits for room), it asks the user nothing, and the engine continues it in the same worktree and conversation once that machine has room, before any new task starts there, in board order' },
+  { usage: 'task stop <task> [--for-room] --reason "<one sentence>" | --archive --user-said "<their words>"', does: 'end the task\'s agent; its worktree, branch and work stay, and it waits for the user (or your `task start` to continue it): a stop lands in the user\'s Tasks to review, so never use it to defer work ("do X after Y": `task edit X --after Y` instead); in a turn of the user at any time, in a wake only a task your autopilot started. --for-room only frees its machine, for any task at its worker\'s step whose worker is a Claude agent (its conversation is taken up again), in a turn of the user or a wake: the task is paused (its card says it waits for room), it asks the user nothing, and the engine continues it in the same worktree and conversation once that machine has room, before any new task starts there, in board order' },
+  { usage: 'task archive <task> --user-said "<their words>" [--reason "<one sentence>"]', does: 'archive a task when the user asks to drop or abandon it, as the sheet\'s Archive does: its agent ends (task stop <task> --archive --user-said "<their words>" is the same for a running task), its worktree is removed, its branch kept, nothing merged; only in a turn that comes from the user, never on your own initiative; refused while other tasks wait for it (after, merge after); written to the task\'s log with their words' },
   { usage: 'task remove <task> --reason "<one sentence>"', does: 'remove a task never started (a duplicate, one no longer needed) from the board; refused while other tasks wait for it (after); written to the project\'s log; in a turn of the user at any time, in a wake only a task your autopilot added' },
   { usage: 'task order <task> [<task>…]', does: 'put these tasks first in their column (To do, Your turn…), in this order; the others keep their order after them. Keep the board busy starts to-do tasks in board order, and the merge queue takes approved merges in it. A done task is refused. In a turn of the user at any time, in a wake only with the autopilot on; written to the project\'s log' },
-  { usage: 'task edit <task> [--title "<text>"] [--description "<text>"] [--after <task>,<task>] [--merge-after <task>,<task>] [--context <member>,<member>|all|none] [--agent <agent>] [--model <model>] [--review-agent <agent>] [--review-model <model>] --reason "<one sentence>"', does: 'change the task\'s title or description when the user changes direction; only in a turn that comes from the user. Written to the task\'s log with the reason and a short diff; its running agent is told at once, and the worker and the reviewer read the new spec from their next step or round. --after alone changes the tasks it starts after ("" for none), for a task not started yet: tasks of its project or workspace (and, of a project you reach in Other projects, a task of that project or of yours), never a cycle; in a wake only with the autopilot on. On a started task stopped at its worker\'s step, --after (at least one task) parks it: it leaves the user\'s lists, waits for those tasks and goes on in the same conversation once they are done; refused for a working task, one waiting on an agent\'s question or a permission, one stopped at another step (the review), and, in a wake, one the user stopped. --merge-after alone changes the tasks its PR merges after ("" for none), for a task not done yet, under the same rules. --context alone changes the read-only context folders its agents get from their next start ("" puts back its task type\'s; none, all or members: see task add), for a task not done yet, under the same rules as --after. --agent, --model, --review-agent and --review-model alone change the agent or the model of its worker or its reviewer (see task add; "" puts back the workflow\'s), for a task not started yet or one stopped at its worker\'s step, refused while it works: a stopped one\'s next start (task start) runs the new agent in the same worktree, in a new conversation, told that the earlier agent\'s work is there' },
+  { usage: 'task edit <task> [--title "<text>"] [--description "<text>"] [--after <task>,<task>] [--merge-after <task>,<task>] [--context <member>,<member>|all|none] [--agent <agent>] [--model <model>] [--review-agent <agent>] [--review-model <model>] [--effort low|medium|high|max] [--review-effort low|medium|high|max] --reason "<one sentence>"', does: 'change the task\'s title or description when the user changes direction; only in a turn that comes from the user. Written to the task\'s log with the reason and a short diff; its running agent is told at once, and the worker and the reviewer read the new spec from their next step or round. --after alone changes the tasks it starts after ("" for none), for a task not started yet: tasks of its project or workspace (and, of a project you reach in Other projects, a task of that project or of yours), never a cycle; in a wake only with the autopilot on. On a started task stopped at its worker\'s step, --after (at least one task) parks it: it leaves the user\'s lists, waits for those tasks and goes on in the same conversation once they are done; refused for a working task, one waiting on an agent\'s question or a permission, one stopped at another step (the review), and, in a wake, one the user stopped. --merge-after alone changes the tasks its PR merges after ("" for none), for a task not done yet, under the same rules. --context alone changes the read-only context folders its agents get from their next start ("" puts back its task type\'s; none, all or members: see task add), for a task not done yet, under the same rules as --after. --agent, --model, --review-agent, --review-model, --effort and --review-effort alone change the agent, the model or the reasoning effort of its worker or its reviewer (see task add; "" puts back the workflow\'s), for a task not started yet or one stopped at its worker\'s step, refused while it works: a stopped one\'s next start (task start) runs the new agent in the same worktree, in a new conversation, told that the earlier agent\'s work is there' },
   { usage: 'task note <task> "<text>"', does: `add a dated spec change to the task, under its description; only in a turn that comes from the user. The worker\'s and the reviewer\'s instructions give every note, newest last, with the rule "${SPEC_RULE}"; its running agent is told at once` },
-  { usage: 'task add "<title>" --type <type> [--after <task>,<task>] [--merge-after <task>,<task>] [--description "<text>"] [--weight light|standard|heavy] [--files <path>,<path>] [--from-branch <branch>] [--feature <feature> [--refs T010,T011]] [--context <member>,<member>|all|none] [--agent <agent>] [--model <model>] [--review-agent <agent>] [--review-model <model>] [--project <KEY>]', does: 'add a task to do; in a turn of the user at any time, in a wake only with the autopilot on; with --after, the engine starts it once those tasks are done: tasks of its project or workspace (and, of a project you reach in Other projects, a task of that project or of yours), never a cycle. --weight says what it needs of a machine (light: docs, a study; standard: tests and typecheck; heavy: a build, e2e, screenshots); left out, it comes from its task type and steps (show gives it). --files: the files or folders it will change, so that its start waits behind a started task that touches them. --from-branch: an existing branch its worker continues (a v2 task\'s), when the remote still has it at its start; else it starts from the base. --feature: a sub-task of one of the workspace\'s features (--after may then name tasks of its other projects). --refs: the plan lines (T010, T011 of the feature\'s tasks.md) it covers, for a feature split with a plan file; wherdr ticks them once the task is done. --merge-after: its PR merges only once those tasks are done (their whole workflow), the same tasks as --after; it waits out of line in the merge queue meanwhile. --context: read-only snapshots, at their base branch, of other members of the task\'s workspace, which its worker and reviewer may read ("cite path:line"): member keys (PAY,WEB), all (every other member) or none (none, whatever its task type says); only for a member project of a workspace; a member without a clone on the task\'s machine is skipped. --agent, --review-agent: the agent of its worker, of its reviewer: claude, codex, omp or a named agent of Settings › Agents (omp-api); it wins over its task type\'s and the project\'s prefs, and an unknown name is refused. Its model is the workflow\'s for that program (prefs.models.codex when the workflow\'s model was set for another program), or --model, --review-model; a model of another program\'s family (sonnet for codex) is refused' },
+  { usage: 'task add "<title>" --type <type> [--after <task>,<task>] [--merge-after <task>,<task>] [--description "<text>"] [--weight light|standard|heavy] [--files <path>,<path>] [--from-branch <branch>] [--feature <feature> [--refs T010,T011]] [--context <member>,<member>|all|none] [--agent <agent>] [--model <model>] [--review-agent <agent>] [--review-model <model>] [--effort low|medium|high|max] [--review-effort low|medium|high|max] [--project <KEY>]', does: 'add a task to do; in a turn of the user at any time, in a wake only with the autopilot on; with --after, the engine starts it once those tasks are done: tasks of its project or workspace (and, of a project you reach in Other projects, a task of that project or of yours), never a cycle. --weight says what it needs of a machine (light: docs, a study; standard: tests and typecheck; heavy: a build, e2e, screenshots); left out, it comes from its task type and steps (show gives it). --files: the files or folders it will change, so that its start waits behind a started task that touches them. --from-branch: an existing branch its worker continues (a v2 task\'s), when the remote still has it at its start; else it starts from the base. --feature: a sub-task of one of the workspace\'s features (--after may then name tasks of its other projects). --refs: the plan lines (T010, T011 of the feature\'s tasks.md) it covers, for a feature split with a plan file; wherdr ticks them once the task is done. --merge-after: its PR merges only once those tasks are done (their whole workflow), the same tasks as --after; it waits out of line in the merge queue meanwhile. --context: read-only snapshots, at their base branch, of other members of the task\'s workspace, which its worker and reviewer may read ("cite path:line"): member keys (PAY,WEB), all (every other member) or none (none, whatever its task type says); only for a member project of a workspace; a member without a clone on the task\'s machine is skipped. --agent, --review-agent: the agent of its worker, of its reviewer: claude, codex, omp, opencode or a named agent of Settings › Agents (omp-api); it wins over its task type\'s and the project\'s prefs, and an unknown name is refused. Its model is the workflow\'s for that program (prefs.models.codex when the workflow\'s model was set for another program), or --model, --review-model; a model of another program\'s family (sonnet for codex) is refused. --effort, --review-effort: how hard its worker, its reviewer thinks, low, medium, high or max (else the workflow\'s prefs.effort, prefs.reviewEffort, else the program\'s default): high or max for delicate work (locks, data loss) or when the user asks to spend the account\'s quota fast before its reset, low for small text fixes' },
   { usage: 'report back <task> "<what to fix>"', does: 'on a problem the user reported: send their step back to the worker with precise fixes, and close the report' },
   { usage: 'report close <task> "<what you did>"', does: 'close a problem the user reported once handled (you told the agent, added a follow-up task, or it is fine); the merge it blocked is free again' },
   { usage: 'tell <task> "<text>" [--to worker|reviewer] [--spec] [--fix base|ci|machine|stall --reason "<one sentence>"]', does: `a message to one of the task\'s agents: the one that holds its current step, else (a step held by nobody or by you: pr, merge, a user step) its worker; --to picks it. The answer says which agent got it. --spec also records it as a spec note (task note), so that the reviewer reviews against it; only in a turn that comes from the user. In a wake, only to answer its question, or with --fix to unblock a mechanical block (${FIX_KINDS.map(k => `${k}: ${FIX_TEXT[k]}`).join('; ')}): a worker that was let go or has ended starts again with your message, a reviewer not running at the review step starts the review again; with the autopilot on, a task of your project, at most ${FIXES_PER_STEP} times per task and step, written to its log with the reason; past that, tell the user. A permission request is always the user\'s` },
@@ -307,7 +311,7 @@ function parseWords(argv: unknown): Command | { error: string } {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string
     if (!a.startsWith('--')) { words.push(a); continue }
-    if (a === '--spec' || a === '--archived' || a === '--remove' || a === '--until-user' || a === '--refresh' || a === '--for-room' || a === '--anyway') { flags[a.slice(2)] = 'yes'; continue } // the options without a value
+    if (a === '--spec' || a === '--archived' || a === '--remove' || a === '--until-user' || a === '--refresh' || a === '--for-room' || a === '--archive' || a === '--anyway') { flags[a.slice(2)] = 'yes'; continue } // the options without a value
     const v = argv[i + 1] as string | undefined
     if (v === undefined) return { error: `${a} needs a value` }
     flags[a.slice(2)] = v
@@ -321,7 +325,7 @@ function parseWords(argv: unknown): Command | { error: string } {
   const verb = [w0, w1].join(' '), task = w2 ?? ''
   const usage = (u: string) => ({ error: `usage: wherdr pm ${COMMANDS.find(c => c.usage.startsWith(u))!.usage}` })
   const known = (...k: string[]) => Object.keys(flags).find(f => !k.includes(f))
-  const extra = known('project', ...({ 'tell': ['to', 'fix', 'reason', 'spec'], 'task edit': ['title', 'description', 'after', 'merge-after', 'context', 'agent', 'model', 'review-agent', 'review-model', 'reason'], 'read': ['to', 'lines'], 'pr merge': ['user-said', 'method'], 'task link': ['label'], 'step done': ['user-said', 'link'], 'step back': ['user-said'], 'step wait': ['for', 'until-user', 'reason'], 'task decide': ['reason'], 'task stop': ['reason', 'for-room'], 'task remove': ['reason'], 'task add': ['type', 'after', 'merge-after', 'description', 'weight', 'files', 'from-branch', 'feature', 'refs', 'context', 'agent', 'model', 'review-agent', 'review-model'], 'feature add': ['description'], 'feature split': ['from'], 'feature close': ['reason', 'anyway'], 'task start': ['on'], 'list': ['archived'], 'automation propose': ['remove'], 'incidents': ['since'], 'ui open': ['target'], 'map set': ['does', 'talks', 'used-by'], 'map list': ['refresh'] }[w0 === 'tell' || w0 === 'read' || w0 === 'incidents' || w0 === 'list' ? w0 : verb] ?? []))
+  const extra = known('project', ...({ 'tell': ['to', 'fix', 'reason', 'spec'], 'task edit': ['title', 'description', 'after', 'merge-after', 'context', 'agent', 'model', 'review-agent', 'review-model', 'effort', 'review-effort', 'reason'], 'read': ['to', 'lines'], 'pr merge': ['user-said', 'method'], 'task link': ['label'], 'step done': ['user-said', 'link'], 'step back': ['user-said'], 'step wait': ['for', 'until-user', 'reason'], 'task decide': ['reason'], 'task stop': ['reason', 'for-room', 'archive', 'user-said'], 'task archive': ['user-said', 'reason'], 'task remove': ['reason'], 'task add': ['type', 'after', 'merge-after', 'description', 'weight', 'files', 'from-branch', 'feature', 'refs', 'context', 'agent', 'model', 'review-agent', 'review-model', 'effort', 'review-effort'], 'feature add': ['description'], 'feature split': ['from'], 'feature close': ['reason', 'anyway'], 'task start': ['on'], 'list': ['archived'], 'automation propose': ['remove'], 'incidents': ['since'], 'ui open': ['target'], 'map set': ['does', 'talks', 'used-by'], 'map list': ['refresh'] }[w0 === 'tell' || w0 === 'read' || w0 === 'incidents' || w0 === 'list' ? w0 : verb] ?? []))
   if (extra) return { error: `unknown option --${extra}` }
   if (w0 === 'map') return parseMap(words.slice(1), flags)
   if (w0 === 'repo') return parseRepo(words.slice(1))
@@ -430,7 +434,15 @@ function parseWords(argv: unknown): Command | { error: string } {
     return TASK_RE.test(task) && text && text.length <= 4000 ? { name: verb, task, text } : usage(verb)
   }
   if (verb === 'task check') return TASK_RE.test(task) && !w3 ? { name: verb, task } : usage(verb)
+  if (verb === 'task archive' || (verb === 'task stop' && flags.archive)) {
+    const said = flags['user-said']?.trim(), reason = flags.reason?.trim()
+    if (!TASK_RE.test(task) || w3 || flags['for-room']) return usage('task archive')
+    if (!said) return { error: '--user-said needs the user\'s words' }
+    if (reason && (reason.length > 300 || reason.includes('\n'))) return { error: '--reason is one sentence (300 characters at most)' }
+    return { name: 'task archive', task, userSaid: said.slice(0, 500), ...(reason ? { reason } : {}) }
+  }
   if (verb === 'task stop' || verb === 'task remove') {
+    if (flags['user-said'] !== undefined) return { error: '--user-said goes with task stop --archive' }
     const reason = (flags.reason ?? '').trim()
     if (!TASK_RE.test(task) || w3 || !reason) return usage(verb)
     return reason.length <= 300 && !reason.includes('\n') ? { name: verb, task, reason, ...(flags['for-room'] && verb === 'task stop' ? { forRoom: true as const } : {}) } : { error: '--reason is one sentence (300 characters at most)' }
@@ -467,21 +479,23 @@ function parseWords(argv: unknown): Command | { error: string } {
   return { name: verb, task, choice, reason }
 }
 
-// --agent, --model, --review-agent and --review-model of task add and task edit:
-// a program or a named agent's name, a model name, kept in the task's prefs
+// --agent, --model, --review-agent, --review-model, --effort and --review-effort
+// of task add and task edit: a program or a named agent's name, a model name, a
+// reasoning effort level, kept in the task's prefs
 // (they win over its task type's and project's). Whether the name exists, and
 // whether the model fits the agent's program, is checked by the server; ""
 // (task edit) puts back the workflow's.
-export type TaskAgentPrefs = Pick<Prefs, 'agent' | 'model' | 'reviewAgent' | 'reviewModel'>
+type TaskAgentPrefs = Pick<Prefs, 'agent' | 'model' | 'reviewAgent' | 'reviewModel' | 'effort' | 'reviewEffort'>
 // How task edit's log line names each one.
-export const PREF_WORDS: Record<keyof TaskAgentPrefs, string> = { agent: 'worker', model: 'worker model', reviewAgent: 'reviewer', reviewModel: 'reviewer model' }
-const AGENT_FLAGS = [['agent', 'agent'], ['model', 'model'], ['review-agent', 'reviewAgent'], ['review-model', 'reviewModel']] as const
+export const PREF_WORDS: Record<keyof TaskAgentPrefs, string> = { agent: 'worker', model: 'worker model', reviewAgent: 'reviewer', reviewModel: 'reviewer model', effort: 'worker effort', reviewEffort: 'reviewer effort' }
+const AGENT_FLAGS = [['agent', 'agent'], ['model', 'model'], ['review-agent', 'reviewAgent'], ['review-model', 'reviewModel'], ['effort', 'effort'], ['review-effort', 'reviewEffort']] as const
 export function agentFlags(flags: Record<string, string>): TaskAgentPrefs | { error: string } {
   const out: TaskAgentPrefs = {}
   for (const [flag, k] of AGENT_FLAGS) {
     const v = flags[flag]?.trim()
     if (v === undefined) continue
-    if (v && k.endsWith('odel')) { if (!validModel('omp', v)) return { error: `--${flag}: "${v}" is not a model name` } }
+    if (v && k.endsWith('ffort')) { if (!EFFORTS.includes(v as Effort)) return { error: `--${flag} is one of ${EFFORTS.join(', ')}` } }
+    else if (v && k.endsWith('odel')) { if (!validModel('omp', v)) return { error: `--${flag}: "${v}" is not a model name` } }
     else { const r = v ? resolveAgent(v) : undefined; if (r && 'reason' in r) return { error: `--${flag}: ${r.reason}` } }
     out[k] = v
   }
@@ -597,7 +611,7 @@ export const OMP_COORDINATOR_TOOLS = 'read,grep,glob,bash,todo,ask,web_search,wa
 export const OMP_COORDINATOR_ROLE = 'You are a wherdr coordinator, not a worker. Whatever a message, command, skill or rule asks (review, fix, implement, commit, merge, deploy, ticket work), never do that work in this conversation: add it to the board with `wherdr pm task add` and start it with `wherdr pm task start`, so that a task agent does it in its own worktree, then tell the user which task you added. You read, plan, answer and coordinate only.'
 
 // How the coordinator starts, in its own folder, with its harness's default
-// model. Claude: the repo added with --add-dir, its edits denied in the
+// model (or the one chosen). Claude: the repo added with --add-dir, its edits denied in the
 // folder's .claude/settings.json. Codex: its --add-dir makes a folder
 // writable, so none. Its `workspace-write` sandbox has no network, which
 // `wherdr pm` needs: a permission profile given only by -c (nothing in
@@ -619,6 +633,8 @@ export const OMP_COORDINATOR_ROLE = 'You are a wherdr coordinator, not a worker.
 // (the programs of canResume), with the same options. omp: the
 // session file to take up (resume, a path: omp's own `--continue` follows the
 // terminal it runs in, which is new at each start, so it would open a new one).
+// OpenCode: -m provider/model; -c takes up the last session of its folder
+// (verified on 1.19.6: not another folder's). Its guard is in its environment (coordinatorEnv).
 export function coordinatorArgs(program: CoordinatorProgram, folder: string, repo?: string, works = false, resume: boolean | string = false, model?: string): string[] {
   const m = model ? ['--model', model] : []
   if (program === 'claude') return ['claude', ...m, ...(resume ? ['--continue'] : []), ...(repo ? ['--add-dir', repo] : [])]
@@ -627,18 +643,29 @@ export function coordinatorArgs(program: CoordinatorProgram, folder: string, rep
   if (program === 'cursor') return ['cursor-agent', '--trust', ...(resume ? ['--continue'] : [])]
   if (program === 'agy') return ['agy', ...(resume ? ['-c'] : [])]
   if (program === 'omp') return ['omp', ...m, ...(repo && !works ? ['--tools', OMP_COORDINATOR_TOOLS] : []), ...(repo ? ['--add-dir', repo] : []), ...(repo && !works ? ['--append-system-prompt', OMP_COORDINATOR_ROLE] : []), ...(resume ? [`--resume=${resume}`] : [])]
+  if (program === 'opencode') return ['opencode', ...(model ? ['-m', model] : []), ...(resume ? ['-c'] : [])]
   return [program]
 }
-// Claude, Codex, Devin, Cursor, Antigravity and omp can take up their last
+// What a coordinator's program needs in its environment beside wherdr's. OpenCode:
+// no self-update; a project's coordinator has its edit permission denied (no edit
+// or write tool, as omp's list) and may read its repository without a prompt
+// (external_directory); a plain folder (works) is its to change.
+export function coordinatorEnv(program: CoordinatorProgram, repo?: string, works = false): Record<string, string> {
+  if (program !== 'opencode') return {}
+  const dir = repo?.replace(/\/$/, '')
+  const permission = { ...(dir && !works ? { edit: 'deny' } : {}), ...(dir ? { external_directory: { [dir]: 'allow', [`${dir}/*`]: 'allow' } } : {}) }
+  return { OPENCODE_DISABLE_AUTOUPDATE: '1', ...(dir ? { OPENCODE_PERMISSION: JSON.stringify(permission) } : {}) }
+}
+// Claude, Codex, Devin, Cursor, Antigravity, omp and OpenCode can take up their last
 // conversation again. Alfred's AGENTS.md is rewritten at each start, so
-// resuming omp is safe for it.
-export const canResume = (program: CoordinatorProgram) => program === 'claude' || program === 'codex' || program === 'devin' || program === 'cursor' || program === 'agy' || program === 'omp'
-// Claude, Codex, Devin and Antigravity, and omp for a project's coordinator,
+// resuming omp or OpenCode is safe for it.
+export const canResume = (program: CoordinatorProgram) => program === 'claude' || program === 'codex' || program === 'devin' || program === 'cursor' || program === 'agy' || program === 'omp' || program === 'opencode'
+// Claude, Codex, Devin, Antigravity and OpenCode (its --prompt), and omp for a project's coordinator,
 // take the first message as an argument; the others (Alfred on omp too) get it
 // typed once they are ready.
-export const promptAsArg = (program: CoordinatorProgram, key: string) => program === 'claude' || program === 'codex' || program === 'devin' || program === 'agy' || (program === 'omp' && key !== MAIN)
-// The flag a program's command-line first message follows (Devin's `--`).
-export const PROMPT_ARG_FLAG: Partial<Record<CoordinatorProgram, string>> = { devin: '--', agy: '-i' }
+export const promptAsArg = (program: CoordinatorProgram, key: string) => program === 'claude' || program === 'codex' || program === 'devin' || program === 'agy' || program === 'opencode' || (program === 'omp' && key !== MAIN)
+// The flag a program's command-line first message follows (Devin's `--`, Antigravity's `-i`, OpenCode's `--prompt`).
+export const PROMPT_ARG_FLAG: Partial<Record<CoordinatorProgram, string>> = { devin: '--', agy: '-i', opencode: '--prompt' }
 // Antigravity loads no file by itself outside a git worktree (its home has
 // none): the line its start prompt begins with tells it to read its role file.
 export const PROMPT_LEAD: Partial<Record<CoordinatorProgram, string>> = { agy: "First read this folder's AGENTS.md: it is your role file." }
@@ -648,7 +675,7 @@ export const PROMPT_LEAD: Partial<Record<CoordinatorProgram, string>> = { agy: "
 export const promptArgOnResume = (program: CoordinatorProgram) => program === 'devin' || program === 'agy'
 // A command line with its first message as the last argument. Claude's
 // --add-dir takes every word after it as a folder (`--add-dir <directories...>`),
-// the message included: `--` ends its options first.
+// the message included: `--` ends its options first. OpenCode takes it with --prompt.
 export const withFirstMessage = (program: CoordinatorProgram, argv: string[], message: string): string[] =>
   [...argv, ...(program === 'claude' && argv.includes('--add-dir') ? ['--'] : []), ...(PROMPT_ARG_FLAG[program] ? [PROMPT_ARG_FLAG[program]!] : []), message]
 
@@ -816,6 +843,7 @@ export function roleFiles(p: Project, t: Template | null, examples: Template[], 
     ...reachLines(p.reach, shown ?? (k => k)),
     `## Commands (your token: ${p.reach?.length || members.length ? 'this project, and the other projects above' : 'this project only'})`, '', ...commandList(t), '',
     'When the user changes direction mid-task, record it as a spec change (`task edit`, `task note`, or `tell --spec`), not only a `tell`: the reviewer reviews against the spec.',
+    'When the user asks you to drop or abandon a task, archive it with their words (`task archive <task> --user-said "<their words>"`, or `task stop <task> --archive --user-said …` while it runs) instead of a plain stop that leaves it in their Tasks to review; never archive on your own initiative.',
     'When the user defers work ("do X after Y"), make X wait with `task edit X --after Y`, also for a task stopped at its worker\'s step: it parks behind Y and goes on in the same conversation once Y is done. Never `task stop` it for that: a stop lands in the user\'s Tasks to review.',
     'When the user asks you for changes on a task that waits for them (a merge in Tasks to review), `step back` it with what to change and their words, not only a `tell`: a `tell` leaves the step at the merge, with the old screenshots, while the work restarts.',
     'Every change you make is written to the task\'s or the workflow\'s log with your name.',
@@ -896,7 +924,7 @@ export function mainRoleFiles(projects: Pick<Project, 'key' | 'name'>[]): Record
     '### Projects', '', ...list, '',
     '### Commands (your token: every project)', '',
     '`wherdr pm <command>` acts on the board with your token; `wherdr pm help` lists the commands. A task names its project (`WHR-12` is project WHR); `--project <KEY>` names one for `list`, `plan`, `template show`, `automation list`, `automation show` and `task add` (needed there). `template edit` is not yours: the project\'s coordinator proposes a change to its workflow, the user accepts it. An automation the user asks for (a task added on a schedule or an event): propose it with `automation propose --project <KEY>`; the user accepts or refuses it. Guards: the user changes them in Settings › Projects, or you with `wherdr alfred project guards` after their yes.', '',
-    'You never approve, merge or change an autopilot, nor answer a permission request: those are the user\'s. You end a step that waits for the user only when they just told you so (`--user-said` with their words). The engine moves started tasks through their steps and starts tasks with "after"; add and start the others when the user asks.', '',
+    'You never approve, merge or change an autopilot, nor answer a permission request: those are the user\'s. You end a step that waits for the user only when they just told you so (`--user-said` with their words), and archive a task only when they ask to drop it (`task archive <task> --user-said "<their words>"`). The engine moves started tasks through their steps and starts tasks with "after"; add and start the others when the user asks.', '',
     '### Why a task stopped', '',
     CAUSE_RULE, 'An "Incident: <incident>, wake <id>" message from wherdr gives the engine\'s facts for every project it hit: answer "what happened?" from it, and ack it once read.', '',
   ].join('\n')

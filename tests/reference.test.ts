@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { MESSAGE_MAX, POINT_MAX, decisionRef, isRefLine, messageRef, parseRef, pointRef, refLine, refParts, refSegments, refsIn, sameRef, taskRef, unreference } from '../shared/reference'
+import { MESSAGE_MAX, PASSAGE_MAX, POINT_MAX, decisionRef, isRefLine, messageRef, parseRef, pointRef, quoteForNewAgent, refLine, refParts, refSource, refSegments, refsIn, sameRef, taskRef, unreference } from '../shared/reference'
 import { addAnswer, addQuote, answerOf, quotesIn } from '../app/utils/questionReply'
 import { messageBody } from '../shared/pastedText'
 
@@ -26,11 +26,14 @@ describe('reference line', () => {
       decisionRef('1-4', 'Tag today? · Which name?', '11:37', true),
       decisionRef('1,4', 'Tag today? · Which name?', '11:37', true, 'k3f2'),
       pointRef('Shall I merge?', '2:32 PM', '07a'),
+      // The second card of a message (WHR-802); a point never carries a number.
+      { ...messageRef('Two things to settle.', '09:00', 'abc'), n: '2' },
       taskRef('Problem:', 'Export as CSV'),
       taskRef('Question :', 'Export CSV'),
       taskRef('Detail on', 'Export as CSV'),
       taskRef('Retour sur', 'PR 12 — bannière'),
     ]) expect(parseRef(refLine(ref))).toEqual(ref)
+    expect(parseRef('↳ Quote point 09:00 #2 : Shall I? —')).toBeNull()
   })
   it('keeps the excerpt readable: plain text, on one line', () => {
     expect(messageRef('## Plan\n- `code` and [a link](http://x)', '11:37').excerpt).toBe('Plan code and a link')
@@ -170,5 +173,51 @@ describe('round trip: field, message sent, bubble', () => {
     ])
     expect(refSegments('>= 5 items\n>file.txt\n>>nested')).toEqual([{ kind: 'text', text: '>= 5 items\n>file.txt\n>>nested' }])
     expect(refSegments('Plain message')).toEqual([{ kind: 'text', text: 'Plain message' }])
+  })
+})
+
+describe('quote taken into a new agent', () => {
+  const src = refSource('api-review', 'aaaa1111-aaaa-aaaa-aaaa-aaaaaaaaaaaa')!
+  it('names its source conversation: pane name and 8 hex of its session, and reads it back', () => {
+    expect(src).toEqual({ name: 'api-review', session: 'aaaa1111' })
+    const ref = { ...pointRef('Rate limiting is per IP', '11:37', 'k3f'), src }
+    const line = refLine(ref)
+    expect(line).toBe('↳ Quote point 11:37 ~k3f in api-review@aaaa1111 : Rate limiting is per IP —')
+    expect(parseRef(line)).toEqual(ref)
+    expect(refParts(line)!.head).toBe('↳ Quote point 11:37 ~k3f in api-review@aaaa1111 : ')
+    // A name with spaces; one without a time or a code.
+    const spaced = { ...messageRef('Done', null), src: refSource('api review: v2', 'abcdef0123')! }
+    expect(refLine(spaced)).toBe('↳ Quote message in api review v2@abcdef01 : Done —')
+    expect(parseRef(refLine(spaced))).toEqual(spaced)
+  })
+  it('keeps old lines as they were, and an excerpt that only looks like a source', () => {
+    expect(parseRef('↳ Quote point 11:37 ~k3f : Shall I merge? —')).not.toHaveProperty('src')
+    expect(parseRef('↳ Quote point 11:37 : in main@aaaa1111 : merged —')).toMatchObject({ excerpt: 'in main@aaaa1111 : merged' })
+    // A source with a short session is not one wherdr wrote.
+    expect(isRefLine('↳ Quote point 11:37 in main@1a2b : x —')).toBe(false)
+  })
+  it('has no source without a session to follow', () => {
+    expect(refSource('api-review', null)).toBeNull()
+    expect(refSource('api-review', 'abc')).toBeNull()
+    expect(refSource('', 'aaaa1111')!.name).toBe('agent')
+  })
+  it('is another reference than the same quote of this conversation', () => {
+    const here = pointRef('Rate limiting is per IP', '11:37', 'k3f')
+    expect(sameRef(here, { ...here, src })).toBe(false)
+    expect(sameRef({ ...here, src }, { ...here, src: { ...src } })).toBe(true)
+  })
+  it('builds the first message: reference, whole passage as "> " lines, an empty line for the question', () => {
+    const passage = 'Rate limiting is per IP,\n\nbut limit per project instead.'
+    const ref = pointRef(passage, '11:37', 'k3f')
+    expect(quoteForNewAgent(ref, src, passage)).toBe([
+      '↳ Quote point 11:37 ~k3f in api-review@aaaa1111 : Rate limiting is per IP, but limit per project instead. —',
+      '> Rate limiting is per IP,', '>', '> but limit per project instead.', '', '',
+    ].join('\n'))
+    const long = quoteForNewAgent(ref, src, 'x'.repeat(PASSAGE_MAX + 50)).split('\n')[1]!
+    expect(long).toHaveLength(2 + PASSAGE_MAX)
+    expect(long.endsWith('…')).toBe(true)
+    expect(quoteForNewAgent(pointRef(' ', '11:37'), src, 'x')).toBe('')
+    // No agent session to follow: the line names no source.
+    expect(quoteForNewAgent(ref, null, 'x').split('\n')[0]).toBe('↳ Quote point 11:37 ~k3f : Rate limiting is per IP, but limit per project instead. —')
   })
 })

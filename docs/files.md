@@ -8,8 +8,10 @@
 - The folder shows as a **tree** of folders and files with type icons: a folder's content is read
   the first time it opens (a loading row, then an error or **Empty folder.** row when there is
   nothing to list); a big tree draws only its visible rows. **Show hidden files** shows or hides
-  dotfiles (kept on the device). Clicking a file shows its preview, beside the tree when the panel
-  is wide enough (760 px), else in its place with **Back**; the breadcrumb above the preview opens
+  dotfiles (kept on the device). Clicking a file shows its preview at once (*Reading files…* until
+  it is read), beside the tree when the panel is wide enough (760 px), else in its place with
+  **Back**, with its toolbar scrolled into view; a long name ends in "…" and never widens the
+  view on a phone; the breadcrumb above the preview opens
   a folder of its path in the tree. **Refresh** reads the open folders and the file again.
 - **Preview** text and code (first 256 KB), images (up to 2 MB), PDFs and videos, and
   **download** any file up to 50 MB. **Open** shows a PDF or a video in a new tab.

@@ -25,6 +25,9 @@ export const PENDING_KEY = 'syncedSettingsPending'
 // Set once this browser's values have been merged into the server's (the
 // first load after the update, on each device).
 export const MIGRATED_KEY = 'syncedSettingsMigrated'
+// The last change a tab of this browser made, written before its copy: another tab
+// tells it apart from a server value that tab applied (storage()).
+export const LAST_WRITE_KEY = 'syncedSettingsLastWrite'
 
 function readPending(raw: string | null): Map<SyncedSetting, string | null> {
   const out = new Map<SyncedSetting, string | null>()
@@ -122,6 +125,7 @@ export function createSettingsSync(opts: { local: LocalStore, transport?: Settin
     // A change made on this device.
     write(key: SyncedSetting, raw: string | null) {
       if (raw === local.get(key) && !pending.has(key)) return
+      local.set(LAST_WRITE_KEY, JSON.stringify([key, raw]))
       keep(key, raw)
       pending.set(key, raw)
       savePending()
@@ -155,6 +159,20 @@ export function createSettingsSync(opts: { local: LocalStore, transport?: Settin
     },
     // Another device's change (/ws/events).
     receive(changed: SettingsPatch) { applyServer(changed, false) },
+    // Another tab of this browser changed the shared copy (its `storage` event):
+    // the copy already holds it, so the server's broadcast will look unchanged
+    // here. Applied now. Over this tab's unsent change of the key, only that
+    // tab's own write wins (it sends it itself); a server value it applied is
+    // older, and this tab's change still goes out.
+    storage(key: string | null, raw: string | null) {
+      if (!key || !isSyncedSetting(key)) return
+      if (pending.has(key)) {
+        if (local.get(LAST_WRITE_KEY) !== JSON.stringify([key, raw])) return
+        pending.delete(key)
+        savePending()
+      }
+      for (const fn of appliers.get(key) || []) fn(raw)
+    },
     flush,
     get pendingKeys() { return [...pending.keys()] },
   }

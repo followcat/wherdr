@@ -33,10 +33,11 @@ import { nextRecheck } from '#shared/pm/steps'
 // reporting: opened from its Report a problem, the form shown (TaskReport).
 // projectBase: the project's working branch, where a task goes by default.
 // checking: opened from the card menu's Check on GitHub, the check run at once.
-const props = defineProps<{ card: Card, pane?: Pane, stopping?: boolean, reporting?: boolean, checking?: boolean, waitsFor?: string[], projectBase?: string, cards?: Waiter[] }>() // cards: the board's, whole or summary
+// loading: the whole card is still read; card is its head (cardHead): skeletons under its title and badge.
+const props = defineProps<{ card: Card, loading?: boolean, pane?: Pane, stopping?: boolean, reporting?: boolean, checking?: boolean, waitsFor?: string[], projectBase?: string, cards?: Waiter[] }>() // cards: the board's, whole or summary
 const emit = defineEmits<{ closed: [], changed: [] }>()
 const open = ref(true)
-const { busy, error, pressing, refused, run, press, start, resume, decide, sendBack, restartReview, startWorker, askCoordinator, askFix, markDone } = useTaskActions(() => props.card, () => emit('changed'))
+const { busy, error, pressing, refused, run, press, start, resume, decide, sendBack, restartReview, startWorker, askCoordinator, askFix, continueModel, markDone } = useTaskActions(() => props.card, () => emit('changed'))
 
 const at = computed(() => (props.card.state?.started ? props.card.state.at : -1))
 const done = computed(() => !!props.card.state?.done)
@@ -127,7 +128,8 @@ const withdraw = () => run(() => api('/api/pm/report', { id: props.card.id, with
 const check = ref<GhCheck>()
 const checkGithub = () => run(async () => { check.value = (await api<{ check: GhCheck }>('/api/pm/task-check', { id: props.card.id })).check })
 const archiveClosed = () => run(async () => { const yes = await archiveClosedApi(props.card.id, !!props.card.stopped); if (yes) check.value = undefined; return yes })
-onMounted(() => { if (props.checking) checkGithub() })
+let checked = false // run once the whole card is in
+watch(() => props.checking && !props.loading, (go) => { if (go && !checked) { checked = true; checkGithub() } }, { immediate: true })
 // The secondary actions, in the ⋯ menu at the end of the buttons.
 const more = (): MenuItem[] => [
   ...(canCheckGithub(props.card) ? [{ label: tl('Check on GitHub'), icon: 'i-lucide-refresh-cw', run: checkGithub }] : []),
@@ -148,7 +150,16 @@ const remove = () => run(async () => { const yes = await removeTaskApi(props.car
         <a v-if="pr && prHidden" :href="pr.url" target="_blank" rel="noopener" class="board-chip task-pr" data-testid="task-pr-head">{{ linkLabel(pr) }} <UIcon name="i-lucide-arrow-up-right" aria-hidden="true" /></a>
       </span>
     </template>
-    <div class="task-sheet" data-testid="task-sheet">
+    <div v-if="loading" class="task-sheet" role="status" aria-busy="true" :aria-label="tl('Loading')" data-testid="task-sheet-loading">
+      <USkeleton as="i" class="task-skel-line" style="width: 45%" />
+      <div class="segmented task-tabs" aria-hidden="true" style="--segment-count: 3">
+        <span v-for="n in 3" :key="n" class="task-skel-tab"><USkeleton as="i" class="task-skel-line" style="width: 50%" /></span>
+      </div>
+      <div class="task-panel" aria-hidden="true">
+        <USkeleton v-for="w in [92, 80, 64]" :key="w" as="i" class="task-skel-line" :style="{ width: `${w}%` }" />
+      </div>
+    </div>
+    <div v-else class="task-sheet" data-testid="task-sheet">
       <div class="task-sheet-top">
         <TaskReplied v-if="card.replied" :replied="card.replied" />
         <p v-if="status" class="task-status" :class="status.tone" data-testid="task-status">{{ tl(status.text) }}</p>
@@ -162,7 +173,7 @@ const remove = () => run(async () => { const yes = await removeTaskApi(props.car
         <div class="task-sheet-actions">
           <StepButton v-if="stepAbove" :card="card" :busy="busy" :loading="pressing" @press="press" />
           <UButton v-if="!todo && canStart(card) && !waitsFor?.length" color="primary" size="xl" icon="i-lucide-play" :loading="busy" data-testid="task-start" @click="start">{{ card.sameFiles ? tl('Start anyway') : tl('Start', 'Lancer') }}</UButton>
-          <UButton v-if="failedAction" :color="fixFirst(card, todo) ? 'neutral' : 'primary'" :variant="fixFirst(card, todo) ? 'outline' : 'solid'" size="xl" icon="i-lucide-rotate-ccw" :loading="busy" data-testid="task-retry" @click="press">{{ tl('Try again', 'Réessayer') }}</UButton>
+          <UButton v-if="failedAction && tab !== 'todo'" :color="fixFirst(card, todo) ? 'neutral' : 'primary'" :variant="fixFirst(card, todo) ? 'outline' : 'solid'" size="xl" icon="i-lucide-rotate-ccw" :loading="busy" data-testid="task-retry" @click="press">{{ tl('Try again', 'Réessayer') }}</UButton>
           <AgentButton v-if="!card.archived" :card="card" :primary="todo === 'ask'" />
           <UButton v-if="card.parked?.room && !card.stopped" color="primary" size="xl" icon="i-lucide-play" :loading="busy" :title="tl(`Paused for room on ${card.parked.room}: ${card.parked.need}`)" data-testid="task-room-resume" @click="resume('continue')">{{ tl('Resume now') }}</UButton>
           <UButton v-if="canStop(card) && agentRuns(card) && !confirmStop" color="error" variant="outline" size="xl" icon="i-lucide-square" data-testid="task-stop" @click="confirmStop = true">{{ tl('Stop', 'Arrêter') }}</UButton>
@@ -213,7 +224,7 @@ const remove = () => run(async () => { const yes = await removeTaskApi(props.car
 
       <div id="task-panel" class="task-panel" role="tabpanel" :aria-labelledby="`task-tab-${tab}`" data-testid="task-panel">
         <TaskTodo v-if="tab === 'todo' && todo" :card="card" :kind="todo" :pane="pane" :busy="busy" :pressing="pressing" :refused="refused" :failed="!!error || !!refused" :waits-for="waitsFor" :step-above="stepAbove"
-          @press="press" @start="start" @resume="resume" @decide="decide" @back="sendBack" @review="restartReview" @worker="startWorker" @ask="askCoordinator" @fix="askFix" @comments="picked = 'comments'" />
+          @press="press" @start="start" @resume="resume" @decide="decide" @back="sendBack" @review="restartReview" @worker="startWorker" @ask="askCoordinator" @fix="askFix" @continue="continueModel" @comments="picked = 'comments'" />
         <template v-else-if="tab === 'description'">
           <!-- eslint-disable-next-line vue/no-v-html -- HTML sanitized by DOMPurify (utils/markdown.ts) -->
           <div v-if="descHtml" class="md-body task-md" data-testid="task-description" @click="onDescClick" v-html="descHtml" />
@@ -261,6 +272,9 @@ const remove = () => run(async () => { const yes = await removeTaskApi(props.car
 .task-sheet-top { display: flex; flex-direction: column; gap: 10px; flex: none; }
 .task-sheet p { margin: 0; }
 .task-tabs { flex: none; }
+.task-skel-line { display: block; height: 12px; }
+.task-skel-tab { display: flex; justify-content: center; align-items: center; min-height: 34px; }
+.task-skel-tab + .task-skel-tab { border-left: 1px solid var(--line); }
 .task-status { font-size: 13px; overflow-wrap: anywhere; color: var(--muted); }
 .task-status.wait { color: var(--working); }
 .task-status.bad { color: var(--danger); }

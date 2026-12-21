@@ -76,6 +76,16 @@ export const SHORTCUTS: readonly Shortcut[] = [
   { id: 'help', mods: [], anyShift: true, key: '?', fields: 'none', terminal: false, overlay: true, kbds: ['?'] },
 ]
 
+// The handler's Mac test: ⌘ is Mod on an Apple browser, an iPad asking for the mobile
+// site (iPhone user agent) included.
+export const isMacAgent = (ua: string) => /Macintosh|Mac OS X|iPhone|iPad/.test(ua)
+// Nuxt UI draws ⌘ for 'meta' only with "Macintosh;" in the user agent: name the Mac
+// keys outright when the handler takes ⌘.
+const MAC_KBDS: Record<string, string> = { meta: 'command', alt: 'option', ctrl: 'control' }
+export function platformKbds(kbds: string[], mac: boolean): string[] {
+  return mac ? kbds.map(k => MAC_KBDS[k] ?? k) : kbds
+}
+
 export function tableKbds(table: readonly Shortcut[], id: ShortcutId): string[] {
   return table.find(s => s.id === id)!.kbds
 }

@@ -1,0 +1,39 @@
+     ~/project
+
+  Tip: Use the desktop app. Run codex app to open it. It installs automatically if needed.
+
+
+› Test of the async question tool, do not touch any file. First call request_user_input_async once with two
+  questions: "Which fruit do you prefer?" options ["Apple","Pear","Banana"], and "Which drink do you prefer?"
+  options ["Tea","Coffee"]. Then, without waiting for the answer, run the shell command: sleep 150. Then say
+  done.
+
+
+• I’ll ask both questions, run the sleep command, then say done. I won’t touch any files.
+
+• Which fruit do you prefer?
+
+  • Apple
+  • Pear
+  • Banana
+
+  Which drink do you prefer?
+
+  • Tea
+  • Coffee
+
+⚠ Heads up, you have less than 50% of your 5h limit left. Run /status for a breakdown.
+
+• Working (0s • esc to interrupt)
+
+• Queued follow-up inputs
+
+  1 of 2
+  Which fruit do you prefer?
+
+  › 1. Apple
+    2. Pear
+    3. Banana
+    4. Other
+
+  enter submit   ⌃] skip   ⇧→ main prompt   ⇧← next question

@@ -25,8 +25,9 @@ export function useRowMenu() {
       pointerdown(e: PointerEvent) {
         pointerType = e.pointerType
         target = { items, title }
-        // A link inside the row keeps its own tap.
-        if (sheetMenus.value && !(e.target as Element | null)?.closest?.('a')) lp.down(e)
+        // A link inside the row keeps its own tap, an element that marks its
+        // press (defaultPrevented: a coordinator's chip) its own long press.
+        if (sheetMenus.value && !e.defaultPrevented && !(e.target as Element | null)?.closest?.('a')) lp.down(e)
       },
       pointermove: lp.move,
       pointerup: lp.cancel,
@@ -34,7 +35,7 @@ export function useRowMenu() {
       selectstart: (e: Event) => e.preventDefault(),
       // A finger's contextmenu (Android long press) is left to the long press.
       contextmenu(e: MouseEvent) {
-        if (!sheetMenus.value) return
+        if (!sheetMenus.value || e.defaultPrevented) return
         e.preventDefault()
         if (pointerType === 'touch' || pointerType === 'pen') return
         target = { items, title }

@@ -26,7 +26,8 @@ sidebar's *New* sheet › *Project* with its *Project | Workspace* switch on
 - its **tab group** (optional): the home tab group it belongs to;
 - its **machines and root folders**: each machine it runs on, with the root
   folder there under which the repositories are cloned (`~/work`). The first
-  one checked is its home; its root must exist there. Nothing is cloned for you.
+  one checked is its home, marked *Home* in the list, wherever it sits there;
+  its root must exist there. Nothing is cloned for you.
   *Browse* beside a root opens that machine's folders (from the typed folder
   when it exists, else the machine's home) to pick it; it is disabled while
   the machine is offline. From the New sheet, the sheet's machine is checked

@@ -13,14 +13,20 @@ import { pmDir } from './pmHome'
 
 type Deps = Pick<PmLaunchDeps, 'call'>
 
+// A terminal's machine (its address's) and the processes it started: its shell's
+// tree and process groups (none when they could not be read).
+export async function terminalProcs(deps: Deps, terminal: string) {
+  const on = terminal.includes('/') ? terminal.split('/')[0] : undefined
+  const pid = (await deps.call<{ pid?: number }>('terminal.get', { terminal }, 3000).catch(() => null))?.pid
+  const ps = typeof pid === 'number' ? await exec(deps, on, PROCS_SCRIPT, [], undefined, 15).catch(() => null) : null
+  return { on, pids: ps?.code === 0 ? groupTargets(parseProcs(ps.out), pid!) : [] }
+}
+
 // Ends a terminal and every process it started: its shell's pid read first
 // (killing the terminal re-parents them), TERM then KILL after 3 s. Throws
 // what terminal.kill throws, the processes killed all the same.
 export async function killTerminal(deps: Deps, terminal: string) {
-  const on = terminal.includes('/') ? terminal.split('/')[0] : undefined // the address's machine
-  const pid = (await deps.call<{ pid?: number }>('terminal.get', { terminal }, 3000).catch(() => null))?.pid
-  const ps = typeof pid === 'number' ? await exec(deps, on, PROCS_SCRIPT, [], undefined, 15).catch(() => null) : null
-  const pids = ps?.code === 0 ? groupTargets(parseProcs(ps.out), pid!) : []
+  const { on, pids } = await terminalProcs(deps, terminal)
   try { await deps.call('terminal.kill', { terminal }, 15000) }
   finally { if (pids.length) await exec(deps, on, KILL_SCRIPT, pids.map(String), undefined, 15).catch(() => {}) }
 }

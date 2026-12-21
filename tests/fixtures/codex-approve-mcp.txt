@@ -1,0 +1,8 @@
+Field 1/1
+Allow the probe MCP server to run tool "stamp"?
+note: hello
+
+› 1. Allow   Run the tool and continue
+  2. Cancel  Cancel this tool call
+
+enter to submit | esc to cancel

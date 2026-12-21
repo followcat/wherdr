@@ -20,9 +20,9 @@ import { uploadNames } from '../../shared/queuedMatch'
 import { writeJsonAtomicSync } from './atomicWrite'
 import { DATA_DIR } from './env'
 import { HerdrError } from './herdr'
-import type { QueuedMessage } from '../../shared/types'
+import type { PastedSpan, QueuedMessage } from '../../shared/types'
 
-export interface DeliveredRecord { id: string, terminal: string, hash: string, textHash?: string, at: number, state?: 'sending' }
+export interface DeliveredRecord { id: string, terminal: string, hash: string, textHash?: string, at: number, state?: 'sending', endedAt?: number, pastedAt?: number }
 // `required`: a failed write throws (the note before a paste), else it is only lost after a restart.
 export interface DeliveredStore { load: () => unknown, save: (list: DeliveredRecord[], required?: boolean) => void }
 
@@ -60,7 +60,9 @@ export function createDelivered(store?: DeliveredStore, now = Date.now) {
     return list
   }
   const put = (terminal: string, id: string, text: string, sending: boolean) => {
-    const r: DeliveredRecord = { id, terminal, hash: hashOf(text.trim()), textHash: exactHashOf(text), at: now(), ...(sending ? { state: 'sending' as const } : {}) }
+    // A receipt keeps when its paste started (the `sending` record's time).
+    const was = list.findLast(x => x.id === id && x.state === 'sending')
+    const r: DeliveredRecord = { id, terminal, hash: hashOf(text.trim()), textHash: exactHashOf(text), at: now(), ...(sending ? { state: 'sending' as const } : was ? { pastedAt: was.at } : {}) }
     const next = [...fresh().filter(x => x.id !== id), r].slice(-DELIVERED_MAX)
     // Not on disk, a restart would forget it was pasted: nothing is typed.
     if (sending) {
@@ -91,6 +93,30 @@ export function createDelivered(store?: DeliveredStore, now = Date.now) {
     },
     // All of them: a device back after many sends still drops its records.
     ids: (terminal: string) => sent().filter(r => r.terminal === terminal).map(r => r.id),
+    // Pasted, its send ended with no receipt: the app may count its photos as
+    // Claude's images in the transcript (pendingQueue.ts landedIn). `running`:
+    // the ids still being sent, not ended yet.
+    // With the time its paste started (`from`) and its send ended (`to`), no
+    // margin after it (a screenshot typed in the terminal just after it is
+    // another message), cut at any later paste noted here. In between, wherdr's
+    // other writers wait for this send's turn (terminalTurns.ts), and text
+    // typed at the computer goes into a field that holds this paste. One whose end is unknown (a restart
+    // mid-send) is not listed: its paste may have stayed in the field for
+    // anything after it, so it stays "Not confirmed".
+    pasted: (terminal: string, running: (id: string) => boolean = () => false): PastedSpan[] => {
+      const mine = fresh().filter(r => r.terminal === terminal)
+      return mine.filter(r => r.state === 'sending' && r.endedAt !== undefined && !running(r.id)).map((r) => {
+        const next = Math.min(...mine.filter(x => x !== r).map(x => x.pastedAt ?? x.at).filter(t => t > r.at))
+        return { id: r.id, from: r.at, to: Math.min(r.endedAt!, next) }
+      })
+    },
+    // Its send is over: one still `sending` (no receipt) keeps when it ended.
+    end(id: string) {
+      const r = list.findLast(x => x.id === id)
+      if (!r || r.state !== 'sending' || r.endedAt !== undefined) return
+      list = list.map(x => (x === r ? { ...x, endedAt: now() } : x))
+      store?.save(list)
+    },
     // When the same text last went to this terminal, if it did.
     sentAt: (terminal: string, text: string) => {
       const h = hashOf(text.trim())

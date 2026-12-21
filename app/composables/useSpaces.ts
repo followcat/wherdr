@@ -10,6 +10,7 @@ import { leadPane } from '#shared/spaces'
 import { sameTabBody } from '#shared/coreTabMap'
 import { HERDR_AGENT_KINDS } from '#shared/launchableAgents'
 import { herdrPaneId, paneIdLine } from '~/utils/paneId'
+import { newTerminalSize } from '~/utils/viewerGrid'
 
 // "New tab" in this space: the "New agent" sheet only creates it on "Launch".
 export const newTabSpace = ref<string | null>(null)
@@ -26,7 +27,7 @@ export function newTab(workspaceId: string) {
 async function quickTab(body: Record<string, unknown>) {
   const stay = whileHere()
   try {
-    const r = await api<{ pane_id: string }>('/api/agents', body)
+    const r = await api<{ pane_id: string }>('/api/agents', { ...body, ...newTerminalSize() })
     toast(t('Tab created'))
     stay(() => navigateTo(panePath(r.pane_id)))
   }
@@ -38,6 +39,7 @@ async function quickTab(body: Record<string, unknown>) {
 // whose folder is unknown; off offline.
 export const splitAgentPane = ref<Pane | null>(null)
 const splitOff = (p: Pane) => offlineView.value || (p.machine ? machineInfo(p.machine)?.status !== 'online' : false)
+export const canSplit = (p: Pane) => Boolean(sameTabBody(p, [])) && !splitOff(p)
 export function splitItems(p: Pane): MenuItem[] {
   if (!sameTabBody(p, [])) return []
   const disabled = splitOff(p)
@@ -58,14 +60,25 @@ export function splitPane(p: Pane, dir: SplitDir, cwd?: string, run?: string): b
 }
 async function split(p: Pane, body: Record<string, unknown>, dir: SplitDir) {
   haptic()
-  try { splitDone(p, await api<SplitResult>('/api/agents', body), dir) }
+  const stay = whileHere()
+  try { splitDone(p, await api<SplitResult>('/api/agents', { ...body, ...newTerminalSize(dir) }), dir, stay) }
   catch (err) { toast((err as Error).message, true) }
 }
 export type SplitResult = { pane_id: string, tab_id: string, address?: string }
-// The new terminal `r`, created beside `p`: into the split tree, then the tab view on it.
-export function splitDone(p: Pane, r: SplitResult, dir: SplitDir) {
+// The new terminal `r`, created beside `p`: into the split tree, then the tab view
+// on it, unless the user went elsewhere while it was being created (`stay`).
+// `alone`: its own conversation instead (a phone asking in a new agent).
+export function splitDone(p: Pane, r: SplitResult, dir: SplitDir, stay: ReturnType<typeof whileHere>, alone = false) {
   if (r.address) addSplit(r.tab_id, p, r.address, dir)
-  navigateTo({ path: tabPath(r.tab_id), query: { pane: r.pane_id } })
+  stay(() => navigateTo(alone ? panePath(r.pane_id) : { path: tabPath(r.tab_id), query: { pane: r.pane_id } }))
+}
+// "New agent" on a passage selected in a reply: the sheet in quote mode, beside
+// that pane (its machine, folder and program), the first message holding the
+// quote (shared/reference.ts quoteForNewAgent). Nothing starts before Launch.
+export const newAgentQuote = ref<string | null>(null)
+export function quoteToNewAgent(p: Pane, text: string) {
+  newAgentQuote.value = text
+  splitWithAgent(p)
 }
 export function splitWithAgent(p: Pane) {
   haptic()

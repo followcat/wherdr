@@ -5,9 +5,11 @@
 import { HerdrError } from './herdr'
 import { PATH_SETUP, machineOn, type CoreAdminDeps } from './coreCreate'
 import { exec } from './pmLaunch'
+import { budgeted } from './ghBudget'
 import { refreshGit } from './pmFolder'
 import type { PmStore } from './pmStore'
 import type { Project } from '../../shared/pm/project'
+import { RATE_LIMITED } from '../../shared/pm/actions'
 import { apiUrl, ownLeakCheck, parseRemote, visibilityFromApi, visibilityFromGh, type Visibility } from '../../shared/pm/visibility'
 
 type Deps = CoreAdminDeps & { store: PmStore }
@@ -16,7 +18,8 @@ const SEP = '--wherdr-leak--'
 // The remote's URL (origin, else the first one), then gh's answer when gh is
 // there and logged in. Only a missing folder fails: gh's own failure (absent,
 // logged out, not a GitHub remote) leaves the host's API to answer.
-// PATH_SETUP: gh from Homebrew, as a login shell would find it.
+// PATH_SETUP: gh from Homebrew, as a login shell would find it. It runs
+// within GitHub's shared budget (ghBudget.ts), like the engine's gh scripts.
 export const REMOTE_SCRIPT = `${PATH_SETUP}
 cd "$1" 2>/dev/null || exit 1
 r=$(git remote | grep -qx origin && echo origin || git remote | head -n 1)
@@ -27,8 +30,9 @@ command -v gh >/dev/null 2>&1 && GH_PROMPT_DISABLED=1 gh repo view "$u" --json v
 exit 0`
 
 export async function detectVisibility(deps: CoreAdminDeps, p: Pick<Project, 'machine' | 'path'>, fetcher: typeof fetch = fetch): Promise<Visibility> {
-  const r = await exec(deps, machineOn(deps, p.machine).on, REMOTE_SCRIPT, [p.path])
-  if (r.code !== 0) throw new HerdrError('core', 'Could not read the project\'s git remote')
+  const on = machineOn(deps, p.machine).on
+  const r = await budgeted((script, args) => exec(deps, on, script, args), on)(REMOTE_SCRIPT, [p.path])
+  if (r.code !== 0) throw new HerdrError('core', RATE_LIMITED.test(r.out) ? 'GitHub rate limit: try again later' : 'Could not read the project\'s git remote')
   const [url = '', ...gh] = r.out.split('\n')
   const remote = parseRemote(url)
   if (!remote) return 'unknown'

@@ -82,17 +82,17 @@ describe('documentation entry points', () => {
     expect(readme).toContain('(docs/README.md)')
   })
 
-  it('presents the current demo as an animated README hero with alternative text', () => {
+  it('shows a light still hero linking to the live demo, and the animated tour as a link', () => {
     const readme = read('../README.md')
-    // The animated demo replaces the former static desktop screenshot.
-    const hero = readme.match(/<img\s+src="(assets\/wherdr-readme\.webp)"[^>]*\balt="([^"]+)"/)
+    const hero = readme.match(/<a href="https:\/\/wherdr\.dev\/demo\/"><img\s+src="(assets\/[\w-]+\.png)"[^>]*\balt="([^"]+)"/)
     expect(hero).not.toBeNull()
     expect(hero![2]!.length).toBeGreaterThan(20)
-    const webp = readFileSync(new URL(`../${hero![1]}`, import.meta.url))
-    expect(webp.toString('ascii', 0, 4)).toBe('RIFF')
-    expect(webp.toString('ascii', 8, 12)).toBe('WEBP')
-    expect(webp.includes(Buffer.from('ANIM'))).toBe(true)
-    expect(webp.includes(Buffer.from('ANMF'))).toBe(true)
+    const png = readFileSync(new URL(`../${hero![1]}`, import.meta.url))
+    expect(png.toString('ascii', 1, 4)).toBe('PNG')
+    expect(png.length).toBeLessThan(300 * 1024)
+    const tour = readme.match(/href="(assets\/wherdr-readme\.webp)"/)
+    expect(tour).not.toBeNull()
+    expect(readFileSync(new URL(`../${tour![1]}`, import.meta.url)).includes(Buffer.from('ANMF'))).toBe(true)
   })
 
   it('indexes every documentation page', () => {

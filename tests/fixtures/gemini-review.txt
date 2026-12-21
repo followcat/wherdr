@@ -1,0 +1,17 @@
+✦ I will ask you a few questions first.
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Answer Questions                                                                                 │
+│                                                                                                  │
+│ ← ✓ DB │ ✓ Feat │ ✓ API │ ≡ Review →                                                             │
+│                                                                                                  │
+│ Review your answers:                                                                             │
+│                                                                                                  │
+│ DB → SQLite                                                                                      │
+│ Feat → Auth, Search                                                                              │
+│ API → No                                                                                         │
+│                                                                                                  │
+│ Enter to submit · Tab/Shift+Tab to edit answers · Esc to cancel                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ ~/project (main)                      no sandbox                       gemini-3-pro-preview

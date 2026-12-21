@@ -3,6 +3,10 @@
 // add one over SSH (like `hc machine add`). The machine must already accept this
 // host's SSH login: wherdr never asks for a password nor installs anything.
 import { hasPort } from '#shared/coreCapabilities'
+import { compareVersions } from '#shared/updates'
+// Soft minimum: wherdr detects features, never refuses a core, but 0.1.23 fixes
+// what older ones get wrong (dropped output, slow reads, a 60 s send stall).
+const SUGGESTED_CORE = '0.1.23'
 const target = ref('')
 const name = ref('')
 const adding = ref(false)
@@ -25,13 +29,17 @@ const remote = computed(() => machines.value.filter(m => !m.local && !gone.value
 }))
 // This machine first, then the others; memory rows follow the machines' keys.
 const cards = computed(() => [
-  { key: machines.value.find(m => m.local)?.key ?? '', label: hostLabel.value || t('This machine'), local: true, status: 'online' as const, error: null },
+  { key: machines.value.find(m => m.local)?.key ?? '', label: hostLabel.value || t('This machine'), local: true, status: 'online' as const, error: null,
+    ...(status.value?.lingerOff !== undefined ? { lingerOff: status.value.lingerOff } : {}) },
   ...remote.value,
 ])
 onMounted(loadMemory)
 watch(() => machines.value.map(m => m.key).join(), (_now, before) => { if (before !== undefined) loadMemory() })
 
+// Each opening of the Add sheet: a slow Add from a sheet since closed never closes or marks the one opened after it.
+let openSeq = 0
 function openAdd() {
+  openSeq++
   target.value = ''
   name.value = ''
   step.value = 'form'
@@ -48,18 +56,19 @@ async function add() {
   adding.value = true
   addError.value = ''
   const before = new Set(machines.value.map(m => m.key))
+  const run = openSeq
   try {
     await api('/api/machine/add', { target: target.value.trim(), ...(name.value.trim() ? { name: name.value.trim() } : {}) })
     toast(t('Connected'))
-    addOpen.value = false
+    if (run === openSeq) addOpen.value = false
     await loadConfig()
     fresh.value = machines.value.find(m => !before.has(m.key))?.key ?? ''
     setTimeout(() => { fresh.value = '' }, 6000)
-  } catch (err) { addError.value = (err as Error).message }
+  } catch (err) { if (run === openSeq) addError.value = (err as Error).message }
   finally { adding.value = false }
 }
 const renaming = ref('')
-const status = ref<{ version: string, uptimeMs: number, live: number, name: string | null, hostPort: boolean | null } | null>(null)
+const status = ref<{ version: string, uptimeMs: number, live: number, name: string | null, hostPort: boolean | null, lingerOff?: string } | null>(null)
 // `user@host:2222` only when the core says it takes a port (unknown: let it try).
 const noPort = computed(() => status.value?.hostPort === false)
 const portRefused = computed(() => noPort.value && hasPort(target.value))
@@ -72,6 +81,7 @@ function upFor(ms: number) {
   return h < 48 ? `${h} h` : tl(`${Math.floor(h / 24)} days`, `${Math.floor(h / 24)} jours`)
 }
 const coreLine = computed(() => status.value ? tl(`Core ${status.value.version} · running for ${upFor(status.value.uptimeMs)}`, `Core ${status.value.version} · en marche depuis ${upFor(status.value.uptimeMs)}`) : '')
+const oldCore = computed(() => Boolean(status.value?.version) && compareVersions(status.value!.version, SUGGESTED_CORE) < 0)
 async function loadStatus() { status.value = await api<NonNullable<typeof status.value>>('/api/machine/core').catch(() => null) }
 onMounted(loadStatus)
 async function rename(key: string, name: string) {
@@ -130,7 +140,7 @@ async function reconnect(key: string) {
     <p v-if="error" class="form-error" role="alert">{{ t(error) }}</p>
     <p v-if="memoryError" class="form-error" role="alert">{{ memoryError }}</p>
     <p class="muted settings-hint">{{ memoryHint() }}</p>
-    <p v-if="coreLine" class="mono-label core-line" data-testid="core-line">{{ coreLine }}</p>
+    <p v-if="coreLine" class="mono-label core-line" data-testid="core-line">{{ coreLine }}<span v-if="oldCore" class="core-old" data-testid="core-old"> · {{ tl(`older than ${SUGGESTED_CORE}, update it`) }}</span></p>
     <AppSheet v-model:open="addOpen" :title="t('Add machine')">
       <form v-if="step === 'form'" id="machine-add-form" class="sheet-form" data-testid="machine-add-form" @submit.prevent="review">
         <label class="field-label" for="machineTarget">{{ t('SSH target') }}</label>
@@ -168,6 +178,7 @@ async function reconnect(key: string) {
 .machine-list { display: grid; gap: 8px; margin-top: 12px; }
 .core-machines .machine-list + .form-error { margin-top: 12px; }
 .core-line { margin-top: 8px; }
+.core-old { color: var(--ochre); }
 .machine-card.fresh { box-shadow: inset 0 0 0 2px var(--accent); transition: box-shadow .3s; }
 .add-summary { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px 16px; align-items: baseline; margin: 0 0 16px; }
 .add-summary dt, .add-summary dd { margin: 0; }

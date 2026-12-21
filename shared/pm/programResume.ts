@@ -90,14 +90,19 @@ export function withResume(o: { program: Resumable, setup: string, start: string
 export type KeptTerminal = LabelledTerminal & Partial<Pick<CoreTerminal, 'reason' | 'foreground' | 'status'>>
 export const resumedByCore = <T extends LabelledTerminal>(worker: Pick<Run, 'id'>, terminals: T[], install: string) =>
   terminals.find(x => x.labels?.[LABEL.install] === install && x.labels[LABEL.run] === worker.id && x.state !== 'finished')
+// How long a kept terminal still lost to the restart is left to herdr-core,
+// counted from the first tick that sees it: past that, it never respawned it.
+export const KEPT_WAIT_MS = 5 * 60_000
 // What that kept terminal holds. 'wait': still lost to the restart (its reason
-// set), herdr-core respawns it shortly: start nothing yet. 'agent': the worker's
+// set), herdr-core respawns it shortly: start nothing yet (for KEPT_WAIT_MS:
+// `waited` ms so far; after that, a bare shell). 'agent': the worker's
 // program is in the foreground (a just-respawned agent may have no status yet),
 // or it reports a status. 'shell': herdr-core could not resume the program and
-// left a plain shell (reason null): the engine kills it and starts the worker.
+// left a plain shell (reason null, or still set past KEPT_WAIT_MS): the engine
+// kills it and starts the worker.
 const base = (w: string) => w.slice(w.lastIndexOf('/') + 1)
-export function keptHolds(worker: Pick<Run, 'program'>, t: KeptTerminal): 'wait' | 'agent' | 'shell' {
-  if (lostToRestart(t)) return 'wait'
+export function keptHolds(worker: Pick<Run, 'program'>, t: KeptTerminal, waited = 0): 'wait' | 'agent' | 'shell' {
+  if (lostToRestart(t)) return waited < KEPT_WAIT_MS ? 'wait' : 'shell'
   // argv[0], or the script a launcher runs (node …/codex).
   if (t.foreground?.argv?.slice(0, 2).some(w => base(w) === worker.program)) return 'agent'
   return t.status ? 'agent' : 'shell'

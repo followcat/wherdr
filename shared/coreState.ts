@@ -8,7 +8,12 @@ import { LABEL, waitOf } from './pm/run'
 import { CODEX_UPDATED_LABEL, codexInstalling } from './codexLaunch'
 import { canonicalCmdAgent, cmdProgramFromArgv } from './cmdAliases'
 
-export interface CoreMachine { id?: string; name: string; state: string; host?: string; why?: string }
+// keeps_running_after_logout / logout_linger_user: herdr-core 0.1.21+, false when
+// systemd stops the user's programs at logout (no linger); absent elsewhere.
+export interface CoreMachine { id?: string; name: string; state: string; host?: string; why?: string; keeps_running_after_logout?: boolean; logout_linger_user?: string }
+// What the machine sheet shows about logout: the user whose linger is off, '' when unknown.
+export const lingerOff = (m: { keeps_running_after_logout?: boolean; logout_linger_user?: string }) =>
+  m.keeps_running_after_logout === false ? { lingerOff: m.logout_linger_user ?? '' } : {}
 export interface CoreStateOptions {
   localKey?: string
   localBaseKey?: string
@@ -23,6 +28,9 @@ export interface CoreStateOptions {
 }
 // Lossless encoding keeps IDs stable across inventory order and core restarts.
 const key = (value: string) => Array.from(new TextEncoder().encode(value), b => b.toString(16).padStart(2, '0')).join('')
+// A machine's key, from its name: a renamed machine gets a new one (coreRenameMachine
+// moves what was kept under the old one).
+export const machineKey = key
 const KNOWN_AGENTS = ['claude', 'codex', 'omp', 'pi', 'devin', 'opencode', 'gemini', 'aider', 'agy', 'cline', 'hermes']
 const baseName = (c: string | null | undefined) => c?.split('/').pop() || undefined
 const canonical = (s: string) => s.replace(/^claude-code$/, 'claude').replace(/^gemini-cli$/, 'gemini')
@@ -63,6 +71,8 @@ export function coreState(terminals: CoreTerminal[], machines: CoreMachine[], do
         local: false,
         status: m.state === 'connected' ? 'online' : m.state === 'connecting' ? 'connecting' : 'offline',
         error: m.why ?? null,
+        ...(m.state === 'needs_login' ? { needsLogin: true as const } : {}),
+        ...lingerOff(m),
       }
     }),
   ] }

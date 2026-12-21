@@ -161,4 +161,34 @@ describe('Allow / Deny on a permission', () => {
       expect(saved).toMatchObject({ state: 'working', waitKind: undefined })
     } finally { await fs.rm(dir, { recursive: true, force: true }) }
   })
+
+  it('OpenCode: answers only the request the task shows, and forgets the API once the run ends', async () => {
+    const { answerPermission } = await import('../server/utils/pmPermission')
+    const { bindOpencodeTerminal, newOpencodeAccess, opencodeAt } = await import('../server/utils/opencodeApi')
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm-perm-'))
+    try {
+      const store = createPmStore(dir)
+      await store.setEnabled(true)
+      await fs.writeFile(store.files.projects, JSON.stringify({ v: 1, projects: [{ key: 'CO', name: 'CO', machine: '', path: '/src', addedAt: 1 }] }))
+      const t = await store.addTask({ project: 'CO', title: 'Fix', type: 'feature' })
+      const run = { id: 'oc1', task: t.id, role: 'worker' as const, program: 'opencode', model: 'm', machine: '', worktree: '/w', branch: 'b', instructions: '', terminal: 'h/oc', attempt: 1, state: 'running' as const, startedAt: 1 }
+      await store.saveRun(run)
+      // OpenCode now asks B; the board still shows A, answered in the terminal meanwhile.
+      const posts: string[] = []
+      newOpencodeAccess('oc1')
+      bindOpencodeTerminal('oc1', 'h/oc', async (_s, [method, , p]) => {
+        if (method === 'POST') posts.push(p!)
+        return { code: 0, out: method === 'POST' ? 'true' : JSON.stringify(p === '/permission' ? [{ id: 'per_B', permission: 'bash', patterns: ['rm -rf ~/project'] }] : []) }
+      })
+      const deps = { store, call: async () => ({}) } as unknown as Parameters<typeof answerPermission>[0]
+      await store.saveTask({ ...t, state: 'waiting', waitKind: 'permission', waiting: 'approve bash: npm test', waitAsk: 'per_A', run: 'oc1' })
+      await expect(answerPermission(deps, t.id, true)).rejects.toMatchObject({ code: 'stale' })
+      expect(posts).toEqual([])
+      await store.saveTask({ ...(await store.task(t.id))!, waiting: 'approve bash: rm -rf ~/project', waitAsk: 'per_B' })
+      expect(await answerPermission(deps, t.id, false)).toMatchObject({ state: 'working', waitAsk: undefined })
+      expect(posts).toEqual(['/permission/per_B/reply'])
+      await store.saveRun({ ...run, state: 'ended', endedBy: 'exit' })
+      expect(opencodeAt('h/oc')).toBeUndefined()
+    } finally { await fs.rm(dir, { recursive: true, force: true }) }
+  })
 })

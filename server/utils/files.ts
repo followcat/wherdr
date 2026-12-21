@@ -62,39 +62,6 @@ export function isVideo(name: string, head: Buffer) {
 const RESOLVE = `root=$(cd "$1" 2>/dev/null && pwd -P) || { echo "folder not found" >&2; exit 3; }
 under() { case "$1/" in "\${root%/}/"*) return 0 ;; esac; return 1; }`
 
-// NUL-separated: the physical root and folder, then "<d|f|o><l| > <name>" per
-// entry (folders first, so a cut keeps them; "+" when cut), then "=" and the
-// sizes of the plain files (not symlinks: their target may lie outside), one
-// `stat` for all. $4: the pane's folder, to open on it (root if outside).
-export const LIST_SCRIPT = `${RESOLVE}
-if [ -n "$4" ]; then
-  dir=$(cd "$4" 2>/dev/null && pwd -P) && under "$dir" || dir=$root
-else
-  dir=$(cd "$root" && cd -- "./$2" 2>/dev/null && pwd -P) || { echo "not found" >&2; exit 4; }
-  under "$dir" || { echo "outside" >&2; exit 5; }
-fi
-cd "$dir" || exit 4
-e=$(LC_ALL=C ls -A 2>&1 >/dev/null) || {
-  case "$e" in *"not permitted"*) [ "$(uname -s)" = Darwin ] && exit 8 ;; esac
-  echo "permission denied" >&2; exit 7
-}
-printf '%s\\0%s\\0' "$root" "$dir"
-max=$3; n=0
-set --
-for pass in d o; do
-  for f in * .[!.]* ..?*; do
-    [ -e "$f" ] || [ -L "$f" ] || continue
-    if [ -d "$f" ]; then t=d; elif [ -f "$f" ]; then t=f; else t=o; fi
-    if [ "$pass" = d ]; then [ "$t" = d ] || continue; else [ "$t" != d ] || continue; fi
-    n=$((n + 1)); [ "$n" -gt "$max" ] && { printf '+\\0'; break 2; }
-    if [ -L "$f" ]; then l=l; else l=' '; [ "$t" = f ] && set -- "$@" "$f"; fi
-    printf '%s%s %s\\0' "$t" "$l" "$f"
-  done
-done
-printf '=\\0'
-[ "$#" -gt 0 ] || exit 0
-if stat -f %z / >/dev/null 2>&1; then stat -f %z -- "$@"; else stat -c %s -- "$@"; fi 2>/dev/null
-exit 0`
 
 // Folders and files never read (see the top): resolved on the machine itself.
 // ~/wherdr/data: a v2 install's data folder (its auth.json), next to v3's.
@@ -138,6 +105,68 @@ const PROTECTED = `protected_path() {
   done
   return 1
 }`
+
+// The last names of the protected paths: an entry by one of these names is checked.
+const PROTECTED_NAMES = [...new Set([...PROTECTED_HOME, ...PROTECTED_HOME_FILES, ...PROTECTED_FILES, CORE_STATE, path.resolve(DATA_DIR)].map(p => path.posix.basename(p)))]
+
+// NUL-separated: the physical root and folder, then "<d|f|o><l| > <name>" per
+// entry (folders first, so a cut keeps them; "+" when cut), then "=" and the
+// sizes of the plain files (not symlinks: their target may lie outside), one
+// `stat` for all. $4: the pane's folder, to open on it (root if outside).
+// A protected folder is refused (exit 9) and a protected entry left out: a
+// name ending a protected path (or a resolved protected folder's) is checked,
+// and a symlink once resolved, so the listing costs no fork per plain entry.
+export const LIST_SCRIPT = `${RESOLVE}
+${PROTECTED}
+if [ -n "$4" ]; then
+  dir=$(cd "$4" 2>/dev/null && pwd -P) && under "$dir" || dir=$root
+else
+  dir=$(cd "$root" && cd -- "./$2" 2>/dev/null && pwd -P) || { echo "not found" >&2; exit 4; }
+  under "$dir" || { echo "outside" >&2; exit 5; }
+fi
+! protected_path "$dir" || { echo "protected" >&2; exit 9; }
+cd "$dir" || exit 4
+pnames=/${PROTECTED_NAMES.join('/')}/
+for pp in ${PROTECTED_HOME.map(d => `"$HOME/${d}"`).join(' ')} ${shq(path.resolve(DATA_DIR))} "$HOME/${CORE_STATE}"; do
+  pd=$(cd "$pp" 2>/dev/null && pwd -P) && pnames="$pnames\${pd##*/}/"
+done
+real_path() {
+  [ -d "$1" ] && { (cd "$1" 2>/dev/null && pwd -P); return; }
+  rp=$1; ri=0
+  while [ -L "$rp" ] && [ "$ri" -lt 40 ]; do
+    ri=$((ri + 1)); rt=$(readlink -- "$rp") || return 1
+    case "$rt" in /*) rp=$rt ;; *) rp="\${rp%/*}/$rt" ;; esac
+    rd=\${rp%/*}; rd=$(cd -P -- "\${rd:-/}" 2>/dev/null && pwd -P) || return 1
+    rp="\${rd%/}/\${rp##*/}"
+  done
+  printf '%s' "$rp"
+}
+hidden() {
+  if [ -L "$1" ]; then rp=$(real_path "$dir/$1") && protected_path "$rp"; return; fi
+  case "$pnames" in */"$1"/*) protected_path "$dir/$1" ;; *) return 1 ;; esac
+}
+e=$(LC_ALL=C ls -A 2>&1 >/dev/null) || {
+  case "$e" in *"not permitted"*) [ "$(uname -s)" = Darwin ] && exit 8 ;; esac
+  echo "permission denied" >&2; exit 7
+}
+printf '%s\\0%s\\0' "$root" "$dir"
+max=$3; n=0
+set --
+for pass in d o; do
+  for f in * .[!.]* ..?*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    if [ -d "$f" ]; then t=d; elif [ -f "$f" ]; then t=f; else t=o; fi
+    if [ "$pass" = d ]; then [ "$t" = d ] || continue; else [ "$t" != d ] || continue; fi
+    ! hidden "$f" || continue
+    n=$((n + 1)); [ "$n" -gt "$max" ] && { printf '+\\0'; break 2; }
+    if [ -L "$f" ]; then l=l; else l=' '; [ "$t" = f ] && set -- "$@" "$f"; fi
+    printf '%s%s %s\\0' "$t" "$l" "$f"
+  done
+done
+printf '=\\0'
+[ "$#" -gt 0 ] || exit 0
+if stat -f %z / >/dev/null 2>&1; then stat -f %z -- "$@"; else stat -c %s -- "$@"; fi 2>/dev/null
+exit 0`
 
 // The file $2 resolved under the root into $f, then opened on fd 3 ($5 = 1:
 // protected files too).
@@ -273,6 +302,7 @@ export async function rootOf(m: Machine, cwd: string, signal?: AbortSignal) {
 // `rel` null: the pane's own folder (the root when it lies outside).
 export async function listFiles(m: Machine, cwd: string, rel: string | null, opts: { max?: number } = {}): Promise<FilesListing> {
   const root = await rootOf(m, cwd)
+  if (rel !== null) refuseProtected(m, path.posix.join(root, cleanRelative(rel)))
   const args = rel === null ? [root, '', String(opts.max ?? MAX_ENTRIES), cwd] : [root, cleanRelative(rel), String(opts.max ?? MAX_ENTRIES)]
   const out = parseListing(await run(m, LIST_SCRIPT, args))
   const rp = path.posix.relative(out.root, out.dir)

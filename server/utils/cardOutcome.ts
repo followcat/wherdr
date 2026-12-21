@@ -4,7 +4,7 @@
 import { programRuns, type CoreTerminal } from '../../shared/coreInventory'
 import { cardNote } from '../../shared/uiActions'
 import type { CoreAdminDeps } from './coreCreate'
-import { noteTurn } from './pmCoordinator'
+import { noteTurn } from './coordinatorTurn'
 import type { CoordinatorRecord, PmStore } from './pmStore'
 
 export const CARD_NOTES_KEPT = 20

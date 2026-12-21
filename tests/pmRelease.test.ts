@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createPmStore } from '../server/utils/pmStore'
-import { startTask, type PmLaunchDeps } from '../server/utils/pmLaunch'
+import { sessionNow, startTask, type PmLaunchDeps } from '../server/utils/pmLaunch'
 import { releaseIdle, reviveWorker, wakeReleased } from '../server/utils/pmRelease'
 import { chatPolled, forgetTalk, userWrote } from '../server/utils/pmTalk'
 import { advanceTick } from '../server/utils/pmAdvance'
@@ -150,6 +150,7 @@ describe('release and restart on the server', () => {
       calls.push([method, p])
       if (method === 'machine.exec') {
         const [, , script, , ...args] = p.argv as string[]
+        if (args[0]?.includes('/.wherdr-tmp/session-')) return { code: 0, stdout: Buffer.from(files[args[0]] ?? '').toString('base64') }
         if (script!.includes('command -v')) return { code: 0, stdout: Buffer.from('claude').toString('base64') }
         if (script!.includes('$HOME')) return { code: 0, stdout: Buffer.from('/home/u').toString('base64') }
         if (p.input) files[args[0]!] = Buffer.from(p.input as string, 'base64').toString()
@@ -227,8 +228,14 @@ describe('release and restart on the server', () => {
     expect(files['/home/u/.wherdr/pm/tasks/WH-1/instructions.md']).toMatch(/## Handover[\s\S]*idle for 15 minutes/)
   })
 
-  it('opening a released worker starts it again with its conversation, sending it nothing', async () => {
-    const { store, calls, deps } = await setup()
+  it('opening a released worker starts it again with its conversation, the one its hook wrote down after a /clear, sending it nothing', async () => {
+    const { store, calls, files, deps } = await setup()
+    const first = calls.find(c => c[0] === 'terminal.run')![1]
+    expect(String(first.line)).toContain("'--settings' '{\"hooks\"")
+    const file = (first.env as Record<string, string>).WHERDR_SESSION_FILE!
+    expect(file).toBe(`/home/u/.wherdr/pm/worktrees/WH-1/.wherdr-tmp/session-${(await store.runs())[0]!.id}`)
+    const cleared = '0b5c7c4e-1f2a-4d3b-9c8d-7e6f5a4b3c2d'
+    files[file] = `${cleared}\n`
     await releaseIdle(deps, 0)
     await expect(wakeReleased(deps, 'WH-1')).rejects.toThrow('not released')
     expect(await releaseIdle(deps, RELEASE_IDLE_MS)).toEqual(['WH-1'])
@@ -237,8 +244,16 @@ describe('release and restart on the server', () => {
     const t = await wakeReleased(deps, 'WH-1')
     expect(t.state).toBe('working')
     const line = String(calls.filter(c => c[0] === 'terminal.run')[1]![1].line)
-    expect(line.endsWith(`'--resume' '${ended.session}'`)).toBe(true)
+    expect(line.endsWith(`'--resume' '${cleared}'`)).toBe(true)
     expect(t.log!.at(-1)!.text).toBe('started the worker again in its worktree: the user opened its conversation')
+  })
+
+  it('a worker\'s machine out of reach: the conversation pinned at its start, never a throw', async () => {
+    const { store, deps } = await setup()
+    const run = (await store.runs())[0]!
+    const offline = { ...deps, machines: () => [{ key: 'm1', label: 'm1', local: false, status: 'offline' }] } as unknown as PmLaunchDeps
+    await expect(sessionNow(offline, run)).resolves.toBe(run.session)
+    await expect(sessionNow(deps, { ...run, machine: 'gone' })).resolves.toBe(run.session)
   })
 
   it('a step timeout in Your turn goes once its agent is seen working, even if it was never seen idle', async () => {

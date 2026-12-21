@@ -33,7 +33,9 @@ On the machine to add:
 
 ## Manage machines
 
-**Settings › Machines** shows the core's version and uptime and one card per machine, this
+**Settings › Machines** shows the core's version and uptime (with *older than 0.1.23, update it*
+for an older herdr-core: it still works, as wherdr reads what each core supports, but 0.1.23 fixes
+dropped output, slow reads and a send stall) and one card per machine, this
 machine first. Each card has the same columns: the name, its state (*Host*, *Connected*,
 *Connecting…* or *Offline*), then the keep awake, rename and forget buttons at the right edge (a
 button that does not apply leaves its place empty, so the buttons line up across cards). Under
@@ -51,9 +53,18 @@ and the machine's memory settings (side by side on a computer, stacked on a phon
   wherdr never accepts a `via` command. Adding can fail with: the name is taken, the machine is
   already added, it cannot be reached over SSH, herdr-core is not installed there, or its
   herdr-core version is incompatible.
-- **Reconnect** an offline machine (`machine.connect`).
+- **Reconnect** an offline machine (`machine.connect`). A machine where herdr-core waits for an
+  SSH login (herdr-core 0.1.21+ retries after 2, 5, then every 10 minutes) shows *Needs a login*
+  instead of *Offline*: fix the SSH key, then **Reconnect** tries at once.
+- **Agents stop at logout.** When herdr-core reports that a machine's programs end with its user's
+  session (systemd linger off, herdr-core 0.1.21+), its card warns that agents, task workers
+  included, stop at logout, with the command to run once there (`loginctl enable-linger <user>`)
+  and a button to copy it.
 - **Rename** (`machine.rename`): the new name follows the same rules. Only this core's name
-  changes; links that use the old name stop working.
+  changes; links that use the old name stop working. Everything wherdr keeps for the machine
+  follows it: the projects whose Home or allowed machine it is (with their clone paths and paused
+  state, and a workspace's shared machines its members take), the tasks and running agents placed there, and its memory settings. If that move fails,
+  the machine is renamed anyway and the form says so with the reason.
 - **Forget** (`machine.rm`): this core drops the machine, but its terminals keep running there,
   and the machine can be added again later.
 - **Keep awake** (the sun button on a machine's card, or **Keep awake** in its tab's menu on the

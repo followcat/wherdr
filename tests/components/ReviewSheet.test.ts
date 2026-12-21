@@ -34,6 +34,8 @@ registerEndpoint('/api/pm/handle', () => toHandle(cards))
 registerEndpoint('/api/pm/step-user', { method: 'POST', handler: async (e) => {
   const { id } = await readBody(e) as { id: string }
   if (id === 'HO-X') throw createError({ statusCode: 409, statusMessage: 'The PR has conflicts' })
+  // A merge retried: the task moves on to Merging at once, its request runs on through the checks.
+  if (id === 'HO-L') { cards = cards.map(c => (c.id === id ? { ...c, yourTurn: undefined, column: 'Merging', state: { ...c.state!, yourTurn: undefined, acting: true } } : c)); return new Promise(() => {}) }
   if (id === 'HO-R') return { task: { id, step: { yourTurn: { reason: 'action', badge: 'Merge refused: conflict' } } } }
   accepted.push(id)
   cards = cards.filter(c => c.id !== id)
@@ -90,7 +92,7 @@ it('counts what waits on Home and reviews it one by one: Approve, Reject, the ot
   lightboxSrc.value = null
   // Anything else that waits shows its To do answers: a failed merge, Try again.
   expect([q('review-approve'), !!q('task-todo'), q('review-answer')?.textContent]).toEqual([null, true, 'Open the task'])
-  q('review-retry')!.click()
+  q('todo-retry')!.click()
   await expect.poll(shown).toBe('done') // answered, read again: it left Your turn
   expect(accepted).toEqual(['HO-2', 'HO-3'])
   expect(q('review-done')!.textContent).toContain('1 passed over, still in the list.')
@@ -162,8 +164,15 @@ it('follows the group tab by default, and keeps the filter picked', async () => 
     await expect.poll(shown).toBe('HO-2')
     // Another step of the user's keeps its own button: no Approve.
     expect([q('review-approve'), q('review-answer')?.textContent]).toEqual([null, 'Open the task'])
-    machineBarSaved.value = '*group:work' // the tab changes from the second one: the sheet follows it, from its first
+    expect(q('review-more')).toBeNull() // WHR-778: the other projects' line waits for All done
+    q('review-next')!.click()
+    await expect.poll(() => q('review-more')?.textContent).toBe('1 more in other projectsShow')
+    q('review-show-others')!.click() // the other tab's task after the tab's own, marked
     await expect.poll(shown).toBe('WK-1')
+    expect(q('review-other-project')?.textContent).toBe('Other project: Work')
+    machineBarSaved.value = '*group:work' // the tab changes: the sheet follows it, from its first
+    await expect.poll(shown).toBe('WK-1')
+    expect(q('review-other-project')).toBeNull()
     reviewFilter.value = 'p:home' // one project, kept like the Board's picker
     await expect.poll(shown).toBe('HO-1')
     reviewFilter.value = '*group:work' // one group, whatever the tab
@@ -180,7 +189,7 @@ it('follows the group tab by default, and keeps the filter picked', async () => 
     q('review-filter')!.click()
     const options = () => [...document.querySelectorAll('[role="option"]')].map(o => [o.querySelector('[data-testid="option-label"]')?.textContent, o.querySelector('[data-testid="option-count"]')?.textContent ?? ''])
     await expect.poll(() => options().length).toBe(7)
-    expect(options()).toEqual([['Follow group tab', '2'], ['All', '4'], ['Personal', '2'], ['Work', '2'], ['Spare', ''], ['Home', '2'], ['Work', '2']])
+    expect(options()).toEqual([['Follow tab', '2'], ['All', '4'], ['Personal', '2'], ['Work', '2'], ['Spare', ''], ['Home', '2'], ['Work', '2']])
     w.unmount()
   } finally { coordinators.value = []; machineGroups.value = []; machineBarSaved.value = null }
 })
@@ -268,7 +277,7 @@ it('asks the agent to fix a blocked merge: it leaves at once, and comes back on 
   await expect.poll(shown).toBe('HO-F')
   // Ask the agent to fix it first; Try again stays, secondary.
   expect(q('todo-fix')?.textContent).toBe('Ask the agent to fix it')
-  expect(q('review-retry')?.className).not.toContain('bg-primary')
+  expect(q('todo-retry')?.className).not.toContain('bg-primary')
   q('todo-fix')!.click()
   await expect.poll(() => q('review-fixing')?.textContent).toBe('The agent is fixing it')
   await expect.poll(shown, { timeout: 3000 }).toBe('HO-2') // off the list, even before the board says so
@@ -280,20 +289,89 @@ it('asks the agent to fix a blocked merge: it leaves at once, and comes back on 
   w.unmount()
 })
 
-it('a merge refused outside the code (herdr-core, the network) has Try again first, and no Ask the agent to fix it', async () => {
+// WHR-857: Try again's request lasts as long as the merge (the PR's checks): the button loads
+// only until the task is seen to move on, then says Started and the sheet goes on.
+it('stops Try again loading once the task moved on, while its merge still runs, goes to All done, and a later failure comes back', async () => {
+  const badge = 'Merge: GitHub rate limit exceeded'
+  cards = [card('HO-L', 'home', { yourTurn: badge, state: { at: 2, started: true, proofs: {}, rounds: {}, yourTurn: { reason: 'action', badge, error: 'API rate limit exceeded' } } })]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-L')
+  q('todo-retry')!.click()
+  await expect.poll(() => !!q('step-user-busy') && cards[0]!.column).toBe('Merging')
+  // The board reads it at Merging: it went through, though its request is still pending.
+  taskSheetTick.value++
+  await expect.poll(() => q('todo-retry')?.textContent).toBe('Started')
+  expect(q('step-user-busy')).toBeNull()
+  await expect.poll(shown).toBe('done')
+  w.unmount()
+})
+
+it('brings back a retried task whose merge fails again while Started shows, even with the same badge', async () => {
+  const badge = 'Merge: GitHub rate limit exceeded'
+  const blocked = () => card('HO-L', 'home', { yourTurn: badge, state: { at: 2, started: true, proofs: {}, rounds: {}, yourTurn: { reason: 'action', badge, error: 'API rate limit exceeded' } } })
+  cards = [blocked()]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-L')
+  q('todo-retry')!.click()
+  await expect.poll(() => cards[0]!.column).toBe('Merging')
+  taskSheetTick.value++
+  await expect.poll(() => q('todo-retry')?.textContent).toBe('Started')
+  // It fails again before the confirmation ends: a new wait, back in the open sheet.
+  cards = [blocked()]
+  taskSheetTick.value++
+  await new Promise(r => setTimeout(r, 600)) // past the confirmation
+  taskSheetTick.value++ // read again: still there
+  await new Promise(r => setTimeout(r, 100))
+  expect([shown(), q('todo-retry')?.textContent]).toEqual(['HO-L', 'Try again'])
+  // The merge fails later: the task comes back to the open sheet with its new block.
+  const again = 'Merge: GitHub did not answer'
+  cards = [card('HO-L', 'home', { yourTurn: again, state: { at: 2, started: true, proofs: {}, rounds: {}, yourTurn: { reason: 'action', badge: again, error: 'bad gateway' } } })]
+  taskSheetTick.value++
+  await expect.poll(shown).toBe('HO-L')
+  expect(q('todo-retry')?.textContent).toBe('Try again')
+  w.unmount()
+})
+
+it('a merge refused outside the code (herdr-core, the network) or for an unknown reason has Try again first, and no Ask the agent to fix it', async () => {
   const error = 'merge: herdr-core rejected the request (unavailable)', badge = `Merge: ${error}`
   cards = [card('HO-C', 'home', { yourTurn: badge, state: { at: 2, started: true, proofs: {}, rounds: {}, yourTurn: { reason: 'action', badge, error } } })]
   reviewOpen.value = true
   const w = await mountSuspended(Home)
   await expect.poll(shown).toBe('HO-C')
-  expect(q('review-retry')?.className).toContain('bg-primary')
+  expect(q('todo-retry')?.className).toContain('bg-primary')
   expect(q('todo-fix')).toBeNull()
-  // Failed for a reason nobody knows: Try again first, the agent second.
+  // Failed for a reason nobody knows: said in words, Try again only, the raw text under Details.
   cards = [card('HO-C', 'home', { yourTurn: 'Merge: merge: exit code 1', state: { at: 2, started: true, proofs: {}, rounds: {}, yourTurn: { reason: 'action', badge: 'Merge: merge: exit code 1', error: 'merge: exit code 1' } } })]
   taskSheetTick.value++
-  await expect.poll(() => !!q('todo-fix')).toBe(true)
-  expect(q('todo-fix')?.className).not.toContain('bg-primary')
-  expect(q('review-retry')?.className).toContain('bg-primary')
+  await expect.poll(() => q('todo-block-detail')?.textContent).toContain('merge: exit code 1')
+  expect([q('task-badge')?.textContent?.startsWith('The step\'s action failed'), q('todo-fix'), q('todo-retry')?.className.includes('bg-primary')]).toEqual([true, null, true])
+  w.unmount()
+})
+
+it('says a block in plain words under a Blocked label, with only the buttons that end it, the recommended one first', async () => {
+  const error = "pr: invalid character 'S' looking for beginning of value", badge = `PR: ${error}`
+  const why = 'The agent refused model x (codex): start it again with another model.'
+  cards = [card('HO-G', 'home', { yourTurn: badge, state: { at: 2, started: true, proofs: {}, rounds: {}, yourTurn: { reason: 'action', badge, error } } }),
+    card('HO-M', 'home', { yourTurn: why, holder: 'reviewer', userLabel: undefined, terminal: 'h/t1', state: { at: 1, started: true, proofs: {}, rounds: {} } })]
+  const continued: string[] = []
+  registerEndpoint('/api/pm/model-continue', { method: 'POST', handler: async (e) => { continued.push((await readBody(e) as { id: string }).id); return { task: {} } } })
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-G')
+  const acts = () => [...document.querySelectorAll<HTMLElement>('[data-act]')].map(b => [b.dataset.act, b.className.includes('bg-primary')])
+  // A GitHub hiccup: Try again first, then Open the PR; no Ask the agent to fix it, the raw text under Details.
+  expect(q('task-badge')?.textContent).toBe('GitHub did not answer properly: try again in a minute.')
+  expect(q('todo-block')?.textContent).toContain('Blocked')
+  expect(q('todo-block-detail')?.textContent).toContain(error)
+  expect(acts()).toEqual([['retry', true], ['pr', false]])
+  // A model refusal: Continue with the same model, first.
+  q('review-next')!.click()
+  await expect.poll(shown).toBe('HO-M')
+  expect(acts()).toEqual([['continue', true]])
+  q('todo-continue')!.click()
+  await expect.poll(() => continued).toEqual(['HO-M'])
   w.unmount()
 })
 

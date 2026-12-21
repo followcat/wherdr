@@ -124,7 +124,11 @@ smaller if its actual hit area reaches that minimum. Example: `.prompt-send` is
 32 px with `::after { inset: -8px }`, producing a 48 px hit area. Reserve space
 for the expanded target: it must not overlap a neighbor's hit area. Coarse-pointer
 `.icon-btn` controls are 44 × 44 px; `.hw-sheet-handle` draws a small bar within
-a 44 px-high button. Check hit geometry, not just the visible icon.
+a 44 px-high button. To reach 44 px by touch without drawing a bigger control,
+use `.hit-44` (end of `main.css`): an invisible `::before` of at least 44 × 44 px
+centred on the control. Settings' controls drawn for a mouse (Nuxt UI `sm` buttons,
+the ⠿ handles, A− / A+) get it there by selector. Check hit geometry, not just the
+visible icon.
 
 ## Phone headers and sheets
 

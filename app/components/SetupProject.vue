@@ -19,13 +19,14 @@ const repos = ref<string[] | null>(null)
 const home = ref('')
 const busy = ref(false)
 const error = ref('')
+const probeError = ref('') // the folder check's, under the folder field
 
 watch(() => d.machine, async (m) => {
   repos.value = null
   try {
     const r = await api<{ home: string, repos: string[] }>(`/api/pm/repos?machine=${encodeURIComponent(m)}`)
     if (d.machine === m) { repos.value = r.repos.slice(0, 50); home.value = r.home }
-  } catch { repos.value = [] }
+  } catch { if (d.machine === m) repos.value = [] }
 }, { immediate: true })
 const short = (p: string) => (home.value && p.startsWith(`${home.value}/`) ? `~${p.slice(home.value.length)}` : p)
 
@@ -35,17 +36,20 @@ let timer: ReturnType<typeof setTimeout> | undefined
 watch(() => `${d.machine}\n${d.path}`, () => {
   d.probe = null
   error.value = ''
+  probeError.value = ''
   clearTimeout(timer)
   const name = proposeName(d.path)
   if (!d.name || d.name === auto.name) d.name = auto.name = name
   if (!d.key || d.key === auto.key) d.key = auto.key = name ? proposeKey(name, props.projects.map(p => p.key)) : ''
   if (!d.path.trim()) return
   const at = { machine: d.machine, path: d.path }
+  // Only the answer for the folder as it stands counts: a late one, for an earlier path, is dropped.
+  const current = () => d.path === at.path && d.machine === at.machine
   timer = setTimeout(async () => {
     try {
       const p = await api<FolderProbe>(`/api/pm/folder?machine=${encodeURIComponent(at.machine)}&path=${encodeURIComponent(at.path)}`)
-      if (d.path === at.path && d.machine === at.machine) d.probe = p
-    } catch (e) { error.value = (e as Error).message }
+      if (current()) d.probe = p
+    } catch (e) { if (current()) probeError.value = (e as Error).message }
   }, 300)
 })
 onBeforeUnmount(() => clearTimeout(timer))
@@ -81,6 +85,7 @@ async function add() {
     <p v-else class="muted">{{ repos === null ? tl('Looking for repositories…') : tl('No repository found.') }}</p>
     <label class="field-label" for="setupPath">{{ tl('Or any folder') }}</label>
     <UInput id="setupPath" v-model="d.path" size="xl" class="w-full mono" autocapitalize="none" autocorrect="off" :spellcheck="false" placeholder="~/projects/new-app" maxlength="1024" data-testid="setup-path" />
+    <p v-if="probeError" class="form-error" role="alert" data-testid="setup-path-error">{{ t(probeError) }}</p>
     <p v-if="kind && !canGitInit(kind) && kind !== 'git'" class="form-error">{{ tl('This folder has no git repository: tasks need one.') }}</p>
     <label v-if="kind && canGitInit(kind)" class="toggle-row">
       <span><b>{{ tl('Start a git repository') }}</b><small>git init</small></span>

@@ -9,9 +9,10 @@
 // a note and screenshots back to its worker; it leaves the list too). Anything
 // else that waits (a question, a failure, a decision, another step of the user's)
 // shows its To do tab's answers (TaskTodo, the same actions as the task's sheet,
-// useTaskActions), Try again for a failed action, and Open the task. An agent's
-// question (ReviewQuestion, with its TaskReview) is answered here; a block its worker could fix has Ask
-// the agent to fix it (TaskTodo, Try again then secondary; Try again first when the failure may be outside the code, none when it is): it leaves with The agent is
+// useTaskActions), and Open the task. An agent's question (ReviewQuestion, with its TaskReview)
+// is answered here; a block says what happened in plain words, with only the buttons that end it
+// (TaskTodo, blockSaid: Try again, Ask the agent to fix it when the fix is its, Continue with the
+// same model on a model refusal, Open the PR; the recommended one first). Asked to fix it, it leaves with The agent is
 // fixing it, back only once its badge changes (the agent's question, a new failure);: its choices or another answer go
 // to the agent (POST /api/pm/answer), it leaves the list like an approved one;
 // Open the task stays. Open the agent (AgentButton) is on every task, whatever
@@ -30,16 +31,27 @@
 // server (POST /api/pm/review-hide), so the counts and every device follow. A
 // snooze ends at its time; a dismissal until something new happens on the task.
 // Under the filter, "N hidden: Show" brings them all back.
+// Follow tab (the default) lists what Home's card counts: the machine tab's
+// projects and, opened from that card, the project tab's (reviewShows). On All
+// done, "N more in other projects: Show" adds the others after them, grouped
+// by project, until it closes.
+// Opens at once: skeletons until the board is read.
 import { linkLabel, mayAccept, prLink, taskRow, type Board, type Card, type ToHandle } from '#shared/pm/board'
 import { reviewLine, reviewNote, workerNote } from '#shared/pm/report'
 import { shotMode } from '#shared/pm/shots'
 import type { MenuItem } from '~/composables/useUi'
 import { projectOption, type ProjectOption } from '~/utils/projectOption'
+import { focusSplit } from '~/utils/projectTabs'
 
 const emit = defineEmits<{ closed: [] }>()
 const open = ref(true)
 const data = ref<Board | null>(null)
-const load = () => api<Board>('/api/pm/board').then((b) => { data.value = b }, () => {})
+// Only the newest read lands: an older answer arriving late never replaces it.
+let reads = 0
+function load() {
+  const n = ++reads
+  return api<Board>('/api/pm/board').then((b) => { if (n === reads) data.value = b }, () => {})
+}
 let timer: ReturnType<typeof setInterval> | undefined
 onMounted(() => { load(); timer = setInterval(() => { if (!document.hidden) load() }, 10_000); addEventListener('keydown', onKey) })
 onBeforeUnmount(() => { clearInterval(timer); removeEventListener('keydown', onKey) })
@@ -51,7 +63,7 @@ const projects = computed(() => data.value?.projects ?? [])
 const counted = (o: ProjectOption) => ({ ...o, count: waiting.value.filter(c => reviewShows(o.value, c.project)).length })
 const busyFirst = (os: ProjectOption[]) => [...os.filter(o => o.count), ...os.filter(o => !o.count)]
 const filterItems = computed(() => [
-  counted({ label: tl('Follow group tab'), value: REVIEW_FOLLOW }),
+  counted({ label: tl('Follow tab'), value: REVIEW_FOLLOW }),
   counted({ label: tl('All'), value: REVIEW_ALL }),
   ...busyFirst(machineGroups.value.map(g => counted({ label: g.name, value: g.id }))),
   ...busyFirst(projects.value.map(p => counted(projectOption(p, `p:${p.key}`)))),
@@ -63,14 +75,38 @@ const filter = computed({ get: () => reviewPick(known), set: (v: string) => { re
 const handled = ref<string[]>([])
 // Handed to its agent here (Ask the agent to fix it): its badge then, off the list until it changes.
 const fixing = ref<Record<string, string>>({})
+// Started here from its To do (Try again, the step's button): off the list with the badge it was
+// pressed on, until a read shows it left that wait; a new wait or a later failure brings it back.
+const passed = ref<Record<string, string>>({})
+const pressedOn = (c: Card) => c.yourTurn ?? ''
+const stillPassed = (c: Card | undefined) => !!c && reviewWaits(c) && passed.value[c.id] === pressedOn(c)
+// Pressed and not confirmed yet: the ones a read showed out of their wait meanwhile (a failure
+// arriving during the confirmation is then a new wait, never hidden).
+const starting = new Set<string>()
+const departed = new Set<string>()
+watch(data, (b) => {
+  for (const id of starting) { const c = b?.cards.find(x => x.id === id); if (!c || !reviewWaits(c)) departed.add(id) }
+  const keep = Object.entries(passed.value).filter(([id]) => stillPassed(b?.cards.find(x => x.id === id)))
+  if (keep.length !== Object.keys(passed.value).length) passed.value = Object.fromEntries(keep)
+})
 // Answered here from its To do (Try again, a choice): it leaves as the board says, not as handled
 // elsewhere. Only the task on screen, after an action that went through (a refusal clears it).
 let acted = ''
 // Tasks that need the user now (a login, a payment… NeedsYouCard) come first, the rest keep the board's order.
-const waiting = computed(() => (data.value?.cards ?? []).filter(c => reviewWaits(c) && !handled.value.includes(c.id) && fixing.value[c.id] !== c.yourTurn).sort((a, b) => +!!b.needsHuman - +!!a.needsHuman))
-const live = computed(() => waiting.value.filter(c => reviewShows(filter.value, c.project)))
+const waiting = computed(() => (data.value?.cards ?? []).filter(c => reviewWaits(c) && !handled.value.includes(c.id) && !stillPassed(c) && fixing.value[c.id] !== c.yourTurn).sort((a, b) => +!!b.needsHuman - +!!a.needsHuman))
+// The project tab's focus, read live: a tab changed while open applies at once.
+const focus = computed(() => (reviewFocused.value ? projectFocus.value : null))
+const showOthers = ref(false)
+// Only Follow tab has others: a group or a project picked shows just that.
+const follows = computed(() => filter.value === REVIEW_FOLLOW)
+const shows = (project: string) => reviewShows(filter.value, project) || (follows.value && showOthers.value)
+const split = computed(() => (follows.value
+  ? focusSplit(waiting.value, c => reviewShows(REVIEW_FOLLOW, c.project), c => c.project)
+  : { focused: waiting.value.filter(c => reviewShows(filter.value, c.project)), others: [] }))
+const live = computed(() => (showOthers.value ? [...split.value.focused, ...split.value.others] : split.value.focused))
+const otherProject = computed(() => (card.value && follows.value && !reviewShows(REVIEW_FOLLOW, card.value.project) ? projects.value.find(p => p.key === card.value!.project)?.name ?? card.value.project : ''))
 // What the user hid under this filter (Card.hidden): off the list and the counts, one tap to bring back.
-const hiddenCards = computed(() => (data.value?.cards ?? []).filter(c => c.yourTurn && !c.state?.done && c.hidden && reviewShows(filter.value, c.project)))
+const hiddenCards = computed(() => (data.value?.cards ?? []).filter(c => c.yourTurn && !c.state?.done && c.hidden && shows(c.project)))
 // The list while the sheet is open, in a stable order (the board's again once
 // closed): a task that arrives goes at the end, one that leaves drops out, but
 // the one on screen stays, as last read, with its Handled elsewhere line until
@@ -84,7 +120,7 @@ const index = computed(() => Math.min(at.value, items.value.length))
 function sync() {
   const cur = items.value[index.value]?.id
   const ids = new Set(live.value.map(c => c.id))
-  const next = order.value.filter(id => !handled.value.includes(id) && (ids.has(id) || (id === cur && id !== acted)))
+  const next = order.value.filter(id => !handled.value.includes(id) && !(id in passed.value) && (ids.has(id) || (id === cur && id !== acted)))
   for (const c of live.value) if (!next.includes(c.id)) next.push(c.id)
   seen.value = { ...seen.value, ...Object.fromEntries(live.value.map(c => [c.id, c])) }
   // One that left the list takes its pending action's state with it.
@@ -102,7 +138,9 @@ const card = computed<Card | undefined>(() => held.value ?? items.value[index.va
 // What happened to the one on screen, once it left the list elsewhere.
 const gone = computed(() => (card.value && !held.value && !live.value.some(c => c.id === card.value!.id) ? handledElsewhere(card.value, data.value?.cards.find(c => c.id === card.value!.id)) : ''))
 // Another filter, or another home tab followed: the list again, from its first one.
-watch([filter, machineBarPick], () => { order.value = []; at.value = 0; sync() })
+// The focus by its keys: projectFocus is a new Set each time the coordinators reload (every 30 s).
+const focusKey = computed(() => (focus.value ? [...focus.value].sort().join(' ') : null))
+watch([filter, machineBarPick, focusKey], () => { order.value = []; at.value = 0; showOthers.value = false; sync() })
 const dir = ref(1)
 const go = (step: number) => {
   if (done.value) return
@@ -118,7 +156,6 @@ const motion = computed(() => (still.value || !card.value ? 'review-fade' : dir.
 const kind = computed(() => (card.value ? taskTodo(card.value) : undefined))
 // Only a merge to accept: another step of the user's (Create these tasks…) keeps its own button, in the task's sheet.
 const approves = computed(() => !!card.value && (kind.value === 'merge' || kind.value === 'step') && mayAccept(card.value))
-const fixes = computed(() => !!card.value && fixFirst(card.value, kind.value))
 const acts = computed(() => approves.value && !gone.value)
 const row = computed<ToHandle | undefined>(() => (card.value ? taskRow(card.value) : undefined))
 const shotStep = computed(() => (card.value ? shotSteps(card.value)[0] : undefined))
@@ -130,11 +167,11 @@ const notes = computed(() => (card.value && state.value ? { worker: workerNote(c
 
 const pane = computed(() => (card.value?.terminal ? herdrState.value?.panes.find(p => p.coreAddress === card.value!.terminal) : undefined))
 // Each task's own busy, error and refusal: an action still running on one never shows on the next.
-const { busy, error, pressing, refused, failed, forget, press, start, resume, decide, sendBack, restartReview, startWorker, askCoordinator, askFix } = useTaskActions(() => card.value, (id) => { acted = !failed(id) ? id : ''; taskChanged() })
+const { busy, error, pressing, refused, failed, forget, moved, press, start, resume, decide, sendBack, restartReview, startWorker, askCoordinator, askFix, continueModel } = useTaskActions(() => card.value, (id) => { acted = !failed(id) ? id : ''; taskChanged() })
 const rejecting = ref(false)
 watch(() => card.value?.id, () => { rejecting.value = false; acted = '' })
 // Done with the current one: its confirmation, then off the list, the next one shows.
-async function leave(c: Card, how: 'approved' | 'sent' | 'answered' | 'fixing') {
+async function leave(c: Card, how: 'approved' | 'sent' | 'answered' | 'fixing', started = false) {
   if (failed(c.id)) return
   heldAt.value = progress.value
   held.value = c
@@ -143,15 +180,36 @@ async function leave(c: Card, how: 'approved' | 'sent' | 'answered' | 'fixing') 
   await new Promise(r => setTimeout(r, how === 'fixing' ? 3 * DONE_MS : DONE_MS))
   dir.value = 1
   if (how === 'fixing') fixing.value = { ...fixing.value, [c.id]: c.yourTurn ?? '' }
+  else if (started) {
+    // Hidden only while it never left the wait it was pressed on; once seen out of it, it just drops out.
+    const now = data.value?.cards.find(x => x.id === c.id)
+    if (!departed.has(c.id) && now && reviewWaits(now) && pressedOn(now) === pressedOn(c)) passed.value = { ...passed.value, [c.id]: pressedOn(c) }
+  }
   else handled.value = [...handled.value, c.id]
   held.value = undefined
   done.value = ''
+  if (started) sync()
 }
 async function approve() {
   const c = card.value
   if (!c || !acts.value || busy.value || done.value) return
   await press()
   await leave(c, 'approved')
+}
+// The step's button or Try again: a step action runs to its end in its request (a merge waits
+// for its checks), so it went through once the task is seen to leave the list (Handled elsewhere):
+// a check on the button, then the next one. A failure later brings it back to the list.
+watch(gone, (g) => { if (g && card.value) moved(card.value.id) })
+async function pressStep() {
+  const c = card.value
+  if (!c || busy.value || done.value) return
+  departed.delete(c.id)
+  starting.add(c.id)
+  try {
+    await press()
+    await leave(c, 'answered', true)
+  }
+  finally { starting.delete(c.id); departed.delete(c.id) }
 }
 async function reject(note: string, shots: string[]) {
   const c = card.value
@@ -264,6 +322,7 @@ function onKey(e: KeyboardEvent) {
           <SpaceMenu v-if="!gone" :items="snoozeItems" :title="tl('Snooze')" icon="i-lucide-alarm-clock" :label="tl('Snooze')" size="lg" data-testid="review-snooze" />
           <UButton v-if="!gone" icon="i-lucide-eye-off" color="neutral" variant="ghost" size="lg" class="icon-btn" :disabled="hiding" :aria-label="tl('Dismiss')" :title="tl('Dismiss until something new happens')" data-testid="review-dismiss" @click="hide({ dismiss: true })" />
         </header>
+        <p v-if="otherProject" class="muted review-other" data-testid="review-other-project">{{ tl(`Other project: ${otherProject}`) }}</p>
         <p v-if="gone" class="muted review-gone" data-testid="review-gone">{{ tl(`Handled elsewhere: ${gone}`) }}</p>
         <p v-if="card.needsHuman" class="review-needs" data-testid="review-needs">
           <b>{{ tl(`Needs you now: ${card.needsHuman.kind}`) }}</b>
@@ -285,7 +344,7 @@ function onKey(e: KeyboardEvent) {
         </template>
         <ReviewQuestion v-else-if="asked" :card="card" :busy="answering || !!gone" :sent="answered" @send="reply" />
         <TaskTodo v-else-if="kind" :card="card" :kind="kind" :pane="pane" :busy="busy || !!gone" :pressing="pressing" :refused="refused" :failed="!!error || !!refused"
-          @press="press" @start="start" @resume="resume" @decide="decide" @back="reject($event, [])" @review="restartReview" @worker="startWorker" @ask="askCoordinator" @fix="fix" @comments="answer()" />
+          @press="pressStep" @start="start" @resume="resume" @decide="decide" @back="reject($event, [])" @review="restartReview" @worker="startWorker" @ask="askCoordinator" @fix="fix" @continue="continueModel" @comments="answer()" />
         <ReviewReject v-if="acts && rejecting" :card="card" :busy="busy" @send="reject" @cancel="rejecting = false" />
         <p v-if="error" class="error" role="alert" data-testid="review-error">{{ error }}</p>
         <p v-if="approves && refused" class="error" role="alert" data-testid="review-refused">{{ stepRefusalText(refused) }}</p>
@@ -297,6 +356,15 @@ function onKey(e: KeyboardEvent) {
         <p><b>{{ tl('All done') }}</b></p>
         <p class="muted">{{ items.length ? tl(`${items.length} passed over, still in the list.`) : tl('The engine takes over: approved tasks merge in their own order.') }}</p>
         <UButton v-if="items.length" color="neutral" variant="outline" size="xl" icon="i-lucide-rotate-ccw" data-testid="review-restart" @click="at = 0">{{ tl('Back to the first') }}</UButton>
+        <p v-if="split.others.length && !showOthers" class="muted review-more" data-testid="review-more">
+          <span>{{ tl(`${split.others.length} more in other projects`) }}</span>
+          <UButton color="neutral" variant="link" size="lg" data-testid="review-show-others" @click="showOthers = true">{{ tl('Show') }}</UButton>
+        </p>
+      </div>
+
+      <div v-else key="loading" class="review-loading" aria-hidden="true" data-testid="review-loading">
+        <USkeleton class="review-skel-head" />
+        <USkeleton class="review-skel-body" />
       </div>
         </Transition>
       </div>
@@ -311,7 +379,6 @@ function onKey(e: KeyboardEvent) {
             <UButton color="error" variant="outline" size="xl" :icon="done === 'sent' ? 'i-lucide-check' : 'i-lucide-undo-2'" :class="{ confirmed: done === 'sent' }" :disabled="busy || rejecting || done === 'approved'" data-testid="review-reject-open" @click="!done && (rejecting = true)">{{ done === 'sent' ? tl('Sent back') : tl('Reject') }}</UButton>
           </template>
           <template v-else>
-            <UButton v-if="kind === 'refused' && !gone" :color="fixes ? 'neutral' : 'primary'" :variant="fixes ? 'outline' : 'solid'" size="xl" icon="i-lucide-rotate-ccw" :loading="pressing" :disabled="busy" data-testid="review-retry" @click="press">{{ tl('Try again') }}</UButton>
             <UButton color="neutral" variant="outline" size="xl" icon="i-lucide-square-arrow-out-up-right" data-testid="review-answer" @click="answer()">{{ tl('Open the task') }}</UButton>
           </template>
           <AgentButton :card="card" @opened="open = false" />
@@ -346,7 +413,12 @@ function onKey(e: KeyboardEvent) {
 .review-head h3 { flex: 1; min-width: 0; margin: 0; font: 600 16px/1.3 var(--display); overflow-wrap: anywhere; }
 .review-gone { font: 12px/1.4 var(--mono); }
 .review-head .icon-btn { flex: none; }
-@media (pointer: coarse) { .review-head .icon-btn { width: 44px; height: 44px; } .review-hidden button { min-height: 44px; min-width: 44px; } }
+@media (pointer: coarse) { .review-head .icon-btn { width: 44px; height: 44px; } .review-hidden button, .review-more button { min-height: 44px; min-width: 44px; } }
+.review-other { font: 12px/1.4 var(--mono); }
+.review-loading { display: grid; gap: 10px; }
+.review-skel-head { height: 24px; width: 60%; }
+.review-skel-body { height: 160px; }
+.review-more { display: flex; align-items: center; justify-content: center; gap: 8px; font: 12px/1.4 var(--mono); }
 .review-hidden { display: flex; align-items: center; justify-content: space-between; gap: 8px; font: 12px/1.4 var(--mono); }
 .review-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); font: 12px/1.4 var(--mono); }
 .review-needs { display: flex; flex-wrap: wrap; gap: 4px 12px; min-width: 0; color: var(--blocked); font: 12px/1.4 var(--mono); overflow-wrap: anywhere; }

@@ -11,8 +11,9 @@ const segments = computed(() => refSegments(props.text)
   .map(s => (s.kind === 'ref' ? s : { ...s, text: s.text.replace(/^\n+|\n+$/g, '') }))
   .filter(s => s.kind === 'ref' || s.text))
 const goto = inject<((ref: Reference, el: HTMLElement) => void) | null>('gotoRef', null)
-// What a quote names, before its excerpt: "11:37", "11:37 · #3", "Decision".
-const meta = (r: Reference) => (r.kind === 'task' ? r.label.replace(/\s*:$/, '') : [r.time, r.n ? `#${r.n}` : ''].filter(Boolean).join(' · '))
+// What a quote names, before its excerpt: "11:37", "11:37 · #3", "Decision",
+// and the conversation it was taken from: "11:37 · api-review".
+const meta = (r: Reference) => (r.kind === 'task' ? r.label.replace(/\s*:$/, '') : [r.time, r.n ? `#${r.n}` : '', r.src?.name].filter(Boolean).join(' · '))
 </script>
 
 <template>

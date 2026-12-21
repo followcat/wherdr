@@ -11,18 +11,21 @@ type Call = <T>(method: string, params: object) => Promise<T>
 export function createCoreDocsReader() {
   const cache = new Map<string, { at: number; doc: CoreDocs[string] }>()
   let tuiCache: { at: number; docs: CoreDocs } | null = null
+  // A read in flight when the cache is cleared must not put back what it saw before.
+  let generation = 0
   return {
     async read(call: Call, machines: CoreMachine[], now = Date.now()): Promise<CoreDocs> {
       const names = ['', ...machines.filter(m => m.state === 'connected').map(m => m.name)]
       for (const known of cache.keys()) if (!names.includes(known)) cache.delete(known)
       const docs: CoreDocs = {}
+      const gen = generation
       const readTui = async (): Promise<CoreDocs> => {
         if (tuiCache && now - tuiCache.at < TTL) return tuiCache.docs
         let parsed: CoreDocs = {}
         try {
           parsed = cleanHcTuiDocs((await call<{ value?: unknown }>('doc.get', { name: 'hc-tui' }))?.value)
         } catch { parsed = tuiCache?.docs ?? {} }
-        tuiCache = { at: now, docs: parsed }
+        if (gen === generation) tuiCache = { at: now, docs: parsed }
         return parsed
       }
       const [tuiDocs] = await Promise.all([
@@ -34,13 +37,13 @@ export function createCoreDocsReader() {
           try {
             doc = cleanDoc((await call<{ value?: unknown }>('doc.get', { name: 'herdr-app', ...(name ? { on: name } : {}) }))?.value)
           } catch { doc = old?.doc ?? null }
-          cache.set(name, { at: now, doc })
+          if (gen === generation) cache.set(name, { at: now, doc })
           docs[name] = doc
         }),
       ])
       return mergeCoreDocs(docs, tuiDocs)
     },
-    clear() { cache.clear(); tuiCache = null },
+    clear() { generation++; cache.clear(); tuiCache = null },
   }
 }
 

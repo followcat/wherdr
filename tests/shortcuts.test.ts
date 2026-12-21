@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { type KeyInput, type ShortcutContext, type ShortcutFocus, SHORTCUTS, applyBindings, bindingFromEvent, findConflict, imeComposing, matchShortcut, parseBindings, reservedReason, tableKbds } from '../app/utils/shortcuts'
+import { type KeyInput, type ShortcutContext, type ShortcutFocus, SHORTCUTS, applyBindings, bindingFromEvent, findConflict, imeComposing, isMacAgent, platformKbds, matchShortcut, parseBindings, reservedReason, tableKbds } from '../app/utils/shortcuts'
 
 const body: ShortcutFocus = { editable: false, empty: true, overlay: false, terminal: false }
 const field = (text: string): ShortcutFocus => ({ ...body, editable: true, empty: !text })
@@ -197,5 +197,16 @@ describe('user bindings', () => {
     expect(findConflict(SHORTCUTS, 'search-chat', ['meta', 'F'], true)).toBeNull()
     expect(findConflict(SHORTCUTS, 'notes', ['ctrl', 'F'], true)).toBeNull()
     expect(findConflict(SHORTCUTS, 'notes', ['ctrl', 'F'], false)).toBe('search-chat')
+  })
+})
+
+describe('platformKbds', () => {
+  it('an Apple browser that reports iPhone or iPad shows ⌘ ⌥ ⌃, as the handler expects (WHR-839)', () => {
+    const ipad = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15'
+    expect(isMacAgent(ipad)).toBe(true)
+    expect(isMacAgent('Mozilla/5.0 (X11; Linux x86_64)')).toBe(false)
+    expect(platformKbds(['meta', 'alt', 'shift', 'S'], true)).toEqual(['command', 'option', 'shift', 'S'])
+    expect(platformKbds(['ctrl', '`'], true)).toEqual(['control', '`'])
+    expect(platformKbds(['meta', 'alt', 'S'], false)).toEqual(['meta', 'alt', 'S'])
   })
 })

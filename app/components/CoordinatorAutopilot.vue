@@ -108,15 +108,25 @@ async function save() {
     const { lookForWork: _, lookPerDay: __, keepBusy: ___, hours: ____, at: _____, ...kept } = ap.value
     if (agentEdited.value) await api('/api/pm/coordinator-agent', { project: props.c.project, program: program.value })
     if (!KEYS.some(edited)) { saved.value = true; return }
-    const hours = String(form.from).trim() !== '' && String(form.to).trim() !== '' ? { hours: { from: Number(form.from), to: Number(form.to) } } : {}
+    const asSent: Form = JSON.parse(JSON.stringify(form))
+    // One end of the hours left empty: the start (0) or the end (24) of the day, as its placeholder says.
+    const from = String(form.from).trim(), to = String(form.to).trim()
+    const hours = from !== '' || to !== '' ? { hours: { from: from === '' ? 0 : Number(from), to: to === '' ? 24 : Number(to) } } : {}
+    // New tasks / day cleared: its default, not 0.
+    const lookPerDay = String(form.lookPerDay).trim() === '' ? LOOK_PER_DAY : Number(form.lookPerDay)
     try {
       const r = await api<{ autopilot: Autopilot }>('/api/pm/autopilot', {
         project: props.c.project,
-        autopilot: { ...kept, goal: form.goal, every: form.every.trim(), routines: form.routines, events: form.events, perDay: orNull(form.perDay), atOnce: orNull(form.atOnce), ...(form.lookForWork ? { lookForWork: true, lookPerDay: Number(form.lookPerDay) } : {}), ...(form.keepBusy ? {} : { keepBusy: false }), ...hours },
+        autopilot: { ...kept, goal: form.goal, every: form.every.trim(), routines: form.routines, events: form.events, perDay: orNull(form.perDay), atOnce: orNull(form.atOnce), ...(form.lookForWork ? { lookForWork: true, lookPerDay } : {}), ...(form.keepBusy ? {} : { keepBusy: false }), ...hours },
       })
-      // The form takes the saved values (the goal trimmed…).
-      if (r?.autopilot) { base.value = formOf(r.autopilot); Object.assign(form, formOf(r.autopilot)) }
-      saved.value = true
+      // The form takes the saved values (the goal trimmed…), except in a field
+      // changed while the save ran: what is typed is kept.
+      if (r?.autopilot) {
+        const next = formOf(r.autopilot)
+        for (const k of KEYS) if (same(form[k], asSent[k])) (form as Record<string, unknown>)[k] = next[k]
+        base.value = next
+      }
+      saved.value = !dirty.value
     } catch (e) {
       saveError.value = (e as Error).message
       if (errorField.value) return
@@ -253,7 +263,7 @@ const counters = computed(() => props.c.limits
             <UInput :id="`ap-to-${c.project}`" v-model="form.to" type="number" min="0" max="24" inputmode="numeric" placeholder="24" size="xl" class="w-full mono" data-testid="autopilot-to" />
           </div>
         </div>
-        <p class="muted">{{ tl('Automatic work only within these hours (local; empty: all day).') }}</p>
+        <p class="muted">{{ tl('Automatic work only within these hours (local; both empty: all day, From empty: 0, To empty: 24).') }}</p>
         <p v-if="fieldError('from')" class="error" role="alert" data-testid="autopilot-error-hours">{{ fieldError('from') }}</p>
       </fieldset>
 

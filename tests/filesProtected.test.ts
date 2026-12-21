@@ -10,7 +10,12 @@ import type { Machine } from '../server/utils/machines'
 
 const home = mkdtempSync(path.join(tmpdir(), 'wherdr-protected-'))
 const app = path.join(home, 'wherdr')
-const savedHome = process.env.HOME
+const saved = { HOME: process.env.HOME, GIT_CEILING_DIRECTORIES: process.env.GIT_CEILING_DIRECTORIES, XDG_STATE_HOME: process.env.XDG_STATE_HOME }
+// The fixture is its own world: a browsed folder's root never climbs to a Git
+// checkout holding the temp folder, and herdr-core's state is only the one
+// under the fixture's home, never an $XDG_STATE_HOME holding the temp folder.
+process.env.GIT_CEILING_DIRECTORIES = path.dirname(home)
+delete process.env.XDG_STATE_HOME
 process.env.DATA_DIR = path.join(app, 'data')
 // A WHERDR_DIR elsewhere: its settings are protected as well as ~/wherdr's.
 const custom = path.join(home, 'custom')
@@ -49,7 +54,10 @@ beforeAll(async () => {
   files = await import('../server/utils/files')
 })
 afterAll(() => {
-  process.env.HOME = savedHome
+  for (const [k, v] of Object.entries(saved)) {
+    if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
   delete process.env.WHERDR_DIR
   rmSync(home, { recursive: true, force: true })
 })
@@ -86,6 +94,20 @@ describe('protected folders in the file browser', () => {
     await expect(files.readWrittenBytes(m, project, 'keys/id_ed25519')).rejects.toMatchObject({ code: 'protected' })
     // One that leaves the project is refused as before.
     await expect(files.readFilePreview(m, project, 'auth-link.json')).rejects.toMatchObject({ code: 'outside' })
+  })
+
+  it('never lists a protected folder, nor its name in a listing, symlinks included', async () => {
+    await expect(files.listFiles(m, app, 'data')).rejects.toMatchObject({ code: 'protected' })
+    await expect(files.listFiles(m, home, '.ssh')).rejects.toMatchObject({ code: 'protected' })
+    // Through a symlink: refused on the machine once resolved.
+    await expect(files.listFiles(m, home, 'project/keys')).rejects.toMatchObject({ code: 'protected' })
+    const names = async (cwd: string, rel: string) => (await files.listFiles(m, cwd, rel)).entries.map(e => e.name)
+    expect(await names(app, '')).toEqual(expect.arrayContaining(['README.md', 'wherdr.log']))
+    for (const hidden of ['data', 'wherdr.env', 'wherdr.json', 'secret-link', 'env-link']) expect(await names(app, ''), hidden).not.toContain(hidden)
+    expect(await names(home, '')).not.toContain('.ssh')
+    expect(await names(home, '.config')).toEqual(['other'])
+    expect(await names(path.join(home, 'project'), '')).toEqual([])
+    expect(await names(home, '.codex')).toEqual([])
   })
 
   it('refuses wherdr\'s settings (wherdr.env, wherdr.json), in ~/wherdr and in WHERDR_DIR', async () => {

@@ -29,6 +29,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { createRateLimit } from './rateLimit'
+import { writeJsonAtomicSync } from './atomicWrite'
 import {
   generateRegistrationOptions, verifyRegistrationResponse,
   generateAuthenticationOptions, verifyAuthenticationResponse,
@@ -66,15 +67,6 @@ interface Credential {
 // cut a session in use before OVERRUN_MS has passed).
 interface AuthDb { secret: string | null, generation: string, credentials: Credential[], maxSessionDays?: MaxSessionDays, maxSessionChangedAt?: number }
 
-// Flushes a folder's entries (the rename above). Windows refuses to fsync a
-// folder (EPERM) and NTFS keeps a rename without it: skipped there.
-type DirFs = Pick<typeof fs, 'openSync' | 'fsyncSync' | 'closeSync'>
-export function syncDir(dir: string, platform: NodeJS.Platform = process.platform, fsx: DirFs = fs) {
-  if (platform === 'win32') return
-  const fd = fsx.openSync(dir, 'r')
-  try { fsx.fsyncSync(fd) } finally { fsx.closeSync(fd) }
-}
-
 export class AuthError extends Error {
   code: string
   constructor(code: string, message: string) {
@@ -105,22 +97,7 @@ export function createAuth({ dataDir, log = () => {}, passkeyUser = 'herdr' }: {
   }
   const save = () => {
     assertIntact()
-    fs.mkdirSync(dataDir, { recursive: true })
-    // Temporary file in the same folder, flushed, then renamed over: a cut
-    // write leaves the previous complete file.
-    const temp = `${FILE}.${crypto.randomUUID()}.tmp`
-    try {
-      const fd = fs.openSync(temp, 'w', 0o600)
-      try {
-        fs.writeFileSync(fd, JSON.stringify(db, null, 2) + '\n')
-        fs.fsyncSync(fd)
-      } finally { fs.closeSync(fd) }
-      fs.renameSync(temp, FILE)
-    } catch (error) {
-      fs.rmSync(temp, { force: true })
-      throw error
-    }
-    syncDir(dataDir)
+    writeJsonAtomicSync(FILE, db)
   }
   if (damaged) log(`lock: ${FILE} cannot be read. ${DAMAGED_MESSAGE}`)
   // New secret and generation: every cookie signed before is worthless.

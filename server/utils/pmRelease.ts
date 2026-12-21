@@ -12,7 +12,7 @@ import { HerdrError } from './herdr'
 import { talkOf } from './pmTalk'
 import { errorText } from '../../shared/pm/actions'
 import { handoverText } from '../../shared/pm/stop'
-import { runOn, startTask, type PmLaunchDeps } from './pmLaunch'
+import { runOn, sessionNow, startTask, type PmLaunchDeps } from './pmLaunch'
 import { actionShell } from './pmActions'
 import { endAgents, load } from './pmStop'
 import { forgetMemory } from './pmMemory'
@@ -109,8 +109,8 @@ export async function reviveWorker(deps: PmLaunchDeps, id: string, why: string, 
   forgetMemory(worker.machine)
   const handover = handoverText({ ...task, stopped: { by: 'the engine', why: stopped, at: Date.now() } }, plan, worker.branch)
     + (now ? `\nWhat to do now:\n\n${now}\n` : '')
-  const session = resume === undefined ? undefined : worker.session ?? (worker.program === 'codex' ? await codexSession(deps, worker) : undefined)
-  const started = await startTask(deps, id, { handover, revive: true, ...(session ? { resume: { session, ...(resume ? { text: resume } : {}), ...(worker.program === 'codex' ? { program: 'codex' } : {}) } } : {}) })
+  const session = resume === undefined ? undefined : (await sessionNow(deps, worker)) ?? (worker.program === 'codex' ? await codexSession(deps, worker) : undefined)
+  const started = await startTask(deps, id, { handover, revive: true, ...(session ? { resume: { session, ...(resume ? { text: resume } : {}), ...(worker.program !== 'claude' ? { program: worker.program } : {}) } } : {}) })
   if (started.state !== 'working') return store.logTask(started, 'engine', `could not start the worker again (${why}): ${started.waiting ?? ''}`)
   // The handover gives the step's text: not sent again.
   const step = started.step && { ...started.step, told: started.step.since }

@@ -2,7 +2,7 @@
 // wherdr.* labels on herdr-core, so the engine finds it again after a restart.
 import type { NeedsHuman } from './needsHuman'
 import type { Project } from './project'
-import { checkPrefs, modelMisfit, modelProgram, programName, reviewerCheck, validModel, type ContextSpec, type Program, type TextPref, type WorkflowError, type Prefs, type Step, type Template, type Weight } from './workflow'
+import { checkPrefs, effortArgs, modelMisfit, modelProgram, programName, reviewerCheck, validModel, type ContextSpec, type Program, type TextPref, type WorkflowError, type Prefs, type Step, type Template, type Weight, type Guards } from './workflow'
 import { commandWords, resolveAgent, type AgentRef, type NamedAgent } from './namedAgents'
 import type { ContextFolder } from './context'
 import { fillBase, planSteps, type StepState } from './steps'
@@ -23,8 +23,8 @@ import type { RepliedMark } from './elsewhere'
 import type { ReleaseIdle } from './releaseIdle'
 
 // Who made a task: the user (the board, their turn), the coordinator in a
-// wake, an automation, a mission.
-export type TaskOrigin = 'user' | 'coordinator' | 'automation' | 'mission'
+// wake, an automation, a mission, a project's webhook.
+export type TaskOrigin = 'user' | 'coordinator' | 'automation' | 'mission' | 'webhook'
 
 export interface Task {
   id: string // <project key>-<n>
@@ -36,6 +36,7 @@ export interface Task {
   waiting?: string // why it waits for the user
   needsHuman?: NeedsHuman // its worker cannot go on without a person (needsHuman.ts): a push now and again, its own list
   waitKind?: 'question' | 'permission' | 'auth' // what it waits for
+  waitAsk?: string // the OpenCode permission request its wait shows (its id): the one-tap Allow or Deny answers that one only
   waitAt?: number // when the engine saw that wait: Tasks to review holds a young one back (decisions.ts)
   answered?: number // when a coordinator's tell answered its question; cleared once the agent's question is gone (no second wake: autopilot.ts)
   mech?: Record<string, number> // the engine's mechanical moves made (key → when): never twice
@@ -80,6 +81,10 @@ export interface Task {
   autopilot?: true // started or added by the coordinator in a wake: its autopilot's own
   auto?: string // the automation that added it
   origin?: TaskOrigin // who made it: only automatic work is held by the pace (pace.ts)
+  // The webhook that added it (shared/pm/hooks.ts): manualMerge, its merge is the user's whatever the
+  // workflow says (taken from the hook when added); setAside, why the light check held it for the user;
+  // userStart, its hook does not start tasks automatically: only the user's Start does.
+  hook?: { id: string, name: string, manualMerge?: true, setAside?: string, userStart?: true }
   addedBy?: string // who added it: 'user', 'automation', or a coordinator's key (MAIN for the main one)
   held?: string // an automatic start waits for memory on its machine (memory.ts): the engine starts it once memory is back
   machineWait?: string // the engine's start found this machine (key) unreachable: held, it starts once a machine that fits is back (startHeld, startChained)
@@ -136,7 +141,7 @@ export interface Run {
   id: string
   task: string
   role: 'worker' | 'reviewer'
-  program: string // claude, codex or omp
+  program: string // claude, codex, omp or opencode
   agent?: string // the named agent (Settings › Agents) that started it
   model: string // pinned at launch
   machine: string // herdr-core machine key, '' = the wherdr host
@@ -151,7 +156,7 @@ export interface Run {
   endedAt?: number // when the engine released it (release.ts)
   idleLimit?: ReleaseIdle // the limit it was released at (release.ts); absent: the default 10 minutes
   peakMb?: number // the most its worktree's processes took, sampled each tick (peaks.ts)
-  session?: string // Claude's conversation id, pinned at launch (Codex's, once found to take it up again): a resume takes it up again
+  session?: string // Claude's conversation id, pinned at launch (Codex's and OpenCode's, once found to take it up again): a resume takes it up again
   context?: ContextFolder[] // the read-only context folders it was given (context.ts): cleanup keeps them while its task is not done
 }
 
@@ -188,12 +193,25 @@ export const isLoginPrompt = (text: string) => /please run \/login|login reached
 // Codex: "The 'sonnet' model is not supported when using Codex with a ChatGPT account." or "model list doesn't include";
 // Claude: "There's an issue with the selected model (x). It may not exist or you may not have access to it.";
 // omp: 'Model "x" not found'. undefined: no refusal.
+// Only the agent's own error line counts: one of the screen's last lines (below
+// it, only the prompt and the footer), never a line of a diff, of code or of a
+// quote shown above (a `+`/`-`, numbered or comment gutter, or a quote,
+// backtick or bracket just before the wording: WHR-831), except Codex's API
+// error body ('■ unexpected status 400 Bad Request: {"detail":"The 'x' model…').
+const REFUSAL = /The '([^']+)' model is not supported|issue with the selected model \(([^)]+)\)|\bModel "([^"]+)" not found|(model list doesn't include)/i
+const REFUSAL_TAIL = 12 // non-empty lines: Claude's error, its prompt box and footer fit
 export function refusedModelOf(text: string): string | undefined {
-  const m = /The '([^']+)' model is not supported|issue with the selected model \(([^)]+)\)|\bModel "([^"]+)" not found|(model list doesn't include)/i.exec(text)
-  return m ? (m[1] ?? m[2] ?? m[3] ?? '') : undefined
+  for (const line of text.split('\n').filter(l => l.trim()).slice(-REFUSAL_TAIL).reverse()) {
+    const m = REFUSAL.exec(line)
+    if (!m) continue
+    const before = line.slice(0, m.index).replace(/^[\s│┃|]*/, '')
+    if (/^(?:[+-]|\d+\s*[+-]?\s|\/\/|#|\*)/.test(before) || /[(=,]\s*['"`]|`/.test(before)
+      || /['"([{=<:]\s*$/.test(before) && !/(?:error:|\{\s*"(?:detail|message)"\s*:\s*")\s*$/i.test(before)) continue
+    return m[1] ?? m[2] ?? m[3] ?? ''
+  }
 }
 export const isAuthFailure = (text: string) => /not logged in|log ?in again|please (run )?\/?login|authenticat|unauthori[sz]ed|invalid api key|\b401\b/i.test(text)
-export { PROGRAMS, SAME_MODEL, programName } from './workflow'
+export { effortText, programName } from './workflow'
 
 export const runLabels = (install: string, run: Run) =>
   ({ [LABEL.install]: install, [LABEL.task]: run.task, [LABEL.run]: run.id, [LABEL.role]: run.role })
@@ -210,10 +228,25 @@ export const taskPaths = (home: string, id: string, branch = `task/${id}`, pm = 
 // machine's /tmp (often small, in memory, and shared by every agent): ignored
 // by git, removed with the worktree, kept when the agents are released.
 export const TMP_DIR = '.wherdr-tmp'
-export const agentEnv = (worktree: string) => {
+// opencode: an OpenCode run's local API password (server-side only, never in
+// the line, a log or the board) and the folders outside its worktree it may
+// write without a permission prompt (opencodeAllow).
+export const agentEnv = (worktree: string, opencode?: { password: string, allow: string[] }) => {
   const tmp = `${worktree}/${TMP_DIR}`
-  return { DISABLE_AUTOUPDATER: '1', TMPDIR: tmp, CLAUDE_CODE_TMPDIR: tmp, NODE_COMPILE_CACHE: tmp }
+  return { DISABLE_AUTOUPDATER: '1', TMPDIR: tmp, CLAUDE_CODE_TMPDIR: tmp, NODE_COMPILE_CACHE: tmp, ...(opencode ? opencodeEnv(opencode.password, opencode.allow) : {}) }
 }
+// OpenCode asks before it touches a folder outside its project (external_directory):
+// these are allowed up front, each with what is in it.
+const opencodeEnv = (password: string, allow: string[]) => ({
+  OPENCODE_DISABLE_AUTOUPDATE: '1',
+  OPENCODE_SERVER_USERNAME: 'opencode',
+  OPENCODE_SERVER_PASSWORD: password,
+  OPENCODE_PERMISSION: JSON.stringify({ external_directory: Object.fromEntries(allow.flatMap(d => [[d, 'allow'], [`${d}/*`, 'allow']])) }),
+})
+// The folders an OpenCode run works in beside its worktree: its task's folder
+// (instructions, files.txt, report.md, the review files) and its context folders.
+export const opencodeAllow = (instructions: string, dirs: string[] = []) =>
+  [instructions.slice(0, instructions.lastIndexOf('/')), ...dirs].filter(Boolean)
 // Below this, the machine's /tmp would make the agent's shell commands fail.
 export const MIN_TMP_FREE_KB = 500 * 1024
 // The temp folder script's output: the KB free in /tmp. Unknown: no refusal.
@@ -234,14 +267,20 @@ const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 // options first, then the program's usual arguments.
 // session.resume: the conversation taken up again with that first message,
 // or (true) with none, costing no model turn until the user writes.
-// extra: options after the program's own (Claude's --settings for its resume reporter, programResume.ts).
-export function agentLine(agent: string | AgentRef, model: string, instructions: string, session?: { id: string, resume?: string | true }, then?: string, dirs: string[] = [], extra: string[] = []) {
-  const { program, command } = typeof agent === 'string' ? { program: agent, command: undefined } : agent
+// extra: options after the program's own (Claude's --settings for its resume reporter, programResume.ts;
+// OpenCode's --port for its local API).
+// agent.effort: its reasoning effort, passed the way its program takes it (effortArgs).
+// OpenCode: its first message goes with --prompt, its conversation is taken up
+// again with --session (its id is never pinned at launch: opencodeApi.ts finds it).
+export function agentLine(agent: string | AgentRef & { effort?: string }, model: string, instructions: string, session?: { id: string, resume?: string | true }, then?: string, dirs: string[] = [], extra: string[] = []) {
+  const { program, command, effort } = typeof agent === 'string' ? { program: agent, command: undefined, effort: undefined } : agent
   const own = program === 'claude' && session ? (session.resume ? ['--resume', session.id] : ['--session-id', session.id])
-    : program === 'codex' && session?.resume ? ['resume', session.id] : []
-  const first = !session?.resume || !own.length ? [`Read ${instructions} and follow it.${then ? ` ${then}` : ''}`] : session.resume === true ? [] : [session.resume]
+    : program === 'codex' && session?.resume ? ['resume', session.id]
+      : program === 'opencode' && session?.resume ? ['--session', session.id] : []
+  const said = !session?.resume || !own.length ? [`Read ${instructions} and follow it.${then ? ` ${then}` : ''}`] : session.resume === true ? [] : [session.resume]
+  const first = program === 'opencode' && said.length ? ['--prompt', ...said] : said
   const [exe, ...options] = command ? commandWords(command) : [program]
-  return ['exec', exe!, ...options, ...(program === 'codex' ? CODEX_NO_UPDATE : []), ...dirArgs(program, dirs), ...extra, '--model', model, ...own, ...first].map((s, i) => (i < 2 ? s : quote(s))).join(' ')
+  return ['exec', exe!, ...options, ...(program === 'codex' ? CODEX_NO_UPDATE : []), ...dirArgs(program, dirs), ...extra, '--model', model, ...effortArgs(program, effort), ...own, ...first].map((s, i) => (i < 2 ? s : quote(s))).join(' ')
 }
 
 // How a program gets access to folders beside its worktree: the one place that
@@ -290,8 +329,12 @@ export const startMissing = (start: string, why: string) => why
   : `Branch \`${start}\`, which this task type starts from, is not on the remote (nor in the clone, without one): push it, then start the task again`
 
 // A task's planned steps, with its working branch.
-export const taskPlan = (t: Template, task: Pick<Task, 'type' | 'prefs' | 'base'>, p?: Pick<Project, 'base'>) =>
-  planSteps(t, { type: task.type, ...(task.prefs ? { prefs: task.prefs } : {}) }, taskBase(task, p))
+export const taskPlan = (t: Template, task: Pick<Task, 'type' | 'prefs' | 'base' | 'hook'>, p?: Pick<Project, 'base'>) =>
+  planSteps(t, { type: task.type, ...(task.prefs ? { prefs: task.prefs } : {}), ...(hookGuards(task) ? { guards: hookGuards(task) } : {}) }, taskBase(task, p))
+
+// A webhook's task with manual merge approval: only the user merges, into any branch.
+export const hookGuards = (task: Pick<Task, 'hook'>): Guards | undefined =>
+  task.hook?.manualMerge ? { merge: { protected: 'user', others: 'user' } } : undefined
 
 export const typeSteps = (t: Template, type: string): Step[] =>
   (t.taskTypes[type]?.steps ?? []).map(s => (typeof s === 'string' ? t.steps?.[s] : s)).filter((s): s is Step => !!s)
@@ -314,7 +357,7 @@ function workerModel(levels: (Prefs | undefined)[], program: string, named: read
 // another program's family, refused at task add and task edit too).
 // named: the named agents (Settings › Agents) a pref may name; agent and
 // command then say which one and how to start it.
-export function workerPlan(t: Template, task: Pick<Task, 'type' | 'prefs'>, named: readonly NamedAgent[] = []): AgentRef & { model: string } | { reason: string, misfit?: true } {
+export function workerPlan(t: Template, task: Pick<Task, 'type' | 'prefs'>, named: readonly NamedAgent[] = []): AgentRef & { model: string, effort?: string } | { reason: string, misfit?: true } {
   const tt = t.taskTypes[task.type]
   if (!tt) return { reason: `The template has no task type "${task.type}"` }
   if (!typeSteps(t, task.type).some(s => s.holder === 'worker')) return { reason: `Task type "${task.type}" has no worker step` }
@@ -326,7 +369,8 @@ export function workerPlan(t: Template, task: Pick<Task, 'type' | 'prefs'>, name
   if (!validModel(ref.program, model)) return { reason: model ? `Invalid model "${model}"` : 'No model set: add prefs.model to the template (the model is always pinned)' }
   const misfit = modelMisfit(ref.program, model, `--model or prefs.models.${ref.program}`)
   if (misfit) return { reason: misfit, misfit: true }
-  return { ...ref, model }
+  const effort = prefOf(t, task, 'effort')
+  return { ...ref, model, ...(effort ? { effort } : {}) }
 }
 
 // Why a task's prefs give its worker or its reviewer a model of another
@@ -341,16 +385,19 @@ export function modelRefusal(t: Template, task: Pick<Task, 'type' | 'prefs'>, na
 // out: why the review agent cannot take this review now (its account at its
 // limit). With reviewFallbackAgent and reviewFallbackModel set, the fallback
 // takes it (`switched` says why); without, nothing changes.
-export function reviewerPlan(t: Template, task: Pick<Task, 'type' | 'prefs'>, out?: string, named: readonly NamedAgent[] = []): AgentRef & { model: string, switched?: string } | { reason: string, misfit?: true } {
+export function reviewerPlan(t: Template, task: Pick<Task, 'type' | 'prefs'>, out?: string, named: readonly NamedAgent[] = []): AgentRef & { model: string, effort?: string, switched?: string } | { reason: string, misfit?: true } {
   const worker = workerPlan(t, task, named)
   if ('reason' in worker) return worker
   if (!typeSteps(t, task.type).some(s => s.holder === 'reviewer')) return { reason: `Task type "${task.type}" has no reviewer step` }
   const pick = (k: TextPref) => prefOf(t, task, k)
-  const main = reviewerCheck(worker, pick('reviewAgent') || worker.agent || worker.program, pick('reviewModel'), 'reviewModel', named)
+  // The fallback reviewer thinks as hard as the main one.
+  const effort = pick('reviewEffort')
+  const withEffort = <T extends object>(r: T): T & { effort?: string } => (effort && !('reason' in r) ? { ...r, effort } : r)
+  const main = withEffort(reviewerCheck(worker, pick('reviewAgent') || worker.agent || worker.program, pick('reviewModel'), 'reviewModel', named))
   const agent = pick('reviewFallbackAgent'), model = pick('reviewFallbackModel')
   if (!out || (!agent && !model) || 'reason' in main) return main
   if (!agent || !model) return { reason: 'reviewFallbackAgent and reviewFallbackModel go together' }
-  const fallback = reviewerCheck(worker, agent, model, 'reviewFallbackModel', named)
+  const fallback = withEffort(reviewerCheck(worker, agent, model, 'reviewFallbackModel', named))
   return 'reason' in fallback ? fallback : { ...fallback, switched: out }
 }
 

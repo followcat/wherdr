@@ -87,7 +87,7 @@ const add = () => run('add', async () => {
   await save([...others.value, k], { [k]: form.clone.trim() })
   Object.assign(form, { machine: '', clone: '' })
   emit('changed')
-  await check(k)
+  void check(k) // saved: the block stays usable, the check shows its own Checking…
 })
 const strategies = STRATEGIES.map(s => ({ label: tl(STRATEGY_LABELS[s]), value: s }))
 const strategy = computed({

@@ -1,0 +1,45 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.339[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mOpus 5.5 with medium effort · Claude API[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m~/project[39m
+
+[38;5;220m⚠[39m [38;5;220mYour login expires in 2 days[38;5;246m · run /login to renew[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mUse the AskUserQuestion tool to ask me one single-choice question: which fruit I prefer, options Apple, [39m
+  [38;5;231mPear, Banana, each with a short description. Nothing else.[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[49m──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [1mAsk[0m[38;5;246m · [39mFruit
+
+  Which fruit do you prefer?
+  [38;5;153m❯[39m [38;5;246m1.[39m [38;5;153mApple[39m
+       [38;5;246mCrisp and sweet-tart, good for snacking.[39m
+    [38;5;246m2.[39m Pear
+       [38;5;246mSoft and juicy, with a mild, sweet flavor.[39m
+    [38;5;246m3.[39m Banana
+       [38;5;246mCreamy and sweet, easy to eat on the go.[39m
+    [38;5;246m4. Type something else[39m
+
+  [38;5;246m↑/↓ to navigate · Enter to select · Esc to cancel[39m

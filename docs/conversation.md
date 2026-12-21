@@ -2,13 +2,13 @@
 
 [Documentation](README.md) · [Project](../README.md)
 
-Claude Code, Codex, Devin, Command Code, OpenCode, Antigravity, Cline, Hermes Agent and Pi terminals open in conversation mode; any other terminal shows only its
+Claude Code, Codex, omp, Devin, Command Code, Antigravity, Cline, Hermes Agent, OpenCode, Gemini CLI and Pi terminals open in conversation mode; any other terminal shows only its
 [terminal](terminal.md). Command Code conversations are Linux-only for now. How wherdr finds the conversation file on herdr-core is described in
 [herdr-core › Conversations](core.md#conversations). Cline's data-folder variables
 (`CLINE_DATA_DIR`, `CLINE_SESSION_DATA_DIR`) are read from wherdr's own environment, never
 from the pane's: they count only when the wherdr service has them too.
 
-- **Conversation view**: the agent's real transcript (Claude Code, Codex, Devin, Command Code, OpenCode, Antigravity, Cline, Hermes Agent and Pi), rendered as
+- **Conversation view**: the agent's real transcript (Claude Code, Codex, omp, Devin, Command Code, Antigravity, Cline, Hermes Agent, OpenCode, Gemini CLI and Pi), rendered as
   Markdown, with grouped tool calls, images (full-screen viewer with pinch / wheel zoom and pan; it closes
   with its cross, Escape, a tap outside the image and, on a phone, a swipe down or the back gesture,
   and closing it leaves the sheet it was opened from open, such as Tasks to review or a task's sheet),
@@ -18,7 +18,7 @@ from the pane's: they count only when the wherdr service has them too.
   row or of its end-of-turn line (`✓ 27 s · 1 action … 21:39`), with the day for an earlier one (*Yesterday 21:39*, then a short
   date); hover or tap it for the full date and time. Reading a conversation never
   touches the terminal, so it never resizes it. A command the agent proposes (shell code block,
-  or inline `! command`) can be copied without its prompt, and, with Claude Code, Codex or omp,
+  or inline `! command`) can be copied without its prompt, and, with Claude Code, Codex, omp or Pi,
   run in the agent's shell mode with **▷ Run** (shown on every such block, after a confirmation).
   The button then says *Running…*, and *Ran at 16:42* once it has finished; it stays a button, to
   run the command again. The run shows at once in the conversation as omp shows its actions: a
@@ -170,7 +170,8 @@ from the pane's: they count only when the wherdr service has them too.
   row, marked *sent when it finishes*, with Claude's **Send now** under it: never a bubble, never
   a **Send now** with no message.
   While that agent does not run, nothing is typed: its next start's first message lists what you
-  applied or cancelled since.
+  applied or cancelled since, as the same *From the card* row (at Alfred's start too, beside its
+  collapsed start instructions).
 - **Files and screenshots beside the conversation**: an agent can show you a file of its own
   folder (`wherdr pm ui show file docs/plan.md`, a path relative to its folder: never `~`, `..`
   or a path outside it), a coordinator also a file of one of its project's tasks' folders (its
@@ -205,9 +206,15 @@ from the pane's: they count only when the wherdr service has them too.
   Claude took in the same turn as a wake keeps its own bubble (photos included) beside the wake's row. See
   [Who sends a wake](project-management.md#who-sends-a-wake).
 - **Questions and permissions**: native questions, approvals and menus show their options; a tap
-  answers. wherdr reads the screen again right before answering and refuses the answer if the
+  answers, and the option tapped is marked (✓) at once while the answer is on its way. wherdr reads the screen again right before answering and refuses the answer if the
   question changed meanwhile. A free answer selects its option, waits for the field, then types
-  the text. Cline's permission box answers with its own letters (`[y] Approve`, `[n] Deny`).
+  the text. Claude Code's question box (*Type something.* and *Chat about this* up to 2.1.330;
+  an *Ask* header and *Type something else* from 2.1.339, its free answer typed on that row),
+  its plan approval (*Would you like to proceed?*, *Tell Claude what to change* typed in place)
+  and its permission requests are read on both layouts (a multiSelect question in a form of
+  several ends with *Next* instead of *Submit*); tested with Claude Code 2.1.330, 2.1.339
+  and 2.1.353. A Codex MCP tool approval shows the tool and its arguments above *Allow* and
+  *Cancel*. Cline's permission box answers with its own letters (`[y] Approve`, `[n] Deny`).
   Unrecognized blocking screens offer the real terminal.
 - **Recap**: when you come back to a Claude Code conversation, Claude Code writes a short summary
   of the work in progress (its terminal's *※ recap: …*). It shows where it sits in the
@@ -242,12 +249,19 @@ from the pane's: they count only when the wherdr service has them too.
   Terminal tab. Other agents show no such line.
 - **Composer**: send messages while the agent works (queued: the agent's own queue when it takes
   them, else held by wherdr and sent when the turn ends; a matching Retry from any device uses the
-  existing send while it runs or its receipt while retained. A send whose answer was lost reads **Not confirmed**,
+  existing send while it runs or its receipt while retained. A refused send reads **Not sent** with
+  **Retry** / **Cancel**, even when an earlier message holds its text; Cancel puts it back in the
+  field, and Send then sends it again at once. A send whose answer was lost reads **Not confirmed**
+  unless the server's receipt says it was typed, and goes once the conversation shows it (photos and files included),
   and a message with photos or a long text already sent there asks first, **Already sent at
   HH:MM** with **Send anyway** / **Cancel**, see [Conversations on hc](core.md#conversations); a message sent while
   wherdr types a wake or another of its own messages into the agent waits for it, then goes;
   while Codex installs or updates itself, a message waits as **Queued · sent when Codex is ready**,
-  and comes back into the field if Codex exits instead, see [Codex updates](quotas.md#codex-updates)), attach or paste
+  and comes back into the field if Codex exits instead, see [Codex updates](quotas.md#codex-updates);
+  while Pi works, **Enter** sends right away to steer the turn, whereas **Alt+Enter** (or
+  **Queue follow-up** in **+**) holds the message in wherdr until the turn ends—draining one
+  follow-up per turn—and returns it to the field if you **Stop** the turn, if Pi stops before it
+  arrives, or if delivery cannot be confirmed), attach or paste
   photos and the files the agent can read (Claude Code: PDFs, notebooks, text and code of any
   extension; Codex: notebooks, text and code), up to **8 MB per file** (core's `terminal.put`).
   Above the field, every attachment is the same square tile (about 96 px on the phone, 120 px on
@@ -271,11 +285,11 @@ from the pane's: they count only when the wherdr service has them too.
   never its file path, also when the message was sent again (**Send now**, **Retry**) or waited
   in the agent's queue.
   Slash commands typed in the field (`/compact`, `/clear`…) are sent as text; **+** also lists
-  the common ones of Claude Code, Codex, omp and Antigravity. Typing `/` at the start of an omp or
-  Claude Code field lists the commands and skills that agent has, so that a skill is found without
+  the common ones of Claude Code, Codex, omp, Pi and Antigravity. Typing `/` at the start of an omp,
+  Claude Code, OpenCode or Pi field lists the commands, skills and prompts that agent has, so that a skill is found without
   knowing its name (`/ret` offers `/skill:retro`): the list narrows as you type, `↑` `↓` move, `Tab`
   or `Enter` complete the highlighted one, `Esc` closes it, a tap picks on a phone, and **+** opens it
-  too. It is read from the agent itself, on the pane's own machine and in its folder, followed by a short fixed list of the commands the agent keeps to its screen (`/new`, `/resume`, `/permissions`…; the agent's own entry wins). A command that opens a panel or a
+  too. It is read from the agent itself, on the pane's own machine and in its folder (OpenCode: a short-lived `opencode serve` answering its command list, about a second; Pi: offline RPC), followed by a short fixed list of the commands the agent keeps to its screen (`/new`, `/resume`, `/permissions`, OpenCode's `/models`, `/undo`…; the agent's own entry wins). An OpenCode pane's header shows its `provider/model` (`anthropic/claude-sonnet-4-5`) after its state, as OpenCode names it: its session's once wherdr reads it, else the folder's `opencode.json` or the user's config, read again every 30 s. A command that opens a panel or a
   picker (`/context`, `/model`…) shows the interactive terminal over the conversation, once two screen
   reads in a row agree. It opens at the pane's current size and only takes control (and fits the
   terminal to this screen) on your first key, text or tap; a failed screen read leaves it open, and a
@@ -288,9 +302,10 @@ from the pane's: they count only when the wherdr service has them too.
   inside the field on its right, on a phone. A long pasted text (log, output) becomes a
   tile in the field (*N lines*), sent to the agent as it is and shown as the same tile in the
   conversation; both open in full with Copy; long typed messages fold with Show more. The
-  draft (text, quotes, attachments) is kept per agent, across reloads. OpenCode's conversation is
-  **read-only for now**: no composer, reply, quote or question affordances — use its terminal to
-  talk to it.
+  draft (text, quotes, attachments) is kept per agent, across reloads.
+- **Usage limit card**: while the conversation shows its usage limit, a card above the message
+  field offers *Snooze* and *Resume at reset…*, see
+  [Snooze or resume at the reset](quotas.md#snooze-or-resume-at-the-reset).
 - **omp context**: in the header, after the state, a small gauge with the percentage of omp's
   context window and the estimated tokens (`68% · 136K`); select it for the window, the exact
   percentage and omp's status line (on a phone, the percentage alone, under the title, in place of the agent kind). The
@@ -310,6 +325,16 @@ item or a paragraph that asks nothing), so that one message answers them all:
 Each `↳` is a button reachable with the keyboard (`Tab`, then `Enter`), and selecting a
 passage still offers **Reply** on it. A quoted question or point shows `✓`.
 
+**Ask in a new agent.** Beside **Reply**, a selected passage offers **New agent** (right after
+the selection on a computer, under the end handle on a phone, below the system's Copy menu).
+It opens the New agent sheet as **Ask in a new agent**: the same machine and folder as this
+conversation, its program picked (another one can be chosen), and the first message already
+holding the quote (its source named, the whole passage below, see below) with the caret under it
+for your question. Nothing starts until **Launch**: closing the sheet costs nothing. On a
+computer the new agent opens to the right of this one in its tab; on a phone its conversation
+opens, and Back returns here. **New agent** is not offered while the machine is offline or the
+pane's folder is unknown.
+
 **One syntax for every reference.** Whatever you reply to, the field gets one line that names it,
 and your answer goes on the lines below:
 
@@ -325,7 +350,7 @@ No
 | Line | Written by |
 | --- | --- |
 | `↳ Quote message <time> ~<code> : <start of the message> —` | **Reply** under an agent message. |
-| `↳ Quote point <time> ~<code> : <excerpt> —` | `↳` on a question or a point, **Reply** on a selected passage. |
+| `↳ Quote point <time> ~<code> : <excerpt> —` | `↳` on a question or a point, **Reply** on a selected passage (**New agent** adds `in <name>@<session>`). |
 | `↳ Quote decision <time> #<n> ~<code> : <question> —` | **Yes**, **No** or `↳` on a row of a decision table. |
 | `↳ Quote decisions <time> #<rows> ~<code> : <questions> —` | **OK to all** on a decision table. |
 
@@ -341,12 +366,24 @@ No
   text on one line; a long one is cut with `…` (a message keeps its start, a passage its start
   and its end).
 - Several references fit in one message, each followed by its answer.
+- A quote taken into another conversation names its source after the code:
+  `↳ Quote point 11:37 ~k3f in api-review@1a2b3c4d : <excerpt> —`. `api-review` is the source
+  agent's name, for you and the new agent; `1a2b3c4d` is the start of its agent session, what
+  wherdr follows (pane ids are reused after a close). The whole passage follows as `> ` lines (up
+  to 2,000 characters), since the new agent cannot read the source conversation. A sent quote
+  shows the source's name beside its time (`11:37 · api-review`). Lines without `in …` are of
+  the same conversation, as before; a source whose agent session is not known yet is not named.
 - Anything else is your own text: a `>` at the start of a line, a `↳` line of an unknown type or
   with words after its dash. Text you paste never becomes a reference either: a pasted line that
   reads like one gets a `\` before its `↳`. A long paste, shown as a **Pasted text** tile, is
   sent exactly as it was pasted.
 - In the conversation, each reference of a sent message shows as a quote; tap it to see the
   message it names. Messages sent earlier with `> ` lines still show as quotes.
+- A quote that names another conversation opens it (on a computer, in its tab beside this one;
+  on a phone, its own conversation, Back returns) and flashes the message it names. If that
+  agent is closed, a toast says *api-review is closed*; if its machine is offline, *api-review:
+  its machine is offline*; a message no longer loaded there gives the usual *not found* toast.
+  The passage itself was sent with the quote, so nothing is lost.
 
 The field draws each of these lines as a token, in the usual field: typing, dictation and
 autocorrect work as with plain text, and the message sent is the text itself.
@@ -394,7 +431,8 @@ on, even if the page moves before the tap ends (the message field folding as it 
 and from the tap the card takes no other answer while yours is on its way; Cancel on that
 message puts the card back live. The buttons stay live
 until a sent message answers them, even when the agent wrote another message below (a wake, a
-report); then they are greyed, the answer given marked. A `wherdr` block with a line wherdr does not understand (a
+report); then they are greyed, the answer given marked. Several cards in one message (two `choices`, or a
+`choices` and a `questions` card) each keep their own answer: answering one leaves the others live. A `wherdr` block with a line wherdr does not understand (a
 missing quote, no option or more than four, an option over 120 characters, an unknown kind) shows as ordinary code.
 Agents are told 80 characters per option and 200 per question; the cards draw up to 120 and 250, so
 a near miss still shows as a card, a long option wrapping inside its button.
@@ -416,7 +454,8 @@ questions
 
 Tap one option per question (tap it again to take it back), or **Other…** and type your own
 answer. On a computer, with the focus in the card, a digit goes to that question and a letter
-(`a` to `d`) picks that option and moves to the next one. **Send** sends all the answers as one
+(`a` to `d`) picks that option and moves to the next one; once the last question is answered
+the focus is on **Send**, and a letter there changes the last question. **Send** sends all the answers as one
 reply, quoted to the message, one line per question: `1A Postgres`, then `2B No, remove it`: the
 number, the option's letter and its text, or your own words, exactly as typed, after the number. Send needs one answer at least; a question left
 unanswered is sent as `skip`, and the card says how many will be. **Add a comment**, under the
@@ -424,7 +463,8 @@ questions, takes words for the whole card ("yes, and also…"): they go in the s
 last line of their own, `Note: <your words>`, which the agent is told to read and follow; a
 comment alone is enough to send (every question then `skip`). Typing in it or in an Other… field
 never triggers the digit and letter keys. Like choice buttons, the card stays
-live until you answer it, even under a later agent message; once answered it is greyed with the
+live until you answer it, even under a later agent message, and locked while your reply waits
+to be sent (a reopen too); Cancel on that reply puts it back live. Once answered it is greyed with the
 answers given and the comment under them. In
 Tasks to review, the card in the agent's question answers it the same way.
 

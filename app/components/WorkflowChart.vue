@@ -11,7 +11,7 @@
 import { planSteps, stepLabels, type PlannedStep } from '#shared/pm/steps'
 import { taskGuards } from '#shared/pm/actions'
 import { isProtected, mayMerge } from '#shared/pm/guards'
-import { reviewerPlan, workerPlan, type Task } from '#shared/pm/run'
+import { effortText, reviewerPlan, workerPlan, type Task } from '#shared/pm/run'
 import { actionLabel, describeStep } from '#shared/pm/describe'
 import { DEFAULT_ROUNDS } from '#shared/pm/steps'
 import { isPrMerge, type Evidence, type Template } from '#shared/pm/workflow'
@@ -32,7 +32,7 @@ const plan = computed(() => {
   return [...marks.value].map(([id, m]) => by.get(id) ?? ({ id, holder: m.holder, ...(m.ends ? { ends: m.ends } : {}), ...m.step, text: '' } as PlannedStep))
 })
 const DIFF: Partial<Record<ChangeKind, string>> = { added: 'Added', removed: 'Removed', changed: 'Changed', moved: 'Moved' }
-const FIELD: Record<string, string> = { holder: 'Holder', ends: 'Ends', action: 'Action', rounds: 'Rounds', timeout: 'Timeout', agent: 'Agent', model: 'Model', reviewAgent: 'Agent', reviewModel: 'Model', reviewFallbackAgent: 'Fallback agent', reviewFallbackModel: 'Fallback model', sendBack: 'Sends back to', evidence: 'Proofs' }
+const FIELD: Record<string, string> = { holder: 'Holder', ends: 'Ends', action: 'Action', rounds: 'Rounds', timeout: 'Timeout', agent: 'Agent', model: 'Model', reviewAgent: 'Agent', reviewModel: 'Model', reviewFallbackAgent: 'Fallback agent', reviewFallbackModel: 'Fallback model', effort: 'Effort', reviewEffort: 'Effort', sendBack: 'Sends back to', evidence: 'Proofs' }
 const fieldName = (field: string) => { const prog = modelsProgram(field); return prog ? tl(ifRuns(prog)) : tl(FIELD[field] ?? field) }
 // An unset per-program model is the workflow's own model.
 const fieldText = (f: FieldChange) => {
@@ -46,8 +46,13 @@ const impact = computed(() => {
 })
 const guards = computed(() => taskGuards(props.workflow, props.type))
 // A named agent (Settings › Agents) shows by its name.
-const agentOf = (r: { program: string, agent?: string, model: string } | { reason: string }) =>
-  'reason' in r ? tl('not set') : `${r.agent ?? kindLabel(r.program)} · ${r.model}`
+// Its reasoning effort after the model, when the workflow sets one.
+const agentOf = (r: { program: string, agent?: string, model: string, effort?: string } | { reason: string }) =>
+  'reason' in r ? tl('not set') : [r.agent ?? kindLabel(r.program), r.model, effortOf(r.program, r.effort)].filter(Boolean).join(' · ')
+const effortOf = (program: string, effort?: string) => {
+  const e = effortText(program, effort)
+  return e && (e === effort ? `${tl('effort')} ${e}` : tl(e))
+}
 const agents = computed(() => {
   const task = { type: props.type } as Task, named = namedAgents.value
   // A removed type: the agents it had (its prefs, then the workflow's, before the change).

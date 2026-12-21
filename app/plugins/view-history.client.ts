@@ -1,4 +1,4 @@
-import { internalBack, isDetailRoute } from '~/utils/viewHistory'
+import { internalBack, isDetailRoute, LAST_VIEW_KEY } from '~/utils/viewHistory'
 
 export default defineNuxtPlugin((app) => {
   const router = useRouter()
@@ -21,6 +21,9 @@ export default defineNuxtPlugin((app) => {
   router.afterEach(async (to, from, failure) => {
     const entry = hashEntry
     hashEntry = undefined
+    if (!failure && isDetailRoute(to.path)) {
+      try { localStorage.setItem(LAST_VIEW_KEY, to.fullPath) } catch { /* storage unavailable */ }
+    }
     if (!failure && entry?.to === to.fullPath && entry.from === from.fullPath) {
       // Vue Router normalizes a native hash entry with a null `back`. Keep its
       // actual in-app predecessor so header back traverses rather than replaces.

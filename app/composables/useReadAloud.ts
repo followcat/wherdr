@@ -10,6 +10,7 @@ import { sentenceChunks, speakableText, speechChunks } from '~/utils/speech/plai
 import { createNeuralVoice, defaultVoice, replyLanguage } from '~/utils/speech/neuralVoice'
 import type { UnusableWhy, Voice } from '~/utils/speech/neuralVoice'
 import { toast } from './useHerdr'
+import { safeStorage } from '~/utils/safeStorage'
 
 export type ReadAloudEngine = 'off' | 'device' | 'wherdr'
 export const READ_ALOUD_KEY = 'readAloud'
@@ -18,10 +19,7 @@ export const READ_ALOUD_LANG_KEY = 'readAloudVoiceLang'
 export const READ_ALOUD_HIDE_LOW_KEY = 'readAloudHideLow'
 export const READ_ALOUD_NEURAL_KEY = 'readAloudNeural'
 
-const store = {
-  get: (k: string) => { try { return localStorage.getItem(k) } catch { return null } },
-  set: (k: string, v: string) => { try { localStorage.setItem(k, v) } catch { /* storage unavailable */ } },
-}
+const store = safeStorage
 const synth = (): SpeechSynthesis | null => typeof window !== 'undefined' && 'speechSynthesis' in window ? window.speechSynthesis : null
 
 export const readAloudSupported = !!synth()

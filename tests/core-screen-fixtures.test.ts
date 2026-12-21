@@ -61,6 +61,25 @@ const CASES: Case[] = [
     question: 'Quick safety check: Is this a project you created or one you trust? (Like your',
     options: ['Yes, I trust this folder', 'No, exit'],
   },
+  // Claude Code 2.1.339+ (recorded on 2.1.353): an "Ask" header, the free answer last, no "Chat about
+  // this"; the plan approval's last option is a feedback typed in place; a Bash permission's command
+  // between dashed rules under its description.
+  {
+    name: 'claude-question-2.1.353', status: 'blocked', interaction: 'native', preview: '4. Type something else',
+    question: 'Which fruit do you prefer?',
+    options: ['Apple', 'Pear', 'Banana', 'Type something.'], free: ['Type something.'],
+  },
+  {
+    name: 'claude-plan-2.1.353', status: 'blocked', interaction: 'native', preview: '3. Tell Claude what to change',
+    question: 'Would you like to proceed?',
+    options: ['Yes, and use auto mode', 'Yes, manually approve edits', 'Tell Claude what to change'], free: ['Tell Claude what to change'],
+  },
+  {
+    name: 'claude-permission-2.1.353', status: 'blocked', interaction: 'native', preview: '4. No',
+    question: 'Do you want to proceed?',
+    options: ['Yes', "Yes, and don't ask again for mkdir -p out and date commands in", 'Yes, and switch to auto mode · auto mode handles these prompts for you', 'No'],
+    detail: { tool: 'Bash command', description: 'Create out directory and write current date to a file', command: 'mkdir -p out && date > out/now.txt' },
+  },
   // A folder added with --add-dir (WHR-648): unnumbered, "No" first, read while core reports nothing.
   {
     name: 'claude-add-dir', status: 'blocked', interaction: 'native', preview: 'Yes, add it',
@@ -369,5 +388,31 @@ describe('coreChoose on recorded questions', () => {
     // them; the others move the cursor, then Enter.
     const keys = c.optionKeys ? [c.optionKeys[index]!] : [...Array(index).fill('down'), 'enter']
     expect(calls).toEqual([['terminal.keys', { terminal: p.coreAddress, keys }]])
+  })
+})
+
+// Claude Code 2.1.339+ types a free answer in place: Enter on the empty row does nothing (2.1.330
+// declined the question), so the cursor goes to the row and the text is sent there, Enter included.
+describe('coreChoose: free answers typed in place (Claude Code 2.1.339+)', () => {
+  it.each([
+    ['claude-question-2.1.353', 'claude-question-free-2.1.353', 3, ['down', 'down', 'down']],
+    ['claude-plan-2.1.353', null, 2, ['down', 'down']],
+  ] as const)('%s', async (name, moved, index, keys) => {
+    const c = CASES.find(x => x.name === name)!
+    const p = pane(c, { status: 'blocked' })
+    const calls: [string, unknown][] = []
+    const first = readCoreScreen(screen(name), p.agent, 'blocked').choices!
+    // The screen once the cursor is on the free row.
+    const after = moved ? screen(moved) : screen(name).replace('❯ 1. Yes', '  1. Yes').replace('  3. Tell', '❯ 3. Tell')
+    const reads = [screen(name), after]
+    await coreChoose({
+      call: async (m, params) => { calls.push([m, params]); return {} as never },
+      pane: id => (id === p.id ? p : undefined), panes: () => [p], refresh: () => {},
+      read: async () => reads.shift() ?? after, sleep: async () => {},
+    }, { pane_id: p.id, index, label: first.options[index]!.label, identity: first.identity, text: 'Kiwi', question: first.question })
+    expect(calls).toEqual([
+      ['terminal.keys', { terminal: p.coreAddress, keys }],
+      ['terminal.send', { terminal: p.coreAddress, text: 'Kiwi', force: true }],
+    ])
   })
 })

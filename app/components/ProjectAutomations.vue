@@ -21,10 +21,18 @@ const timeline = (a: Automation) => [...(a.firings ?? [])].slice(-TIMELINE).reve
 const result = (f: Firing) => [f.task, firingKind(f) === 'fired' ? '' : f.error].filter(Boolean).join(' · ')
 const when = (at: number) => new Date(at).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
+// Only the newest read lands: a slow refresh never undoes a later switch.
+let seq = 0
 async function load() {
+  const mine = ++seq
   if (!loaded.value) error.value = '' // Try again; an action's error stays
-  try { ({ automations: list.value, proposals: proposals.value, next: nextAt.value } = await api<{ automations: Automation[], proposals: AutomationProposal[], next: Record<string, number> }>(`/api/pm/automations?project=${encodeURIComponent(props.project)}`)); loaded.value = true }
-  catch (e) { error.value = (e as Error).message }
+  try {
+    const r = await api<{ automations: Automation[], proposals: AutomationProposal[], next: Record<string, number> }>(`/api/pm/automations?project=${encodeURIComponent(props.project)}`)
+    if (mine !== seq) return
+    ;({ automations: list.value, proposals: proposals.value, next: nextAt.value } = r)
+    loaded.value = true
+  }
+  catch (e) { if (mine === seq) error.value = (e as Error).message }
 }
 // Read again while open: a new proposal or a firing shows without a reload.
 const REFRESH_MS = 15_000

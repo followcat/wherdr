@@ -6,14 +6,18 @@
 // All of it belongs to the task it was started on (keyed by its id): the review
 // sheet moving on to another task shows that one's own state, and a request still
 // pending once the board moved the step on (or the task left the list) shows no more.
+// A step action runs to its end inside its request (a merge waits for the PR's checks):
+// the button loads only until the task is seen to leave that wait, then it went through
+// (`changed`, the call resolves); a failure later comes back on the task itself.
 import type { Card } from '#shared/pm/board'
 import type { Task } from '#shared/pm/run'
 import type { Resume } from '#shared/pm/stop'
 import type { Choice } from '#shared/pm/verdict'
 
 interface Doing { busy?: boolean, pressing?: boolean, error?: string, refused?: string, step?: string, run?: number }
-// The step the board shows the task at: once it changes, a request still pending is over for the sheet.
-const stepOf = (c: Card) => `${c.state?.at ?? ''}|${c.state?.done ? 1 : 0}`
+// Where the board shows the task: its step, done, what it waits for, approved, its action running.
+// Once it changes, a request still pending is over for the sheet (a retry stays on its step).
+const stepOf = (c: Card) => `${c.state?.at ?? ''}|${c.state?.done ? 1 : 0}|${c.yourTurn ?? ''}|${c.state?.approved ? 1 : 0}|${c.state?.acting ? 1 : 0}`
 
 // card: the task acted on (the review sheet's current one, none past the last).
 // changed: told which task an action went through on (maybe no longer the one on screen).
@@ -32,17 +36,32 @@ export function useTaskActions(card: () => Card | undefined, changed: (id: strin
   let runs = 0
   // Still the run started last on that task, its step unchanged: else its end changes nothing.
   const mine = (id: string, run: number) => of.value[id]?.run === run
+  // The pending run on each task, ended early once the task moved on.
+  const early: Record<string, () => void> = {}
+  // The task left the wait its action was pressed on: it went through, its request may still run.
+  const moved = (id: string) => { if (of.value[id]?.busy) { set(id, { busy: false, pressing: false, run: -1 }); early[id]?.() } }
   async function on(c: Card, fn: () => Promise<unknown>, pressed = false) {
     const id = c.id
     const run = ++runs
     set(id, { busy: true, pressing: pressed, error: '', ...(pressed ? { refused: '' } : {}), step: stepOf(c), run })
-    try {
-      const out = await fn()
-      if (out !== false) changed(id)
-      return out
-    }
-    catch (e) { if (mine(id, run)) set(id, { error: (e as Error).message }) }
-    finally { if (mine(id, run)) set(id, { busy: false, pressing: false }) }
+    // Told once it went through: the task moved on, or the request answered.
+    let said = false
+    const tell = () => { if (!said) { said = true; changed(id) } }
+    let done: (v: undefined) => void = () => {}
+    const ended = new Promise<undefined>((r) => { done = r })
+    const end = () => { tell(); done(undefined) }
+    early[id] = end
+    const work = (async () => {
+      try {
+        const out = await fn()
+        if (out !== false) tell()
+        return out
+      }
+      catch (e) { if (mine(id, run)) set(id, { error: (e as Error).message }) }
+      finally { if (mine(id, run)) set(id, { busy: false, pressing: false }) }
+    })()
+    void work.finally(() => { if (early[id] === end) delete early[id] })
+    return Promise.race([work, ended])
   }
   const run = (fn: () => Promise<unknown>) => { const c = card(); return c ? on(c, fn).then(() => {}) : Promise.resolve() }
   const press = async () => {
@@ -59,12 +78,12 @@ export function useTaskActions(card: () => Card | undefined, changed: (id: strin
     if (!now) return
     const [id, step] = now
     const d = of.value[id]
-    if (d?.busy && d.step !== step) set(id, { busy: false, pressing: false, run: -1 })
+    if (d?.busy && d.step !== step) moved(id)
   })
   watch(() => card()?.yourTurn, (b) => { const c = card(); if (c && of.value[c.id]?.refused && b !== of.value[c.id]!.refused) set(c.id, { refused: '' }) })
   const id = () => card()!.id
   return {
-    busy, error, pressing, refused, failed, forget, run, press,
+    busy, error, pressing, refused, failed, forget, moved, run, press,
     start: () => run(() => startTaskApi(id(), undefined, card()!.sameFiles ? true : undefined)),
     resume: (how: Resume) => run(() => resumeTaskApi(id(), how)),
     decide: (choice: Choice) => run(() => api('/api/pm/decide', { id: id(), choice })),
@@ -76,5 +95,7 @@ export function useTaskActions(card: () => Card | undefined, changed: (id: strin
     askCoordinator: () => run(() => api('/api/pm/ask-coordinator', { id: id() })),
     // Ask the agent to fix it: its worker (started again if it ended) gets the block's reason.
     askFix: () => run(() => api('/api/pm/agent-fix', { id: id() })),
+    // Continue with the same model: a task stopped on its agent's model refusal goes on where it stands.
+    continueModel: () => run(() => api('/api/pm/model-continue', { id: id() })),
   }
 }

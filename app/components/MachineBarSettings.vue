@@ -7,7 +7,8 @@
 // devices (composables/useMachineBar.ts).
 import type { MachineInfo } from '#shared/types'
 import type { TabBarModel } from '~/composables/useMachineBar'
-import { BAR_ALL, moveBarItem, setBarItemShown } from '~/utils/machineBar'
+import { resetTabBar } from '~/composables/useMachineBar'
+import { BAR_ALL, moveBarItem, newGroupId, setBarItemShown } from '~/utils/machineBar'
 
 const props = defineProps<{ projects?: boolean }>()
 const bar = props.projects ? projectBarModel : machineBarModel
@@ -27,7 +28,7 @@ const draftOrder = ref<string[]>([])
 const itemLabel = bar.label
 const project = (id: string) => projectCoordinators.value.find(c => c.project === id)
 function editGroup(group?: TabBarModel['groups']['value'][number]) {
-  editing.value = group ? { id: group.id, name: group.name, members: [...membersOf(group)] } : { id: `*group:${crypto.randomUUID()}`, name: '', members: [] }
+  editing.value = group ? { id: group.id, name: group.name, members: [...membersOf(group)] } : { id: newGroupId(), name: '', members: [] }
   draftOrder.value = [...new Set([...editing.value.members, ...bar.members.value])]
 }
 // Home › a group tab's menu › Group settings: `?group=<id>` opens its editor,
@@ -216,7 +217,7 @@ function onGrab(id: string, e: PointerEvent) {
           </label>
         </li>
       </ul>
-      <UButton v-if="!editing" color="neutral" variant="outline" icon="i-lucide-rotate-ccw" class="bar-pref-reset" :disabled="isDefault" @click="bar.reset">
+      <UButton v-if="!editing" color="neutral" variant="outline" icon="i-lucide-rotate-ccw" class="bar-pref-reset" :disabled="isDefault" @click="resetTabBar(bar)">
         {{ groups.length && !projects ? tl('Reset: All + groups + machines', 'Rétablir : Toutes + groupes + machines') : groups.length ? tl('Reset: All + groups + projects') : TEXT.reset }}
       </UButton>
       <div v-if="editing" class="machine-group-actions">

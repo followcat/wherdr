@@ -23,6 +23,8 @@ import { chatHoverIntent } from '~/utils/chatIntent'
 import { interactionWindowFor } from '~/utils/interactionWindow'
 import { individualAgentTitle, isIndividualAgentRow } from '~/utils/homeAgentRows'
 import { stateDuration } from '~/utils/taskAgentRow'
+import { resetText } from '~/utils/quotas'
+import { language } from '~/utils/i18n'
 import type { AgentRole } from '#shared/pm/taskAgents'
 import { SEVERITIES, verdictGlance } from '#shared/pm/verdict'
 
@@ -107,7 +109,20 @@ const quick = computed(() => quickChoices(prompt.value, 4))
 const interactive = computed(() => props.pane.interaction === 'terminal' && props.pane.status === 'blocked' && !prompt.value && !props.pane.menu && !props.pane.screen)
 // Recognized waiting screen (Codex hooks…): its title says better what is expected.
 const screen = computed(() => knownScreen(props.pane))
-const preview = computed(() => props.pane.usageLimit ? tl('Provider quota reached', 'Quota fournisseur atteint') : interactive.value ? tl('Interactive agent screen', 'Écran interactif de l’agent') : (screen.value && screenSummary(screen.value)) || (props.pane.menu && props.pane.status !== 'working' && menuSummary(props.pane.menu)) || (prompt.value ? prompt.value.kind === 'self-update' ? t(prompt.value.question || '') : prompt.value.question : props.pane.preview))
+// The usage limit on its screen: "Usage limit reached · resets 15:00 · continues automatically".
+const limitText = computed(() => {
+  const l = props.pane.usageLimit
+  if (!l) return ''
+  const reset = l.resetsAt ? resetText({ used: 100, minutes: 0, resetsAt: l.resetsAt }, Date.now(), language) : null
+  return [tl('Usage limit reached'), reset ? tl(`resets ${reset}`) : '', l.automatic ? tl('continues automatically') : ''].filter(Boolean).join(' · ')
+})
+// Snooze or resume set for the reset (LimitDock.vue): the time on an accent pill.
+const resumeClock = computed(() => {
+  const a = statePane.value.resumeAt
+  return a ? new Date(a.resetsAt).toLocaleTimeString(language, { hour: '2-digit', minute: '2-digit' }) : ''
+})
+const resumeTitle = computed(() => statePane.value.resumeAt?.mode === 'resume' ? tl(`Resumes at ${resumeClock.value}`) : tl(`Snoozed until ${resumeClock.value}`))
+const preview = computed(() => limitText.value ? limitText.value : interactive.value ? tl('Interactive agent screen', 'Écran interactif de l’agent') : (screen.value && screenSummary(screen.value)) || (props.pane.menu && props.pane.status !== 'working' && menuSummary(props.pane.menu)) || (prompt.value ? prompt.value.kind === 'self-update' ? t(prompt.value.question || '') : prompt.value.question : props.pane.preview))
 const more = computed(() => !offline.value && compactOpen({ status: props.pane.status, preview: preview.value, detail: prompt.value?.detail, choices: quick.value.length }))
 // Read / unread: only for an agent that has finished (ready).
 const unread = computed(() => (space.value ? space.value.panes.filter(p => p.agent && p.status === 'done') : []))
@@ -251,7 +266,8 @@ onUnmounted(list.unmount)
       <ProjectBadge v-if="badge" class="card-key" :text="badge.text" :color="badge.color" />
       <span class="card-title">{{ title }}</span>
       <span v-if="machineBadge && !task" class="card-tag card-origin" :title="machineBadge">{{ machineBadge }}</span>
-      <span v-if="statePane.usageLimit" class="card-tag quota-limit" :title="stateTitle">{{ tl('Quota', 'Quota') }}</span>
+      <span v-if="statePane.resumeAt" class="card-tag resume-at" :title="resumeTitle" data-testid="card-resume">{{ resumeClock }}</span>
+      <span v-else-if="statePane.usageLimit" class="card-tag quota-limit" :title="limitText" data-testid="card-limit">{{ tl('Limit') }}</span>
       <span v-if="compactDots.length" class="card-tab-dots" :title="counts" :aria-label="tl('Tab states', 'États des onglets')"><i v-for="(d, i) in compactDots" :key="i" :class="d" /></span>
       <span v-else-if="compact.panes" class="card-panes" :title="counts">{{ compact.panes }}</span>
       <span v-if="age && !offline" class="card-age" :title="tl(`${statusLabel(statePane)} for ${age}`)">{{ age }}</span>
@@ -301,6 +317,7 @@ onUnmounted(list.unmount)
 
 <style scoped>
 .card.compact .quota-limit { color: var(--ochre); border-color: currentColor; }
+.card.compact .resume-at { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
 .card-key { flex: none; }
 .card-age { flex: none; font: 500 10px/1 var(--mono); color: var(--dim); }
 /* Under the title (past the state square): 'ROLE · machine · last message', ellipsed. */

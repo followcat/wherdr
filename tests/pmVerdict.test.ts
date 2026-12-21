@@ -172,7 +172,7 @@ describe('reviewer plan', () => {
   })
   it('omp works and reviews; a reviewer of an unknown engine is refused', () => {
     expect(reviewerPlan(company, task({ reviewAgent: 'omp', reviewModel: 'openai/gpt-5.5' }))).toEqual({ program: 'omp', model: 'openai/gpt-5.5' })
-    expect(reviewerPlan(company, task({ reviewAgent: 'pi', reviewModel: 'x' }))).toEqual({ reason: 'The engine cannot start "pi": claude, codex, omp or a named agent of Settings › Agents' })
+    expect(reviewerPlan(company, task({ reviewAgent: 'pi', reviewModel: 'x' }))).toEqual({ reason: 'The engine cannot start "pi": claude, codex, omp, opencode or a named agent of Settings › Agents' })
     const omp = { ...company, prefs: { agent: 'omp', model: 'sonnet', reviewModel: 'same' } }
     expect(reviewerPlan(omp, task())).toEqual({ program: 'omp', model: 'sonnet' })
     // omp has no quota reading: the fallback is not asked for it, and its name reads plainly if it ever is.

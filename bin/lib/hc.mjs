@@ -1,6 +1,9 @@
 // herdr-core (hc) protocol check, shared by the server (server/utils/core.ts)
 // and the command line (`wherdr doctor`). No dependency: the CLI runs it as is.
+import { statSync } from 'node:fs'
 import { createConnection } from 'node:net'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 // First usable milestone (A–D2). Later file/document features negotiate separately.
 export const CORE_METHODS = ['hello', 'rpc.discover', 'terminal.list', 'terminal.get',
@@ -18,9 +21,23 @@ const MAX_REPLY = 16 * 1024 * 1024
 
 // Guide for a 2.x install moving to wherdr 3 (in the checkout's docs/).
 export const MIGRATION_GUIDE = 'docs/migrate-from-v2.md'
+// The default hc session's socket: hc's own default when neither HC_SESSION
+// nor its config.toml chose another. Linux: $XDG_RUNTIME_DIR/herdr-core/default.sock;
+// without XDG_RUNTIME_DIR (macOS): ~/.local/state/herdr-core/default/default.sock.
+export function defaultHcSocket(env = process.env, home = homedir()) {
+  if (env.XDG_RUNTIME_DIR) return join(env.XDG_RUNTIME_DIR, 'herdr-core', 'default.sock')
+  return join(env.XDG_STATE_HOME || join(home, '.local', 'state'), 'herdr-core', 'default', 'default.sock')
+}
+const isSocket = file => { try { return statSync(file).isSocket() } catch { return false } }
+// HC_SOCKET, else the default session's socket when it exists, else ''.
+export function hcSocketOrDefault(env = process.env, home = homedir(), exists = isSocket) {
+  if (env.HC_SOCKET) return env.HC_SOCKET
+  const fallback = defaultHcSocket(env, home)
+  return exists(fallback) ? fallback : ''
+}
 // Why wherdr cannot start without hc, or '' when HC_SOCKET is set.
-export function missingHcSocket(env = process.env) {
-  return env.HC_SOCKET ? '' : `HC_SOCKET is not set: wherdr 3 runs on herdr-core (hc) and needs the socket of an hc session (--hc-socket <path>, or HC_SOCKET). Coming from wherdr 2.x? See ${MIGRATION_GUIDE}.`
+export function missingHcSocket(env = process.env, home = homedir()) {
+  return env.HC_SOCKET ? '' : `HC_SOCKET is not set and the default hc session is not running: start it (hc server start), or set HC_SOCKET to your hc session's socket (the default session is at ${defaultHcSocket(env, home)}; --hc-socket <path>). Coming from wherdr 2.x? See ${MIGRATION_GUIDE}.`
 }
 
 // A bounded, one-shot connection: no mutation retries, leaked listeners or idle sockets.

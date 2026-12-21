@@ -19,6 +19,18 @@ describe('core state for the existing interface', () => {
     expect(state.panes[0]).toMatchObject({ agent: 'claude', status: 'blocked' })
     expect(state.machines?.[1]?.status).toBe('offline')
   })
+  it('carries a needed login and a linger that is off, only when the core says so', () => {
+    const state = coreState([], [
+      { name: 'a', state: 'needs_login', keeps_running_after_logout: false, logout_linger_user: 'alice' },
+      { name: 'b', state: 'connected', keeps_running_after_logout: false },
+      { name: 'c', state: 'connected', keeps_running_after_logout: true },
+    ])
+    expect(state.machines!.slice(1).map(({ status, needsLogin, lingerOff }) => ({ status, needsLogin, lingerOff }))).toEqual([
+      { status: 'offline', needsLogin: true, lingerOff: 'alice' },
+      { status: 'online', needsLogin: undefined, lingerOff: '' },
+      { status: 'online', needsLogin: undefined, lingerOff: undefined },
+    ])
+  })
 })
 
 it('groups every reported program by status and lifts mixed workspaces', async () => {

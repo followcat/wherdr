@@ -3,11 +3,15 @@
 // its state square and task id (WHR-739), side by side, wrapping onto more lines.
 // A tap opens the task's sheet (an agent with no task known: its conversation);
 // hover or a long press gives its title, its board column and its machine.
-// Anywhere else on the chips' line acts as the row: `open` (its coordinator).
+// Anywhere else on the chips' line acts as the row: `open` (its coordinator),
+// and its right click or long press the row's menu (WHR-746): `menu` with the
+// event, and the row's own long press wiring (useRowMenu) falls through to the
+// line. A chip keeps its own: it marks its events (defaultPrevented) so the
+// line's menu leaves them alone.
 import type { WorkChip } from '~/utils/coordinatorChips'
 
-defineProps<{ chips: WorkChip[], sel?: boolean }>()
-const emit = defineEmits<{ open: [] }>()
+defineProps<{ chips: WorkChip[] }>()
+const emit = defineEmits<{ open: [], menu: [e: MouseEvent] }>()
 
 const tipOf = (c: WorkChip) => [c.shown, c.title, tl(c.column), c.where && tl(`on ${c.where}`)].filter(Boolean).join(' · ')
 // A long press on a touch screen: the tooltip under the chips, until the next tap.
@@ -17,6 +21,7 @@ function press(c: WorkChip, e: PointerEvent) {
   pressed = false
   clearTimeout(timer)
   if (e.pointerType !== 'touch') return
+  e.preventDefault()
   timer = setTimeout(() => { pressed = true; tip.value = tipOf(c) }, 500)
 }
 const release = () => clearTimeout(timer)
@@ -29,7 +34,9 @@ function go(c: WorkChip) {
 </script>
 
 <template>
-  <div class="wchips-host" :class="{ sel }" data-testid="coordinator-chips-line" @pointerdown.stop @click="emit('open')">
+  <div class="wchips-host" data-testid="coordinator-chips-line" @pointerdown.stop @click="emit('open')"
+    @contextmenu="e => e.defaultPrevented || emit('menu', e)"
+  >
   <div class="wchips" data-testid="coordinator-chips">
     <button
       v-for="c in chips" :key="c.key" type="button" class="wchip" :class="{ waiting: c.waiting }" :title="tipOf(c)" :aria-label="tipOf(c)"
@@ -44,10 +51,9 @@ function go(c: WorkChip) {
 </template>
 
 <style scoped>
-/* Under the row's name, in its box: side by side, wrapping, never a sideways scroll. */
-.wchips-host { background: var(--bg-2); cursor: pointer; }
-@media (hover: hover) { .wchips-host:not(.sel):hover { background: var(--surface); } }
-.wchips-host.sel { background: color-mix(in srgb, var(--accent) 9%, var(--bg-2)); }
+/* Under the row's name, in its card (which owns the selected tone, hover and
+   press, WHR-755): side by side, wrapping, never a sideways scroll. */
+.wchips-host { cursor: pointer; }
 .wchips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; padding: 0 10px 6px 30px; }
 .wchip { position: relative; display: flex; flex: none; align-items: center; gap: 5px; height: 20px; padding: 0 6px; border: 1px solid var(--line); background: var(--bg); color: var(--muted); font: 500 10px/1 var(--mono); white-space: nowrap; cursor: pointer; -webkit-touch-callout: none; user-select: none; }
 .wchip b { color: var(--text-2); font-weight: 600; }

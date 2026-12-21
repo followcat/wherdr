@@ -52,7 +52,7 @@ watch(() => props.machine, async (m) => {
   try {
     const r = await api<{ home: string, repos: string[] }>(`/api/pm/repos?machine=${encodeURIComponent(m)}`)
     if (props.machine === m) { repos.value = r.repos; home.value = r.home }
-  } catch { repos.value = [] }
+  } catch { if (props.machine === m) repos.value = [] }
 }, { immediate: true })
 const short = (p: string) => shortHome(p, home.value)
 const shown = computed(() => {
@@ -75,11 +75,13 @@ watch(() => draft.value && `${draft.value.machine}\n${draft.value.path}`, () => 
   if (!d.key || d.key === auto.key) d.key = auto.key = name ? proposeKey(name, coordinators.value.map(c => c.project)) : ''
   if (!d.path.trim()) return
   const at = { machine: d.machine, path: d.path }
+  // Only the answer for the folder as it stands counts: a late one, for an earlier path, is dropped.
+  const current = () => draft.value?.path === at.path && draft.value.machine === at.machine
   timer = setTimeout(async () => {
     try {
       const p = await api<FolderProbe>(`/api/pm/folder?machine=${encodeURIComponent(at.machine)}&path=${encodeURIComponent(at.path)}`)
-      if (draft.value?.path === at.path && draft.value.machine === at.machine) draft.value.probe = p
-    } catch (e) { probeError.value = (e as Error).message }
+      if (current()) draft.value!.probe = p
+    } catch (e) { if (current()) probeError.value = (e as Error).message }
   }, 300)
 })
 onBeforeUnmount(() => clearTimeout(timer))

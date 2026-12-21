@@ -81,14 +81,34 @@ export interface Guards {
 // started instead when the review agent's account is at its limit. models: the
 // worker's model per program, taken when its agent is another program than the
 // one `model` was set for (task add --agent codex on a Claude workflow).
-export interface Prefs { agent?: string, model?: string, models?: Partial<Record<Program, string>>, reviewAgent?: string, reviewModel?: string, reviewFallbackAgent?: string, reviewFallbackModel?: string, browser?: string }
-export const PREF_KEYS = ['agent', 'model', 'reviewAgent', 'reviewModel', 'reviewFallbackAgent', 'reviewFallbackModel', 'browser'] as const
+// effort, reviewEffort: the reasoning effort of the worker, of the reviewer
+// (its fallback too); left out, the program's own default (nothing passed).
+export interface Prefs { agent?: string, model?: string, models?: Partial<Record<Program, string>>, reviewAgent?: string, reviewModel?: string, reviewFallbackAgent?: string, reviewFallbackModel?: string, effort?: string, reviewEffort?: string, browser?: string }
+export const PREF_KEYS = ['agent', 'model', 'reviewAgent', 'reviewModel', 'reviewFallbackAgent', 'reviewFallbackModel', 'effort', 'reviewEffort', 'browser'] as const
 // The prefs that hold one text (all but models).
 export type TextPref = typeof PREF_KEYS[number]
 
 // Agents the engine knows how to start with a pinned model and a first message.
-export const PROGRAMS = ['claude', 'codex', 'omp'] as const
+export const PROGRAMS = ['claude', 'codex', 'omp', 'opencode'] as const
 export type Program = typeof PROGRAMS[number]
+// Reasoning effort levels, and how each program takes one (checked against each
+// one's own help: claude --help `--effort low|medium|high|xhigh|max`; omp --help
+// `--thinking off|minimal|low|medium|high|xhigh|max|auto`; codex: the setting
+// model_reasoning_effort, by `-c`, and `codex debug models` lists low, medium,
+// high, xhigh and max for every model). Every level is one each program has, so
+// none is mapped to another; a program missing here is passed none.
+export const EFFORTS = ['low', 'medium', 'high', 'max'] as const
+export type Effort = typeof EFFORTS[number]
+const EFFORT_ARGS: Record<string, (e: string) => string[]> = {
+  claude: e => ['--effort', e],
+  codex: e => ['-c', `model_reasoning_effort="${e}"`],
+  omp: e => ['--thinking', e],
+}
+// The launch arguments for `effort` (none when unset or not supported).
+export const effortArgs = (program: string, effort?: string) => (effort && EFFORT_ARGS[program]?.(effort)) || []
+// How an agent's effort reads (task show, the card): its level, or that its program ignores it.
+export const effortText = (program: string, effort?: string) =>
+  !effort ? undefined : EFFORT_ARGS[program] ? effort : `effort not supported by ${program ? programName(program) : 'this agent'}`
 // reviewModel: the worker's own model, in a new session.
 export const SAME_MODEL = 'same'
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:[\]/-]{0,63}$/
@@ -106,11 +126,14 @@ export function modelProgram(model: string): 'claude' | 'codex' | undefined {
 // fix: where to set another one, for the reason.
 export function modelMisfit(program: string, model: string, fix: string): string | undefined {
   const of = modelProgram(model)
+  // OpenCode takes any provider's model, always named provider/model (anthropic/claude-sonnet-4-5).
+  if (program === 'opencode') return OPENCODE_MODEL_RE.test(model) ? undefined : `model ${model} is ${of ? `a ${programName(of)} model` : 'not a provider/model id'}; opencode needs a provider/model id such as anthropic/claude-sonnet-4-5: set ${fix}`
   if (!of || of === program || (program !== 'claude' && program !== 'codex')) return
   return `model ${model} is a ${programName(of)} model; ${program} needs a ${programName(program)} model: set ${fix}`
 }
+const OPENCODE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9]/
 // As the interface names it (KIND_LABEL in app/utils/format.ts): omp is "OMP".
-export const programName = (program: string) => (program === 'omp' ? 'OMP' : `${program.charAt(0).toUpperCase()}${program.slice(1)}`)
+export const programName = (program: string) => (program === 'omp' ? 'OMP' : program === 'opencode' ? 'OpenCode' : `${program.charAt(0).toUpperCase()}${program.slice(1)}`)
 
 // A reviewer's agent and model (`field` asked for it): another model than the
 // worker's, or "same" with the worker's program. agent: a program or a named
@@ -256,6 +279,7 @@ export function checkPrefs(p: unknown, path: string, errs: WorkflowError[], name
     }
     else if (!isStr(v)) errs.push({ path: `${path}.${k}`, message: 'must be text' })
     else if (k === 'browser' && v !== 'relay') errs.push({ path: `${path}.browser`, message: 'must be "relay"' })
+    else if ((k === 'effort' || k === 'reviewEffort') && !EFFORTS.includes(v as Effort)) errs.push({ path: `${path}.${k}`, message: `must be one of ${EFFORTS.join(', ')}` })
     else if (AGENT_PREFS.includes(k)) { const r = resolveAgent(v as string, named); if ('reason' in r) errs.push({ path: `${path}.${k}`, message: r.reason }) }
   }
 }

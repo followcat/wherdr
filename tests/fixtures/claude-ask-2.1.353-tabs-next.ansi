@@ -1,0 +1,45 @@
+
+ [38;5;174m▐[48;5;16m▛███▛█[49m [39m  [1mClaude Code [0m[38;5;248mv2.1.353[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mOpus 5.5 with medium effort · Claude API[39m
+[38;5;248m [38;5;174m▝▝   ▝▝   [38;5;248m~/project[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mUse the AskUserQuestion tool to ask me one single-choice question: which fruit I prefer, options Apple, [39m
+  [38;5;231mPear, Banana, each with a short description. Nothing else.[39m
+
+[38;5;248m[49m⏺ [39mAnswered Claude's questions:
+  [38;5;248m⎿  · Which fruit do you prefer? → Kiwi[39m
+
+[38;5;231m⏺ [39mNoted: you prefer kiwi.
+
+[38;5;248m✻ Baked for 2s · done 11:48 PM[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mNow use AskUserQuestion with one multiSelect question: which pets I like, options Cat, Dog, Fish, each with[39m
+  [38;5;231ma short description. Nothing else.[39m
+
+[38;5;248m[49m⏺ [39mAnswered Claude's questions:
+  [38;5;248m⎿  · Which pets do you like? → Cat, Hamster[39m
+
+[38;5;231m⏺ [39mNoted: you like cats and hamsters.
+
+[38;5;248m✻ Cooked for 2s · done 11:49 PM[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mNow use AskUserQuestion once with two questions in the same call: 1) favourite colour (single choice: Red, [39m
+  [38;5;231mGreen, Blue), 2) which drinks I like (multiSelect: Tea, Coffee, Juice). Short descriptions. Nothing else.[39m
+
+
+
+[49m──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [1mAsk  [0mColour ✔  [1;7m Drinks ✔ [0m  Submit
+
+  Which drinks do you like?
+   [38;5;153m [38;5;248m1. [38;5;75m[✔] [39mTea
+           [38;5;248mLight and soothing[39m
+[38;5;248m    2. [39m[ ] Coffee
+           [38;5;248mRich and energising[39m
+[38;5;248m    3. [39m[ ] Juice
+           [38;5;248mFruity and refreshing[39m
+[38;5;248m    4. [39m[ ] [38;5;248mType something else[39m
+  [38;5;153m❯    [1mNext[0m
+
+  [38;5;248m↑/↓ to navigate · enter to confirm · esc to cancel[39m

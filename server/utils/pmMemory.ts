@@ -2,9 +2,8 @@
 // capacity (shared/pm/capacity.ts, Linux or macOS) through herdr-core (read at most every 20 s), the agents
 // running on it across all projects, and the user's settings, kept in
 // DATA_DIR/machine-memory.json by machine key ('' = the wherdr host).
-import fs from 'node:fs/promises'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { writeFileAtomic } from './atomicWrite'
 import { DEFAULT_MEMORY, agentCap, autoReserveOf, availabilityLine, mergeMemory, memoryLine, memoryShort, type MemorySettings } from '../../shared/pm/memory'
 import { CAPACITY_SCRIPT, parseCapacity, type MachineCapacity } from '../../shared/pm/capacity'
 import { machineOn, type CoreAdminDeps } from './coreCreate'
@@ -37,16 +36,20 @@ export function setMemorySettings(key: string, patch: unknown, file = MEMORY_FIL
   const run = queue.then(async () => {
     const all = await loadMemorySettings(file)
     const s = all[key] = mergeMemory(all[key] ?? DEFAULT_MEMORY, patch)
-    await fs.mkdir(path.dirname(file), { recursive: true })
-    const temp = `${file}.${randomUUID()}.tmp`
-    try {
-      await fs.writeFile(temp, JSON.stringify({ v: 1, machines: all }) + '\n', { mode: 0o600 })
-      await fs.rename(temp, file)
-    } catch (error) {
-      await fs.rm(temp, { force: true }).catch(() => {})
-      throw error
-    }
+    await writeFileAtomic(file, JSON.stringify({ v: 1, machines: all }) + '\n')
     return s
+  })
+  queue = run.catch(() => {})
+  return run
+}
+
+// A renamed machine (coreRenameMachine) keeps its settings under its new key.
+export function renameMemorySettings(from: string, to: string, file = MEMORY_FILE): Promise<void> {
+  const run = queue.then(async () => {
+    const all = await loadMemorySettings(file)
+    if (!from || from === to || !all[from]) return
+    const { [from]: kept, ...rest } = all
+    await writeFileAtomic(file, JSON.stringify({ v: 1, machines: { ...rest, [to]: kept } }) + '\n')
   })
   queue = run.catch(() => {})
   return run

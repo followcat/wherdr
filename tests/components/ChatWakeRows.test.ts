@@ -172,6 +172,38 @@ describe('a turn the coordinator takes by itself after routine wakes', () => {
   })
 })
 
+describe('a wake\'s turn with a reply that asks', () => {
+  afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] } })
+
+  it('never folds an earlier reply with choices, nor a question in emphasis or mid-line', async () => {
+    herdrState.value = { ok: true, workspaces: [], panes: [pane] }
+    items = [
+      { role: 'user', text: `Autopilot: wake a1\n\nScheduled wake\n\n${ACK('a1')}`, ts: at(8) },
+      { role: 'assistant', text: 'WHR-7 failed review twice. What should I do?\n\n```wherdr\nchoices "Retry" | "Abandon"\n```', ts: at(8, 1) },
+      { role: 'tool', name: 'Bash', text: 'wherdr pm ack a1', ts: at(8, 2) },
+      { role: 'assistant', text: 'Acked.', ts: at(8, 3) },
+      ...wake('Autopilot: wake a2', 'Scheduled wake', '**Shall I retry WHR-7?**', 9),
+      ...wake('Autopilot: wake a3', 'Scheduled wake', 'Shall I merge WHR-12? It passed review.', 10),
+      { role: 'user', text: 'Thanks.', ts: at(11) },
+    ]
+    const w = await mountSuspended(ChatView, { props: { pane, localQueued: [] }, global: { stubs: { UTooltip: { template: '<slot />' } } } })
+    try {
+      await expect.poll(() => w.findAll('[data-testid="wake"]').length).toBe(3)
+      expect(w.find('[data-testid="wake-run"]').exists()).toBe(false)
+      for (const row of w.findAll('[data-testid="wake"]')) {
+        expect(row.classes()).toContain('loud')
+        expect(row.find('.wake-answer').exists()).toBe(false)
+      }
+      const chat = w.find('.chat').text()
+      expect(chat).toContain('WHR-7 failed review twice.')
+      expect(w.findAll('.q-choice').map(b => b.text())).toEqual(['Retry', 'Abandon'])
+      expect(chat).toContain('Acked.')
+      expect(chat).toContain('Shall I retry WHR-7?')
+      expect(chat).toContain('It passed review.')
+    } finally { w.unmount() }
+  })
+})
+
 describe('a run of routine wakes, opened', () => {
   afterEach(() => { herdrState.value = { ok: false, workspaces: [], panes: [] }; clearKeptChats() })
 

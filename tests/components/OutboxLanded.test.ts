@@ -77,14 +77,24 @@ describe('outboxLanded', () => {
     expect(localStorage.getItem(KEY)).toBeNull()
   })
 
-  it('a send answered by a proxy 502 is Not confirmed, not Not sent', async () => {
+  // The server is asked for the id's receipt first (WHR-858).
+  it('a send answered by a proxy 502 is Not confirmed, not Not sent, unless its receipt says typed', async () => {
     vi.doMock('~/composables/useActions', async () => {
       const { ApiError } = await import('~/composables/useHerdr')
       return { sendMessage: async () => { throw new ApiError('HTTP 502', 502) } }
     })
+    let delivery = 'unknown'
+    const asked: string[] = []
+    vi.stubGlobal('fetch', async (url: string) => { asked.push(url); return Response.json({ delivery }) })
     const o = await load()
     await expect(o.outboxSend(undefined, 'p1', 'hi')).rejects.toBeTruthy()
     expect(o.outboxFor('p1')).toMatchObject([{ text: 'hi', state: 'failed', local: true, lost: true }])
+    expect(asked[0]).toMatch(/^\/api\/delivery\?pane_id=p1&client_id=w-/)
+    delivery = 'sent'
+    await expect(o.outboxSend(undefined, 'p2', 'typed')).resolves.toBeNull()
+    expect(o.outboxFor('p2')).toMatchObject([{ text: 'typed' }])
+    expect(o.outboxFor('p2')[0]).not.toHaveProperty('local')
+    vi.unstubAllGlobals()
   })
 
   it('a send answered 200 with a body that is not JSON fails, as maybe sent', async () => {
