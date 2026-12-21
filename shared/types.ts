@@ -174,6 +174,8 @@ export interface Pane {
   queued?: QueuedMessage[]
   // Ids of the app's messages the server typed there lately (server/utils/delivered.ts).
   delivered?: string[]
+  // Ids of server-held messages explicitly cleared (e.g. Pi Stop), so other devices drop them without phantom "Sending…".
+  cancelledHeld?: string[]
   // The app's messages it pasted there whose send ended unconfirmed (an error
   // after the paste, a restart mid-send): maybe typed, never retyped, with
   // when that paste started and its send ended (delivered.ts `pasted`).

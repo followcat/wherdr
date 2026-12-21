@@ -4,6 +4,7 @@
 import { reactive, watch } from 'vue'
 import type { ChatItem, Pane, QueuedMessage } from '#shared/types'
 import { type OutboxItem, type RecentSend, SendTimeout, TAB_BEAT_MS, addSending, adoptHeld, askReceipt, beat, chainSend, dropLanded, failLocal, fromSaved, isRepeat, mergeSaved, newOutboxId, prune, recentSends, removedElsewhere, resend, returnHeld, settle, tabOwns, toSave } from '~/utils/outbox'
+import { kindLabel } from '~/utils/format'
 import { tl } from '~/utils/i18n'
 import { sendMessage } from './useActions'
 import { ApiError, api, herdrState, toast } from './useHerdr'
@@ -99,6 +100,9 @@ const chains = new Map<string, Promise<unknown>>()
 const recent = new Map<string, RecentSend[]>()
 // When the last successful read of each conversation started (see utils/outbox.ts prune).
 const reads = new Map<string, number>()
+// Last known agent kind per conversation while held messages exist, so exit/replacement toasts
+// name the original agent and detect replacement/shell fallback.
+const lastAgent = new Map<string, string>()
 
 // ChatView: a read of this conversation's transcript, started at `at`, answered.
 export function outboxRead(paneId: string, at: number) {
@@ -162,24 +166,34 @@ export function outboxLanded(paneId: string, items: ChatItem[]) {
 // request fails, "Not confirmed" if its answer was lost (the network, no
 // answer in time), "Already sent at HH:MM" if the server refused it as a
 // repeat (error rethrown).
-function deliver(p: Pane | undefined, paneId: string, id: string, text: string, force = false): Promise<QueuedMessage | null> {
-  const run = chainSend(chains.get(paneId), signal => sendMessage(p, paneId, text, id, signal, force))
+function deliver(p: Pane | undefined, paneId: string, id: string, text: string, force = false, followUp = false): Promise<QueuedMessage | null> {
+  const run = chainSend(chains.get(paneId), signal => sendMessage(p, paneId, text, id, signal, force, followUp))
   chains.set(paneId, run)
   return run.then(
     (q) => { update(paneId, l => settle(l, id, q, Date.now())); return q },
     (err) => {
+      // Cleared by Stop before this delayed retry arrived: drop cleanly without "Not sent".
+      if (err instanceof ApiError && err.code === 'cancelled') {
+        update(paneId, l => l.filter(x => x.id !== id))
+        return null
+      }
       // Typed, its Enter lost (or no answer from core): never "Not sent" with a
       // Retry that would type it again; it stays as sent, the toast says to check.
       if (err instanceof ApiError && (err.unconfirmed || err.code === 'timeout')) update(paneId, l => settle(l, id, null, Date.now()))
       else if (err instanceof ApiError && err.code === 'already_sent' && err.at) update(paneId, l => failLocal(l, id, { repeatAt: err.at }))
       // No answer from wherdr itself (network, deadline, a proxy's 502, a body
       // that is not JSON): maybe sent. The server's record of the id first
-      // (askReceipt): typed, it is a sent message; otherwise "Not confirmed",
-      // its Retry never types it twice.
+      // (askReceipt): typed, it is a sent message; held, it stays held;
+      // otherwise "Not confirmed", its Retry never types it twice.
       else if (!(err instanceof ApiError) || err.unanswered) {
         const ask = (signal: AbortSignal) => api<{ delivery?: string }>(`/api/delivery?pane_id=${encodeURIComponent(paneId)}&client_id=${encodeURIComponent(id)}`, undefined, signal)
         return askReceipt(ask, ms => new Promise(res => setTimeout(res, ms))).then((seen) => {
           if (seen === 'sent') { update(paneId, l => settle(l, id, null, Date.now())); return null }
+          if (seen === 'queued') {
+            const held: QueuedMessage = { id, text, at: Date.now(), state: 'held' }
+            update(paneId, l => settle(l, id, held, Date.now()))
+            return held
+          }
           update(paneId, l => failLocal(l, id, { lost: true }))
           throw shown(err)
         })
@@ -195,10 +209,10 @@ const shown = (err: unknown) => err instanceof SendTimeout
   : err
 
 // A message: its bubble at once ("Sending…"), then the send.
-export function outboxSend(p: Pane | undefined, paneId: string, text: string): Promise<QueuedMessage | null> {
+export function outboxSend(p: Pane | undefined, paneId: string, text: string, followUp = false): Promise<QueuedMessage | null> {
   const id = newOutboxId()
-  update(paneId, l => addSending(l, id, text, Date.now()))
-  return deliver(p, paneId, id, text)
+  update(paneId, l => addSending(l, id, text, Date.now(), followUp))
+  return deliver(p, paneId, id, text, false, followUp)
 }
 
 // Retry of a message the server never got (or may have: the server never
@@ -207,7 +221,7 @@ export function outboxRetry(p: Pane | undefined, paneId: string, id: string, for
   const q = outboxFor(paneId).find(x => x.id === id)
   if (!q) return Promise.resolve(null)
   update(paneId, l => resend(l, id))
-  return deliver(p, paneId, id, q.text, force)
+  return deliver(p, paneId, id, q.text, force, Boolean(q.followUp))
 }
 
 // Cancel of a message the server never got: its text (photo paths included).
@@ -230,38 +244,44 @@ export function outboxTakenBack(paneId: string, text: string) {
   if (outboxFor(paneId).some(gone)) update(paneId, l => l.filter(q => !gone(q)))
 }
 
-export function outboxPrune(paneId: string, server: QueuedMessage[], delivered?: string[]) {
-  if (boxes.has(paneId)) update(paneId, l => prune(l, server, Date.now(), reads.get(paneId) ?? 0, delivered))
+export function outboxPrune(paneId: string, server: QueuedMessage[], delivered?: string[], cancelledHeld?: string[]) {
+  if (boxes.has(paneId)) update(paneId, l => prune(l, server, Date.now(), reads.get(paneId) ?? 0, delivered, cancelledHeld))
 }
 
 // With each state, for every conversation with messages here or held for it on
-// the server (open or not): the messages the server holds for its Codex show
-// here too, from any device and after a reload (adoptHeld). Codex gone (exited,
-// or stopped by its update) while messages waited for it on the server: they
-// come back into that conversation's message field, after what is typed there,
-// on each device that showed them, in one of its tabs (one that gave it back
-// removed it from storage). A held message whose sending timed out ('unseen':
-// it may have reached Codex) comes back too, for the user to check. Then the
-// server's records prune the rest. A failed or partial state (stateOk false)
-// changes nothing.
+// the server (open or not): the messages the server holds show here too, from
+// any device and after a reload (adoptHeld). Agent gone (exited, stopped by its
+// update, lost to restart, or replaced) while messages waited on the server:
+// they come back into that conversation's message field, after what is typed
+// there, on each device that showed them, in one of its tabs. A held message
+// whose sending timed out ('unseen': it may have reached the agent) comes back
+// too, for the user to check. Explicitly Stop-cleared held messages are dropped
+// cleanly via `p.cancelledHeld` so other devices never show phantom "Sending…".
+// A failed or partial state (stateOk false) changes nothing.
 export function outboxSync(paneId: string, p: Pane | undefined, stateOk: boolean) {
   if (!stateOk) return
   const server = p?.queued || []
-  const gone = !p || Boolean(p.stopped)
+  const cancelled = p?.cancelledHeld || []
+  const prevAgent = lastAgent.get(paneId)
+  const hasHeld = outboxFor(paneId).some(q => q.state === 'held' && !q.local) || server.some(q => q.state === 'held')
+  if (p?.agent && (!prevAgent || !hasHeld)) lastAgent.set(paneId, p.agent)
+  const gone = !p || Boolean(p.stopped || p.lostToRestart) || Boolean(prevAgent && hasHeld && p.agent !== prevAgent)
   const shown = outboxFor(paneId)
-  const adopted = adoptHeld(shown, server)
+  const adopted = adoptHeld(shown, server, cancelled)
   if (adopted !== shown) update(paneId, () => adopted)
   const list = outboxFor(paneId)
   const elsewhere = removedElsewhere(stored(paneId), seen.get(paneId) || new Set(), list.filter(q => q.state === 'held' && !q.local))
   const { kept, back } = returnHeld(list.filter(q => !elsewhere.has(q.id)), server, gone)
   if (back.length || elsewhere.size) update(paneId, () => kept)
   if (back.length) {
+    const agent = prevAgent || p?.agent
     for (const text of back) restoreDraft(useDraft(paneId), text, [], true)
     toast(gone
-      ? tl('Codex stopped before your message reached it: it is back in the field')
-      : tl('Codex may not have received your message: it is back in the field, check before sending it again'))
+      ? (agent ? tl(`${kindLabel(agent)} stopped before your message reached it: it is back in the field`) : tl('The agent stopped before your message reached it: it is back in the field'))
+      : (agent ? tl(`${kindLabel(agent)} may not have received your message: it is back in the field, check before sending it again`) : tl('The agent may not have received your message: it is back in the field, check before sending it again')))
   }
-  outboxPrune(paneId, server, p?.delivered)
+  outboxPrune(paneId, server, p?.delivered, cancelled)
+  if (!outboxFor(paneId).length && !unsure.has(paneId) && !server.some(q => q.state === 'held')) lastAgent.delete(paneId)
 }
 watch(herdrState, (s) => {
   const held = s.ok ? s.panes.filter(p => p.queued?.some(q => q.state === 'held')).map(p => p.id) : []

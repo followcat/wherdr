@@ -7,10 +7,12 @@ import { createError, readBody } from 'h3'
 import { defineComponent, h, nextTick, ref } from 'vue'
 import { UApp } from '#components'
 import Composer from '~/components/Composer.vue'
-import { coarse, eventsOpen } from '~/composables/useHerdr'
+import { coarse, desk, eventsOpen, setToaster } from '~/composables/useHerdr'
 import { kbOpen } from '~/composables/useViewport'
-import { claimSend, outboxFor } from '~/composables/useOutbox'
-import type { Pane } from '#shared/types'
+import { useDraft } from '~/composables/useDraft'
+import { claimSend, outboxFor, outboxRetry, outboxSync } from '~/composables/useOutbox'
+import { menuState } from '~/composables/useUi'
+import type { Pane, QueuedMessage } from '#shared/types'
 
 // An agent kind without a model picker: the test stays on the field and the send button.
 const pane = (id: string, status: Pane['status'] = 'idle'): Pane => ({
@@ -23,14 +25,34 @@ const release = () => pending.shift()?.()
 // The next send once it reached the server (sends of a conversation go one after the other).
 const releaseNext = async () => { await vi.waitFor(() => expect(pending.length).toBeGreaterThan(0)); release() }
 const prompts: string[] = []
+const promptBodies: Record<string, unknown>[] = []
+let promptFail = false
+let nextHeldReply: QueuedMessage | null = null
 // Bubbles of a conversation the server has not answered yet.
 const sendingIn = (paneId: string) => outboxFor(paneId).filter(q => q.state === 'sending')
 registerEndpoint('/api/prompt', {
   method: 'POST',
   handler: async (event) => {
+    if (promptFail) {
+      promptFail = false
+      const body = await readBody<{ text: string } & Record<string, unknown>>(event)
+      prompts.push(body.text)
+      promptBodies.push(body)
+      throw createError({ statusCode: 400, statusMessage: 'prompt refused' })
+    }
+    if (nextHeldReply) {
+      const queued = nextHeldReply
+      nextHeldReply = null
+      const body = await readBody<{ text: string } & Record<string, unknown>>(event)
+      prompts.push(body.text)
+      promptBodies.push(body)
+      return { ok: true, queued }
+    }
     const { promise, resolve } = Promise.withResolvers<{ ok: boolean }>()
     pending.push(() => resolve({ ok: true }))
-    prompts.push((await readBody<{ text: string }>(event)).text)
+    const body = await readBody<{ text: string } & Record<string, unknown>>(event)
+    prompts.push(body.text)
+    promptBodies.push(body)
     return promise
   },
 })
@@ -50,13 +72,19 @@ registerEndpoint('/api/input', {
 const interrupts: string[] = []
 // The text Claude put back on the next Stop, if any.
 let restored: string | undefined
+let clearedReply: { id: string, text: string, pasted?: string[] }[] | undefined
+let interruptOutcome: { stopped: boolean, outcome: string } | undefined
 registerEndpoint('/api/interrupt', {
   method: 'POST',
   handler: async (event) => {
     interrupts.push((await readBody<{ pane_id: string }>(event)).pane_id)
     const back = restored
+    const cleared = clearedReply
+    const out = interruptOutcome ?? { stopped: true, outcome: 'stopped' }
     restored = undefined
-    return { stopped: true, background: 0, ...(back === undefined ? {} : { restored: back }) }
+    clearedReply = undefined
+    interruptOutcome = undefined
+    return { ...out, background: 0, ...(back === undefined ? {} : { restored: back }), ...(cleared === undefined ? {} : { cleared }) }
   },
 })
 
@@ -536,6 +564,96 @@ describe('Composer iOS resume', () => {
     resume()
     expect(document.activeElement).not.toBe(el)
     expect(scroll).toHaveBeenCalledWith(0, 0)
+    w.unmount()
+  })
+})
+
+describe('Composer pi busy turn & follow-up UX', () => {
+  const toasts: { title?: string }[] = []
+
+  beforeEach(() => {
+    eventsOpen.value = true
+    pending.length = 0
+    promptBodies.length = 0
+    prompts.length = 0
+    promptFail = false
+    nextHeldReply = null
+    clearedReply = undefined
+    interruptOutcome = undefined
+    toasts.length = 0
+    menuState.open = false
+    menuState.items = []
+    setToaster({ clear: () => {}, add: (t: { title?: string }) => toasts.push(t) } as unknown as Parameters<typeof setToaster>[0])
+  })
+
+  afterEach(() => {
+    eventsOpen.value = false
+    desk.value = false
+    menuState.open = false
+    menuState.items = []
+    setToaster(null as never)
+  })
+
+  it('steers on plain Enter and queues follow_up: true on Alt+Enter while pi is working, preserving follow_up on retry', async () => {
+    const working = pane('pi-busy-1', 'working')
+    const w = await mountSuspended(Composer, { props: { pane: working, paneId: working.id, sendKeys: async () => {} } })
+    const field = w.find('textarea')
+
+    await field.setValue('Steer right away')
+    await field.trigger('keydown', { key: 'Enter' })
+    await releaseNext()
+    await vi.waitFor(() => expect(promptBodies).toHaveLength(1))
+    expect(promptBodies[0]).toMatchObject({ text: 'Steer right away' })
+    expect('follow_up' in promptBodies[0]!).toBe(false)
+
+    promptFail = true
+    await field.setValue('Queue after turn')
+    await field.trigger('keydown', { key: 'Enter', altKey: true })
+    await vi.waitFor(() => expect(promptBodies).toHaveLength(2))
+    expect(promptBodies[1]).toMatchObject({ text: 'Queue after turn', follow_up: true })
+    await vi.waitFor(() => expect(outboxFor(working.id).find(q => q.text === 'Queue after turn')?.state).toBe('failed'))
+
+    const failedId = outboxFor(working.id).find(q => q.text === 'Queue after turn')!.id
+    nextHeldReply = { id: failedId, text: 'Queue after turn', state: 'held' }
+    await outboxRetry(working, working.id, failedId)
+    expect(promptBodies[2]).toMatchObject({ text: 'Queue after turn', follow_up: true, client_id: failedId })
+    expect(outboxFor(working.id).find(q => q.id === failedId)?.state).toBe('held')
+    w.unmount()
+  })
+
+  it('clears held pi follow-ups on Stop, drops bubbles across devices via cancelledHeld, and returns drafts on exit/shell fallback', async () => {
+    const p = pane('pi-stop-held', 'working')
+    nextHeldReply = { id: 'h-stop-1', text: 'Queued follow-up one', state: 'held' }
+    const w = await mountSuspended(Composer, { props: { pane: p, paneId: p.id, sendKeys: async () => {} } })
+    const field = w.find('textarea')
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    await field.setValue('Queued follow-up one')
+    await field.trigger('keydown', { key: 'Enter', altKey: true })
+    vi.advanceTimersByTime(1500)
+    vi.useRealTimers()
+    await vi.waitFor(() => expect(outboxFor(p.id)).toMatchObject([{ text: 'Queued follow-up one', state: 'held' }]))
+    const heldId = outboxFor(p.id)[0]!.id
+
+    clearedReply = [{ id: heldId, text: 'Queued follow-up one' }]
+    await w.find('button.prompt-send').trigger('click')
+    await vi.waitFor(() => expect((field.element as HTMLTextAreaElement).value).toBe('Queued follow-up one'))
+    expect(outboxFor(p.id)).toEqual([])
+    expect(toasts.at(-1)?.title).toBe('Stopped: your queued follow-up is back in the field')
+
+    // Another device/tab receiving cancelledHeld drops the held bubble cleanly with no phantom Sending bubble.
+    const other = pane('pi-other-device', 'working')
+    outboxSync(other.id, { ...other, queued: [{ id: 'h-xdev', text: 'From phone', state: 'held' }] }, true)
+    expect(outboxFor(other.id)).toHaveLength(1)
+    outboxSync(other.id, { ...other, queued: [], cancelledHeld: ['h-xdev'] }, true)
+    expect(outboxFor(other.id)).toEqual([])
+
+    // Shell fallback (agent: null) returns held follow-ups to the draft with Pi's name.
+    const shellFallback = pane('pi-shell-fallback', 'working')
+    outboxSync(shellFallback.id, { ...shellFallback, queued: [{ id: 'h-sh', text: 'After shell fallback', state: 'held' }] }, true)
+    outboxSync(shellFallback.id, { ...shellFallback, agent: null, queued: [] }, true)
+    expect(useDraft(shellFallback.id).text).toBe('After shell fallback')
+    expect(toasts.at(-1)?.title).toBe('Pi stopped before your message reached it: it is back in the field')
     w.unmount()
   })
 })

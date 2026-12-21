@@ -28,7 +28,7 @@ import { createCodexStatus, dirWritable } from './codexStatus'
 import { runLocal, setCodexKnownWeek } from './quotas'
 import { pmStore } from './pmStore'
 import { projectCoordinatorName } from '../../shared/pm/project'
-import { createHeld, heldFile } from './coreHeld'
+import { HeldCancelledError, createHeld, heldFile, readyForHeld } from './coreHeld'
 import { writeFileAtomic } from './atomicWrite'
 import { resumeAtReset } from './resumeAtReset'
 import { coreInputDeps, coreSend, isSending } from './coreInput'
@@ -175,12 +175,24 @@ export function takeBackFromClaude(p: Pane, io: { screen: () => Promise<string>,
 }
 
 // ---------------------------------------------------------------- held messages
-// Sent while Codex installs or updates itself: typed once it is ready (coreHeld.ts),
-// kept on disk so that a restart of wherdr resumes them.
+// Sent while Codex installs or updates itself, or queued as a Pi follow-up while
+// Pi is working: typed once ready (coreHeld.ts), kept on disk across restarts.
 // With the app's id (delivered.ts): typed once, listed as delivered. Checked
 // as a repeat when held (prompt.post.ts), never again when typed: the user chose.
-export const heldMessages: ReturnType<typeof createHeld> = createHeld((p, q) => coreSend(
-  coreInputDeps(heldMessages), { pane_id: p.id, text: q.text, client_id: q.id, force: true }, { held: q },
+export const heldMessages: ReturnType<typeof createHeld> = createHeld((p, q, hooks) => coreSend(
+  coreInputDeps(heldMessages),
+  { pane_id: p.id, text: q.text, client_id: q.id, force: true },
+  {
+    held: q,
+    beforeType: () => {
+      hooks?.beforeType()
+      const latest = findPane(p.id)
+      if (!latest || latest.coreAddress !== p.coreAddress || latest.agent !== p.agent || !readyForHeld(latest)) {
+        throw new HeldCancelledError()
+      }
+    },
+    onPaste: hooks?.onPaste,
+  },
 ), Date.now, heldFile(path.join(DATA_DIR, 'held.json')))
 
 // OpenCode panes' model (paneModels.ts); modelctl imports this file, so it is loaded on use.
@@ -191,7 +203,7 @@ export async function poll() {
   lastCorePoll = Date.now()
   state = await readCoreState(state)
   // Core unreadable (its panes are the last known, none at startup): nothing is dropped.
-  if (state.ok !== false) heldMessages.apply(state.panes)
+  if (state.ok !== false) heldMessages.publish(state.panes)
   // The app's messages typed there lately: their "Not sent" records go (delivered.ts).
   for (const p of state.panes) {
     const ids = p.coreAddress ? deliveredMemory().ids(p.coreAddress) : []
@@ -201,6 +213,8 @@ export async function poll() {
   }
   const coreStatus = new Map(state.panes.map(p => [p.id, p.status]))
   await coreScreens().enrich(state.panes).catch(() => {})
+  // Drain held messages after screen enrichment so prompt/menu blockers are visible.
+  if (state.ok !== false) heldMessages.drain(state.panes)
   resumeAtReset().apply(state.panes)
   notifyScreenQuestions(coreStatus)
   void coreTranscriptsOf().observe(state.panes)

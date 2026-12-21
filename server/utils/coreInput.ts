@@ -3,7 +3,7 @@
 // does not prove the text or key did not reach the program.
 import { coreCall, CoreError } from './core'
 import { HerdrError } from './herdr'
-import { keepPastes } from './pastes'
+import { keepPastes, pastesAt } from './pastes'
 import { fieldGap, fieldHolds, fieldHoldsRawPhoto, isBareBang, isSlashCommand, PASTE_TAG, pasteCollapses, uploadNames, withoutUploads } from '../../shared/queuedMatch'
 import { corePaint, noField, pasting, readDraft, sameText } from './coreDraft'
 import { noteSubmitting, type Submitting } from './submitting'
@@ -34,7 +34,7 @@ export interface CoreInputDeps {
   startByMs?: number
   /** What was typed, by the app's message id (delivered.ts). */
   delivered?: DeliveredMemory
-  held?: Pick<ReturnType<typeof createHeld>, 'find' | 'hold'>
+  held?: Pick<ReturnType<typeof createHeld>, 'find' | 'hold'> & Partial<Pick<ReturnType<typeof createHeld>, 'list' | 'takeHeld' | 'putBack' | 'wasCancelled'>>
   /** Quiet time after a send before the next writer of the terminal (see terminalTurns.ts). */
   turnSettleMs?: number
 }
@@ -160,8 +160,13 @@ export function suppliedClientId(raw: unknown): string | null {
 interface SendOptions {
   beforeSend?: () => Promise<void>
   holdWhileInstalling?: boolean
+  holdWhileWorking?: boolean
   /** Only the held worker can advance its queue entry to a send. */
   held?: QueuedMessage
+  /** Runs inside inTurn() right before typing a held message; may abort before any paste. */
+  beforeType?: () => void
+  /** Runs right before pasting a held message. */
+  onPaste?: () => void
 }
 
 export async function coreSend(deps: CoreInputDeps, b: { pane_id?: unknown, text?: unknown, pastes?: unknown, client_id?: unknown, force?: unknown }, options: SendOptions = {}) {
@@ -191,22 +196,32 @@ export async function coreSend(deps: CoreInputDeps, b: { pane_id?: unknown, text
     if (waiting.queued.state === 'failed') throw unconfirmedDelivery()
     return { ok: true, queued: waiting.queued }
   }
+  if (id && !options.held && deps.held?.wasCancelled?.(terminal, id)) {
+    throw new HerdrError('cancelled', 'This queued message was cleared by Stop')
+  }
   if (!text.trim() || isBareBang(text)) throw new HerdrError('empty', 'Empty message')
   if (text.length > MAX_TEXT) throw new HerdrError('too_large', 'Message too large')
-  if (options.holdWhileInstalling && p.installing && deps.held) {
-    if (mem) checkRepeat(mem, terminal, text, b.force, p.queued)
+  const liveHeld = deps.held?.list?.(terminal) ?? p.queued
+  const holdPi = Boolean(
+    options.holdWhileWorking &&
+    p.agent === 'pi' &&
+    (p.status === 'working' || p.status === 'blocked' || liveHeld?.some(q => q.state === 'held')),
+  )
+  if (!options.held && deps.held && ((options.holdWhileInstalling && p.installing) || holdPi)) {
+    if (mem) checkRepeat(mem, terminal, text, b.force, liveHeld)
     keepPastes(text, b.pastes)
-    const queued = deps.held.hold(p, text, id)
+    const kept = pastesAt(text, b.pastes)
+    const queued = deps.held.hold(p, text, id, false, kept.length ? kept : undefined)
     deps.refresh()
     return { ok: true, queued }
   }
-  if (!id || !mem) return sendOnce(deps, p, text, b.pastes, options.beforeSend)
-  const check = () => checkRepeat(mem, terminal, text, b.force)
+  if (!id || !mem) return sendOnce(deps, p, text, b.pastes, options.beforeSend, options.beforeType || options.onPaste ? { check: () => { options.beforeType?.() }, paste: () => { options.onPaste?.() }, none: () => {}, done: () => {} } : undefined)
+  const check = () => { options.beforeType?.(); checkRepeat(mem, terminal, text, b.force) }
   check()
   const at = Date.now()
   const run = sendOnce(deps, p, text, b.pastes, options.beforeSend, {
     check,
-    paste: () => mem.begin(terminal, id, text),
+    paste: () => { options.onPaste?.(); mem.begin(terminal, id, text) },
     none: () => mem.drop(id),
     done: () => mem.record(terminal, id, text),
   }).finally(() => { sending.delete(id); mem.end(id) })
@@ -599,6 +614,10 @@ export async function coreInput(deps: CoreInputDeps, b: { pane_id?: unknown, tex
 // Stop button: the stop key, then what core observed. Never escalates to a kill.
 export async function coreInterrupt(deps: CoreInputDeps, b: { pane_id?: unknown, restore?: unknown }) {
   const p = target(deps, b.pane_id)
+  // Clear Pi's server-held follow-ups before interrupting so the idle transition
+  // caused by Stop cannot drain them into the stopped agent; put them back only
+  // when the interrupt failed before reaching core.
+  const cleared = p.agent === 'pi' ? (deps.held?.takeHeld?.(p.coreAddress!) ?? []) : []
   try {
     const r = await deps.call<{ outcome: string }>('terminal.interrupt', { terminal: p.coreAddress, timeout: 10 }, 15000)
     const stopped = r.outcome === 'stopped' || r.outcome === 'exited'
@@ -607,8 +626,22 @@ export async function coreInterrupt(deps: CoreInputDeps, b: { pane_id?: unknown,
     const back = stopped && b.restore === true && p.agent === 'claude' && deps.takeBack ? await deps.takeBack(p).catch(() => null) : null
     // Never processed: its receipt goes, so sending it again is no repeat.
     if (back) deps.delivered?.forget(p.coreAddress!, back.text)
-    return { ok: true, outcome: r.outcome, stopped, background: 0, shell: !p.agent, ...(back ? { restored: back.text, ...(back.lost ? { lost: back.lost } : {}) } : {}) }
-  } catch (e) { failure(e) } finally { deps.refresh() }
+    return {
+      ok: true,
+      outcome: r.outcome,
+      stopped,
+      background: 0,
+      shell: !p.agent,
+      ...(back ? { restored: back.text, ...(back.lost ? { lost: back.lost } : {}) } : {}),
+      ...(cleared.length ? { cleared: cleared.map(q => ({ id: q.id, text: q.text, ...(q.pasted?.length ? { pasted: q.pasted } : {}) })) } : {}),
+    }
+  } catch (e) {
+    const definiteBeforeCore = e instanceof CoreError && e.kind !== 'timeout' && e.kind !== 'disconnected'
+    if (cleared.length && definiteBeforeCore) {
+      deps.held?.putBack?.(p.coreAddress!, cleared, p.agent ? { agent: p.agent, ...(p.bornAt !== undefined ? { bornAt: p.bornAt } : {}) } : undefined)
+    }
+    failure(e)
+  } finally { deps.refresh() }
 }
 
 // Close: ends the program (hangup, terminate, kill). A group ends each of its terminals.

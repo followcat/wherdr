@@ -23,6 +23,8 @@ export interface OutboxItem extends Omit<QueuedMessage, 'state'> {
   // Refused: the same message was sent there at this time ("Already sent at
   // HH:MM", Send anyway / Cancel).
   repeatAt?: number
+  // Pi follow-up: hold while working instead of steering immediately (preserved across retries).
+  followUp?: boolean
 }
 
 // A record the server no longer lists (the agent took the message) stays
@@ -43,8 +45,8 @@ export const LOCAL_MAX_MS = 24 * 3600_000
 let seq = 0
 export const newOutboxId = () => `w-${Date.now().toString(36)}${(seq++ % 1296).toString(36).padStart(2, '0')}${Math.random().toString(36).slice(2, 6)}`
 
-export function addSending(list: OutboxItem[], id: string, text: string, at: number): OutboxItem[] {
-  return [...list, { id, text, at, state: 'sending' }]
+export function addSending(list: OutboxItem[], id: string, text: string, at: number, followUp = false): OutboxItem[] {
+  return [...list, { id, text, at, state: 'sending', ...(followUp ? { followUp: true } : {}) }]
 }
 
 // The server answered: its record replaces the bubble (same id; the time of
@@ -59,13 +61,13 @@ export function settle(list: OutboxItem[], id: string, server: QueuedMessage | n
 // The request failed: the bubble stays, "Not sent" (or `why`: "Not
 // confirmed", "Already sent"), with Retry / Cancel.
 export function failLocal(list: OutboxItem[], id: string, why: Pick<OutboxItem, 'lost' | 'repeatAt'> = {}): OutboxItem[] {
-  return list.map(q => (q.id === id ? { id: q.id, text: q.text, at: q.at, state: 'failed', local: true, ...kept(why) } : q))
+  return list.map(q => (q.id === id ? { id: q.id, text: q.text, at: q.at, state: 'failed', local: true, ...(q.followUp ? { followUp: true } : {}), ...kept(why) } : q))
 }
 const kept = (q: Pick<OutboxItem, 'lost' | 'repeatAt'>) => ({ ...(q.lost ? { lost: true } : {}), ...(typeof q.repeatAt === 'number' ? { repeatAt: q.repeatAt } : {}) })
 
 // Retry of a message the server never got: sending again, same bubble.
 export function resend(list: OutboxItem[], id: string): OutboxItem[] {
-  return list.map(q => (q.id === id ? { id: q.id, text: q.text, at: q.at, state: 'sending' } : q))
+  return list.map(q => (q.id === id ? { id: q.id, text: q.text, at: q.at, state: 'sending', ...(q.followUp ? { followUp: true } : {}) } : q))
 }
 
 // A new server state: the records it lists win (shown from its state from now
@@ -78,19 +80,23 @@ export function resend(list: OutboxItem[], id: string): OutboxItem[] {
 // so that once the message lands the old "Not sent" does not come back.
 // One older than LOCAL_MAX_MS goes. One the server lists as typed (`delivered`, its answer lost) is a sent
 // message from then on, gone after the next read like any other.
-export function prune(list: OutboxItem[], server: QueuedMessage[], now: number, readAt = 0, delivered: string[] = []): OutboxItem[] {
+export function prune(list: OutboxItem[], server: QueuedMessage[], now: number, readAt = 0, delivered: string[] = [], cancelledHeld: string[] = []): OutboxItem[] {
   const known = new Set(server.map(q => q.id))
   const typed = new Set(delivered)
+  const cancelled = new Set(cancelledHeld)
   const out: OutboxItem[] = []
   for (const q0 of list) {
+    // Explicitly cleared by Stop on the server: drop cleanly on every device so
+    // it never turns into a phantom "Sending…" bubble.
+    if (q0.state !== 'sending' && cancelled.has(q0.id) && !known.has(q0.id)) continue
     const q = q0.local && typed.has(q0.id) ? { id: q0.id, text: q0.text, at: q0.at, settledAt: now } : q0
     if (q.state === 'sending') out.push(q)
-    // Held on the server for a Codex not ready yet: the local copy stays until
-    // it is typed, or comes back into the field (see returnHeld).
+    // Held on the server for an agent not ready yet: the local copy stays until
+    // it is typed, cancelled, or comes back into the field (see returnHeld).
     else if (known.has(q.id)) { if (q.state === 'held') out.push(q) }
     else if (q.local) { if (!(q.at && now - q.at >= LOCAL_MAX_MS)) out.push(q) }
     else {
-      // No longer listed, Codex still there: typed. Never "held" again.
+      // No longer listed, agent still there: typed. Never "held" again.
       const left = q.state === 'held' ? { ...q, state: undefined } : q
       const gone = left.goneAt ?? Math.max(now, left.settledAt ?? left.at ?? 0)
       if (readAt - gone >= SETTLED_MS || now - gone >= GONE_MAX_MS) continue
@@ -113,7 +119,7 @@ export function prune(list: OutboxItem[], server: QueuedMessage[], now: number, 
 export type SavedOutbox = Record<string, OutboxItem[]>
 export function toSave(list: OutboxItem[], tab?: string): OutboxItem[] {
   return list.filter(q => q.local || q.state === 'sending' || q.state === 'held')
-    .map(q => q.state === 'held' && !q.local ? { id: q.id, text: q.text, at: q.at, state: 'held' as const } : ({ id: q.id, text: q.text, at: q.at, state: 'failed' as const, local: true, ...kept(q), ...(q.unsure || q.state === 'sending' ? { unsure: true, ...(tab ? { tab } : {}) } : {}) }))
+    .map(q => q.state === 'held' && !q.local ? { id: q.id, text: q.text, at: q.at, state: 'held' as const, ...(q.pasted?.length ? { pasted: q.pasted } : {}) } : ({ id: q.id, text: q.text, at: q.at, state: 'failed' as const, local: true, ...(q.followUp ? { followUp: true } : {}), ...kept(q), ...(q.unsure || q.state === 'sending' ? { unsure: true, ...(tab ? { tab } : {}) } : {}) }))
 }
 const isHeld = (q: OutboxItem) => q.state === 'held' && !q.local
 export function fromSaved(raw: unknown, mine: (q: OutboxItem) => boolean = () => true): { boxes: SavedOutbox, back: SavedOutbox } {
@@ -122,8 +128,8 @@ export function fromSaved(raw: unknown, mine: (q: OutboxItem) => boolean = () =>
   for (const [paneId, list] of Object.entries(raw as Record<string, unknown>)) {
     const ok = savedItems(list)
     const still = ok.filter(q => !q.unsure).map(q => isHeld(q)
-      ? { id: q.id, text: q.text, at: q.at, state: 'held' as const }
-      : { id: q.id, text: q.text, at: q.at, state: 'failed' as const, local: true, ...kept(q) })
+      ? { id: q.id, text: q.text, at: q.at, state: 'held' as const, ...(Array.isArray(q.pasted) && q.pasted.length ? { pasted: q.pasted } : {}) }
+      : { id: q.id, text: q.text, at: q.at, state: 'failed' as const, local: true, ...(q.followUp ? { followUp: true } : {}), ...kept(q) })
     // Another live tab's: left alone, neither restored nor removed here.
     const lost = ok.filter(q => q.unsure && mine(q)).map(q => ({ id: q.id, text: q.text, at: q.at, unsure: true }))
     if (still.length) boxes[paneId] = still
@@ -185,10 +191,11 @@ export function returnHeld(list: OutboxItem[], server: QueuedMessage[], gone = t
 // before a reload): shown with the same bubble, in the order they were sent.
 // Only those still waiting: one whose send timed out ('unseen') comes back
 // into the field on the devices that showed it held (returnHeld), never here.
-export function adoptHeld(list: OutboxItem[], server: QueuedMessage[]): OutboxItem[] {
-  const add = server.filter(q => q.state === 'held' && !list.some(x => x.id === q.id))
+export function adoptHeld(list: OutboxItem[], server: QueuedMessage[], cancelledHeld: string[] = []): OutboxItem[] {
+  const cancelled = new Set(cancelledHeld)
+  const add = server.filter(q => q.state === 'held' && !cancelled.has(q.id) && !list.some(x => x.id === q.id))
   if (!add.length) return list
-  return [...list, ...add.map(q => ({ id: q.id, text: q.text, at: q.at, state: 'held' as const }))].sort((a, b) => (a.at ?? 0) - (b.at ?? 0))
+  return [...list, ...add.map(q => ({ id: q.id, text: q.text, at: q.at, state: 'held' as const, ...(q.pasted?.length ? { pasted: q.pasted } : {}) }))].sort((a, b) => (a.at ?? 0) - (b.at ?? 0))
 }
 
 // What the conversation shows: the server's records (its state wins), then the
@@ -226,14 +233,15 @@ export const RECEIPT_EVERY_MS = 3000
 export const RECEIPT_ASK_MS = 10_000
 export const RECEIPT_WAIT_MS = 130_000
 export type DeliveryAnswer = { delivery?: string }
-export async function askReceipt(ask: (signal: AbortSignal) => Promise<DeliveryAnswer>, wait: (ms: number) => Promise<unknown>, now: () => number = Date.now, after: (ms: number) => Promise<unknown> = wait): Promise<'sent' | 'lost'> {
+export async function askReceipt(ask: (signal: AbortSignal) => Promise<DeliveryAnswer>, wait: (ms: number) => Promise<unknown>, now: () => number = Date.now, after: (ms: number) => Promise<unknown> = wait): Promise<'sent' | 'queued' | 'lost'> {
   const end = now() + RECEIPT_WAIT_MS
   for (;;) {
     const ctl = new AbortController()
     const gaveUp = after(Math.max(0, Math.min(RECEIPT_ASK_MS, end - now()))).then(() => { ctl.abort(); return null })
     const d = (await Promise.race([ask(ctl.signal).catch(() => null), gaveUp]))?.delivery
     ctl.abort()
-    if (d === 'sent' || d === 'queued') return 'sent'
+    if (d === 'sent') return 'sent'
+    if (d === 'queued') return 'queued'
     if (d !== 'pending' && d !== undefined) return 'lost'
     if (now() + RECEIPT_EVERY_MS > end) return 'lost'
     await wait(RECEIPT_EVERY_MS)
