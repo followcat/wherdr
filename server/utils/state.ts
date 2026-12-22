@@ -20,7 +20,7 @@ import { startingState } from '../../shared/stateReady'
 import { createStateFrames } from '../../shared/stateFrames'
 import { type TranscriptPane } from './transcripts'
 import { type CoreTranscripts, createCoreTranscripts } from './coreTranscripts'
-import { createCodexDaemonHistory } from './codexDaemon'
+import { createMultiCodexDaemonHistory } from './codexDaemon'
 import { createCodexDaemonRpc } from './codexDaemonRpc'
 import { createCorePreviews } from './corePreview'
 import { createCoreAgyTitles } from './coreAgyTitles'
@@ -73,7 +73,10 @@ function transcriptsForEntry(entry: CoreEntry): CoreTranscripts {
       call: (method, params, timeout) => entry.call(method, params, timeout),
       pane: id => enrichingStates.get(entry.endpoint)?.panes.find(p => p.id === id) ?? findPane(id),
       localHome: HOME,
-      codexHistory: createCodexDaemonHistory({ rpc: createCodexDaemonRpc(process.env.CODEX_HOME || path.join(HOME, '.codex')) }),
+      codexHistory: createMultiCodexDaemonHistory({
+        defaultHome: process.env.CODEX_HOME || path.join(HOME, '.codex'),
+        createRpc: createCodexDaemonRpc,
+      }),
     })
     coreTranscriptsMap.set(entry.endpoint, tr)
   }

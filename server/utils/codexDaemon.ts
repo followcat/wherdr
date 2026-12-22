@@ -26,7 +26,7 @@ interface Entry {
   }
 }
 interface Page<T> { data: T[], nextCursor?: string | null }
-interface Options { since?: string, from?: number | null, before?: number | null, signal?: AbortSignal }
+interface Options { since?: string, from?: number | null, before?: number | null, signal?: AbortSignal, codexHome?: string }
 export interface CodexHistory { chat: (pane: TranscriptPane, options?: Options) => Promise<ChatResponse | null> }
 interface Cursor { thread: string, cursor: string, anchor: string | undefined }
 interface Pin { identity: string, bornAt?: number, thread: Thread, last: ChatResponse }
@@ -198,4 +198,31 @@ export function createCodexDaemonHistory({ rpc, now = Date.now }: { rpc: CodexRp
     finally { clearTimeout(timer) }
   }
   return { chat }
+}
+
+// Route each Codex pane to the daemon matching its own CODEX_HOME
+// (e.g. ~/.codex, ~/.codex-pro, ~/.codex-team), creating one RPC client per home lazily.
+export function createMultiCodexDaemonHistory({
+  defaultHome,
+  createRpc,
+  now = Date.now,
+}: {
+  defaultHome: string
+  createRpc: (codexHome: string) => CodexRpc
+  now?: () => number
+}): CodexHistory {
+  const byHome = new Map<string, CodexHistory>()
+  const get = (home: string) => {
+    const key = path.resolve(home)
+    let history = byHome.get(key)
+    if (!history) {
+      if (byHome.size >= 16) byHome.delete(byHome.keys().next().value!)
+      history = createCodexDaemonHistory({ rpc: createRpc(key), now })
+      byHome.set(key, history)
+    }
+    return history
+  }
+  return {
+    chat: (pane, options = {}) => get(options.codexHome || defaultHome).chat(pane, options),
+  }
 }

@@ -1,4 +1,5 @@
 import { createHash, type Hash } from 'node:crypto'
+import { promises as fsp } from 'node:fs'
 import { imageTagCount, uploadNames, withoutUploads } from '../../shared/queuedMatch'
 import type { ChatItem, ChatResponse, ClaudeQueueEntry, ModelInfo, ToolUpdate } from '../../shared/types'
 import { ompToolCall, ompToolResult, ompUserRun } from './ompTools'
@@ -18,7 +19,7 @@ import { pastedBlocks } from '../../shared/pastedText'
 import { createActivity } from '../../shared/integrations'
 import { createDevinTranscripts } from './devinTranscripts'
 import { devinSession } from './devinSessions'
-import { codexDaemonReplyKey, type CodexHistory } from './codexDaemon'
+import { codexDaemonReplyKey, codexPaneName, type CodexHistory } from './codexDaemon'
 import { clip, isNoise } from './transcriptText'
 import { isMissing } from './transcriptReader'
 import { ANCHOR_BYTES, anchorHash, createBoundedReads, MAX_READ_BYTES, PAGE_ITEMS, WINDOW_BYTES, type BottomRead } from './boundedRead'
@@ -1516,9 +1517,48 @@ export function ompTerminalName(tty: string | null | undefined): string | null {
   return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(t) && !t.includes('..') ? t : null
 }
 
-export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, locateCommandCode, locateOpencode, ocExec, codexHistory, ttyOf }: { home: string, herdr: HerdrCall, fs?: MachineFs, now?: () => number, locateCommandCode?: (pane: TranscriptPane) => Promise<Loc | null>, locateOpencode?: (pane: TranscriptPane) => Promise<Loc | null>, ocExec?: ShellExec, codexHistory?: CodexHistory
+const CODEX_UUID_RE = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i
+const CODEX_VALUE_FLAGS = new Set(['-s', '--sandbox', '-a', '--ask-for-approval', '-m', '--model', '-p', '--profile', '-c', '--config', '-C', '--cd', '-i', '--image', '--add-dir', '--enable', '--disable'])
+
+// Extract the session UUID from `codex resume [flags...] <uuid>` even when
+// options such as `-s workspace-write -a on-request` appear before the UUID.
+export function codexResumedSession(argv: readonly unknown[] | null | undefined): string | null {
+  if (!Array.isArray(argv)) return null
+  const at = argv.indexOf('resume')
+  if (at < 0) return null
+  let skipNext = false
+  let endOfFlags = false
+  let firstPositional: string | null = null
+  for (let i = at + 1; i < argv.length; i++) {
+    const raw = argv[i]
+    if (typeof raw !== 'string') continue
+    if (skipNext) { skipNext = false; continue }
+    if (!endOfFlags && raw === '--') { endOfFlags = true; continue }
+    if (!endOfFlags && (raw === '--last' || raw === '-l')) return null
+    if (!endOfFlags && CODEX_VALUE_FLAGS.has(raw)) { skipNext = true; continue }
+    if (!endOfFlags && raw.startsWith('-')) continue
+    if (firstPositional === null) firstPositional = raw
+  }
+  return firstPositional && CODEX_UUID_RE.test(firstPositional) ? firstPositional : null
+}
+
+// Read one variable from Linux `/proc/<pid>/environ` NUL-delimited bytes.
+export function parseProcEnv(buf: Buffer, name: string): string | null {
+  const prefix = `${name}=`
+  for (const entry of buf.toString('utf8').split('\0')) {
+    if (entry.startsWith(prefix)) {
+      const value = entry.slice(prefix.length)
+      return value ? value : null
+    }
+  }
+  return null
+}
+
+export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, locateCommandCode, locateOpencode, ocExec, codexHistory, ttyOf, codexProcEnv }: { home: string, herdr: HerdrCall, fs?: MachineFs, now?: () => number, locateCommandCode?: (pane: TranscriptPane) => Promise<Loc | null>, locateOpencode?: (pane: TranscriptPane) => Promise<Loc | null>, ocExec?: ShellExec, codexHistory?: CodexHistory
   // Controlling terminal of a process of this machine (`pts/3`), null if none or unknown.
-  ttyOf?: (pid: number) => Promise<string | null> }) {
+  ttyOf?: (pid: number) => Promise<string | null>
+  // Optional override for reading a local Codex process's CODEX_HOME and cwd (tests).
+  codexProcEnv?: (pid: number) => Promise<{ codexHome?: string | null, cwd?: string | null } | null> }) {
   // The machine's paths (POSIX for a remote Linux machine, even from a Windows host).
   const path = machinePath(home)
   // Devin's store reader runs its python3 query on the machine owning the
@@ -1710,10 +1750,43 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     return meta
   }
 
+  const defaultCodexHome = path.join(home, '.codex')
+  const codexProcCache = new Map<string, { at: number, bornAt?: number, ctx: { codexHome: string | null, cwd: string | null, resumed: string | null } | null }>()
+  async function readLocalCodexProcEnv(pid: number): Promise<{ codexHome?: string | null, cwd?: string | null } | null> {
+    if (codexProcEnv) return codexProcEnv(pid).catch(() => null)
+    if (fs !== localFs || process.platform !== 'linux') return null
+    const [envBuf, cwd] = await Promise.all([
+      fsp.readFile(`/proc/${pid}/environ`).catch(() => null),
+      fsp.readlink(`/proc/${pid}/cwd`).catch(() => null),
+    ])
+    const rawHome = envBuf ? parseProcEnv(envBuf, 'CODEX_HOME') : null
+    const codexHome = rawHome && rawHome.startsWith('/') && !/[\0\r\n]/.test(rawHome) ? rawHome : null
+    return { codexHome, cwd: cwd && cwd.startsWith('/') ? cwd : null }
+  }
+  async function codexProcContext(pane: TranscriptPane): Promise<{ codexHome: string | null, cwd: string | null, resumed: string | null } | null> {
+    const hit = codexProcCache.get(pane.id)
+    if (hit && hit.bornAt === pane.bornAt && now() - hit.at < 5000) return hit.ctx
+    let ctx: { codexHome: string | null, cwd: string | null, resumed: string | null } | null = null
+    try {
+      const proc = await paneProcess(pane.id, 'codex')
+      if (proc) {
+        const resumed = codexResumedSession(proc.argv)
+        const pid = Number.isSafeInteger(proc.pid) && proc.pid > 0 ? proc.pid as number : null
+        const env = pid ? await readLocalCodexProcEnv(pid) : null
+        const cwd = (typeof proc.cwd === 'string' && proc.cwd.startsWith('/') ? proc.cwd : null) || env?.cwd || null
+        const codexHome = env?.codexHome || null
+        if (codexHome || cwd || resumed) ctx = { codexHome, cwd, resumed }
+      }
+    } catch { /* process information is optional; retain defaults */ }
+    if (codexProcCache.size >= 128 && !codexProcCache.has(pane.id)) codexProcCache.delete(codexProcCache.keys().next().value!)
+    codexProcCache.set(pane.id, { at: now(), bornAt: pane.bornAt, ctx })
+    return ctx
+  }
+
   // Main Codex conversations (thread_source "user", no parent) of the
   // last three days in `cwd`.
-  async function codexRollouts(cwd: string | null) {
-    const root = path.join(home, '.codex/sessions')
+  async function codexRollouts(cwd: string | null, codexHome = defaultCodexHome) {
+    const root = path.join(codexHome, 'sessions')
     const files: string[] = []
     const now = new Date()
     for (let back = 0; back < 3; back++) {
@@ -1741,7 +1814,10 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
   // claims the conversation created right after it appeared (`bornAt`), and a
   // reported session that is another pane's "birth" is ignored.
   async function locateCodexPane(pane: TranscriptPane): Promise<Loc | null> {
-    const rolls = await codexRollouts(pane.cwd)
+    const ctx = await codexProcContext(pane)
+    const codexHome = ctx?.codexHome || defaultCodexHome
+    const effectiveCwd = ctx?.cwd || pane.cwd
+    const rolls = await codexRollouts(effectiveCwd, codexHome)
     const birth = (p: TranscriptPane) => {
       if (!p.bornAt) return null
       let best: CodexRollout | null = null
@@ -1751,32 +1827,29 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
       }
       return best
     }
-    const others = [...codexPeers.values()].filter(o => o.id !== pane.id && o.agent === 'codex' && o.cwd === pane.cwd)
+    const others = [...codexPeers.values()].filter(o => o.id !== pane.id && o.agent === 'codex' && o.cwd === effectiveCwd)
     const taken = new Set(others.map(o => birth(o)?.id).filter(Boolean) as string[])
     if (pane.agentSession && !taken.has(pane.agentSession)) {
-      const f = await findSessionFile('codex', pane.agentSession)
+      const f = await findSessionFile('codex', pane.agentSession, codexHome)
       if (f) return { file: f, session: pane.agentSession }
     }
-    // `codex resume <uuid>` can keep writing a rollout created months ago.
+    // `codex resume [flags...] <uuid>` can keep writing a rollout created months ago.
     // Missing hooks must not restrict that explicit session to the recent scan.
     // Include it among candidates, rather than pinning it forever: /new can
     // create a newer conversation without changing the process's launch args.
     let resumed: string | null = null
-    try {
-      const proc = await paneProcess(pane.id, 'codex')
-      const args = Array.isArray(proc?.argv) ? proc.argv : []
-      const at = args.indexOf('resume')
-      const id = at >= 0 ? args[at + 1] : null
-      if (typeof id === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)) {
-        const file = await findSessionFile('codex', id)
+    if (ctx?.resumed) {
+      try {
+        const id = ctx.resumed
+        const file = await findSessionFile('codex', id, codexHome)
         const meta = file && await rolloutMeta(file)
         const stat = file ? await fs.stat(file) : null
         if (file && meta?.id === id && stat?.isFile) {
           resumed = id
           rolls.push({ file, id, ts: Date.parse(meta.timestamp || 0) || 0, mtimeMs: stat.mtimeMs })
         }
-      }
-    } catch { /* process information is optional; retain the recent fallback */ }
+      } catch { /* process information is optional; retain the recent fallback */ }
+    }
     let best: CodexRollout | null = null
     for (const r of rolls) {
       if (taken.has(r.id)) continue
@@ -1860,7 +1933,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     activity.prune(id => live.has(id))
     // Agents come and go all day (the board's tasks): what was kept for a pane
     // that is gone leaves with it, or the server's memory grows with every run.
-    for (const id of new Set([...locCache.keys(), ...lastLoc.keys(), ...modelCache.keys(), ...pendingCache.keys(), ...askCache.keys(), ...claudeAskCache.keys()])) {
+    for (const id of new Set([...locCache.keys(), ...lastLoc.keys(), ...modelCache.keys(), ...pendingCache.keys(), ...askCache.keys(), ...claudeAskCache.keys(), ...codexProcCache.keys()])) {
       if (!live.has(id)) forget(id)
     }
     for (const p of panes) activity.observe({ id: p.id, agent: p.agent, status: p.status ?? null })
@@ -1868,16 +1941,17 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
 
   // File of a session known by its identifier (Herdr integration).
   const bySession = new Map<string, string>()
-  async function findSessionFile(kind: string | null, id: string) {
-    const known = bySession.get(id)
+  async function findSessionFile(kind: string | null, id: string, codexHome = defaultCodexHome) {
+    const cacheKey = kind === 'codex' ? `${codexHome}|${id}` : id
+    const known = bySession.get(cacheKey)
     if (known) {
       if (await exists(known)) return known
-      bySession.delete(id)
+      bySession.delete(cacheKey)
     }
     let found: string | null = null
     if (kind === 'codex') {
-      // ~/.codex/sessions/YYYY/MM/DD/rollout-<date>-<id>.jsonl, from newest to oldest.
-      const root = path.join(home, '.codex/sessions')
+      // <codexHome>/sessions/YYYY/MM/DD/rollout-<date>-<id>.jsonl, from newest to oldest.
+      const root = path.join(codexHome, 'sessions')
       const sortDesc = async (d: string) => (await listDir(d)).sort().reverse()
       outer:
       for (const y of await sortDesc(root)) {
@@ -1899,7 +1973,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
       const f = path.normalize(id)
       if (path.isAbsolute(f) && f.endsWith('.jsonl') && transcriptKind(f) === 'omp' && await exists(f)) found = f
     }
-    if (found) bySession.set(id, found)
+    if (found) bySession.set(cacheKey, found)
     return found
   }
 
@@ -2378,7 +2452,13 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
   async function chatOnce(pane: TranscriptPane, opts: { since?: string, from?: number | null, before?: number | null, fresh?: boolean, anchor?: string } = {}): Promise<ChatResponse> {
     if (!hasTranscript(pane.agent)) return { available: false, reason: 'unsupported' }
     if (pane.agent === 'codex' && codexHistory) {
-      const history = await codexHistory.chat(pane, opts)
+      const ctx = await codexProcContext(pane)
+      const effectivePane = ctx?.cwd && ctx.cwd !== pane.cwd ? { ...pane, cwd: ctx.cwd } : pane
+      const daemonOpts = ctx?.codexHome ? { ...opts, codexHome: ctx.codexHome } : opts
+      let history = await codexHistory.chat(effectivePane, daemonOpts)
+      if (!history && !pane.agentSession && ctx?.resumed && !codexPaneName(effectivePane)) {
+        history = await codexHistory.chat({ ...effectivePane, agentSession: ctx.resumed }, daemonOpts)
+      }
       if (history) return history
     }
     const loc = await locate(pane, Boolean(opts.fresh))
@@ -2856,6 +2936,7 @@ export function createTranscripts({ home, herdr, fs = localFs, now = Date.now, l
     pendingCache.delete(paneId)
     askCache.delete(paneId)
     claudeAskCache.delete(paneId)
+    codexProcCache.delete(paneId)
   }
 
   async function title(pane: TranscriptPane): Promise<string | null> {

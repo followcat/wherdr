@@ -25,7 +25,7 @@ export const hasTranscript = (kind: string | null | undefined): kind is Transcri
 // ~/.gemini/antigravity-cli/conversations, ~/.cline/data/sessions, ~/.gemini/tmp/<project>/chats).
 export function transcriptKind(file: string): TranscriptAgent | null {
   if (/\/\.claude\/projects\//.test(file)) return 'claude'
-  if (/\/\.codex\/(?:archived_)?sessions\//.test(file)) return 'codex'
+  if (/\/\.codex\/(?:archived_)?sessions\//.test(file) || /\/(?:archived_)?sessions\/\d{4}\/\d{2}\/\d{2}\/rollout-[^/]+\.jsonl$/.test(file)) return 'codex'
   if (/\/\.omp\/agent\/sessions\//.test(file)) return 'omp'
   if (/\/\.pi\/agent\/sessions\//.test(file)) return 'pi'
   if (/\/devin\/cli\/transcripts\//.test(file)) return 'devin'
