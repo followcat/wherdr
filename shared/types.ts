@@ -300,6 +300,8 @@ export interface MachineInfo {
   needsLogin?: true
   // Its agents stop at logout (systemd linger off): the user to pass to `loginctl enable-linger`, '' if unknown.
   lingerOff?: string
+  // When it last slept while agents worked, read in its own sleep log (macOS, WHR-863): the last 24 h.
+  slept?: number
   target?: string
   version?: string
   os?: string // `uname -s`: 'Darwin' (macOS), 'Linux'…
@@ -341,6 +343,8 @@ export interface HerdrState {
 // 'devinCard': Devin's /usage, /context or /session-stats answer, kept by
 // wherdr (server/utils/devinCards.ts); never part of Devin's transcript.
 export type ChatRole = 'user' | 'assistant' | 'thinking' | 'tool' | 'cmd' | 'bash' | 'system' | 'notice' | 'job' | 'devinCard'
+// Who sent an agent message: a task's agent (SHOP-12, worker), a coordinator, else its terminal (t7).
+export interface MessageSender { name: string, role?: 'worker' | 'reviewer' | 'coordinator' }
 export interface ChatItem {
   role: ChatRole
   text: string
@@ -374,6 +378,9 @@ export interface ChatItem {
   // already shown higher up (see shared/imageDupes.ts).
   hashes?: string[]
   error?: boolean
+  // Agent tool call: true until its result is seen, false once it is;
+  // absent when the transcript cannot track the pair.
+  toolPending?: boolean
   // omp reasoning and completed background jobs, read from its transcript.
   ms?: number
   job?: { id: string, tool: string, out: string }
@@ -384,6 +391,14 @@ export interface ChatItem {
   own?: boolean
   // Devin command card (role 'devinCard'); `text` is its plain text.
   card?: DevinCommandCard
+  // User message Claude refused (usage policy) and put back into its input
+  // field (see claudeParser, withoutRolledBack).
+  refused?: boolean
+  // A message sent with `hc send` (shared/agentMessage.ts): its `from`, and the sender it names.
+  from?: string
+  sender?: MessageSender
+  // Its text as typed, wrapper included: the server's only (ownSends).
+  raw?: string
 }
 // Devin's /usage, /context and /session-stats, read off Devin's screen as data
 // (shared/devinCommandCards.ts). `text` is the block as text, for a block whose
@@ -420,7 +435,8 @@ export interface OmpToolView {
 // `images`: photos of the entry ("[Image #1]" tags, removed from `text`).
 // `sent`: the message as wherdr sent it (photo and file paths included), when
 // the entry is one of wherdr's messages with photos.
-export interface ClaudeQueueEntry { text: string, ts: string | null, images?: number, sent?: string }
+// agent: another agent's message (`hc send`), not the user's.
+export interface ClaudeQueueEntry { text: string, ts: string | null, images?: number, sent?: string, agent?: true, raw?: string }
 
 // Outcome of a tool call appended after its call was served (see
 // ChatResponse.toolUpdates). Not specific to one reader: any transcript that

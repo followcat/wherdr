@@ -6,7 +6,8 @@ import { accountFor } from '../../shared/quotaAccount'
 import { limitState } from '../../shared/quotaLimit'
 import { DEFAULT_PACE, paceVerdict } from '../../shared/pm/pacing'
 import { accountQuota, paceRows, type PaceRow, type PaceState } from '../../shared/pm/pace'
-import { workerPlan, type Task } from '../../shared/pm/run'
+import { workerFallback, workerPlan, type Task } from '../../shared/pm/run'
+import type { Project } from '../../shared/pm/project'
 import { namedAgents } from './settings'
 import type { Quotas } from '../../shared/types'
 import type { PmStore } from './pmStore'
@@ -23,9 +24,16 @@ export async function projectPace(store: PmStore, project: string, task?: Pick<T
   const t = p ? await store.workflow(p.key) : null
   if (!p || !t) return null
   const type = task?.type ?? Object.keys(t.taskTypes)[0] ?? ''
-  const plan = workerPlan(t, { type, ...(task?.prefs ? { prefs: task.prefs } : {}) } as Task, await namedAgents())
+  const as = { type, ...(task?.prefs ? { prefs: task.prefs } : {}) } as Task, named = await namedAgents()
+  const plan = workerPlan(t, as, named)
   if ('reason' in plan) return null
-  const { program } = plan
+  const main = await programPace(store, p, plan.program, now, withToday, machine)
+  // Its worker's account at its limit: the fallback worker starts instead (pmLaunch.ts), at its own pace.
+  const fb = main.verdict.go || main.verdict.reason !== 'limited' ? undefined : workerFallback(t, as, named)
+  return fb && 'program' in fb && fb.program && fb.program !== plan.program ? programPace(store, p, fb.program, now, withToday, machine) : main
+}
+
+async function programPace(store: PmStore, p: Project, program: string, now: number, withToday: boolean, machine?: string): Promise<PaceState> {
   // Only Claude and Codex have a quota reading (omp has none): no account, quota
   // unknown, only the task-count limits hold.
   if (program !== 'claude' && program !== 'codex') return { program, account: null, quota: null, policy: DEFAULT_PACE, verdict: paceVerdict(DEFAULT_PACE, null, now, 'auto', false), today: null }

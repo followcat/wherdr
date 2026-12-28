@@ -51,6 +51,11 @@ describe('terminal fallback after native recognition', () => {
     expect(classifyScreen({ text: ['Hi there.', '', ...box].join('\n'), agent: 'gemini', status: 'idle' })).toBe('input')
     expect(classifyScreen({ text: 'Hi there.\n > not a field', agent: 'gemini', status: 'idle' })).toBe('terminal')
   })
+  it('confirms the Qwen Code 0.32 field, and nothing without its box', () => {
+    const box = ['─'.repeat(44), ' * Draft text', '─'.repeat(20) + ' YOLO mode (shift + tab to cycle) ──', ' ➜ project · mock-model']
+    expect(classifyScreen({ text: ['◆ Hi there.', '', ...box].join('\n'), agent: 'qwen', status: 'idle' })).toBe('input')
+    expect(classifyScreen({ text: '◆ Hi there.\n > not a field', agent: 'qwen', status: 'idle' })).toBe('terminal')
+  })
   it.each(['kimi', null])('does not infer a menu from an unsupported agent %s', agent => {
     expect(classifyScreen({ text: 'A normal reply without a known input marker', agent })).toBe('unknown')
   })

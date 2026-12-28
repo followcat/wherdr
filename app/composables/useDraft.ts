@@ -81,13 +81,18 @@ function load(paneId: string): Draft {
 function persist(paneId: string, d: Draft) {
   const atts = d.atts.filter(a => a.path && a.name).map(a => (a.file ? { path: a.path, name: a.name, file: a.file, ref: a.ref } : { path: a.path, name: a.name, label: a.label }))
   const pastes = d.atts.flatMap(a => (a.paste ? [a.paste] : []))
+  const who = owners.get(paneId)
+  const save = (p: string[]) => localStorage.setItem(KEY + paneId, JSON.stringify({ text: d.text, atts, pastes: p.length ? p : undefined, who: who?.length ? who : undefined }))
   try {
     if (!d.text && !atts.length && !pastes.length) localStorage.removeItem(KEY + paneId)
     else {
-      const who = owners.get(paneId)
-      localStorage.setItem(KEY + paneId, JSON.stringify({ text: d.text, atts, pastes: pastes.length ? pastes : undefined, who: who?.length ? who : undefined }))
+      try { save(pastes) } catch (e) {
+        // Full storage (a big paste): the words at least, not an older draft, come back after a reload.
+        if (!pastes.length) throw e
+        save([])
+      }
     }
-  } catch { /* stockage indisponible */ }
+  } catch { /* storage unavailable */ }
 }
 
 // Reactive draft of the pane: the same object while the page lives, so a

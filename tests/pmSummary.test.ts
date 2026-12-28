@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { summaryTick } from '../server/utils/pmSummary'
-import { QUESTION_PROMPT, questionKey, TLDR_PROMPT } from '../shared/pm/summary'
+import { cleanTldr, QUESTION_PROMPT, questionKey, TLDR_MAX, TLDR_PROMPT } from '../shared/pm/summary'
 import { company } from '../shared/pm/examples'
 import { initialState } from '../shared/pm/steps'
 import type { Task } from '../shared/pm/run'
@@ -147,5 +147,20 @@ describe('summaryTick (the TL;DR)', () => {
     await summaryTick({ store, summarize, pace: go }, 6000) // the same question: the TL;DR's turn
     expect(prompts[1]).toContain(TLDR_PROMPT)
     expect(questionKey(question)).not.toBe(questionKey(`${question}?`))
+  })
+
+  it('cleanTldr keeps a 5-line answer over 700 characters whole', () => {
+    const lines = Array.from({ length: 5 }, (_, i) => `- **Line ${i}:** ${'word '.repeat(40).trim()}.`)
+    const out = cleanTldr(`${lines.join('\n')}\n- a sixth line`)
+    expect(out.length).toBeGreaterThan(700)
+    expect(out).toBe(lines.join('\n'))
+  })
+
+  it('cleanTldr, past the cap, ends at a line boundary, or with … for a single long line', () => {
+    const long = `- ${'x'.repeat(900)}`
+    expect(cleanTldr([long, long, long].join('\n'))).toBe([long, long].join('\n'))
+    const one = cleanTldr(`- ${'word '.repeat(600)}`)
+    expect(one.length).toBeLessThanOrEqual(TLDR_MAX)
+    expect(one.endsWith('…')).toBe(true)
   })
 })

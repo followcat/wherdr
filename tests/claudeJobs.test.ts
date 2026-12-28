@@ -1,6 +1,6 @@
 // Claude Code's background jobs (WHR-625): the list from its transcript, their output, Stop through its dialog.
 import { describe, expect, it } from 'vitest'
-import { TAIL_BYTES, agentTail, namesJob, parseClaudeJobs, publicJob, readDialog, readParsedJobs, rowOf, shellTail, stopClaudeJob } from '../server/utils/claudeJobs'
+import { TAIL_BYTES, agentTail, namesJob, openClaudeJobs, parseClaudeJobs, publicJob, readDialog, readParsedJobs, rowOf, shellTail, stopClaudeJob } from '../server/utils/claudeJobs'
 import type { MachineFs } from '../server/utils/fsx'
 
 const DIR = '/home/user/project/.tmp/session-1/tasks'
@@ -120,6 +120,53 @@ describe('A long transcript', () => {
     buf = Buffer.from(text)
     expect((await readParsedJobs(fs, '/long.jsonl')).map(j => j.id)).toEqual(['b0'])
     expect(read - whole).toBe(buf.length - before)
+  })
+})
+
+describe('Jobs a woken coordinator still waits for', () => {
+  const since = Date.parse(at(2))
+
+  it('is not known when the file cannot be read', async () => {
+    const fs = { stat: () => Promise.reject(new Error('gone')) } as unknown as MachineFs
+    expect(await openClaudeJobs(fs, '/t.jsonl', since)).toBeNull()
+  })
+
+  it('counts a check it scheduled until it fires, is stopped or deleted', async () => {
+    const done = (id: string, text: string, toolUseResult: object) => JSON.stringify({ ...JSON.parse(result(id, text)), toolUseResult })
+    const due = since + 600_000
+    const files: Record<string, string> = { '/s.jsonl': [use('w1', 'ScheduleWakeup', { delaySeconds: 600, prompt: 'check the PR' }), done('w1', 'Next wakeup scheduled for 00:10:02 (in 600s).', { scheduledFor: due }),
+      use('c1', 'CronCreate', { cron: '*/10 * * * *', prompt: 'check CI' }), done('c1', 'Scheduled recurring job j1.', { id: 'j1' }), ''].join('\n') }
+    const fs = machine(files)
+    expect(await openClaudeJobs(fs, '/s.jsonl', since, since + 1000)).toBe(2)
+    expect(await openClaudeJobs(fs, '/s.jsonl', since, due)).toBe(1)
+    files['/s.jsonl'] += [use('c2', 'CronDelete', { id: 'j1' }), done('c2', 'Cancelled job j1.', {}),
+      use('w2', 'ScheduleWakeup', { stop: true }), done('w2', 'Loop stopped — cancelled 1 pending wakeup(s).', { stopped: true }), ''].join('\n')
+    expect(await openClaudeJobs(fs, '/s.jsonl', since, since + 1000)).toBe(0)
+    // Two one-shots with the same prompt: a fire ends one of them, never both.
+    const once = (id: string) => [use(id, 'CronCreate', { cron: '0 11 * * *', prompt: 'check CI', recurring: false }), done(id, `Scheduled one-shot job ${id}.`, { id })]
+    files['/s.jsonl'] += [...once('o1'), ...once('o2'), JSON.stringify({ type: 'system', subtype: 'scheduled_task_fire', prompt: 'check CI', timestamp: at(3) }), ''].join('\n')
+    expect(await openClaudeJobs(fs, '/s.jsonl', since, since + 1000)).toBe(1)
+  })
+
+  it('is not known while its last line is still being written', async () => {
+    const files = { '/cut.jsonl': shell('b1', 'npm run build').join('\n') }
+    const fs = machine(files)
+    expect(await openClaudeJobs(fs, '/cut.jsonl', since)).toBeNull()
+    files['/cut.jsonl'] += '\n'
+    expect(await openClaudeJobs(fs, '/cut.jsonl', since)).toBe(1)
+  })
+
+  it('is not known while the history before the tail is being read', async () => {
+    const filler = `${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'x'.repeat(2000) }] } })}\n`
+    const rows = (l: string[]) => `${l.join('\n')}\n`
+    const text = Buffer.from(rows(shell('b0', 'old job')) + filler.repeat(Math.ceil(TAIL_BYTES / filler.length) + 3) + rows(shell('b1', 'new job')))
+    const fs = {
+      stat: async () => ({ size: text.length, mtimeMs: 0, isFile: true, isDir: false, ino: 1 }),
+      read: async (_: string, start: number, len: number) => text.subarray(start, start + len),
+    } as unknown as MachineFs
+    expect(await openClaudeJobs(fs, '/big.jsonl', since)).toBeNull()
+    await expect.poll(() => openClaudeJobs(fs, '/big.jsonl', since)).toBe(2)
+    expect(await openClaudeJobs(fs, '/big.jsonl', since + 1000)).toBe(0)
   })
 })
 

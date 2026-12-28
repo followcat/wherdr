@@ -1,16 +1,19 @@
 // The board's data, and the user's button on a step that waits for them.
-import { boardColumns, cardOf, shownTexts, type Board, type BoardMachine, type BoardProject, type Card } from '../../shared/pm/board'
+import { boardColumns, cardOf, shownTexts, unseenMerge, type Board, type BoardMachine, type BoardProject, type Card } from '../../shared/pm/board'
 import { SUMMARY_VERSION, summaryCard, summaryProject, type BoardSummary, type SummaryCards } from '../../shared/pm/boardSummary'
-import { initialState, onEvent, planSteps, reviewedCommit, reworkSince, waitsToMerge, type StepEvent } from '../../shared/pm/steps'
+import { initialState, onEvent, planSteps, reviewedCommit, reworkSince, staleStep, stepSeen, waitsToMerge, type PlannedStep, type StepEvent } from '../../shared/pm/steps'
 import { endsMerged, taskGuards, type ActionResult } from '../../shared/pm/actions'
 import type { MergeBy, Template } from '../../shared/pm/workflow'
-import { addShot, isImage, needsShots, POINTED_SHOTS, SHOT_FILE_RE, SHOT_TOKEN_HEADER, SHOT_TYPES, shotUrl, type Shot } from '../../shared/pm/shots'
+import { addShot, isImage, needsShots, POINTED_SHOTS, SEND_BACK_SHOTS, SEND_BACK_SHOTS_TEXT, SHOT_FILE_RE, SHOT_TOKEN_HEADER, SHOT_TYPES, shotUrl, type Shot } from '../../shared/pm/shots'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
-import { hookGuards, taskPlan, type Run, type Task } from '../../shared/pm/run'
+import { hookGuards, linkedMerge, taskPlan, type Run, type Task } from '../../shared/pm/run'
+import { taskWorker } from '../../shared/pm/attempts'
 import { waitedOn } from '../../shared/pm/stop'
 import { boardOrder } from '../../shared/pm/boardOrder'
 import { weightOf, weightText } from '../../shared/pm/weight'
-import { allowedMachines, type Project } from '../../shared/pm/project'
+import { allowedMachines, isPaused, type Project } from '../../shared/pm/project'
+import { canTakeUp } from '../../shared/pm/park'
+import { moveRefusal, type CardMove } from '../../shared/pm/move'
 import { FEATURE, isWorkspace } from '../../shared/pm/workspace'
 import type { MachineInfo } from '../../shared/types'
 import { lastReadiness } from './pmReady'
@@ -48,13 +51,22 @@ async function templatesOf(store: PmStore, only?: Set<string>) {
 export const prSeen = new Map<string, string>()
 const withPr = (c: Card): Card => (prSeen.has(c.id) ? { ...c, prNow: prSeen.get(c.id)! } : c)
 
-const machinesOf = (p: Project, known: MachineInfo[]): BoardMachine[] | undefined => {
-  const keys = allowedMachines(p)
-  if (keys.length < 2) return undefined
-  return keys.map((key) => {
-    const m = known.find(x => x.key === key), unready = key === p.machine ? undefined : lastReadiness(p.key, key)
-    return { key, label: m?.label ?? key, online: !!m && (m.local || m.status === 'online'), ...(unready !== undefined ? { unready } : {}) }
-  })
+const machinesOf = (p: Project, known: MachineInfo[]): BoardMachine[] => allowedMachines(p).map((key) => {
+  const m = known.find(x => x.key === key), unready = key === p.machine ? undefined : lastReadiness(p.key, key)
+  return { key, label: m?.label ?? key, online: !!m && (m.local || m.status === 'online'), ...(unready !== undefined ? { unready } : {}) }
+})
+
+// Where the user may move a started task, or why not now (shared/pm/move.ts).
+function moveOf(task: Task, plan: PlannedStep[], p: Project | undefined, runs: Run[], known: MachineInfo[]): CardMove | undefined {
+  if (!p || task.kind === 'feature' || !task.step?.started || task.step.done) return
+  const worker = taskWorker(runs, task)
+  if (!worker) return
+  // Its own machine may be allowed no more: the one left is still offered.
+  const to = machinesOf(p, known).filter(m => m.key !== worker.machine && !isPaused(p, m.key))
+  if (!to.length) return
+  const refused = moveRefusal(task, plan[task.step.at], worker, !!worker.terminal && worker.state !== 'ended')
+  const from = known.find(m => m.key === worker.machine)?.label ?? (worker.machine || localMachineLabel())
+  return { from, to, ...(canTakeUp(worker) ? {} : { fresh: true as const }), ...(refused ? { refused } : {}), ...(task.move?.failed ? { failed: `${task.move.toLabel}: ${task.move.failed}` } : {}) }
 }
 
 // The cards of these tasks, as the board shows them.
@@ -70,19 +82,19 @@ async function cardsOf(store: PmStore, tasks: Task[], known: MachineInfo[]): Pro
     const p = projectAt.get(task.project), runs = runsOf.get(task.id) ?? []
     // A project with several machines: the card names the one its task went to.
     const on = task.machine !== undefined && p && allowedMachines(p).length > 1 ? known.find(m => m.key === task.machine)?.label ?? (task.machine || localMachineLabel()) : undefined
-    return withPr({ ...shownTexts(projects, cardOf(task, planOf(templates.get(task.project) ?? null, task, p), runs, Date.now(), waited)), shown: shownTaskId(projects, task.id), ...(p?.color ? { color: p.color } : {}), ...(on ? { machine: on } : {}), ...(task.sameFiles && task.state === 'todo' ? { sameFiles: shownTaskId(projects, task.sameFiles) } : {}) })
+    const plan = planOf(templates.get(task.project) ?? null, task, p), move = moveOf(task, plan, p, runs, known)
+    return withPr({ ...shownTexts(projects, cardOf(task, plan, runs, Date.now(), waited)), ...(move ? { move: showIds(projects, move) } : {}), shown: shownTaskId(projects, task.id), ...(p?.color ? { color: p.color } : {}), ...(on ? { machine: on } : {}), ...(task.sameFiles && task.state === 'todo' ? { sameFiles: shownTaskId(projects, task.sameFiles) } : {}) })
   })
 }
 
 // The cards as every list shows them: with what the user snoozed or dismissed (Card.hidden).
 const listedCards = async (store: PmStore, tasks: Task[], known: MachineInfo[]) => hiddenCards(await cardsOf(store, tasks, known), readHidden((await readSettings()).reviewHidden))
-// The cards of the live tasks (not done, not archived: only they can wait for the user), as the board has
-// them, for the counts that must agree with Tasks to review: the coordinators' workspace rows, so none
-// without a workspace.
-const isLive = (t: Task) => !t.archived && !t.step?.done
-export const countedCards = async (store: PmStore, projects: Pick<Project, 'kind'>[], tasks: Task[]) =>
-  projects.some(isWorkspace) ? listedCards(store, tasks.filter(isLive), []) : []
-// The live tasks' cards in board order, for Tasks to handle (GET /api/pm/handle): no done task is built.
+// The cards of the live tasks (not archived, not done unless merged on GitHub before the user looked:
+// only they can wait for the user), as the board has them, for the counts that must agree with Tasks to
+// review: every coordinator row's "n need you" (a workspace's too), so with or without a workspace.
+const isLive = (t: Task) => !t.archived && (!t.step?.done || !!t.step.unseen)
+export const countedCards = async (store: PmStore, tasks: Task[]) => listedCards(store, tasks.filter(isLive), [])
+// The live tasks' cards in board order, for Tasks to handle (GET /api/pm/handle): no done task is built, but an unseen merge.
 export const liveCards = async (store: PmStore) => listedCards(store, boardOrder(await store.tasks()).filter(isLive), [])
 
 // The tasks the board lists, in its order: those not done in board order, then the done ones not archived, newest done first.
@@ -95,7 +107,7 @@ const archivedPer = (all: Task[]) => {
 
 // A project as the board describes it: its columns, task types and machines.
 function boardProject(p: Project, t: Template | null | undefined, known: MachineInfo[]): BoardProject {
-  const machines = machinesOf(p, known)
+  const machines = allowedMachines(p).length > 1 ? machinesOf(p, known) : undefined
   const plans = t ? Object.keys(t.taskTypes).map(type => ({ id: type, steps: planSteps(t, { type }, p.base) })) : []
   return { key: p.key, ...(p.kind ? { kind: p.kind } : {}), ...(p.workspace ? { workspace: p.workspace } : {}), ...(p.base ? { base: p.base } : {}), ...(p.label ? { label: p.label } : {}), ...(p.aliases ? { aliases: p.aliases } : {}), ...(p.color ? { color: p.color } : {}), name: p.name, columns: boardColumns(plans.map(x => x.steps)), types: isWorkspace(p) ? [{ id: FEATURE, plan: '' }] : plans.map(x => ({ id: x.id, plan: x.steps.map(s => s.id).join(' → '), weight: weightText(weightOf(t, { type: x.id })) })), ...(machines ? { machines } : {}) }
 }
@@ -191,7 +203,8 @@ export async function boardAgents(store: PmStore): Promise<Record<string, TaskAg
 // started by the user, and its result moves the task on or back to Your turn.
 // userSaid: the user's own words (step done --user-said): they end the step even
 // when its verify-merged check disagrees, whose answer the log keeps as a warning.
-export const userStep = (deps: CoreAdminDeps & { store: PmStore }, id: unknown, userSaid = false) => stepAction(deps, id, 'user', userSaid)
+// seen: the step the button was pressed on (stepSeen), refused as stale once another waits.
+export const userStep = (deps: CoreAdminDeps & { store: PmStore }, id: unknown, userSaid = false, seen?: unknown) => stepAction(deps, id, 'user', userSaid, undefined, seen)
 
 // by 'engine': a failed action tried again, or one entered and not run yet
 // (a merge the branch rule gives the engine); its guard is checked again.
@@ -203,7 +216,7 @@ const running = new Holds('step action of', ACTION_LIMIT_MS)
 // A step action of this task runs now in this process (its `acting` is not stale).
 export const actionRunning = (id: string) => running.has(id)
 // held: the hold startAction took already.
-export async function stepAction(deps: CoreAdminDeps & { store: PmStore }, id: unknown, by: MergeBy, userSaid = false, held?: Release): Promise<Task> {
+export async function stepAction(deps: CoreAdminDeps & { store: PmStore }, id: unknown, by: MergeBy, userSaid = false, held?: Release, seen?: unknown): Promise<Task> {
   const { store } = deps
   let release = held
   try {
@@ -214,7 +227,7 @@ export async function stepAction(deps: CoreAdminDeps & { store: PmStore }, id: u
     if (task.report?.block) { if (by === 'user') throw new HerdrError('refused', 'A problem you reported blocks the merge: withdraw it, or wait for the coordinator'); return task }
     release ??= running.take(task.id, by === 'user' ? 'the user\'s step action' : 'the engine\'s step action')
     if (!release) throw new HerdrError('busy', 'Already checking')
-    return await stepActionOf(deps, task, by, userSaid, release)
+    return await stepActionOf(deps, task, by, userSaid, release, seen)
   } finally { release?.() }
 }
 
@@ -241,28 +254,41 @@ const messageOf = (p: Project | undefined, task: Task) => {
 }
 
 // Stopped or archived (task archive, the sheet's Archive) while its step action ran: no merge. archived: only an archive.
-const endedMeanwhile = (t: Task | null, archived = false) => !!t && ((!archived && !!t.stopped) || !!t.archived || (!!t.step?.done && !!t.step.abandoned))
+// Done meanwhile (Mark done, its PR merged or not): only a pipeline watch's poll may still run then (onlyPolling); its result is dropped too.
+const endedMeanwhile = (t: Task | null, archived = false) => !!t && ((!archived && !!t.stopped) || !!t.archived || !!t.step?.done)
 
 // lost: its hold went past its limit; another run of the step may have ended it since.
 // held: its hold, lost once past its limit (another run of the step may have ended it since),
 // extended while the action waits out a GitHub rate limit (the mechanic and the sentinel leave it alone).
-async function stepActionOf(deps: CoreAdminDeps & { store: PmStore }, task: Task, by: MergeBy, userSaid: boolean, held: Release): Promise<Task> {
+async function stepActionOf(deps: CoreAdminDeps & { store: PmStore }, task: Task, by: MergeBy, userSaid: boolean, held: Release, seen?: unknown): Promise<Task> {
   const { store } = deps
   const p = (await store.projects()).find(x => x.key === task.project)
   const t = p ? await store.workflow(p.key) : null
   if (!p || !t) throw new HerdrError('not_found', 'The project has no template')
   const plan = planOf(t, task, p)
   const cur = task.step ?? initialState()
+  const stale = staleStep(plan, task.step, seen)
+  if (stale) throw new HerdrError('stale', stale)
   const step = plan[cur.at]
   const r = by === 'engine' && cur.acting && step?.action
     ? { state: cur, effects: [{ kind: 'action' as const, step: step.id, action: step.action, attempt: cur.tries?.[step.id] ?? 1 }] }
     : onEvent(plan, cur, by === 'engine' ? { kind: 'user', engine: true } : { kind: 'user' }, Date.now())
   if ('refused' in r && r.refused) throw new HerdrError('refused', r.refused)
   let state = r.state
-  if (state.approved && !cur.approved) task = await store.logTask({ ...task, step: state }, 'user', `approved the merge${state.approved.commit ? ` at ${state.approved.commit.slice(0, 7)}` : ''}: it merges by itself once the PR is ready`)
+  // The new state is written against the task as it is now: a screenshot or send-back since it was read refuses it,
+  // and the task saved is the one returned (no later write from the state read before).
+  const read = stepSeen(plan, task.step)
+  const written = async (log?: { by: string, text: string }) => await store.updateTask(task.id, (now) => {
+    if (stepSeen(plan, now.step) !== read) throw new HerdrError('stale', staleStep(plan, now.step, read)!)
+    return { ...now, step: state }
+  }, log) ?? task
+  const act = r.effects.find(e => e.kind === 'action')
+  if (state.approved && !cur.approved) {
+    task = await written({ by: 'user', text: `approved the merge${state.approved.commit ? ` at ${state.approved.commit.slice(0, 7)}` : ''}: it merges by itself once the PR is ready` })
+    if (!act) return task
+  }
   // An approved merge the engine carries out stays the user's: their guard applies.
   const approved = !!state.approved && waitsToMerge(step)
-  const act = r.effects.find(e => e.kind === 'action')
   // The base a merge went to, kept on the task: a done task is no longer read by the mechanic.
   let mergedInto: string | undefined
   const fresh = async () => {
@@ -287,18 +313,19 @@ async function stepActionOf(deps: CoreAdminDeps & { store: PmStore }, task: Task
     // The user merged on their host before a task it merges after was done: accepted, with a warning.
     const early = act.action.kind === 'git.verify-merged' ? mergeWaits(task, all) : []
     await store.saveTask({ ...task, step: state }) // checking, before the action runs
-    const run = await workerRun(store, task.id), actBy = approved || heldClick ? 'user' : by
+    const run = taskWorker(await store.runs(), task), actBy = approved || heldClick ? 'user' : by
     let result: ActionResult = run
       ? await runAction({ store, sh: actionShell(deps, runOn(deps, run), actBy === 'user' ? 'user' : undefined), limited: (until, long) => limitedFor(store, held, task.id, until, long).catch(() => {}) }, {
           task, shown: shownTaskId(p ? [p] : [], task.id), ...messageOf(p, task), step: act.step, attempt: act.attempt, action: act.action, by: actBy, guards: taskGuards(t, task.type, hookGuards(task)), worktree: run.worktree, branch: run.branch,
-          reviewed: reviewedCommit(plan, state), ...(approved && state.approved!.commit ? { approved: state.approved!.commit } : {}),
+          pr: linkedMerge(plan, cur), reviewed: reviewedCommit(plan, state), ...(approved && state.approved!.commit ? { approved: state.approved!.commit } : {}),
           halted: async () => endedMeanwhile(await store.task(task.id)),
         }).catch((e: Error) => ({ ok: false, error: thrownReason(e) }))
       : { ok: false, error: 'No worktree: the task never started' }
     // Past its time limit, the step was the engine's again: this late result is only said.
     if (held.lost()) return store.logTask(await fresh(), 'engine', `${act.step}: a run past its time limit ended (${result.ok ? 'done' : result.error ?? 'failed'}): its result is dropped`)
     // Archived meanwhile (task archive): the task stays abandoned, whatever the action did.
-    if (endedMeanwhile(await store.task(task.id), true)) return store.logTask(await fresh(), 'engine', `${act.step}: the task was archived meanwhile (${result.ok ? 'done' : result.error ?? 'failed'}): its result is dropped`)
+    const now = await store.task(task.id)
+    if (endedMeanwhile(now, true)) return store.logTask(await fresh(), 'engine', `${act.step}: the task was ${now!.archived || now!.step?.abandoned ? 'archived' : 'marked done'} meanwhile (${result.ok ? 'done' : result.error ?? 'failed'}): its result is dropped`)
     // A PR opened on a new branch (the old one's PR was merged): the task follows it from now on.
     if (result.ok && run && result.branch && result.branch !== run.branch) {
       for (const r of (await store.runs()).filter(x => x.task === task.id && x.branch === run.branch)) await store.saveRun({ ...r, branch: result.branch })
@@ -336,10 +363,10 @@ async function stepActionOf(deps: CoreAdminDeps & { store: PmStore }, task: Task
       worktree: run.worktree, branch: run.branch, guards: taskGuards(t, task.type, hookGuards(task)), bases: [p.base, act.action.target, act.action.base, t.taskTypes[task.type]?.start], on: p.deleteBranch !== false,
     }).catch((e: Error) => `kept the remote branch ${run.branch}: ${e.message}`)
     // The approval dropped: the worker says why, with new screenshots.
-    if (result.unapproved && state.lookAgain) await askWhy(deps, p, task.id, askWhyText(state.lookAgain.why)).catch(() => {})
+    if (result.unapproved && state.lookAgain) await askWhy(deps, p, task, askWhyText(state.lookAgain.why)).catch(() => {})
     return gone ? store.logTask(saved, 'engine', gone) : saved
   }
-  return store.saveTask({ ...(await fresh()), step: state })
+  return written()
 }
 
 // An approval dropped: the task's worker is asked why, in its terminal, or
@@ -349,10 +376,10 @@ export const askWhyText = (why: string) => [
   'Take new screenshots of the change and upload each with the upload command of your instructions, adding `&reason=` to its URL with one line, URL-encoded:',
   '"Back to review because: <what changed on screen, and why>", naming the other task (such as ABC-12) when a conflict with it caused it. Change no code for this.',
 ].join('\n')
-async function askWhy(deps: CoreAdminDeps & { store: PmStore }, p: Project, id: string, text: string) {
-  const { run, released } = tellTarget(await deps.store.runs(), id, 'worker')
+async function askWhy(deps: CoreAdminDeps & { store: PmStore }, p: Project, task: Task, text: string) {
+  const { run, released } = tellTarget(await deps.store.runs(), task, 'worker')
   if (run) return deps.call('terminal.send', { terminal: run.terminal, text: showIds([p], text) }, 30000)
-  if (released) await (await import('./pmRelease')).reviveWorker(deps, id, 'asked why the approval was dropped', showIds([p], text))
+  if (released) await (await import('./pmRelease')).reviveWorker(deps, task.id, 'asked why the approval was dropped', showIds([p], text))
 }
 
 // An action waiting out a GitHub rate limit keeps its hold: the wait does not count, its 30 minutes
@@ -364,12 +391,9 @@ async function limitedFor(store: PmStore, held: Release, id: string, until: numb
   if (t?.step?.acting && t.step.limited !== until) await store.saveTask({ ...t, step: { ...t.step, limited: until } })
 }
 
-const workerRun = async (store: PmStore, id: string) =>
-  (await store.runs()).filter(x => x.task === id && x.role === 'worker').sort((a, b) => b.startedAt - a.startedAt)[0]
-
 // The commit the task's worktree is at, on its machine; undefined when unknown.
 export async function worktreeHead(deps: CoreAdminDeps, store: PmStore, task: Task) {
-  const run = await workerRun(store, task.id)
+  const run = taskWorker(await store.runs(), task)
   if (!run) return
   const r = await actionShell(deps, runOn(deps, run))('git -C "$1" rev-parse HEAD', [run.worktree]).catch(() => undefined)
   const head = r?.code === 0 ? r.out.trim().split('\n')[0] : ''
@@ -390,32 +414,34 @@ export async function resumeMerges(deps: CoreAdminDeps & { store: PmStore }) {
 
 // The user's choice on a review the after-N rule handed to them (Tasks to review, the task's sheet):
 // any choice, like the coordinator's `task decide` but not limited to its options.
-export async function userDecide(store: PmStore, id: unknown, choice: unknown) {
+export async function userDecide(store: PmStore, id: unknown, choice: unknown, seen?: unknown) {
   if (!CHOICES.includes(choice as Choice)) throw new HerdrError('bad_input', `choice: one of ${CHOICES.join(', ')}`)
-  return userEvent(store, id, { kind: 'decide', by: 'user', choice: choice as Choice })
+  return userEvent(store, id, { kind: 'decide', by: 'user', choice: choice as Choice }, 'user', '', seen)
 }
 
 // The user finishes the task where it stands (Mark done): done, with no step's action run.
 // pr: its PR as GitHub says now (pmGhCheck.ts markDone), when it has one.
-export const userClose = (store: PmStore, id: unknown, pr?: 'open' | 'merged' | 'closed') => userEvent(store, id, { kind: 'close', ...(pr ? { pr } : {}) })
+export const userClose = (store: PmStore, id: unknown, pr?: 'open' | 'merged' | 'closed', seen?: unknown) => userEvent(store, id, { kind: 'close', ...(pr ? { pr } : {}) }, 'user', '', seen)
 
 // The user sends their step (a visual merge) back to the worker, saying what to change.
 // shots: screenshots of the task the user points at (the worker's, or their own
 // from userShot), each given to the worker as a download with its task's key,
 // or its path when the task has no key. origin: the address the user reached wherdr at.
-export async function userSendBack(store: PmStore, id: unknown, note: unknown, shots?: unknown, origin = '') {
+// More than SEND_BACK_SHOTS picked: refused, never cut silently.
+export async function userSendBack(store: PmStore, id: unknown, note: unknown, shots?: unknown, origin = '', seen?: unknown) {
   if (typeof note !== 'string' || note.length > 2000) throw new HerdrError('bad_input', 'note: what to change, 2000 characters at most')
   const task = await store.task(id)
-  const files = Array.isArray(shots) && task ? [...new Set(shots.filter((f): f is string => typeof f === 'string'))].slice(0, 10) : []
+  const files = Array.isArray(shots) && task ? [...new Set(shots.filter((f): f is string => typeof f === 'string'))] : []
+  if (files.length > SEND_BACK_SHOTS) throw new HerdrError('bad_input', SEND_BACK_SHOTS_TEXT)
   const kept = (await Promise.all(files.map(async f => ((await store.shot(task!.id, f)) ? f : null)))).filter((f): f is string => !!f)
-  if (!kept.length || !task) return userEvent(store, id, { kind: 'back', note })
+  if (!kept.length || !task) return userEvent(store, id, { kind: 'back', note }, 'user', '', seen)
   const machine = task.run ? (await store.runs()).find(r => r.id === task.run)?.machine ?? '' : ''
   const where = (f: string) => (task.shotToken
     ? `curl -fsS -H '${SHOT_TOKEN_HEADER}: ${task.shotToken}' '${wherdrBase(machine, origin)}${shotUrl(task.id, f)}' -o ${f}`
     : store.shotPath(task.id, f))
   // The worker's own shots among them are redone in place (the send-back lists them for replaces=).
   const own = new Set(Object.values(task.step?.shots ?? {}).flat().map(s => s.file))
-  return userEvent(store, id, { kind: 'back', note: [note.trim(), '', POINTED_SHOTS, ...kept.map(f => `- ${where(f)}`)].join('\n'), redo: kept.filter(f => own.has(f)) })
+  return userEvent(store, id, { kind: 'back', note: [note.trim(), '', POINTED_SHOTS, ...kept.map(f => `- ${where(f)}`)].join('\n'), redo: kept.filter(f => own.has(f)) }, 'user', '', seen)
 }
 
 // A screenshot the user adds to a send-back (POST /api/pm/user-shot): kept with
@@ -431,13 +457,17 @@ export async function userShot(store: PmStore, id: unknown, data: Buffer, ctype:
 }
 
 // why: added to the log (the coordinator's step back: the user's words).
-export async function userEvent(store: PmStore, id: unknown, ev: StepEvent, by = 'user', why = '') {
+// seen: the step the user's press was made on (stepSeen), refused as stale once another waits.
+export async function userEvent(store: PmStore, id: unknown, ev: StepEvent, by = 'user', why = '', seen?: unknown) {
   const task = await store.task(id)
   if (!task) throw new HerdrError('not_found', 'Unknown task')
   const p = (await store.projects()).find(x => x.key === task.project)
   const t = p ? await store.workflow(p.key) : null
   if (!t) throw new HerdrError('not_found', 'The project has no template')
-  const r = onEvent(planOf(t, task, p), task.step ?? initialState(), ev, Date.now())
+  const plan = planOf(t, task, p), cur = task.step ?? initialState()
+  const stale = staleStep(plan, task.step, seen)
+  if (stale) throw new HerdrError('stale', stale)
+  const r = onEvent(plan, cur, ev, Date.now())
   if (r.refused) throw new HerdrError('refused', r.refused)
   // The step sent back answers a reported problem.
   return store.logTask({ ...task, step: r.state, ...(ev.kind === 'back' ? { report: undefined } : {}) }, by, [...r.effects.flatMap(e => (e.kind === 'log' ? [e.text] : [])), ...(why ? [why] : [])].join('; '))
@@ -485,7 +515,7 @@ export async function uploadShot(store: PmStore, id: unknown, phase: unknown, da
 function hiddenCards(cards: Card[], hidden: ReturnType<typeof readHidden>, now = Date.now()): Card[] {
   if (!Object.keys(hidden).length) return cards
   return cards.map((c) => {
-    const h = c.yourTurn && !c.state?.done ? hideOf(hidden, c, now) : undefined
+    const h = (c.yourTurn && !c.state?.done) || unseenMerge(c) ? hideOf(hidden, c, now) : undefined
     return h ? { ...c, hidden: h } : c
   })
 }
@@ -498,7 +528,7 @@ export async function reviewHide(store: PmStore, body: { id?: unknown, until?: u
   const task = id ? await store.task(id) : undefined
   if (!task) throw new HerdrError('not_found', `No task ${id || ''}`.trim())
   const card = body.show ? undefined : (await board(store)).cards.find(c => c.id === id)
-  if (!body.show && !card?.yourTurn) throw new HerdrError('bad_input', 'Nothing waits for you on this task')
+  if (!body.show && !card?.yourTurn && !(card && unseenMerge(card))) throw new HerdrError('bad_input', 'Nothing waits for you on this task')
   const until = body.until === undefined ? undefined : snoozeEnd(body.until, now)
   if (body.until !== undefined && until === undefined) throw new HerdrError('bad_input', 'until: a time in the future, within a month')
   if (!body.show && !body.dismiss && until === undefined) throw new HerdrError('bad_input', 'until, dismiss or show')

@@ -1,0 +1,5 @@
+prompt = '''
+The project's version.
+'''
+description = """Deploy \
+  the project's version"""

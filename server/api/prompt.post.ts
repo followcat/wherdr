@@ -1,5 +1,7 @@
+import { MESSAGE_BODY_MAX } from '../utils/coreInput'
 import { userMessageTo } from '../utils/pmCoordinator'
 import { pmStore } from '../utils/pmStore'
+import { userWroteTo } from '../utils/pmFinish'
 import { userWrote } from '../utils/pmTalk'
 import { coreForPane } from '../utils/state'
 import { resumeAtReset } from '../utils/resumeAtReset'
@@ -31,7 +33,7 @@ export default defineApi(async (_event, b) => {
   // Its run and the agent's response noted before the send: a report accepted meanwhile keeps the mark off.
   let target: ReplyTarget | undefined
   return sendThenLog(
-    beforeSend => coreSend(deps, b, { holdWhileInstalling: true, holdWhileWorking: p?.agent === 'pi' && followUp, beforeSend }),
+    beforeSend => coreSend(deps, b, { holdWhileInstalling: true, holdWhileWorking: p?.agent === 'pi' && followUp, beforeSend, typed: () => userWroteTo(pmStore(), p?.coreAddress) }),
     async () => {
       if (!onPrimary) return
       userWrote(p?.coreAddress)
@@ -41,4 +43,4 @@ export default defineApi(async (_event, b) => {
     },
     () => onPrimary ? userRepliedTo(pmStore(), p?.coreAddress, text, Date.now(), target ?? null) : Promise.resolve(),
   )
-})
+}, { max: MESSAGE_BODY_MAX })

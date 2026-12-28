@@ -15,18 +15,22 @@
 // Make Home on another machine (online, checked Ready; else disabled with why):
 // once confirmed, the project's Home and its coordinator move there (project-home).
 import { allowedMachines, isPaused, type Project } from '#shared/pm/project'
+import { installLine } from '#shared/pm/sharedInstall'
 import { STRATEGIES, STRATEGY_HINTS, STRATEGY_LABELS, type MachineNow, type Strategy } from '#shared/pm/placement'
 import { memoryLabel } from '#shared/pm/memory'
 import type { Weight } from '#shared/pm/weight'
 import { homeRefusal } from '#shared/pm/homeMove'
 
 // workspace: a member's workspace name, for its placement's ProjectFollow mark.
-const props = defineProps<{ project: Project, ready?: Record<string, string>, workspace?: string }>()
+// noShare: its workflow shares no folder, so no shared install to speak of; lockfile: its workflow's, named in the warning.
+const props = defineProps<{ project: Project, ready?: Record<string, string>, workspace?: string, noShare?: boolean, lockfile?: string }>()
 const emit = defineEmits<{ changed: [] }>()
 const p = computed(() => props.project)
 
 const labelOf = (key: string) => machines.value.find(m => m.key === key)?.label ?? (key || tl('This machine'))
 const others = computed(() => allowedMachines(p.value).slice(1))
+// Its shared install out of date on that machine (sharedInstall.ts), from the last task set up there.
+const installOf = (k: string) => (props.noShare ? undefined : installLine(p.value.installs?.[k], labelOf(k), props.lockfile || undefined))
 onMounted(loadMemory)
 const memOf = (k: string) => {
   const mem = memoryRows.value?.find(r => r.key === k)?.mem
@@ -133,6 +137,7 @@ const remove = (k: string) => run(`rm:${k}`, async () => {
       </span>
       <small v-if="memOf(p.machine) && !nowOf(p.machine)" class="pm-ready" data-testid="pm-machine-memory">{{ memOf(p.machine) }}</small>
       <small v-if="isPaused(p, p.machine)" class="pm-ready" data-testid="pm-machine-paused">{{ tl('Paused for this project: no new task starts here') }}</small>
+      <small v-if="installOf(p.machine)" class="pm-ready warn" data-testid="pm-machine-install">{{ tl(installOf(p.machine)!) }}</small>
       <MachineLoad v-if="nowOf(p.machine)" :m="nowOf(p.machine)!" />
     </div>
     <div v-for="k in others" :key="k" class="pm-machine" data-testid="pm-machine">
@@ -146,6 +151,7 @@ const remove = (k: string) => run(`rm:${k}`, async () => {
       <small v-if="memOf(k) && !nowOf(k)" class="pm-ready" data-testid="pm-machine-memory">{{ memOf(k) }}</small>
       <small v-if="isPaused(p, k)" class="pm-ready" data-testid="pm-machine-paused">{{ tl('Paused for this project: no new task starts here') }}</small>
       <small v-else class="pm-ready" :class="{ bad: status(k).bad }" data-testid="pm-machine-ready">{{ status(k).text }}</small>
+      <small v-if="installOf(k)" class="pm-ready warn" data-testid="pm-machine-install">{{ tl(installOf(k)!) }}</small>
       <span class="pm-make-home">
         <UButton color="neutral" variant="soft" icon="i-lucide-house" :loading="busy === `home:${k}`" :disabled="busy !== '' || !!homeWhy(k)" data-testid="pm-machine-make-home" @click="makeHome(k)">{{ tl('Make Home') }}</UButton>
         <small v-if="homeWhy(k)" class="muted" data-testid="pm-machine-home-why">{{ tl(homeWhy(k)) }}</small>
@@ -194,6 +200,7 @@ const remove = (k: string) => run(`rm:${k}`, async () => {
 .pm-slot { width: 28px; } /* home has no check or remove: its switch lines up with the others' */
 .pm-ready { grid-column: 1 / -1; color: var(--muted); overflow-wrap: anywhere; }
 .pm-ready.bad { color: var(--blocked); }
+.pm-ready.warn { color: var(--ochre); }
 .pm-make-home { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
 .pm-make-home > button { min-height: 44px; }
 .pm-placement { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }

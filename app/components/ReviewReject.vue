@@ -4,6 +4,7 @@
 // POST /api/pm/user-shot, picked at once). The sheet sends it all back to the
 // task's worker (Send back, POST /api/pm/step-back with the shots).
 import type { Card } from '#shared/pm/board'
+import { SEND_BACK_SHOTS, SEND_BACK_SHOTS_TEXT } from '#shared/pm/shots'
 
 const props = defineProps<{ card: Card, busy: boolean }>()
 const emit = defineEmits<{ send: [note: string, shots: string[]], cancel: [] }>()
@@ -17,6 +18,8 @@ const picked = ref<string[]>([])
 const adding = ref(false)
 const error = ref('')
 const TYPES = ['image/png', 'image/jpeg', 'image/webp']
+// Said before sending: the server refuses more, it never drops some.
+const tooMany = computed(() => picked.value.length > SEND_BACK_SHOTS)
 
 async function add(list: Iterable<File>) {
   const images = [...list].filter(f => TYPES.includes(f.type))
@@ -49,9 +52,10 @@ const input = ref<HTMLInputElement | null>(null)
     <ShotPicker v-if="files.length" v-model="picked" :task="card.id" :files="files" />
     <input ref="input" type="file" :accept="TYPES.join(',')" multiple hidden data-testid="review-reject-file" @change="onFile">
     <UButton color="neutral" variant="outline" size="lg" icon="i-lucide-image-plus" class="reject-add" :loading="adding" data-testid="review-reject-add" @click="input?.click()">{{ tl('Add a screenshot (or paste one)') }}</UButton>
+    <p v-if="tooMany" class="error" role="alert" data-testid="review-reject-too-many">{{ tl(SEND_BACK_SHOTS_TEXT) }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <div class="reject-actions">
-      <UButton type="submit" color="error" size="xl" icon="i-lucide-undo-2" :loading="busy" :disabled="!note.trim() || adding" data-testid="review-reject-send">{{ tl('Send back') }}</UButton>
+      <UButton type="submit" color="error" size="xl" icon="i-lucide-undo-2" :loading="busy" :disabled="!note.trim() || adding || tooMany" data-testid="review-reject-send">{{ tl('Send back') }}</UButton>
       <UButton color="neutral" variant="outline" size="xl" :disabled="busy" @click="emit('cancel')">{{ t('Cancel') }}</UButton>
     </div>
   </form>

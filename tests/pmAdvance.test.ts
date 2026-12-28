@@ -5,6 +5,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { DONE_CMD, READ_SEP, chainState, dueText, parseRead, proofsOf, runsNow, signalEvent, signalKept, type SignalRead } from '../shared/pm/advance'
 import { SIGNAL_READ_SCRIPT } from '../server/utils/pmAdvance'
+import { shortTmps } from '../server/utils/pmHome'
+// The temp folder script's answer: the first short name linked.
+const tmpOut = (argv: string[]) => (argv[2]!.includes('df -Pk /tmp') ? `tmp ${argv[6]}` : '')
 import { initialState, onEvent, planSteps, type StepEvent, type StepState } from '../shared/pm/steps'
 import { company, github, vibe, common } from '../shared/pm/examples'
 import type { Template } from '../shared/pm/workflow'
@@ -330,13 +333,13 @@ describe('advanceTick (store and a fake herdr-core)', () => {
       const call = async (method: string, p: Record<string, unknown>) => {
         if (method === 'terminal.list') return { terminals: [{ address: 'h/t1', labels: labels('r1', 'worker') }, { address: 'h/t2', state: 'finished', exit_code: 1, finished_ms: now, labels: labels('r2', 'reviewer') }] }
         if (method === 'terminal.run') { started.push(p); return { address: 'h/t3' } }
-        return method === 'machine.exec' ? { code: 0, stdout: '' } : {}
+        return method === 'machine.exec' ? { code: 0, stdout: Buffer.from(tmpOut(p.argv as string[])).toString('base64') } : {}
       }
       // The engine's account reading: Codex at its limit for another hour.
       const quotas = async () => ({ claude: null, codex: { at: now, five: null, week: null, limited: { resetsAt } }, accounts: [] })
       await advanceTick({ store, call, quotas, machines: () => [{ key: '', local: true, label: 'host' }], launchWatchMs: 0 } as unknown as Parameters<typeof advanceTick>[0], now)
       expect(started).toHaveLength(1)
-      expect(started[0]!.line).toContain(`exec claude '--model' 'sonnet'`)
+      expect(started[0]!.line).toMatch(/exec claude '--add-dir' '[^']+' '--model' 'sonnet'/)
       const runs = await store.runs()
       expect(runs.find(r => r.id === 'r2')).toMatchObject({ state: 'ended', endedBy: 'lost' })
       expect(runs.find(r => r.role === 'reviewer' && r.id !== 'r2')).toMatchObject({ program: 'claude', model: 'sonnet' })
@@ -376,7 +379,7 @@ describe('advanceTick (store and a fake herdr-core)', () => {
         if (method === 'terminal.list') return { terminals: Object.entries(labels).map(([address, l]) => ({ address, labels: l })) }
         if (method === 'terminal.read') return { text: p.terminal === 'h/r1' ? screen : '' }
         if (method === 'terminal.run') return { address: `h/n${calls.length}` }
-        return method === 'machine.exec' ? { code: 0, stdout: '' } : {}
+        return method === 'machine.exec' ? { code: 0, stdout: Buffer.from(tmpOut(p.argv as string[])).toString('base64') } : {}
       }
       // Codex's reading has no numbers: primary and secondary null.
       const quotas = async () => ({ claude: null, codex: { at: Date.now(), five: null, week: null }, accounts: [] })
@@ -384,7 +387,7 @@ describe('advanceTick (store and a fake herdr-core)', () => {
       expect(calls.some(([m, p]) => m === 'terminal.kill' && p.terminal === 'h/r1')).toBe(true)
       expect((await store.runs()).find(r => r.id === 'r1')).toMatchObject({ state: 'ended', endedBy: 'lost' })
       const started = calls.filter(([m]) => m === 'terminal.run').map(([, p]) => p)
-      expect(started.map(p => [p.cwd, p.line])).toEqual([['/w1', expect.stringContaining(`exec claude '--model' 'sonnet'`)], ['/w2', expect.stringContaining(`exec claude '--model' 'sonnet'`)]])
+      expect(started.map(p => [p.cwd, p.line])).toEqual([...['/w1', '/w2'].map(w => [w, expect.stringContaining(`exec claude '--add-dir' '${shortTmps(w)[0]}' '--model' 'sonnet'`)])])
       expect((await store.task('CO-2'))!.log?.map(l => l.text)).toContain('review: Codex out of quota until 23:59, reviewed by claude sonnet')
     }
     finally { SCREEN_OUT.clear(); await fs.rm(dir, { recursive: true, force: true }) }
@@ -495,6 +498,41 @@ describe('advanceTick (store and a fake herdr-core)', () => {
       expect(killed).toEqual(['h/r2'])
       expect((await store.runs()).map(x => [x.id, x.state])).toEqual(expect.arrayContaining([['r1', 'running'], ['r2', 'ended']]))
       expect((await store.task(t.id))!.log?.map(l => l.text)).toContain('ended a second worker (run r2): one worker per task, run r1 goes on')
+      // The record moves on to the reviewer: r1 is still its worker, also once it ended too.
+      const { taskWorker } = await import('../shared/pm/attempts')
+      const reviewed = { ...(await store.task(t.id))!, run: 'rev' }
+      expect(taskWorker(await store.runs(), reviewed)?.id).toBe('r1')
+      await store.saveRun({ ...(await store.runs()).find(x => x.id === 'r1')!, state: 'ended', endedBy: 'released' })
+      expect(taskWorker(await store.runs(), reviewed)?.id).toBe('r1')
+    } finally { await fs.rm(dir, { recursive: true, force: true }) }
+  })
+
+  // The newer one killed with the other (137), or ended on its own beside it (0): exit, not lost.
+  it.each([[137, 'lost', 'is gone'], [0, 'exit', 'exited']])('two workers gone at once, the newer with code %i: the one that had the task is taken up again, the newer ends %s', async (code, endedBy, said) => {
+    const { createPmStore } = await import('../server/utils/pmStore')
+    const { advanceTick } = await import('../server/utils/pmAdvance')
+    const { taskWorker } = await import('../shared/pm/attempts')
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm-advance-'))
+    try {
+      const store = createPmStore(dir)
+      await store.setEnabled(true)
+      await store.saveTemplate(github)
+      await store.addProject({ key: 'CO', machine: '', path: '/src', template: 'github' }, async (_m, p) => p)
+      const t = await store.addTask({ project: 'CO', title: 'Fix', type: 'simple' })
+      for (const [i, id] of ['r1', 'r2'].entries())
+        await store.saveRun({ id, task: t.id, role: 'worker', program: 'claude', model: 'sonnet', machine: '', worktree: '/w', branch: 'task/CO-1', instructions: '/i.md', terminal: `t${i + 1}`, attempt: 1, state: 'running', startedAt: i + 1 })
+      const first = onEvent(planSteps(github, { type: 'simple' }), initialState(), { kind: 'start' }, 1).state
+      await store.saveTask({ ...t, state: 'working', run: 'r1', step: { ...first, told: first.since } })
+      const install = await store.install()
+      const terminals = ['r1', 'r2'].map((id, i) => ({ address: `t${i + 1}`, state: 'finished', exit_code: i ? code : 137, labels: { 'wherdr.install': install, 'wherdr.task': t.id, 'wherdr.run': id, 'wherdr.role': 'worker' } }))
+      const call = async (method: string) => method === 'terminal.list' ? { terminals } : method === 'machine.exec' ? { code: 0, stdout: '' } : {}
+      await advanceTick({ store, call, machines: () => [{ key: '', local: true, label: 'host' }], launchWatchMs: 0 } as unknown as Parameters<typeof advanceTick>[0])
+      expect((await store.runs()).find(r => r.id === 'r2')).toMatchObject({ state: 'ended', spare: true })
+      expect((await store.runs()).find(r => r.id === 'r2')).toMatchObject({ endedBy })
+      expect((await store.task(t.id))!.log?.map(l => l.text)).toContain(`ended a second worker (run r2): its agent ${said}, run r1 has the task`)
+      const own = (await store.runs()).find(r => r.id === 'r1')!
+      if (own.state !== 'ended') await store.saveRun({ ...own, state: 'ended', endedBy: 'exit' })
+      expect(taskWorker(await store.runs(), (await store.task(t.id))!)?.id).toBe('r1')
     } finally { await fs.rm(dir, { recursive: true, force: true }) }
   })
 
@@ -532,7 +570,7 @@ describe('advanceTick (store and a fake herdr-core)', () => {
         const sep = (p.argv as string[]).at(-1)!
         const out = script === SIGNAL_READ_SCRIPT ? ['abc1234', '5', '', verdict, 'feature/CO-1-fix'].join(`\n${sep}\n`)
           : script.includes('gh pr create') ? 'https://github.com/o/r/pull/9'
-            : script.includes('command -v') ? 'claude' : script.includes('$HOME') ? '/h' : ''
+            : script.includes('command -v') ? 'claude' : script.includes('$HOME') ? '/h' : tmpOut(p.argv as string[])
         return { code: script.includes('--contains') ? 1 : 0, stdout: Buffer.from(out).toString('base64') }
       }
       const deps = { store, call, machines: () => [{ key: '', local: true, label: 'host' }], launchWatchMs: 0 } as unknown as Parameters<typeof advanceTick>[0]
@@ -554,7 +592,7 @@ describe('advanceTick (store and a fake herdr-core)', () => {
       task = (await store.task(t.id))!
       const started = calls.find(([m]) => m === 'terminal.run')![1]
       expect(started).toMatchObject({ cwd: '/w', labels: { 'wherdr.role': 'reviewer', 'wherdr.task': t.id }, env: { DISABLE_AUTOUPDATER: '1' } })
-      expect(started.line).toContain(`exec claude '--model' 'opus' 'Read /h/.wherdr/pm/tasks/CO-1/review.md and follow it.'`)
+      expect(started.line).toContain(`exec claude '--add-dir' '${shortTmps('/w')[0]}' '--model' 'opus' 'Read /h/.wherdr/pm/tasks/CO-1/review.md and follow it.'`)
       expect(task.run).not.toBe('r1')
       expect(task.step!.told).toBe(task.step!.since)
       await tick(deps) // nothing new: told once

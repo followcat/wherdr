@@ -1,5 +1,5 @@
 // Removes the worktree of a done task (and its local branch once merged), on
-// the machine its worker ran on, with git worktree remove: forced only past its
+// each machine its worker ran on (it may have moved), with git worktree remove: forced only past its
 // own check that nothing changed or new is in it (WORKTREE_REMOVE_SCRIPT), never rm, once every process working in it is killed. Each removal, and each worktree kept with why, goes to the task's
 // log (shared/pm/cleanup.ts decides). Runs once a done task's agents have
 // ended (pmAdvance.ts), on Archive, and in
@@ -7,12 +7,20 @@
 import { exec, runOn, type PmLaunchDeps } from './pmLaunch'
 import { contextBase, staleSnapshots } from '../../shared/pm/context'
 import { homeOf } from './coreCreate'
-import { taskPaths, taskPlan } from '../../shared/pm/run'
-import { cloneOn } from '../../shared/pm/project'
+import { taskPaths, taskPlan, type Run, type Task } from '../../shared/pm/run'
+import { taskWorker } from '../../shared/pm/attempts'
+import { cloneOn, type Project } from '../../shared/pm/project'
+import type { Template } from '../../shared/pm/workflow'
 import { cleanupOf, cleanupRefusal, factsRefusal, mergedCommit, parseFacts } from '../../shared/pm/cleanup'
 import { KILL_UNDER } from '../../shared/pm/procs'
 import { countKilled } from './pmProcs'
-import { pmDir } from './pmHome'
+import { pmDir, shortTmps } from './pmHome'
+
+// git records a worktree by its real path: $dir, in a folder reached through a
+// link (a linked home, a linked TMPDIR), is compared as that one. Only its parent
+// is resolved: a task's folder that is itself a link leads to a checkout that is
+// not the task's, and both scripts refuse it before anything else.
+const REAL_DIR = `up=$(cd "$(dirname "$dir")" && pwd -P) && dir=$up/$(basename "$dir") || exit 1`
 
 // $admin: the worktree's folder in the repository's git dir, found from the
 // repository (its own .git file may be gone when a removal stopped halfway).
@@ -28,9 +36,11 @@ const CHANGES = `grep -v '^ D ' | grep -c .`
 // Prints `exists listed dirty unique` (see Facts). $4: the commit its merge step
 // proved merged, whose history counts as merged (ignored when unknown here).
 export const WORKTREE_PROBE_SCRIPT = `repo=$1 dir=$2 branch=$3 merged=
+[ -L "$dir" ] && { echo '1 0 0 0'; exit 0; }
 [ -n "$4" ] && git -C "$repo" cat-file -e "$4^{commit}" 2>/dev/null && merged=$4
 e=0 l=0 d=0 refs=
 if [ -d "$dir" ]; then e=1
+  ${REAL_DIR}
   git -C "$repo" worktree list --porcelain | grep -qxF "worktree $dir" && l=1
   if [ $l = 1 ]; then
     ${ADMIN_OF}
@@ -55,7 +65,9 @@ const DU_TIMEOUT = 30
 // whose .git file is already gone: git removes the lock last, with the rest.
 export const REMOVING = 'wherdr: removing it'
 
-// $4 = 1: the local branch goes too. The processes working in it go first
+// $4 = 1: the local branch goes too. $5…: the temp folder's short link names
+// (shortTmps), which go with the worktree (and their own folders in /tmp).
+// The processes working in it go first
 // (\`killed <n>\`), so none runs on in a removed folder; \`freed <KB>\` is its size.
 // Then checked here, as git would: anything changed or new keeps it (exit 3);
 // tracked files only deleted are what an earlier removal stopped halfway left,
@@ -63,8 +75,10 @@ export const REMOVING = 'wherdr: removing it'
 // (ignored files go either way); one locked by someone else stays. Kept, it
 // stays locked: still usable, never pruned.
 export const WORKTREE_REMOVE_SCRIPT = `repo=$1 dir=$2 branch=$3
+[ -L "$dir" ] && { echo "its folder is a link"; exit 3; }
 ${KILL_UNDER}
 if [ -d "$dir" ]; then
+  ${REAL_DIR}
   ${ADMIN_OF}
   force=
   if [ -n "$admin" ]; then
@@ -82,7 +96,9 @@ if [ -d "$dir" ]; then
   git -C "$repo" worktree remove $force "$dir" 2>&1 || exit 1
 fi
 git -C "$repo" worktree prune 2>&1
-[ "$4" = 1 ] || exit 0
+del=$4; shift 4
+for l in "$@"; do [ -L "$l" ] || continue; rm -f "$l"; case $l in /tmp/*) rmdir "$(dirname "$l")" 2>/dev/null;; esac; done
+[ "$del" = 1 ] || exit 0
 git -C "$repo" rev-parse -q --verify "refs/heads/$branch" >/dev/null || exit 0
 git -C "$repo" branch -D "$branch" 2>&1`
 
@@ -139,8 +155,11 @@ async function clean(deps: Deps, id: string) {
   if (!task || !kind || task.cleanup?.done) return
   const p = (await store.projects()).find(x => x.key === task.project)
   if (!p) return
-  const runs = await store.runs()
-  const run = runs.filter(r => r.task === task.id && r.role === 'worker').sort((a, b) => b.startedAt - a.startedAt)[0]
+  const [runs, t] = [await store.runs(), await store.workflow(p.key)]
+  // On each machine its worker there (taskWorker among that machine's runs), the one it is on last.
+  const workers = runs.filter(r => r.task === task.id && r.role === 'worker')
+  const ran = [...new Set(workers.map(r => r.machine))].map(m => taskWorker(workers.filter(r => r.machine === m), task)!)
+    .sort((a, b) => a.startedAt - b.startedAt)
   const finish = async (text?: string) => {
     const fresh = (await store.task(id)) ?? task
     const out = { ...fresh, cleanup: { done: true as const } }
@@ -150,7 +169,21 @@ async function clean(deps: Deps, id: string) {
     const fresh = (await store.task(id)) ?? task
     if (fresh.cleanup?.skipped !== why) await store.logTask({ ...fresh, cleanup: { skipped: why } }, 'engine', `worktree kept: ${why}`)
   }
-  if (!run) return finish() // never started: no worktree
+  if (!ran.length) return finish() // never started: no worktree
+  const said: string[] = []
+  for (const run of ran) {
+    const r = await removeOf(deps, task, p, t, runs, run, kind === 'worktree+branch')
+    if (!r) return
+    const at = ran.length > 1 ? `${deps.machines().find(m => m.key === run.machine)?.label ?? run.machine}: ` : ''
+    if ('kept' in r) return keep(at + r.kept)
+    said.push(at + r.text)
+  }
+  return finish(said.join('; '))
+}
+
+// One machine's worktree of the task, gone or why it is kept; undefined: that machine did not answer, tried again later.
+async function removeOf(deps: Deps, task: Task, p: Project, t: Template | null | undefined, runs: Run[], run: Run, merges: boolean): Promise<{ kept: string } | { text: string } | undefined> {
+  const keep = (kept: string) => ({ kept })
   if (!cloneOn(p, run.machine, '~')) return keep('wherdr knows no clone of the project on its machine (no longer allowed for the project)')
   const on = runOn(deps, run)
   const home = await homeOf(deps, on)
@@ -160,7 +193,6 @@ async function clean(deps: Deps, id: string) {
   const refused = cleanupRefusal(task, runs, run.worktree, root)
   if (refused) return keep(refused)
   // Squash-merged, its commits are on no other branch: the commit its merge step proved merged covers them.
-  const t = await store.workflow(p.key)
   const merged = (t && mergedCommit(taskPlan(t, task, p), task.step)) || ''
   const probe = await exec(deps, on, WORKTREE_PROBE_SCRIPT, [repo, run.worktree, run.branch, merged])
   const facts = probe.code === 0 ? parseFacts(probe.out) : undefined
@@ -168,8 +200,8 @@ async function clean(deps: Deps, id: string) {
   const why = factsRefusal(facts)
   if (why) return keep(why)
   // Its local branch follows Delete the task's branch after its merge.
-  const branch = kind === 'worktree+branch' && p.deleteBranch !== false
-  const r = await exec(deps, on, WORKTREE_REMOVE_SCRIPT, [repo, run.worktree, run.branch, branch ? '1' : '0'], undefined, WORKTREE_REMOVE_TIMEOUT)
+  const branch = merges && p.deleteBranch !== false
+  const r = await exec(deps, on, WORKTREE_REMOVE_SCRIPT, [repo, run.worktree, run.branch, branch ? '1' : '0', ...shortTmps(run.worktree)], undefined, WORKTREE_REMOVE_TIMEOUT)
   const n = Number(/^killed (\d+)$/m.exec(r.out)?.[1] ?? 0)
   if (n) countKilled(run.machine, n)
   if (r.code === 3) return keep(r.out.split('\n').pop()!)
@@ -178,7 +210,7 @@ async function clean(deps: Deps, id: string) {
   const freed = kb ? ` (${kb >= 1024 * 1024 ? `${(kb / 1024 / 1024).toFixed(1)} GB` : `${Math.ceil(kb / 1024)} MB`} freed)` : ''
   const what = (n ? `killed ${n} process${n === 1 ? '' : 'es'} working in it, then ` : '') + (facts.exists ? `removed its worktree${freed}` : 'its worktree was already gone')
   console.log(`[pm] ${task.id}: ${what}`)
-  return finish(branch ? `${what} and its local branch ${run.branch}` : `${what}; its branch ${run.branch} stays`)
+  return { text: branch ? `${what} and its local branch ${run.branch}` : `${what}; its branch ${run.branch} stays` }
 }
 
 // Context snapshots no unfinished task's latest worker or reviewer reads any more,

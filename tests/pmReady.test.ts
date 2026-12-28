@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { READY_SCRIPT, readyOf, readyRefusal, sameRepo } from '../shared/pm/ready'
-import { ensureReady, lastReadiness, readiness } from '../server/utils/pmReady'
+import { checkMachine, ensureReady, lastReadiness, readiness } from '../server/utils/pmReady'
 import type { PmLaunchDeps } from '../server/utils/pmLaunch'
 import type { Project } from '../shared/pm/project'
 import type { Task } from '../shared/pm/run'
@@ -85,6 +85,88 @@ describe('READY_SCRIPT', () => {
   })
 })
 
+describe('READY_SCRIPT Gemini auto-update', () => {
+  it('warns while Gemini updates itself, with the setting to change; quiet once the user turned it off', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ready-'))
+    try {
+      const bin = join(root, 'bin')
+      mkdirSync(bin); mkdirSync(join(root, '.gemini'))
+      writeFileSync(join(bin, 'gemini'), '#!/bin/sh\n'); chmodSync(join(bin, 'gemini'), 0o755)
+      const run = () => execFileSync('sh', ['-c', READY_SCRIPT, 'sh', root, '', '', '0', '0', '0', 'gemini'], {
+        cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: root, GEMINI_API_KEY: 'x', GIT_CEILING_DIRECTORIES: root },
+      }).split('\n').filter(l => l.startsWith('gemini-update '))
+      expect(run()).toEqual(['gemini-update warn Gemini updates itself: set "general": { "enableAutoUpdate": false } in ~/.gemini/settings.json'])
+      writeFileSync(join(root, '.gemini', 'settings.json'), '{ "general": { "enableAutoUpdate": false } }')
+      expect(run()).toEqual([])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }, 30_000)
+})
+
+describe('READY_SCRIPT Qwen login', () => {
+  it('warns with no sign-in found; ok once an auth type is chosen in its settings', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ready-'))
+    try {
+      const bin = join(root, 'bin')
+      mkdirSync(bin); mkdirSync(join(root, '.qwen'))
+      writeFileSync(join(bin, 'qwen'), '#!/bin/sh\n'); chmodSync(join(bin, 'qwen'), 0o755)
+      const { OPENAI_API_KEY: _o, DASHSCOPE_API_KEY: _d, QWEN_HOME: _h, ...env } = process.env
+      const run = () => execFileSync('sh', ['-c', READY_SCRIPT, 'sh', root, '', '', '0', '0', '0', 'qwen'], {
+        cwd: root, encoding: 'utf8', env: { ...env, PATH: `${bin}:${process.env.PATH}`, HOME: root, GIT_CEILING_DIRECTORIES: root },
+      }).split('\n').filter(l => l.startsWith('agent:qwen '))
+      expect(run()).toEqual(['agent:qwen warn no Qwen sign-in found: run qwen once and choose how to sign in, or set OPENAI_API_KEY'])
+      writeFileSync(join(root, '.qwen', 'settings.json'), '{ "security": { "auth": { "selectedType": "openai" } } }')
+      expect(run()).toEqual(['agent:qwen ok '])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }, 30_000)
+})
+
+describe('READY_SCRIPT Copilot login', () => {
+  it('warns with no sign-in found; ok once an account is signed in or a token is set', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ready-'))
+    try {
+      const bin = join(root, 'bin')
+      mkdirSync(bin); mkdirSync(join(root, '.copilot'))
+      writeFileSync(join(bin, 'copilot'), '#!/bin/sh\n'); chmodSync(join(bin, 'copilot'), 0o755)
+      writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexit 1\n'); chmodSync(join(bin, 'gh'), 0o755) // no GitHub CLI token
+      const { COPILOT_GITHUB_TOKEN: _c, GH_TOKEN: _g, GITHUB_TOKEN: _t, COPILOT_PROVIDER_BASE_URL: _p, COPILOT_HOME: _h, ...env } = process.env
+      const run = (more: Record<string, string> = {}) => execFileSync('sh', ['-c', READY_SCRIPT, 'sh', root, '', '', '0', '0', '0', 'copilot'], {
+        cwd: root, encoding: 'utf8', env: { ...env, PATH: `${bin}:${process.env.PATH}`, HOME: root, GIT_CEILING_DIRECTORIES: root, ...more },
+      }).split('\n').filter(l => l.startsWith('agent:copilot '))
+      expect(run()).toEqual(['agent:copilot warn no Copilot sign-in found: run copilot login, or set COPILOT_GITHUB_TOKEN'])
+      expect(run({ GH_TOKEN: 'x' })).toEqual(['agent:copilot ok '])
+      writeFileSync(join(root, '.copilot', 'config.json'), '{ "loggedInUsers": [{ "host": "https://github.com", "login": "someone" }] }')
+      expect(run()).toEqual(['agent:copilot ok '])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }, 30_000)
+})
+
+describe('READY_SCRIPT browsers check', () => {
+  // A visual task's check in a clone with these files, no Playwright anywhere (HOME and PATH bare but node).
+  function browsers(files: Record<string, string>) {
+    const root = mkdtempSync(join(tmpdir(), 'ready-'))
+    try {
+      const clone = join(root, 'clone')
+      mkdirSync(clone)
+      for (const [name, text] of Object.entries(files)) writeFileSync(join(clone, name), text)
+      const out = execFileSync('sh', ['-c', READY_SCRIPT, 'sh', clone, '', '', '0', '1', '0'], {
+        cwd: root, encoding: 'utf8', env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: root, GIT_CEILING_DIRECTORIES: root },
+      })
+      return out.split('\n').filter(l => l.startsWith('browsers '))
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }
+
+  it('does not apply to a project without Playwright (a JVM screenshot tool, say)', () => {
+    expect(browsers({ 'build.gradle.kts': '' })).toEqual([])
+    expect(browsers({ 'package.json': '{ "scripts": { "playwright": "echo optional" }, "devDependencies": { "vitest": "4" } }' })).toEqual([])
+  })
+
+  it('names what to do when a Playwright project lacks it, never an npm log', () => {
+    const why = 'browsers fail Playwright is not installed in the clone: run npm ci (or npx playwright install chromium)'
+    expect(browsers({ 'package.json': '{ "devDependencies": { "@playwright/test": "1" } }' })).toEqual([why])
+    expect(browsers({ 'playwright.config.ts': '' })).toEqual([why])
+  })
+})
+
 describe('sameRepo', () => {
   it('matches https, ssh and scp-like forms of one repository', () => {
     for (const u of ['git@github.com:Owner/project', 'ssh://git@github.com/owner/project.git', 'https://user@github.com/owner/project/'])
@@ -143,5 +225,25 @@ describe('lastReadiness', () => {
       expect(lastReadiness('LAST', 'm')).toBe('')
     }
     finally { now.mockRestore() }
+  })
+})
+
+describe('checkMachine', () => {
+  it('runs the browsers check of a workflow with screenshots, and placement checks again after it', async () => {
+    const template = { id: 't', prefs: { agent: 'claude', model: 'sonnet' }, taskTypes: { work: { steps: [{ id: 'work', holder: 'worker', ends: 'report', evidence: ['screenshots'] }] } } } as unknown as Template
+    const project = { key: 'CHK', name: 'Project', machine: '', machines: ['m'], clones: { m: '/work/project' }, path: '/work/project' } as unknown as Project
+    let browsers = 'browsers fail no Chromium'
+    const visual: string[] = []
+    const call = async (_: string, p: { argv: string[] }) => {
+      const isReady = p.argv[2]!.includes('relay=$6')
+      if (isReady) visual.push(p.argv[8]!)
+      return { code: 0, stdout: Buffer.from(isReady ? `clone ok ${ORIGIN}\n${browsers}` : ORIGIN).toString('base64') }
+    }
+    const deps = { call, machines: () => [{ key: '', label: 'Home', local: true, status: 'online' }, { key: 'm', label: 'M', local: true, status: 'online' }], store: { project: async () => project, workflow: async () => template } } as unknown as PmLaunchDeps
+    expect(await readiness(deps, project, template, { type: 'work' } as Task, 'm')).toBe('browsers: no Chromium')
+    browsers = 'browsers ok Version 1.50.0'
+    expect((await checkMachine(deps, 'CHK', 'm')).refused).toBeUndefined()
+    expect(await readiness(deps, project, template, { type: 'work' } as Task, 'm')).toBe('')
+    expect(visual).toEqual(['1', '1'])
   })
 })

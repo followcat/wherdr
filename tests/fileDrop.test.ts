@@ -27,8 +27,9 @@ describe('file drag and drop', () => {
   it('explains each refusal with the agent name', () => {
     expect(refusalText('archive', 'Claude Code')).toContain('Claude Code can’t read archives')
     expect(refusalText('pdf', 'Codex')).toContain('Codex can’t read PDFs')
-    expect(refusalText('too_large', 'Codex', 'text')).toBe('too large (10 MB max)')
-    expect(refusalText('too_large', 'Claude Code', 'pdf')).toBe('too large (30 MB max)')
+    // herdr-core's terminal.put limit (shared/attachments.ts).
+    expect(refusalText('too_large', 'Codex', 'text')).toBe('too large (8.0 MB max)')
+    expect(refusalText('too_large', 'Claude Code', 'pdf')).toBe('too large (8.0 MB max)')
   })
 
   it('counts enters and leaves without going below zero', () => {

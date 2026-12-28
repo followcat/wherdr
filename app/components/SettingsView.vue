@@ -214,6 +214,11 @@ const defaultPaneItems = [
   { label: t('Conversation'), description: t('Read the transcript first.'), value: 'chat', icon: 'i-lucide-message-square' },
   { label: t('Terminal'), description: t('Type straight into the pane.'), value: 'term', icon: 'i-lucide-square-terminal' },
 ]
+const notices = conversationNotices
+const noticeItems = [
+  { label: t('Compacted'), description: t('One line per notice. Click or tap the line to read the rest.'), value: 'compact' },
+  { label: t('Expanded'), description: t('Show each notice in full.'), value: 'expanded' },
+]
 const quotaMode = quotaDisplay
 const quotaItems = computed(() => [
   { label: t('Remaining'), description: t('What is left in each window, like Codex.'), value: 'left' },
@@ -493,8 +498,8 @@ onMounted(() => {
               <span><b>{{ t('Show quotas') }}</b><small>{{ t('Show Claude and Codex quotas on the home screen.') }}</small></span>
               <USwitch v-model="quotasOn" size="xl" />
             </label>
-            <MachineBarSettings />
-            <MachineBarSettings projects />
+            <MachineBarSettings data-ui-target="appearance.machine-tabs" />
+            <MachineBarSettings projects data-ui-target="appearance.project-tabs" />
           </div>
 
           <div data-ui-target="appearance.quotas" class="settings-group">
@@ -537,6 +542,11 @@ onMounted(() => {
                 <span><b>{{ t('Copy text as soon as you select it') }}</b><small>{{ t('Selecting text with the mouse, in a conversation or a terminal, copies it at once and shows Copied. Never in a text field. On by default on a computer, off on a phone. Follows you on every device.') }}</small></span>
                 <USwitch v-model="copyOnSelectOn" size="xl" />
               </label>
+            </div>
+            <div class="settings-group">
+              <h3>{{ t('Notices') }}</h3>
+              <SettingsChoice v-model="notices" :items="noticeItems" :label="t('Notices')" />
+              <p class="muted settings-hint">{{ t('Notes the agent shows outside its replies: PR monitor reports, agent messages, processes. Follows you on every device.') }}</p>
             </div>
             <div data-ui-target="conversation.typewriter" class="settings-group settings-typing">
               <h3>{{ t('Typewriter') }}</h3>

@@ -46,6 +46,8 @@ export async function summaryTick(deps: SummaryDeps, now = Date.now()) {
     const src = tldrSource(task, taskPlan(t, task, p))
     if (!src || task.tldr?.key === src.key || failed.get(task.id) === src.key) continue
     const oldPrompt = !!task.tldr && !task.tldr.key.startsWith(`${TLDR_VERSION}|`) && !task.step?.done
+    // A done task is never written again for a new prompt alone.
+    if (task.step?.done && task.tldr && task.tldr.key.slice(task.tldr.key.indexOf('|')) === src.key.slice(src.key.indexOf('|'))) continue
     if (now - src.last > STALE && !oldPrompt) continue
     if (!(await paced())) { if (!task.tldrHeld) await deps.store.saveTask({ ...task, tldrHeld: true }); continue }
     const text = await (deps.summarize ?? haiku)(tldrPrompt(src.input)).then(cleanTldr, () => '')

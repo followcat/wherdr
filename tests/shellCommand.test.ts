@@ -24,6 +24,26 @@ describe('blockCommand', () => {
     expect(blockCommand(code, 'console')).toBe('docker run --rm \\\n    -v "$PWD":/app node:22\necho done')
   })
 
+  it('other prompts: zsh "%", root "#" in a transcript; a "$" inside a string is not one', () => {
+    expect(blockCommand('% make build\nok', 'console')).toBe('make build')
+    expect(blockCommand('# apt install jq\nReading package lists...', 'console')).toBe('apt install jq')
+    // In a script, "#" is a comment.
+    expect(blockCommand('# install\nnpm ci', 'bash')).toBe('# install\nnpm ci')
+    expect(blockCommand('echo "usage:\n$ make"', 'bash')).toBe('echo "usage:\n$ make"')
+    expect(blockCommand('$ echo "a\n$ b"\nout', 'console')).toBe('echo "a\n$ b"')
+    // A backslash is literal in single quotes: the string closes there.
+    expect(blockCommand('$ printf \'%s\\n\' \'a\\\'\noutput\n$ echo done', 'console')).toBe('printf \'%s\\n\' \'a\\\'\necho done')
+    expect(blockCommand('$ echo "say \\"hi\\""\nout\n$ ls', 'console')).toBe('echo "say \\"hi\\""\nls')
+    // Output words with an apostrophe open nothing.
+    expect(blockCommand('$ git status\nIt\'s clean\n$ make', 'console')).toBe('git status\nmake')
+    expect(inlineCommand('% make build')).toBe('make build')
+    // Next to a "$" prompt, "# " is a comment or output; "% " outside a shell block is a LaTeX or MATLAB comment.
+    expect(blockCommand('# install deps\n$ npm install', 'console')).toBe('npm install')
+    expect(blockCommand('$ cat README.md\n# Title\ntext', 'console')).toBe('cat README.md')
+    expect(blockCommand('% preamble\n\\documentclass{article}', null)).toBeNull()
+    expect(inlineCommand('% used')).toBeNull()
+  })
+
   it('no language: only when every line reads as a command', () => {
     expect(blockCommand('git fetch origin\ngit rebase origin/main', '')).toBe('git fetch origin\ngit rebase origin/main')
     expect(blockCommand('# update\nnpm ci \\\n  --no-audit', null)).toBe('# update\nnpm ci \\\n  --no-audit')
@@ -60,6 +80,11 @@ describe('inlineCommand', () => {
     expect(inlineCommand('./script')).toBeNull()
     expect(inlineCommand('/Users/demo/My Files/a.txt')).toBeNull()
     expect(inlineCommand('/Users/demo/My Files')).toBeNull()
+    // Relative, or its folders holding spaces: still a script run with arguments.
+    expect(inlineCommand('scripts/deploy.sh prod')).toBe('scripts/deploy.sh prod')
+    expect(inlineCommand('~/My Tools/update.sh 3.2.2')).toBe('~/My Tools/update.sh 3.2.2')
+    expect(inlineCommand('scripts/deploy.sh')).toBeNull()
+    expect(inlineCommand('/Users/demo/My Files/a.txt notes')).toBeNull()
   })
 
   it('leaves slash commands, paths, plain code and "!" operators alone', () => {

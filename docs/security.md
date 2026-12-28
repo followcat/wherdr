@@ -75,7 +75,7 @@ only the routes listed in `shared/coreRoutes.ts` answer.
 - Writes require `Content-Type: application/json` (or `image/*` for photos, `application/octet-stream` for attached files, `audio/wav` for dictation) and an `Origin`
   matching the host, WebSockets included. Every method other than GET and HEAD (POST, DELETE…)
   needs that `Origin`. Request bodies are read with a size limit (256 KB for
-  JSON, 20 MB for photos, 30 MB for attached files, 8 MB for a dictation take), chunked bodies included: past it the server
+  JSON, 1.6 MB for a message, 20 MB for photos, 8 MB for attached files and for a dictation take), chunked bodies included: past it the server
   stops reading, answers `too_large` and closes the connection. API reads sent from another site (links, images,
   `no-cors` fetches, reported by the browser's `Sec-Fetch-Site`) are refused too.
 - A WebSocket message is limited to 256 KB, decompressed: a larger one closes the socket (1009)

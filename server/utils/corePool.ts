@@ -79,7 +79,7 @@ export interface CorePoolOptions {
   settleMs?: number
   callTimeoutMs?: number
   enrich?: (entry: CoreEntry, state: HerdrState) => Promise<void> | void
-  onAlert?: (entry: CoreEntry, machineKey: string, address: string, kind: CoreAlertKind) => void
+  onAlert?: (entry: CoreEntry, machineKey: string, address: string, kind: CoreAlertKind, since?: number) => void
   onEvent?: (entry: CoreEntry, event: CoreEvent, before: CoreTerminal | undefined, after: CoreTerminal | undefined) => void
   onChange?: (entry: CoreEntry, what: 'terminal' | 'doc' | 'snapshot') => void
   onStatus?: (entry: CoreEntry, connected: boolean) => void
@@ -189,7 +189,7 @@ export function createCorePool(opts: CorePoolOptions): CorePool {
     const alerts = createCoreAlerts({
       settleMs: opts.settleMs ?? DEFAULT_ALERT_SETTLE_MS,
       current: address => session.get(address),
-      send: (address, kind) => opts.onAlert?.(entry, machineKeyOfAddress(primary, endpoint, address), address, kind),
+      send: (address, kind, since) => opts.onAlert?.(entry, machineKeyOfAddress(primary, endpoint, address), address, kind, since),
     })
 
     const session = new CoreSession({

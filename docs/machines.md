@@ -60,6 +60,12 @@ and the machine's memory settings (side by side on a computer, stacked on a phon
   session (systemd linger off, herdr-core 0.1.21+), its card warns that agents, task workers
   included, stop at logout, with the command to run once there (`loginctl enable-linger <user>`)
   and a button to copy it.
+- **Back after a time away.** A machine that stopped answering (its link dropped or stalled, or it
+  slept) shows *Connecting…* until it has answered a minute in a row; on a Mac a *DarkWake* in its
+  power log (maintenance, Power Nap) never counts as back. Nothing starts or resumes there until
+  then ([Why agents are gone](project-management.md#why-agents-are-gone)). When its own power log
+  showed that a Mac slept while agents worked, its card says so for a day: keep it on power, or run
+  `caffeinate -i` there.
 - **Rename** (`machine.rename`): the new name follows the same rules. Only this core's name
   changes; links that use the old name stop working. Everything wherdr keeps for the machine
   follows it: the projects whose Home or allowed machine it is (with their clone paths and paused
@@ -102,7 +108,8 @@ and the machine's memory settings (side by side on a computer, stacked on a phon
   under 20 % (warn) it takes light work only, under 10 % or at the kernel's critical level nothing; the line shows the pressure instead of the swap), its cores are not all taken, it runs fewer agents than its cap (yours,
   else one per 1.5 GB of RAM), and for heavy work its load is under 0.8 per core. When no machine fits, automatic
   starts (autopilot, chains, automations) wait, with each machine's reason on the card, and start
-  by themselves once one has room. Your own starts still go. A task that started stays on its machine.
+  by themselves once one has room. Your own starts still go. A task that started stays on its machine
+  unless you [move it](project-management.md#move-a-task-to-another-machine).
 - **Online or offline, and available hours**: each machine, offline ones too, shows whether
   herdr-core reaches it now. Placement asks herdr-core again at each start, so a machine that just
   went offline takes nothing. A new task asked for an offline machine starts on another machine its

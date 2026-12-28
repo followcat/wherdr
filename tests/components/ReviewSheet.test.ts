@@ -4,10 +4,11 @@
 // the others' own answers, previous and next (a task passed over stays), the keys,
 // All done after the last; its filter follows the group tab by default.
 import { afterEach, expect, it, vi } from 'vitest'
-import { createError, readBody } from 'h3'
+import { createError, readBody, setResponseStatus } from 'h3'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
-import { defineComponent, h } from 'vue'
+import { defineComponent, h, nextTick } from 'vue'
 import ReviewCard from '~/components/ReviewCard.vue'
+import MenuSheet from '~/components/MenuSheet.vue'
 import ReviewSheet from '~/components/ReviewSheet.vue'
 import { coordinators } from '~/composables/useCoordinators'
 import { machineBarSaved, machineGroups } from '~/composables/useMachineBar'
@@ -37,10 +38,12 @@ registerEndpoint('/api/pm/step-user', { method: 'POST', handler: async (e) => {
   // A merge retried: the task moves on to Merging at once, its request runs on through the checks.
   if (id === 'HO-L') { cards = cards.map(c => (c.id === id ? { ...c, yourTurn: undefined, column: 'Merging', state: { ...c.state!, yourTurn: undefined, acting: true } } : c)); return new Promise(() => {}) }
   if (id === 'HO-R') return { task: { id, step: { yourTurn: { reason: 'action', badge: 'Merge refused: conflict' } } } }
+  if (id === 'HO-S') await stepHeld
   accepted.push(id)
   cards = cards.filter(c => c.id !== id)
   return { task: { id } }
 } })
+let stepHeld: Promise<void> | undefined
 const hid: Record<string, unknown>[] = []
 registerEndpoint('/api/pm/review-hide', { method: 'POST', handler: async (e) => {
   const b = await readBody(e) as { id: string, until?: number, dismiss?: boolean, show?: boolean }
@@ -48,9 +51,16 @@ registerEndpoint('/api/pm/review-hide', { method: 'POST', handler: async (e) => 
   cards = cards.map(c => (c.id !== b.id ? c : b.show ? { ...c, hidden: undefined } : { ...c, hidden: b.dismiss ? { kind: 'dismissed' as const } : { kind: 'snoozed' as const, until: b.until! } }))
   return { ok: true }
 } })
+const seen: string[] = []
+registerEndpoint('/api/pm/seen', { method: 'POST', handler: async (e) => {
+  const { id } = await readBody(e) as { id: string }
+  seen.push(id)
+  cards = cards.map(c => (c.id === id ? { ...c, state: { ...c.state!, unseen: undefined } } : c))
+  return { task: { id } }
+} })
 let sentBack: unknown
 registerEndpoint('/api/pm/step-back', { method: 'POST', handler: async (e) => { sentBack = await readBody(e); return { task: {} } } })
-afterEach(() => { hid.length = 0; reviewOpen.value = false; reviewFilter.value = null; accepted.length = 0 })
+afterEach(() => { menuState.open = false; hid.length = 0; reviewOpen.value = false; reviewFilter.value = null; accepted.length = 0 })
 
 const sheet = () => document.querySelector('[data-testid="review-sheet"]')
 const q = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)
@@ -110,7 +120,7 @@ it('counts what waits on Home and reviews it one by one: Approve, Reject, the ot
   await expect.poll(() => q('review-reject-send')?.hasAttribute('disabled')).toBe(false)
   q('review-reject-send')!.click()
   await expect.poll(shown).toBe('done')
-  expect(sentBack).toEqual({ id: 'HO-1', note: 'The toggle is cut off', shots: ['aaaaaaaaaaaa.png'] })
+  expect(sentBack).toEqual({ id: 'HO-1', note: 'The toggle is cut off', seen: expect.any(String), shots: ['aaaaaaaaaaaa.png'] })
   expect(q('review-done')!.textContent).toContain('The engine takes over')
   w.unmount()
 })
@@ -218,6 +228,21 @@ it('confirms Approve, then slides to the next task; a failure stays put; reduced
     await expect.poll(() => q('review-stage')?.dataset.motion).toBe('fade')
     r.unmount()
   } finally { mm.mockRestore() }
+})
+
+it('a task merged on GitHub before the user looked: done, its badge and screenshots, only Approve, which takes it off the list', async () => {
+  cards = [card('HO-M', 'home', { yourTurn: undefined, userLabel: undefined, column: 'Done', phase: 'done', state: { at: 2, started: true, done: true, unseen: { at: 1 }, proofs: {}, rounds: { review: 1 }, shots: { work: [{ file: 'aaaaaaaaaaaa.png', phase: 'after', at: 1 }] } } })]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-M')
+  expect(q('review-unseen')?.textContent).toBe('Merged on GitHub before you looked')
+  expect(sheet()!.querySelectorAll('[data-testid="shot"]').length).toBe(1)
+  expect([!!q('review-approve'), q('review-reject-open'), q('review-answer'), !!q('review-actions')]).toEqual([true, null, null, true])
+  q('review-approve')!.click()
+  await expect.poll(() => q('review-approve')?.textContent).toBe('Approved')
+  await expect.poll(shown).toBe('done')
+  expect(seen).toEqual(['HO-M'])
+  w.unmount()
 })
 
 it('keeps its order while open: a new task goes at the end, the one on screen stays, handled elsewhere with a muted line', async () => {
@@ -424,5 +449,318 @@ it('snoozes or dismisses an item for the user only: it leaves the list and the c
   await expect.poll(() => q('review-hidden')).toBeNull()
   expect(hid.slice(2).map(h => h.show)).toEqual([true, true])
   await expect.poll(() => w.find('[data-testid="review-count"]').text()).toBe('3')
+  w.unmount()
+})
+
+const ended: [string, unknown][] = []
+let doneHeld: Promise<void> | undefined
+registerEndpoint('/api/pm/task-close', { method: 'POST', handler: async (e) => {
+  const b = await readBody(e) as { id: string }
+  ended.push(['done', b])
+  if (b.id === 'HO-D') await doneHeld
+  if (b.id === 'HO-P') throw createError({ statusCode: 409, statusMessage: 'Its PR is open' })
+  cards = cards.filter(c => c.id !== b.id)
+  return { task: {} }
+} })
+registerEndpoint('/api/pm/task-stop', { method: 'POST', handler: async (e) => {
+  const b = await readBody(e) as { id: string }
+  ended.push(['stop', b])
+  cards = cards.map(c => (c.id === b.id ? { ...c, terminal: undefined, yourTurn: 'Stopped by you', stopped: { by: 'the user', why: '', at: 1 } } : c))
+  return { task: {} }
+} })
+
+it('has the task\'s other actions in a ⋯ menu, under the conditions of its sheet: Mark done and Stop ask first', async () => {
+  ended.length = 0
+  cards = [card('HO-P', 'home'), card('HO-1', 'home', { terminal: 'core-1' }), card('HO-2', 'home')]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-P')
+  const menu = async () => {
+    menuState.items = []
+    q('review-actions')!.querySelector('button')!.click()
+    await expect.poll(() => menuState.items.length).toBeGreaterThan(0)
+    return menuState.items.map(i => i.label)
+  }
+  const pick = (label: string) => { menuState.open = false; menuState.items.find(i => i.label === label)!.run!() }
+  // At a merge step no agent runs: no Stop, as on its sheet.
+  expect(await menu()).toEqual(['Mark done', 'Open the task'])
+  pick('Mark done')
+  await expect.poll(() => q('task-done-confirm')?.textContent).toContain('Nothing is merged or landed')
+  expect(ended).toEqual([])
+  // Neither the button nor its key approves behind the question.
+  expect(q('review-approve')!.hasAttribute('disabled')).toBe(true)
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }))
+  q('task-done-yes')!.click()
+  // Refused (its PR is open): said, the question stays.
+  await expect.poll(() => q('review-error')?.textContent).toBe('HTTP 409')
+  expect([shown(), !!q('task-done-confirm'), accepted]).toEqual(['HO-P', true, []])
+
+  q('review-next')!.click()
+  await expect.poll(shown).toBe('HO-1')
+  expect(q('task-done-confirm')).toBeNull()
+  expect(await menu()).toEqual(['Mark done', 'Open the task', 'Stop'])
+  pick('Stop')
+  await expect.poll(() => !!q('task-stop-confirm')).toBe(true)
+  q('task-stop-yes')!.click()
+  // Stopped, it still waits for the user: Continue shows, and only its sheet is left in the menu.
+  await expect.poll(() => !!sheet()!.querySelector('[data-resume="continue"]')).toBe(true)
+  expect(q('task-stop-confirm')).toBeNull()
+  expect(await menu()).toEqual(['Open the task'])
+
+  q('review-next')!.click()
+  await expect.poll(shown).toBe('HO-2')
+  await menu()
+  pick('Mark done')
+  await expect.poll(() => !!q('task-done-yes')).toBe(true)
+  q('task-done-yes')!.click()
+  await expect.poll(shown).toBe('done') // off the list, with no Handled elsewhere line
+  expect(ended).toEqual([['done', { id: 'HO-P', seen: expect.any(String) }], ['stop', { id: 'HO-1', why: '' }], ['done', { id: 'HO-2', seen: expect.any(String) }]])
+  w.unmount()
+})
+
+it('drops the Mark done question once the task is stopped elsewhere, and a menu entry picked too late asks nothing', async () => {
+  ended.length = 0
+  cards = [card('HO-1', 'home')]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-1')
+  menuState.items = []
+  q('review-actions')!.querySelector('button')!.click()
+  await expect.poll(() => menuState.items.length).toBeGreaterThan(0)
+  menuState.open = false
+  const markDone = menuState.items.find(i => i.label === 'Mark done')!.run!
+  markDone()
+  await expect.poll(() => !!q('task-done-yes')).toBe(true)
+  const yes = q('task-done-yes')!
+  // Another client stops it: it stays in the list, with the same id.
+  cards = cards.map(c => ({ ...c, yourTurn: 'Stopped by you', stopped: { by: 'the user', why: '', at: 1 } }))
+  taskSheetTick.value++
+  await expect.poll(() => !!sheet()!.querySelector('[data-resume="continue"]')).toBe(true)
+  expect(q('task-done-confirm')).toBeNull()
+  yes.click()
+  markDone()
+  // Going on again does not bring the old question back.
+  cards = [card('HO-1', 'home')]
+  taskSheetTick.value++
+  await expect.poll(() => !!q('review-approve')).toBe(true)
+  expect([q('task-done-confirm'), ended]).toEqual([null, []])
+  w.unmount()
+})
+
+it('Mark done on a pipeline watch past its limit asks first, then ends the task and leaves the list', async () => {
+  ended.length = 0
+  const error = 'pipeline: still running after 3h.', badge = `Merge: ${error}`
+  cards = [card('HO-W', 'home', { yourTurn: badge, state: { at: 2, started: true, proofs: {}, rounds: {}, yourTurn: { reason: 'action', badge, error } } })]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-W')
+  expect([...document.querySelectorAll<HTMLElement>('[data-act]')].map(b => b.dataset.act)).toEqual(['done', 'watch'])
+  q('todo-done')!.click()
+  await expect.poll(() => !!q('task-done-confirm')).toBe(true)
+  expect(ended).toEqual([])
+  q('task-done-yes')!.click()
+  await expect.poll(shown).toBe('done')
+  expect(ended).toEqual([['done', { id: 'HO-W', seen: 'merge@0' }]])
+  w.unmount()
+})
+
+it('a late answer to one task\'s Mark done leaves the confirmation opened on the next task', async () => {
+  ended.length = 0
+  let release!: () => void
+  doneHeld = new Promise(r => { release = r })
+  cards = [card('HO-D', 'home'), card('HO-2', 'home')]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-D')
+  const pick = async (label: string) => {
+    menuState.items = []
+    q('review-actions')!.querySelector('button')!.click()
+    await expect.poll(() => menuState.items.length).toBeGreaterThan(0)
+    menuState.open = false
+    menuState.items.find(i => i.label === label)!.run!()
+  }
+  await pick('Mark done')
+  await expect.poll(() => !!q('task-done-yes')).toBe(true)
+  q('task-done-yes')!.click()
+  await expect.poll(() => ended.length).toBe(1)
+  q('review-next')!.click()
+  await expect.poll(shown).toBe('HO-2')
+  await pick('Mark done')
+  await expect.poll(() => !!q('task-done-confirm')).toBe(true)
+  release()
+  await expect.poll(() => q('review-progress')?.textContent).toBe('1 of 1')
+  expect([shown(), !!q('task-done-confirm')]).toEqual(['HO-2', true])
+  doneHeld = undefined
+  w.unmount()
+})
+
+it('leaves the keys to its menu open as a sheet: A approves nothing behind it', async () => {
+  cards = [card('HO-1', 'home')]
+  reviewOpen.value = true
+  const w = await mountSuspended(defineComponent({ setup: () => () => [h(Home), h(MenuSheet)] }))
+  await expect.poll(shown).toBe('HO-1')
+  q('review-actions')!.querySelector('button')!.click()
+  await expect.poll(() => !!document.querySelector('.menu button')).toBe(true)
+  document.querySelector('.menu button')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }))
+  await new Promise(r => setTimeout(r, 50))
+  expect([shown(), accepted]).toEqual(['HO-1', []])
+  menuState.open = false
+  await nextTick()
+  w.unmount()
+})
+
+// WHR-901: every card solvable in place: Allow / Deny a permission (a stale one says so, then
+// answered, it leaves), Done, go on for a person's ask (no Ask the agent to fix it), Start the
+// worker on work whose worker ended at any step, and a reviewer that never started said so.
+it('answers a permission, a person\'s ask and an ended worker in place, and says a reviewer never started', async () => {
+  const at = (i: number) => ({ at: i, started: true, proofs: {}, rounds: {} })
+  const ended = 'Waits for its agent: it ended. The coordinator, or Stop then Resume, continues it'
+  const why = 'The reviewer was not started: no room on its machine'
+  cards = [
+    card('HO-P', 'home', { holder: 'worker', userLabel: undefined, yourTurn: 'approve Bash: npm test', asks: { kind: 'permission', text: 'approve Bash: npm test' }, state: at(0) }),
+    card('HO-W', 'home', { holder: 'worker', userLabel: undefined, yourTurn: ended, state: { ...at(0), agent: { kind: 'ci-to-agent', at: 1, waits: ended, told: 'user' } } }),
+    card('HO-N', 'home', { holder: 'worker', userLabel: undefined, yourTurn: 'Needs you now: login https://example.com/sign-in', needsHuman: { kind: 'login', url: 'https://example.com/sign-in', at: 1, pushed: 1, step: 0 }, state: at(0) }),
+    card('HO-V', 'home', { holder: 'reviewer', userLabel: undefined, yourTurn: why, state: at(1) }),
+  ]
+  const sent: string[] = []
+  let stale = true
+  const gone = (path: string) => async (e: Parameters<typeof readBody>[0]) => {
+    const b = await readBody(e) as { id: string, allow?: boolean }
+    if (path === 'permission' && stale) { stale = false; setResponseStatus(e, 409); return { error: 'No permission prompt on the agent\'s screen: open the agent' } }
+    sent.push(`${path} ${b.id}${b.allow === undefined ? '' : ` ${b.allow}`}`)
+    cards = cards.filter(c => c.id !== b.id)
+    return { task: { id: b.id } }
+  }
+  for (const p of ['permission', 'needs-human-done', 'worker-start']) registerEndpoint(`/api/pm/${p}`, { method: 'POST', handler: gone(p) })
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  // A person's ask comes first: Done, go on, never Ask the agent to fix it.
+  await expect.poll(shown).toBe('HO-N')
+  expect([q('todo-fix'), q('todo-human-done')?.textContent]).toEqual([null, 'Done, go on'])
+  q('todo-human-done')!.click()
+  await expect.poll(shown).toBe('HO-P')
+  // A permission: Allow and Deny; a stale request says to open the agent and stays.
+  expect([q('todo-allow')?.textContent, q('todo-deny')?.textContent]).toEqual(['Allow', 'Deny'])
+  q('todo-allow')!.click()
+  await expect.poll(() => q('review-error')?.textContent).toContain('open the agent')
+  expect(shown()).toBe('HO-P')
+  q('todo-deny')!.click()
+  await expect.poll(shown).toBe('HO-W')
+  // Handed work whose worker ended, at the work step: Start the worker.
+  expect(q('todo-fix')).toBeNull()
+  expect(q('task-badge')?.textContent).toBe('Its worker ended before finishing the work handed to it. Start it again to finish; the step then goes on.')
+  q('todo-worker-start')!.click()
+  await expect.poll(shown).toBe('HO-V')
+  expect(sent).toEqual(['needs-human-done HO-N', 'permission HO-P false', 'worker-start HO-W'])
+  // A reviewer that never started: said so, the engine's reason under Details, Restart the review.
+  expect(q('task-badge')?.textContent).toBe('The reviewer never started. Restart the review once what stopped it is fixed.')
+  expect([q('todo-review-detail')?.textContent, !!q('todo-review-restart')]).toEqual([`Details${why}`, true])
+  w.unmount()
+})
+
+// WHR-911: an answer landing late, or failing, belongs to the task it was sent on, never to the one shown now.
+const held = () => { let release!: () => void; const p = new Promise<void>((r) => { release = r }); return { p, release } }
+const typeIn = (testid: string, text: string) => {
+  const f = q(testid)!
+  const el = (f.matches('textarea, input') ? f : f.querySelector('textarea, input')!) as HTMLTextAreaElement
+  el.value = text
+  el.dispatchEvent(new Event('input'))
+  return el
+}
+const question = (id: string) => card(id, 'home', { holder: 'worker', userLabel: undefined, yourTurn: 'Which port?', asks: { kind: 'question', text: 'Which port?' }, state: { at: 0, started: true, proofs: {}, rounds: {} } })
+
+it('a late Approve on a task the user moved away from takes it off the list, never back on screen', async () => {
+  const h = held()
+  stepHeld = h.p
+  cards = [card('HO-S', 'home'), card('HO-2', 'home')]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-S')
+  q('review-approve')!.click()
+  await new Promise(r => setTimeout(r, 50))
+  q('review-next')!.click()
+  await expect.poll(shown).toBe('HO-2')
+  const saw = new Set<string | null>()
+  const tick = setInterval(() => saw.add(`${shown()} ${q('review-approve')?.textContent}`), 10)
+  h.release()
+  await expect.poll(() => accepted).toEqual(['HO-S'])
+  await new Promise(r => setTimeout(r, 600))
+  clearInterval(tick)
+  expect([[...saw], progress()]).toEqual([['HO-2 Approve'], '1 of 1'])
+  stepHeld = undefined
+  w.unmount()
+})
+
+it('a failed answer on a task the user moved away from keeps its error on that task, which stays in the list', async () => {
+  const h = held()
+  registerEndpoint('/api/pm/answer', { method: 'POST', handler: async () => { await h.p; throw createError({ statusCode: 409, statusMessage: 'Not waiting' }) } })
+  cards = [question('HO-A'), question('HO-B')]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-A')
+  typeIn('review-other-text', '3000')
+  await expect.poll(() => q('review-other-send')?.hasAttribute('disabled')).toBe(false)
+  q('review-other-send')!.click()
+  await new Promise(r => setTimeout(r, 50))
+  q('review-next')!.click()
+  await expect.poll(shown).toBe('HO-B')
+  h.release()
+  await new Promise(r => setTimeout(r, 600))
+  expect([shown(), q('review-error'), progress()]).toEqual(['HO-B', null, '2 of 2'])
+  q('review-prev')!.click()
+  await expect.poll(() => q('review-error')?.textContent).toBe('HTTP 409')
+  expect(shown()).toBe('HO-A')
+  w.unmount()
+})
+
+it('a task answered here comes back at the end of the open list on its next wait', async () => {
+  const ask = (text: string) => card('HO-P', 'home', { holder: 'worker', userLabel: undefined, yourTurn: text, asks: { kind: 'permission', text }, state: { at: 0, started: true, proofs: {}, rounds: {} } })
+  registerEndpoint('/api/pm/permission', { method: 'POST', handler: async () => { cards = cards.map(c => ({ ...c, yourTurn: undefined, asks: undefined })); return { task: {} } } })
+  cards = [ask('approve Bash: npm test')]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-P')
+  q('todo-allow')!.click()
+  await expect.poll(shown).toBe('done')
+  // The agent asks its next permission: back in the open sheet.
+  cards = [ask('approve Bash: npm run build')]
+  taskSheetTick.value++
+  await expect.poll(shown).toBe('HO-P')
+  expect(progress()).toBe('1 of 1')
+  w.unmount()
+})
+
+it('opens the next task at its top: the sheet body scrolled down goes back up', async () => {
+  cards = [card('HO-1', 'home'), card('HO-2', 'home')]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-1')
+  const body = sheet()!.closest<HTMLElement>('[data-slot="body"]')!
+  body.scrollTop = 400
+  expect(body.scrollTop).toBe(400)
+  q('review-next')!.click()
+  await expect.poll(shown).toBe('HO-2')
+  await expect.poll(() => body.scrollTop).toBe(0)
+  w.unmount()
+})
+
+it('keeps the Reject note typed while Mark done asks, and after its Cancel', async () => {
+  cards = [card('HO-1', 'home')]
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-1')
+  q('review-reject-open')!.click()
+  await expect.poll(() => !!q('review-reject')).toBe(true)
+  typeIn('review-reject-note', 'The toggle is cut off')
+  menuState.items = []
+  q('review-actions')!.querySelector('button')!.click()
+  await expect.poll(() => menuState.items.length).toBeGreaterThan(0)
+  menuState.open = false
+  menuState.items.find(i => i.label === 'Mark done')!.run!()
+  await expect.poll(() => !!q('task-done-confirm')).toBe(true)
+  ;[...q('task-done-confirm')!.querySelectorAll('button')].find(b => b.textContent === 'Cancel')!.click()
+  await expect.poll(() => q('task-done-confirm')).toBeNull()
+  q('review-reject-open')!.click()
+  await expect.poll(() => (q('review-reject-note')?.querySelector('textarea') ?? q('review-reject-note') as HTMLTextAreaElement | null)?.value).toBe('The toggle is cut off')
   w.unmount()
 })

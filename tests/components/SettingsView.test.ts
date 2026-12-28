@@ -1,9 +1,11 @@
 // SettingsView sections, in one file: each component test file pays the first
 // mount of the Nuxt app again.
 import { afterEach, expect, it, vi } from 'vitest'
-import { mountSuspended } from '@nuxt/test-utils/runtime'
+import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import { nextTick } from 'vue'
 import { useRouter } from '#app'
+import { readBody } from 'h3'
+import { cleanSettings, SYNCED_SETTINGS, type SettingsPatch } from '#shared/settings'
 import SettingsView from '~/components/SettingsView.vue'
 import ShortcutsSheet from '~/components/ShortcutsSheet.vue'
 import ShortcutsReference from '~/components/ShortcutsReference.vue'
@@ -14,6 +16,7 @@ import { shortcutBindings, shortcutKbds } from '~/composables/useShortcuts'
 import { customThemes } from '~/composables/useTheme'
 import { themeById } from '~/utils/themes'
 import { coarse, defaultViewMode, desk, encryptedText, reducedMotion, sidePanelRoom, smoothTouchScrolling, typewriterSpeed, uiScale } from '~/composables/useHerdr'
+import { settingsSync } from '~/composables/useSyncedSettings'
 
 const global = { stubs: { UTooltip: { template: '<span><slot /></span>' } } }
 const original = {
@@ -341,6 +344,37 @@ it('Wide computer: Settings open beside the conversation, on the linked section,
     await w.get('button[aria-label="Open full page"]').trigger('click')
     await vi.waitFor(() => expect(path()).toBe('/settings?section=about'))
   } finally { w.unmount() }
+})
+
+it('Conversation Display: Notices starts on Compacted and syncs Expanded', async () => {
+  desk.value = true
+  const key = 'conversationNotices'
+  const saved = localStorage.getItem(key)
+  settingsSync.receive({ [key]: null })
+  const posts: { settings: SettingsPatch }[] = []
+  const unregister = registerEndpoint('/api/settings', {
+    method: 'POST',
+    handler: async (e) => {
+      posts.push(await readBody(e))
+      return { settings: cleanSettings(Object.fromEntries(SYNCED_SETTINGS.map(k => [k, localStorage.getItem(k)]))) }
+    },
+  })
+  const w = await mountSuspended(SettingsView, { route: '/settings?section=conversation&tab=display', global })
+  try {
+    const group = w.get('#conversation-panel-display').findAll('.settings-group').find(g => g.get('h3').text() === 'Notices')!
+    const options = group.findAll('.hw-seg [data-value]')
+    expect(options.map(o => o.text())).toEqual(['Compacted', 'Expanded'])
+    expect(group.get('.hw-seg-desc').text()).toContain('One line per notice.')
+    await options[1]!.trigger('click')
+    expect(group.get('.hw-seg-desc').text()).toBe('Show each notice in full.')
+    expect(await settingsSync.flush()).toBe(true)
+    // Earlier tests of this file may have settings of their own still to send.
+    expect(posts.pop()!.settings).toMatchObject({ [key]: 'expanded' })
+  } finally {
+    w.unmount()
+    settingsSync.receive({ [key]: saved })
+    unregister()
+  }
 })
 
 it('Conversation: tabs split Display, Dictation and Read aloud, the tab kept in the URL', async () => {

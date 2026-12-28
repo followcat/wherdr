@@ -1,7 +1,7 @@
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { useRouter } from '#app'
-import { herdrState } from '~/composables/useHerdr'
+import { herdrState, eventsOpen } from '~/composables/useHerdr'
 import { splitPane } from '~/composables/useSpaces'
 import type { Pane } from '#shared/types'
 
@@ -18,7 +18,10 @@ mockNuxtImport('api', () => () => new Promise((resolve) => { answer.resolve = re
 
 const pane: Pane = { id: 'w1:p1', workspace: 'w1', tab: 'w1:t1', tabLabel: null, agent: null, name: 'sh', label: null, status: 'idle', title: '', cwd: '/', agentSession: null }
 
+// A live link: splits start only from a live screen (useSpaces splitOff).
+beforeEach(() => { eventsOpen.value = true })
 afterEach(() => {
+  eventsOpen.value = false
   navigate.mockReset()
   addSplit.mockReset()
   herdrState.value = { ok: false, panes: [], workspaces: [] }

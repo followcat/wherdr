@@ -51,8 +51,9 @@ export const UPLOAD_DIR = env.UPLOAD_DIR || path.join(HOME, '.cache/herdr-web/up
 export const UPLOAD_TTL_MS = 7 * 86400000
 // Other files attached to a message (PDF, text, code…): same 7-day purge.
 export const ATTACH_DIR = env.ATTACH_DIR || path.join(HOME, '.cache/herdr-web/files')
-// Arguments to "resume the last conversation" at launch.
-export const RESUME_ARGS: Record<string, string[]> = { claude: ['--continue'], codex: ['resume', '--last'], pi: ['--continue'], opencode: ['-c'] }
+// Arguments to "resume the last conversation" at launch. Copilot's --continue: the newest session
+// of this repository and branch, else of this repository, of this folder, of any folder.
+export const RESUME_ARGS: Record<string, string[]> = { claude: ['--continue'], codex: ['resume', '--last'], pi: ['--continue'], opencode: ['-c'], kilo: ['-c'], gemini: ['-r', 'latest'], qwen: ['-c'], copilot: ['--continue'] }
 
 // Herdr identifiers: w1…w9, wA, wB… (not only digits), prefixed with
 // "<machine>~" for a remote machine (see shared/ids.ts).

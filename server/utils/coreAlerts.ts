@@ -11,13 +11,15 @@ export type CoreAlertKind = 'needs-you' | 'finished'
 export interface CoreAlertDeps {
   settleMs: number
   current: (address: string) => CoreTerminal | undefined
-  send: (address: string, kind: CoreAlertKind) => void
+  // since: when the work that ended began (0: before wherdr saw it).
+  send: (address: string, kind: CoreAlertKind, since: number) => void
 }
 const stateOf = (t?: CoreTerminal) => t?.status?.state
 const isBacklotDaemon = (t: CoreTerminal) => isBacklotDaemonTerminal(t)
 
 export function createCoreAlerts(deps: CoreAlertDeps) {
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
+  const began = new Map<string, number>() // address → when it went to work
   const sent = new Set<string>()
   const holds = (kind: CoreAlertKind, t?: CoreTerminal) => kind === 'needs-you'
     ? stateOf(t) === 'blocked' || stateOf(t) === 'error'
@@ -30,6 +32,12 @@ export function createCoreAlerts(deps: CoreAlertDeps) {
       const now = stateOf(after)
       const kind: CoreAlertKind | null = (now === 'blocked' || now === 'error') && was !== 'blocked' && was !== 'error' ? 'needs-you'
         : (now === 'idle' || now === 'done') && was === 'working' ? 'finished' : null
+      // Back to work before the settle: the same work goes on.
+      if (now === 'working' && was !== 'working' && !(timers.has(address) && (was === 'idle' || was === 'done'))) {
+        if (began.size > 2000) began.clear()
+        began.set(address, Date.now())
+      }
+      const since = began.get(address) ?? 0
       clearTimeout(timers.get(address))
       timers.delete(address)
       if (!kind) return
@@ -41,11 +49,11 @@ export function createCoreAlerts(deps: CoreAlertDeps) {
         if (sent.has(key)) return
         if (sent.size > 2000) sent.clear()
         sent.add(key)
-        deps.send(address, kind)
+        deps.send(address, kind, since)
       }, deps.settleMs)
       timer.unref?.()
       timers.set(address, timer)
     },
-    stop() { for (const t of timers.values()) clearTimeout(t); timers.clear() },
+    stop() { for (const t of timers.values()) clearTimeout(t); timers.clear(); began.clear() },
   }
 }

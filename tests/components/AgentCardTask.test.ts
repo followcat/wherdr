@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { mockNuxtImport, mountSuspended } from '@nuxt/test-utils/runtime'
 import AgentCard from '~/components/AgentCard.vue'
-import { herdrState } from '~/composables/useHerdr'
+import { curPane, herdrState } from '~/composables/useHerdr'
 import { taskAgents, taskAgentsNow } from '~/composables/useTaskAgents'
 import type { Pane } from '#shared/types'
 
@@ -21,9 +21,11 @@ it('a task agent\'s row: state, key badge, task title and duration, then role ·
   taskAgents.value = { t1: { task: 'CO-1', shown: 'AC-1', title: 'Fix the login', role: 'review', reserve: true } }
   const w = await mountSuspended(AgentCard, { props: { pane, row, machineBadge: 'laptop' } })
   try {
-    // The state square leads the row; the agent's icon is on its line.
-    expect(w.find('.card').element.firstElementChild?.classList.contains('card-state')).toBe(true)
-    expect(w.find('[data-testid="task-agent-line"] .avatar.claude').exists()).toBe(true)
+    // The agent's line starts with its state square, then its icon; none on the title line.
+    expect(w.findAll('.card-state')).toHaveLength(1)
+    const line = w.find('[data-testid="task-agent-line"]').element
+    expect(line.firstElementChild?.classList.contains('card-state')).toBe(true)
+    expect(line.children[1]?.matches('.avatar.claude')).toBe(true)
     expect(w.find('[data-testid="project-badge"]').text()).toBe('AC-1')
     expect(w.find('.card-title').text()).toBe('Fix the login')
     expect(w.find('.card-age').text()).toBe('8 min')
@@ -59,12 +61,21 @@ it('several agents of a task: one title line, then a line per agent that opens i
   const w = await mountSuspended(AgentCard, { props: { pane: reviewer, row: lead, agents: [{ pane }, { pane: reviewer }] } })
   try {
     expect(w.findAll('.card-title')).toHaveLength(1)
+    // Only the agents' lines have a square, each left of its logo.
+    expect(w.findAll('.card-state')).toHaveLength(2)
+    expect(w.findAll('[data-testid="task-agent-line"]').every(l => l.element.firstElementChild?.classList.contains('card-state'))).toBe(true)
     const lines = w.findAll('[data-testid="task-agent-line"]')
     expect(lines.map(l => l.text())).toEqual(['fix · Looks good', 'review · Reading the diff'])
     // Each line has its own state and the small icon of the agent that runs it.
     expect(lines.map(l => l.find('.card-state').classes())).toEqual([expect.arrayContaining(['idle']), expect.arrayContaining(['working'])])
     expect(lines[0]!.find('.avatar.claude').exists()).toBe(true)
     expect(lines[1]!.find('.avatar.codex').exists()).toBe(true)
+    // The row looks open (bar and tint) while any of its agents is the open one, not only its lead.
+    expect(w.find('.card').classes()).not.toContain('sel')
+    curPane.value = pane.id
+    await w.vm.$nextTick()
+    expect(w.find('.card').classes()).toContain('sel')
+    curPane.value = null
     // Each line opens its own agent, not the row's lead.
     await lines[0]!.trigger('click')
     expect(navigate).toHaveBeenCalledTimes(1)

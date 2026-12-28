@@ -3,7 +3,8 @@
 // at most), the branch line with the PR's badge and its state (open, merged,
 // closed, conflict, red CI), the task's total time, then the buttons that make
 // sense now: the step's own (StepButton, first), Open the agent, Stop only while
-// the agent holding the step runs, and a ⋯ menu for Check on GitHub and Report a problem. The step
+// the agent holding the step runs, and a ⋯ menu for Check on GitHub, Report a problem and
+// Move to… (TaskMove; the last move's failure said above the tabs). The step
 // times are at the top of History. A task waiting for the user opens on To do (TaskTodo): what
 // it needs from them and its buttons. Otherwise: its Plan (the steps, the current one, what its holder was
 // told, the proofs and rounds), its links, Open the agent (AgentButton: whatever the step, disabled once it ended), and
@@ -20,7 +21,7 @@
 // and History (the whole log as one timeline, the hand-offs as entries; TaskHistory).
 // The PR's badge sits on the branch line; scrolled out of sight, it shows in the
 // sheet's header, so the PR is always one tap away.
-import { agentRuns, branchLine, canStart, canStop, cardStatus, linkLabel, mergeWaits, prLink, prState, statusText, type Card, type Waiter } from '#shared/pm/board'
+import { branchLine, canStart, canStop, cardStatus, linkLabel, mergeWaits, prLink, prState, statusText, type Card, type Waiter } from '#shared/pm/board'
 import { canCheckGithub, type GhCheck } from '#shared/pm/ghCheck'
 import type { Pane } from '#shared/types'
 import type { MenuItem } from '~/composables/useUi'
@@ -37,7 +38,7 @@ import { nextRecheck } from '#shared/pm/steps'
 const props = defineProps<{ card: Card, loading?: boolean, pane?: Pane, stopping?: boolean, reporting?: boolean, checking?: boolean, waitsFor?: string[], projectBase?: string, cards?: Waiter[] }>() // cards: the board's, whole or summary
 const emit = defineEmits<{ closed: [], changed: [] }>()
 const open = ref(true)
-const { busy, error, pressing, refused, run, press, start, resume, decide, sendBack, restartReview, startWorker, askCoordinator, askFix, continueModel, markDone } = useTaskActions(() => props.card, () => emit('changed'))
+const { busy, error, pressing, refused, run, press, start, resume, decide, sendBack, restartReview, startWorker, askCoordinator, askFix, continueModel, permit, humanDone, stop, markDone } = useTaskActions(() => props.card, () => emit('changed'))
 
 const at = computed(() => (props.card.state?.started ? props.card.state.at : -1))
 const done = computed(() => !!props.card.state?.done)
@@ -114,9 +115,8 @@ const confirmStop = ref(!!props.stopping)
 const confirmDone = ref(false)
 // Refused while its PR is open: the refusal stays said under the confirmation.
 const finish = async () => { await markDone(); if (!error.value) confirmDone.value = false }
-const doneWaiting = computed(() => (confirmDone.value ? markDoneWaiting(props.card.id, props.cards ?? []) : ''))
-const why = ref('')
-const stop = () => run(async () => { await stopTaskApi(props.card.id, why.value); confirmStop.value = false })
+const stopIt = async (why: string) => { await stop(why); if (!error.value) confirmStop.value = false }
+const endings = computed(() => taskEndings(props.card))
 // A problem reported to the coordinator: open on the card until it acts or the user withdraws it.
 const reportOpen = ref(!!props.reporting)
 // An action step that failed (a merge refused): the user runs it again.
@@ -130,12 +130,18 @@ const checkGithub = () => run(async () => { check.value = (await api<{ check: Gh
 const archiveClosed = () => run(async () => { const yes = await archiveClosedApi(props.card.id, !!props.card.stopped); if (yes) check.value = undefined; return yes })
 let checked = false // run once the whole card is in
 watch(() => props.checking && !props.loading, (go) => { if (go && !checked) { checked = true; checkGithub() } }, { immediate: true })
-// The secondary actions, in the ⋯ menu at the end of the buttons.
+const moving = ref(false)
+const moved = () => { moving.value = false; emit('changed') }
+// The secondary actions, in the ⋯ menu at the end of the buttons; Continue with… for its agent on a usage limit.
+const limited = computed(() => (canContinueWith(props.pane) ? props.pane : undefined))
 const more = (): MenuItem[] => [
+  ...(limited.value ? [{ label: tl('Continue with…'), icon: 'i-lucide-arrow-right-left', run: () => void openContinueWith(limited.value!) }] : []),
   ...(canCheckGithub(props.card) ? [{ label: tl('Check on GitHub'), icon: 'i-lucide-refresh-cw', run: checkGithub }] : []),
   ...(canReport.value && !reportOpen.value ? [{ label: tl('Report a problem'), icon: 'i-lucide-flag', run: () => { reportOpen.value = true } }] : []),
+  ...(props.card.goBack ? [{ label: tl(`Go back to ${props.card.goBack}`), icon: 'i-lucide-undo-2', run: () => run(() => moveBackApi(props.card)) }] : []),
+  ...(props.card.move ? [{ label: tl('Move to…'), icon: 'i-lucide-server', desc: props.card.move.refused, disabled: !!props.card.move.refused, run: () => { moving.value = true } }] : []),
 ]
-const hasMore = computed(() => canCheckGithub(props.card) || (canReport.value && !reportOpen.value))
+const hasMore = computed(() => !!limited.value || canCheckGithub(props.card) || (canReport.value && !reportOpen.value) || !!props.card.move || !!props.card.goBack)
 // Archived (off the board, done for its project's delay): back in Done.
 const unarchive = () => run(() => api('/api/pm/task-unarchive', { id: props.card.id }))
 // Removed: the sheet closes, the board reloads without it.
@@ -176,31 +182,19 @@ const remove = () => run(async () => { const yes = await removeTaskApi(props.car
           <UButton v-if="failedAction && tab !== 'todo'" :color="fixFirst(card, todo) ? 'neutral' : 'primary'" :variant="fixFirst(card, todo) ? 'outline' : 'solid'" size="xl" icon="i-lucide-rotate-ccw" :loading="busy" data-testid="task-retry" @click="press">{{ tl('Try again', 'Réessayer') }}</UButton>
           <AgentButton v-if="!card.archived" :card="card" :primary="todo === 'ask'" />
           <UButton v-if="card.parked?.room && !card.stopped" color="primary" size="xl" icon="i-lucide-play" :loading="busy" :title="tl(`Paused for room on ${card.parked.room}: ${card.parked.need}`)" data-testid="task-room-resume" @click="resume('continue')">{{ tl('Resume now') }}</UButton>
-          <UButton v-if="canStop(card) && agentRuns(card) && !confirmStop" color="error" variant="outline" size="xl" icon="i-lucide-square" data-testid="task-stop" @click="confirmStop = true">{{ tl('Stop', 'Arrêter') }}</UButton>
-          <UButton v-if="canStop(card) && !confirmDone" color="neutral" variant="outline" size="xl" icon="i-lucide-check" data-testid="task-done" @click="confirmDone = true">{{ tl('Mark done') }}</UButton>
+          <UButton v-if="endings.includes('stop') && !confirmStop" color="error" variant="outline" size="xl" icon="i-lucide-square" data-testid="task-stop" @click="confirmStop = true">{{ tl('Stop', 'Arrêter') }}</UButton>
+          <UButton v-if="endings.includes('done') && !confirmDone" color="neutral" variant="outline" size="xl" icon="i-lucide-check" data-testid="task-done" @click="confirmDone = true">{{ tl('Mark done') }}</UButton>
           <UButton v-if="card.archived" color="neutral" variant="outline" size="xl" icon="i-lucide-archive-restore" :loading="busy" data-testid="task-unarchive" @click="unarchive">{{ tl('Unarchive') }}</UButton>
           <UButton v-if="card.removable" color="error" variant="outline" size="xl" icon="i-lucide-trash-2" :loading="busy" data-testid="task-remove" @click="remove">{{ tl('Delete…', 'Supprimer…') }}</UButton>
           <span v-if="hasMore" class="task-more" data-testid="task-more"><SpaceMenu :items="more" :title="card.title" :label="tl('More actions')" size="lg" /></span>
         </div>
         <p v-if="card.mergeAfter?.length && !card.state?.done" class="muted" data-testid="task-merge-after">{{ tl('Merges once') }} <TaskIds :ids="card.mergeAfter" :project="card.project" /> {{ card.mergeAfter.length > 1 ? tl('are done.') : tl('is done.') }}</p>
         <p v-if="canStart(card) && waitsFor?.length" class="muted" data-testid="task-waits">{{ tl('Starts once') }} <TaskIds :ids="waitsFor" :project="card.project" /> {{ waitsFor.length > 1 ? tl('are done.') : tl('is done.') }}</p>
-        <form v-if="canStop(card) && confirmStop" class="task-stop-confirm" data-testid="task-stop-confirm" @submit.prevent="stop">
-          <p>{{ tl('Stop this task? Its agent ends; the worktree, branch and work stay, and nothing is merged.', 'Arrêter cette tâche ? Son agent s’arrête ; le worktree, la branche et le travail restent, rien n’est fusionné.') }}</p>
-          <UInput v-model="why" size="xl" maxlength="300" :placeholder="tl('Why (optional)', 'Pourquoi (facultatif)')" data-testid="task-stop-why" />
-          <div class="task-sheet-actions">
-            <UButton type="submit" color="error" size="xl" :loading="busy" data-testid="task-stop-yes">{{ tl('Stop the task', 'Arrêter la tâche') }}</UButton>
-            <UButton color="neutral" variant="outline" size="xl" :disabled="busy" @click="confirmStop = false">{{ t('Cancel') }}</UButton>
-          </div>
-        </form>
-        <div v-if="canStop(card) && confirmDone" class="task-stop-confirm" data-testid="task-done-confirm">
-          <p>{{ tl('Mark this task done? Nothing is merged or landed and no step runs; it moves to Done as it stands.') }}</p>
-          <p v-if="doneWaiting" data-testid="task-done-waiting">{{ doneWaiting }}</p>
-          <div class="task-sheet-actions">
-            <UButton color="primary" size="xl" :loading="busy" data-testid="task-done-yes" @click="finish">{{ tl('Mark done') }}</UButton>
-            <UButton color="neutral" variant="outline" size="xl" :disabled="busy" @click="confirmDone = false">{{ t('Cancel') }}</UButton>
-          </div>
-        </div>
+        <TaskEnd v-if="canStop(card) && confirmStop" :card="card" how="stop" :busy="busy" @stop="stopIt" @cancel="confirmStop = false" />
+        <TaskEnd v-if="canStop(card) && confirmDone" :card="card" how="done" :busy="busy" :cards="cards" @done="finish" @cancel="confirmDone = false" />
         <TaskReport v-if="canReport && reportOpen" :card="card" :busy="busy" @send="report" @cancel="reportOpen = false" />
+        <p v-if="card.move?.failed" class="task-status bad" role="status" data-testid="task-move-failed">{{ tl(`The last move failed: ${card.move.failed}`) }}</p>
+        <TaskMove v-if="card.move && moving" :card="card" @moved="moved" @cancel="moving = false" />
         <div v-if="card.report" class="task-report-open" data-testid="task-report-open">
           <p><b>{{ tl('Problem reported') }} {{ fmtTime(card.report.at) }}</b><template v-if="card.report.block"> · {{ tl('merge blocked') }}</template></p>
           <p class="task-desc">{{ card.report.text }}</p>
@@ -224,7 +218,7 @@ const remove = () => run(async () => { const yes = await removeTaskApi(props.car
 
       <div id="task-panel" class="task-panel" role="tabpanel" :aria-labelledby="`task-tab-${tab}`" data-testid="task-panel">
         <TaskTodo v-if="tab === 'todo' && todo" :card="card" :kind="todo" :pane="pane" :busy="busy" :pressing="pressing" :refused="refused" :failed="!!error || !!refused" :waits-for="waitsFor" :step-above="stepAbove"
-          @press="press" @start="start" @resume="resume" @decide="decide" @back="sendBack" @review="restartReview" @worker="startWorker" @ask="askCoordinator" @fix="askFix" @continue="continueModel" @comments="picked = 'comments'" />
+          @press="press" @start="start" @resume="resume" @decide="decide" @back="sendBack" @review="restartReview" @worker="startWorker" @ask="askCoordinator" @fix="askFix" @continue="continueModel" @permission="permit" @human="humanDone" @done="confirmDone = true" @comments="picked = 'comments'" />
         <template v-else-if="tab === 'description'">
           <!-- eslint-disable-next-line vue/no-v-html -- HTML sanitized by DOMPurify (utils/markdown.ts) -->
           <div v-if="descHtml" class="md-body task-md" data-testid="task-description" @click="onDescClick" v-html="descHtml" />
@@ -312,7 +306,6 @@ const remove = () => run(async () => { const yes = await removeTaskApi(props.car
   .task-sheet-actions > .task-more { flex: none; }
 }
 .task-report-open { display: grid; gap: 6px; justify-items: start; padding: 10px 12px; border: 1px solid var(--working); }
-.task-stop-confirm { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--danger); }
 .task-plan { list-style: none; margin: 0; padding: 0; }
 .task-plan li { display: flex; flex-direction: column; gap: 4px; padding: 8px 0 8px 12px; border-bottom: 1px solid var(--line-soft); border-left: 2px solid transparent; }
 .task-plan li.past { color: var(--muted); }

@@ -5,7 +5,8 @@ import { isGitBranch, type Project } from './project'
 import { resolveAgent } from './namedAgents'
 import { reachLines } from './reach'
 import { EFFORTS, WEIGHTS, isDefaultWorkflow, isWeight, isContextError, parseContext, validModel, type ContextSpec, type Effort, type Holder, type Prefs, type Template, type Weight } from './workflow'
-import { SPEC_RULE, type Run, type Task } from './run'
+import { COPILOT_ENV, QWEN_ENV, SPEC_RULE, type Run, type Task } from './run'
+import { taskRun } from './attempts'
 import { wasReleased } from './release'
 import { CODEX_NO_UPDATE } from '../codexLaunch'
 import pkg from '../../package.json'
@@ -13,8 +14,8 @@ import pkg from '../../package.json'
 type AgentRole = Run['role']
 import type { WorkflowChanges } from './workflowChanges'
 import type { ProjectColor } from './projectKey'
-import { needsPerson, waitsOnYou, type Card } from './board'
-import { FIXES_PER_STEP, FIX_KINDS, FIX_TEXT, taskStatus, type Autopilot, type FixKind, type limitsLeft } from './autopilot'
+import { needsPerson, waitsOnYou, type Card, type ToHandle } from './board'
+import { FIXES_PER_STEP, FIX_KINDS, FIX_TEXT, MOVES_PER_STEP, taskStatus, type Autopilot, type FixKind, type limitsLeft } from './autopilot'
 import type { Wake, WakeSkip } from './wakes'
 import type { PaceGauge } from './pace'
 import type { AutomationProposal } from './automations'
@@ -45,7 +46,7 @@ export interface CoordinatorAgent { program: CoordinatorProgram, model?: string 
 // The harnesses that can carry a coordinator or Alfred: each reads its role
 // from AGENTS.md in its folder, or from its own file that imports it
 // (ROLE_POINTERS). Others (no known instructions file) are not offered there.
-export const COORDINATOR_PROGRAMS = ['claude', 'codex', 'omp', 'pi', 'opencode', 'kimi', 'gemini', 'qwen', 'copilot', 'amp', 'droid', 'devin', 'cursor', 'agy'] as const
+export const COORDINATOR_PROGRAMS = ['claude', 'codex', 'omp', 'pi', 'opencode', 'kilo', 'kimi', 'gemini', 'qwen', 'copilot', 'amp', 'droid', 'devin', 'cursor', 'agy'] as const
 export type CoordinatorProgram = typeof COORDINATOR_PROGRAMS[number]
 export const isCoordinatorProgram = (v: unknown): v is CoordinatorProgram => COORDINATOR_PROGRAMS.includes(v as CoordinatorProgram)
 // A project's coordinator must not change the project's repository: only
@@ -55,21 +56,40 @@ export const isCoordinatorProgram = (v: unknown): v is CoordinatorProgram => COO
 // deny, that leaves the shell able to write: an omp coordinator is the opt-in,
 // never the default. OpenCode is held the same way: its edit permission denied
 // (coordinatorEnv), so it has no edit or write tool (verified on 1.19.6: its
-// write tool is gone, its shell still writes). The others start bare, so they
+// write tool is gone, its shell still writes), and Kilo, its fork. Gemini too: its write_file and
+// replace tools denied by a policy file (GEMINI_POLICY, --policy). Qwen: its write_file and edit
+// tools turned off (--exclude-tools, QWEN_NO_WRITE; verified on 0.32.0, yolo and its tool_call
+// bridge included: it also turns off notebook_edit). Copilot: its file-writing tools denied in
+// the repository (--deny-tool 'write(<repo>/**)', which wins over every allow; verified on
+// 1.0.129: create and edit refused there, its own folder still written). The others start bare, so they
 // run Alfred (its own home, no repository) but not a project coordinator.
 export const GUARDED_PROGRAMS = ['claude', 'codex'] as const satisfies readonly CoordinatorProgram[]
-export const TOOL_GUARDED_PROGRAMS = ['omp', 'opencode'] as const satisfies readonly CoordinatorProgram[]
+export const TOOL_GUARDED_PROGRAMS = ['omp', 'opencode', 'kilo', 'gemini', 'qwen', 'copilot'] as const satisfies readonly CoordinatorProgram[]
 export const canRunCoordinator = (program: unknown, key: string): program is CoordinatorProgram =>
   key === MAIN ? isCoordinatorProgram(program) : ([...GUARDED_PROGRAMS, ...TOOL_GUARDED_PROGRAMS] as readonly unknown[]).includes(program)
 // The program a project coordinator starts with when nobody chose one: the first
 // of the offered programs (the user's order) that wherdr itself guards, and only
-// when none is offered, the first tool-guarded one (omp and OpenCode are never the default).
+// when none is offered, the first tool-guarded one (omp, OpenCode, Kilo, Gemini, Qwen and Copilot are never the default).
 export function defaultProjectProgram(offered: readonly string[]): CoordinatorProgram | undefined {
   const among = (list: readonly CoordinatorProgram[]) => offered.find((p): p is CoordinatorProgram => (list as readonly string[]).includes(p))
   return among(GUARDED_PROGRAMS) ?? among(TOOL_GUARDED_PROGRAMS)
 }
-// Each harness's own instructions file, pointing to AGENTS.md.
-export const ROLE_POINTERS: Record<string, string> = { 'CLAUDE.md': '@AGENTS.md\n', 'GEMINI.md': '@AGENTS.md\n', 'QWEN.md': '@AGENTS.md\n' }
+// Each harness's own instructions file, pointing to AGENTS.md, and Gemini's and Qwen's
+// settings in this folder only (they ignore DISABLE_AUTOUPDATER): no self-update. Qwen
+// reads AGENTS.md itself too, and loads it once (0.32: the import is skipped).
+export const ROLE_POINTERS: Record<string, string> = { 'CLAUDE.md': '@AGENTS.md\n', 'GEMINI.md': '@AGENTS.md\n', 'QWEN.md': '@AGENTS.md\n',
+  '.gemini/settings.json': `${JSON.stringify({ general: { enableAutoUpdate: false, enableAutoUpdateNotification: false } }, null, 2)}\n`,
+  '.qwen/settings.json': `${JSON.stringify({ general: { enableAutoUpdate: false } }, null, 2)}\n` }
+// A project coordinator on Gemini: its file-writing tools denied (its shell still
+// writes, as omp's and OpenCode's), above yolo's allow-all and any "always allow".
+export const GEMINI_POLICY = '.gemini/wherdr-policy.toml'
+const GEMINI_POLICY_TEXT = '[[rule]]\ntoolName = ["write_file", "replace"]\ndecision = "deny"\npriority = 999\n'
+// Its trusted folders (GEMINI_CLI_TRUSTED_FOLDERS_PATH, for that process only): its own and the repository, so no dialog shows.
+export const GEMINI_TRUST = '.gemini/trusted.json'
+// Prints the user's Gemini policies folder when there is one (Storage.getUserPoliciesDir).
+export const GEMINI_USER_POLICIES = 'd=${GEMINI_CLI_HOME:-$HOME}/.gemini/policies; [ -d "$d" ] && printf %s "$d"; exit 0'
+export const geminiTrusted = (folder: string, repo?: string) =>
+  `${JSON.stringify(Object.fromEntries([folder, ...(repo ? [repo.replace(/\/$/, '')] : [])].map(d => [d, 'TRUST_FOLDER'])), null, 2)}\n`
 
 // A coordinator's memory (Alfred's too): its own file, created when missing and
 // never overwritten, so it outlives restarts and a change of program.
@@ -110,6 +130,8 @@ export interface CoordinatorView {
   // machines: the project's allowed machines, home first (none for the main coordinator);
   // paused: those paused for it; busy: the paused ones where one of its tasks still runs.
   project: string, machines?: string[], paused?: string[], busy?: string[], name: string, coordinatorName?: string, label?: string, color?: ProjectColor, main?: boolean, git?: false, agent?: CoordinatorAgent, template?: string, ran?: CoordinatorAgent, terminal?: string
+  // Never started, but a wake may start it (pmCoordinatorRest.ts).
+  startable?: boolean
   // undelivered: its first message never reached its session, and why (Send again).
   undelivered?: { why: string, at: number }
   // proposal: the change waiting for the user, as a person reads it too (template: the
@@ -128,11 +150,12 @@ export interface CoordinatorView {
   skips?: WakeSkip[], started?: { task: string, title: string, at: number }[], pace?: PaceGauge
   // A workspace's coordinator (workspace.ts): its tab group, its members and their tasks at work or waiting for the user.
   workspace?: WorkspaceView
-  // Any other project's coordinator: its tasks at work or waiting for the user, when any (the ACT filter).
+  // Any other project's coordinator: its tasks at work or waiting for the user, when any.
   work?: WorkCounts
 }
 // Tasks at work (stalled ones too), and the ids of those waiting for the user; needsPerson: those of them
 // that keep waiting while their agent works (needsPerson in board.ts), when any.
+// A parked task (park.ts) runs no agent: it is not working.
 export interface WorkCounts { working: number, waiting: string[], needsPerson?: string[] }
 export interface WorkspaceView extends WorkCounts { group?: string, members: ({ key: string, name: string, label?: string, color?: ProjectColor } & WorkCounts)[] }
 
@@ -142,7 +165,7 @@ export const workCounts = (tasks: Task[], cards: Card[]): WorkCounts => {
   const waits = new Set(cards.filter(c => waitsOnYou(c)).map(c => c.id))
   const waiting = tasks.filter(t => waits.has(t.id)).map(t => t.id)
   const person = new Set(cards.filter(c => waits.has(c.id) && needsPerson(c)).map(c => c.id)), urgent = waiting.filter(id => person.has(id))
-  return { working: tasks.filter(t => !waits.has(t.id) && ['working', 'stalled'].includes(taskStatus(t))).length, waiting, ...(urgent.length ? { needsPerson: urgent } : {}) }
+  return { working: tasks.filter(t => !t.parked && !waits.has(t.id) && ['working', 'stalled'].includes(taskStatus(t))).length, waiting, ...(urgent.length ? { needsPerson: urgent } : {}) }
 }
 
 // The counts as the client sees them: a waiting task whose agent works (`working`, from the live panes)
@@ -150,6 +173,14 @@ export const workCounts = (tasks: Task[], cards: Card[]): WorkCounts => {
 export const liveCounts = (c: WorkCounts, working: (id: string) => boolean): WorkCounts => {
   const waiting = c.waiting.filter(id => !working(id) || !!c.needsPerson?.includes(id))
   return { working: c.working + c.waiting.length - waiting.length, waiting }
+}
+
+// The counts with their waiting tasks read from the live Tasks to review list (`handle`, GET /api/pm/handle,
+// the same waitsOnYou rule), those of the projects `keys`: a task leaving it, or a new one waiting,
+// changes "n need you" in the same update, not at the coordinators' next read.
+export const handleCounts = (c: WorkCounts | undefined, keys: string[], handle: Pick<ToHandle, 'id' | 'project' | 'needsPerson'>[]): WorkCounts => {
+  const mine = handle.filter(x => keys.includes(x.project)), person = mine.filter(x => x.needsPerson).map(x => x.id)
+  return { working: c?.working ?? 0, waiting: mine.map(x => x.id), ...(person.length ? { needsPerson: person } : {}) }
 }
 
 // The sidebar's workspace row: its members (in the order they were added), each
@@ -194,6 +225,7 @@ export type Command =
   | { name: 'task start', task: string, on?: string }
   | { name: 'task check', task: string }
   | { name: 'task stop', task: string, reason: string, forRoom?: true }
+  | { name: 'task move', task: string, to: string, reason: string } | { name: 'task move', task: string, back: true, reason: string }
   | { name: 'task remove', task: string, reason: string }
   | { name: 'task archive', task: string, userSaid: string, reason?: string }
   | { name: 'task order', task: string, tasks: string[] } // task: the first, for its project
@@ -223,7 +255,7 @@ export const COMMANDS: { usage: string, does: string }[] = [
   { usage: 'task link <task> <url> --label <label>', does: 'a link on the card (PR, ticket, pipeline)' },
   { usage: 'step done <task> [--link <url>]', does: 'end the task\'s current step when you hold it (holder: coordinator)' },
   { usage: 'step wait <task> (--for <duration> | --until-user) --reason "<one sentence>"', does: 'when a recheck of a step you hold finds nothing new, postpone the next one: --for sets it (30m, 2h, up to 1d), --until-user stops rechecks until the user writes to you or acts on the task. Without it, each recheck with no news doubles the next interval, up to 1h; any news on the task starts it over. Written to the task\'s log' },
-  { usage: 'step done <task> --user-said "<their words>"', does: 'end a step that waits for the user, with the user\'s own words; only in a turn that comes from the user' },
+  { usage: 'step done <task> --user-said "<their words>"', does: 'end a step that waits for the user, with the user\'s own words; only in a turn that comes from the user. Also when the user asks to end a pipeline watch that is only polling (a deploy that will not finish): the watch ends and the task is done, as the sheet\'s Mark done does; no task stop needed. Refused while a merge, a push or a PR runs' },
   { usage: 'step back <task> "<what to change>" --user-said "<their words>"', does: 'send a step that waits for the user (a visual merge in Tasks to review) back to the worker, as the sheet\'s Send back does: the approval drops, the worker gets what to change and redoes the screenshots it touches, and the task leaves Tasks to review until its next review is done; only in a turn that comes from the user' },
   { usage: 'task decide <task> <choice> --reason "<one sentence>"', does: 'after N send-backs, pick one of the engine\'s options. Also pass when each remaining finding contradicts a spec change recorded on the task (task edit, task note, tell --spec), the reason citing it (its date YYYY-MM-DD or its words); never before a merge only the user may do nor on a critical finding with proof. Written to the task\'s log: tell the user in your next message' },
   { usage: 'ack <wake> [<wake>…]', does: 'say you handled a wake (each wake ends with its id); unacked, it comes back once, then the user is told' },
@@ -234,13 +266,14 @@ export const COMMANDS: { usage: string, does: string }[] = [
   { usage: 'automation propose [<automation>] [--remove] < automation.json', does: 'propose a new automation (no id), a change to one (its id) or its removal (--remove, no input); only in a turn that comes from the user. The JSON: {"name", "prompt" (the task\'s description), "type"? (a task type, else the first), "schedule" (every 2h, daily 09:00, mon,thu 09:00 or a cron) or "event" (added, approval, review-failed, failed, needs-you, merged) with "filter"? (a title glob: docs*)}. The user accepts or refuses it from a card in your reply and in the project\'s Automations tab; an accepted new one starts switched on, and the user alone switches one on or off' },
   { usage: 'task start <task> [--on <machine>]', does: 'start a task to do, or one stopped on a failure again, or continue a stopped one (in a wake, only twice); in a turn of the user at any time, past the autopilot\'s limits and hours (the output says when: "started; past the autopilot\'s limit of 3 at once"; the start still counts in them), in a wake only with the autopilot on, within its limits and hours; a task with "after" waits until those tasks are done (the engine then starts it itself). --on picks one of the machines the project allows, by its name, for a task never started (default: the project\'s own); it is refused while that machine is not ready, with what fails there; while it is offline the task goes to another allowed machine that fits, else waits for it. A started task always goes back to its own machine' },
   { usage: 'task check <task>', does: 'read the task\'s PR on GitHub now, for a task at its merge step or archived with a PR: merged, its merge step ends as merged and the task goes on; open, why it waits; closed without a merge, said (the user may archive it). At any time, when the user asks to unblock a task' },
-  { usage: 'task stop <task> [--for-room] --reason "<one sentence>" | --archive --user-said "<their words>"', does: 'end the task\'s agent; its worktree, branch and work stay, and it waits for the user (or your `task start` to continue it): a stop lands in the user\'s Tasks to review, so never use it to defer work ("do X after Y": `task edit X --after Y` instead); in a turn of the user at any time, in a wake only a task your autopilot started. --for-room only frees its machine, for any task at its worker\'s step whose worker is a Claude agent (its conversation is taken up again), in a turn of the user or a wake: the task is paused (its card says it waits for room), it asks the user nothing, and the engine continues it in the same worktree and conversation once that machine has room, before any new task starts there, in board order' },
+  { usage: 'task stop <task> [--for-room] --reason "<one sentence>" | --archive --user-said "<their words>"', does: 'end the task\'s agent; its worktree, branch and work stay, and it waits for the user (or your `task start` to continue it): a stop lands in the user\'s Tasks to review, so never use it to defer work ("do X after Y": `task edit X --after Y` instead); in a turn of the user at any time, in a wake only a task your autopilot started. --for-room only frees its machine, for any task at its worker\'s step whose worker is a Claude or omp agent (its conversation is taken up again; omp once it has replied), in a turn of the user or a wake: the task is paused (its card says it waits for room), it asks the user nothing, and the engine continues it in the same worktree and conversation once that machine has room, before any new task starts there, in board order' },
   { usage: 'task archive <task> --user-said "<their words>" [--reason "<one sentence>"]', does: 'archive a task when the user asks to drop or abandon it, as the sheet\'s Archive does: its agent ends (task stop <task> --archive --user-said "<their words>" is the same for a running task), its worktree is removed, its branch kept, nothing merged; only in a turn that comes from the user, never on your own initiative; refused while other tasks wait for it (after, merge after); written to the task\'s log with their words' },
+  { usage: 'task move <task> --to <machine> | --back --reason "<one sentence>"', does: `move a started task to another machine the project allows, by its name, as the user's “Move to…” in its sheet does: that machine is checked first (refused while it is not ready, nothing touched), then its agent ends, its uncommitted work is committed (WIP) and pushed, and it goes on there, in its conversation for a Claude or omp worker (the answer says when the agent starts fresh with a handover note instead). Files git ignores (.env…) stay behind, named in its log; if a step fails, it goes on where it was. Only at its worker's step. In a turn of the user at any time; in a wake only with the autopilot on, a task at work that waits for nobody, to a machine that has room, at most ${MOVES_PER_STEP} times per task and step. Written to the task's log with your name and the reason. The engine itself never moves a started task. --back, only in a turn of the user who says the other machine's agent is gone: a move that waits (its target out of reach) ends, the task goes back to the machine it came from, as the sheet's “Go back to” does` },
   { usage: 'task remove <task> --reason "<one sentence>"', does: 'remove a task never started (a duplicate, one no longer needed) from the board; refused while other tasks wait for it (after); written to the project\'s log; in a turn of the user at any time, in a wake only a task your autopilot added' },
   { usage: 'task order <task> [<task>…]', does: 'put these tasks first in their column (To do, Your turn…), in this order; the others keep their order after them. Keep the board busy starts to-do tasks in board order, and the merge queue takes approved merges in it. A done task is refused. In a turn of the user at any time, in a wake only with the autopilot on; written to the project\'s log' },
-  { usage: 'task edit <task> [--title "<text>"] [--description "<text>"] [--after <task>,<task>] [--merge-after <task>,<task>] [--context <member>,<member>|all|none] [--agent <agent>] [--model <model>] [--review-agent <agent>] [--review-model <model>] [--effort low|medium|high|max] [--review-effort low|medium|high|max] --reason "<one sentence>"', does: 'change the task\'s title or description when the user changes direction; only in a turn that comes from the user. Written to the task\'s log with the reason and a short diff; its running agent is told at once, and the worker and the reviewer read the new spec from their next step or round. --after alone changes the tasks it starts after ("" for none), for a task not started yet: tasks of its project or workspace (and, of a project you reach in Other projects, a task of that project or of yours), never a cycle; in a wake only with the autopilot on. On a started task stopped at its worker\'s step, --after (at least one task) parks it: it leaves the user\'s lists, waits for those tasks and goes on in the same conversation once they are done; refused for a working task, one waiting on an agent\'s question or a permission, one stopped at another step (the review), and, in a wake, one the user stopped. --merge-after alone changes the tasks its PR merges after ("" for none), for a task not done yet, under the same rules. --context alone changes the read-only context folders its agents get from their next start ("" puts back its task type\'s; none, all or members: see task add), for a task not done yet, under the same rules as --after. --agent, --model, --review-agent, --review-model, --effort and --review-effort alone change the agent, the model or the reasoning effort of its worker or its reviewer (see task add; "" puts back the workflow\'s), for a task not started yet or one stopped at its worker\'s step, refused while it works: a stopped one\'s next start (task start) runs the new agent in the same worktree, in a new conversation, told that the earlier agent\'s work is there' },
+  { usage: 'task edit <task> [--title "<text>"] [--description "<text>"] [--after <task>,<task>] [--merge-after <task>,<task>] [--context <member>,<member>|all|none] [--agent <agent>] [--model <model>] [--review-agent <agent>] [--review-model <model>] [--fallback-agent <agent> --fallback-model <model>] [--effort low|medium|high|max] [--review-effort low|medium|high|max] --reason "<one sentence>"', does: 'change the task\'s title or description when the user changes direction; only in a turn that comes from the user. Written to the task\'s log with the reason and a short diff; its running agent is told at once, and the worker and the reviewer read the new spec from their next step or round. --after alone changes the tasks it starts after ("" for none), for a task not started yet: tasks of its project or workspace (and, of a project you reach in Other projects, a task of that project or of yours), never a cycle; in a wake only with the autopilot on. On a started task stopped at its worker\'s step, --after (at least one task) parks it: it leaves the user\'s lists, waits for those tasks and goes on in the same conversation once they are done; refused for a working task, one waiting on an agent\'s question or a permission, one stopped at another step (the review), and, in a wake, one the user stopped. --merge-after alone changes the tasks its PR merges after ("" for none), for a task not done yet, under the same rules. --context alone changes the read-only context folders its agents get from their next start ("" puts back its task type\'s; none, all or members: see task add), for a task not done yet, under the same rules as --after. --agent, --model, --review-agent, --review-model, --fallback-agent, --fallback-model, --effort and --review-effort alone change the agent, the model or the reasoning effort of its worker, its fallback worker or its reviewer (see task add; "" puts back the workflow\'s), for a task not started yet or one stopped at its worker\'s step, refused while it works: a stopped one\'s next start (task start) runs the new agent in the same worktree, in a new conversation, told that the earlier agent\'s work is there' },
   { usage: 'task note <task> "<text>"', does: `add a dated spec change to the task, under its description; only in a turn that comes from the user. The worker\'s and the reviewer\'s instructions give every note, newest last, with the rule "${SPEC_RULE}"; its running agent is told at once` },
-  { usage: 'task add "<title>" --type <type> [--after <task>,<task>] [--merge-after <task>,<task>] [--description "<text>"] [--weight light|standard|heavy] [--files <path>,<path>] [--from-branch <branch>] [--feature <feature> [--refs T010,T011]] [--context <member>,<member>|all|none] [--agent <agent>] [--model <model>] [--review-agent <agent>] [--review-model <model>] [--effort low|medium|high|max] [--review-effort low|medium|high|max] [--project <KEY>]', does: 'add a task to do; in a turn of the user at any time, in a wake only with the autopilot on; with --after, the engine starts it once those tasks are done: tasks of its project or workspace (and, of a project you reach in Other projects, a task of that project or of yours), never a cycle. --weight says what it needs of a machine (light: docs, a study; standard: tests and typecheck; heavy: a build, e2e, screenshots); left out, it comes from its task type and steps (show gives it). --files: the files or folders it will change, so that its start waits behind a started task that touches them. --from-branch: an existing branch its worker continues (a v2 task\'s), when the remote still has it at its start; else it starts from the base. --feature: a sub-task of one of the workspace\'s features (--after may then name tasks of its other projects). --refs: the plan lines (T010, T011 of the feature\'s tasks.md) it covers, for a feature split with a plan file; wherdr ticks them once the task is done. --merge-after: its PR merges only once those tasks are done (their whole workflow), the same tasks as --after; it waits out of line in the merge queue meanwhile. --context: read-only snapshots, at their base branch, of other members of the task\'s workspace, which its worker and reviewer may read ("cite path:line"): member keys (PAY,WEB), all (every other member) or none (none, whatever its task type says); only for a member project of a workspace; a member without a clone on the task\'s machine is skipped. --agent, --review-agent: the agent of its worker, of its reviewer: claude, codex, omp, opencode or a named agent of Settings › Agents (omp-api); it wins over its task type\'s and the project\'s prefs, and an unknown name is refused. Its model is the workflow\'s for that program (prefs.models.codex when the workflow\'s model was set for another program), or --model, --review-model; a model of another program\'s family (sonnet for codex) is refused. --effort, --review-effort: how hard its worker, its reviewer thinks, low, medium, high or max (else the workflow\'s prefs.effort, prefs.reviewEffort, else the program\'s default): high or max for delicate work (locks, data loss) or when the user asks to spend the account\'s quota fast before its reset, low for small text fixes' },
+  { usage: 'task add "<title>" --type <type> [--after <task>,<task>] [--merge-after <task>,<task>] [--description "<text>"] [--weight light|standard|heavy] [--files <path>,<path>] [--from-branch <branch>] [--feature <feature> [--refs T010,T011]] [--context <member>,<member>|all|none] [--agent <agent>] [--model <model>] [--review-agent <agent>] [--review-model <model>] [--fallback-agent <agent> --fallback-model <model>] [--effort low|medium|high|max] [--review-effort low|medium|high|max] [--project <KEY>]', does: 'add a task to do; in a turn of the user at any time, in a wake only with the autopilot on; with --after, the engine starts it once those tasks are done: tasks of its project or workspace (and, of a project you reach in Other projects, a task of that project or of yours), never a cycle. --weight says what it needs of a machine (light: docs, a study; standard: tests and typecheck; heavy: a build, e2e, screenshots); left out, it comes from its task type and steps (show gives it). --files: the files or folders it will change, so that its start waits behind a started task that touches them. --from-branch: an existing branch its worker continues (a v2 task\'s), when the remote still has it at its start; else it starts from the base. --feature: a sub-task of one of the workspace\'s features (--after may then name tasks of its other projects). --refs: the plan lines (T010, T011 of the feature\'s tasks.md) it covers, for a feature split with a plan file; wherdr ticks them once the task is done. --merge-after: its PR merges only once those tasks are done (their whole workflow), the same tasks as --after; it waits out of line in the merge queue meanwhile. --context: read-only snapshots, at their base branch, of other members of the task\'s workspace, which its worker and reviewer may read ("cite path:line"): member keys (PAY,WEB), all (every other member) or none (none, whatever its task type says); only for a member project of a workspace; a member without a clone on the task\'s machine is skipped. --agent, --review-agent: the agent of its worker, of its reviewer: claude, codex, omp, opencode, gemini or a named agent of Settings › Agents (omp-api); it wins over its task type\'s and the project\'s prefs, and an unknown name is refused. Its model is the workflow\'s for that program (prefs.models.codex when the workflow\'s model was set for another program), or --model, --review-model; a model of another program\'s family (sonnet for codex) is refused. --fallback-agent with --fallback-model: the worker started instead when the worker\'s account is out of quota on its machine, at its start or when it hits its usage limit mid-step (then once per step, in the same worktree, told the earlier work is there); the pair goes together (from the task or the workflow), under the reviewer\'s rules against the worker (another model, or same). --effort, --review-effort: how hard its worker, its reviewer thinks, low, medium, high or max (else the workflow\'s prefs.effort, prefs.reviewEffort, else the program\'s default): high or max for delicate work (locks, data loss) or when the user asks to spend the account\'s quota fast before its reset, low for small text fixes' },
   { usage: 'report back <task> "<what to fix>"', does: 'on a problem the user reported: send their step back to the worker with precise fixes, and close the report' },
   { usage: 'report close <task> "<what you did>"', does: 'close a problem the user reported once handled (you told the agent, added a follow-up task, or it is fine); the merge it blocked is free again' },
   { usage: 'tell <task> "<text>" [--to worker|reviewer] [--spec] [--fix base|ci|machine|stall --reason "<one sentence>"]', does: `a message to one of the task\'s agents: the one that holds its current step, else (a step held by nobody or by you: pr, merge, a user step) its worker; --to picks it. The answer says which agent got it. --spec also records it as a spec note (task note), so that the reviewer reviews against it; only in a turn that comes from the user. In a wake, only to answer its question, or with --fix to unblock a mechanical block (${FIX_KINDS.map(k => `${k}: ${FIX_TEXT[k]}`).join('; ')}): a worker that was let go or has ended starts again with your message, a reviewer not running at the review step starts the review again; with the autopilot on, a task of your project, at most ${FIXES_PER_STEP} times per task and step, written to its log with the reason; past that, tell the user. A permission request is always the user\'s` },
@@ -263,16 +296,16 @@ const AGENT_ROLES: AgentRole[] = ['worker', 'reviewer']
 // Which of a task's agents `tell` reaches: --to, else the holder of its current
 // step when that is an agent, else its worker (a step held by nobody or by the
 // coordinator: pr, merge, a user step; the latest agent there is often the
-// reviewer, who has nothing to change). run: its latest run of that role, if
+// reviewer, who has nothing to change). run: its run of that role (taskRun), if
 // still running; released: a worker the engine let go while the task waited
 // for the user (release.ts), started again with the message.
 // fix: a mechanical fix also starts again, at any step, a worker that ended
 // however it ended (a crash, a machine problem, a stop), as long as its
 // worktree is there (worktree false: removed); and a reviewer not running at
 // its step (review: the review starts again, pmWatchdog.ts).
-export function tellTarget(runs: Run[], task: string, holder: Holder | undefined, to?: AgentRole, fix = false, worktree = true) {
+export function tellTarget(runs: Run[], task: Pick<Task, 'id' | 'run'>, holder: Holder | undefined, to?: AgentRole, fix = false, worktree = true) {
   const role = to ?? (holder === 'reviewer' ? 'reviewer' : 'worker')
-  const last = runs.filter(r => r.task === task && r.role === role).sort((a, b) => b.startedAt - a.startedAt)[0]
+  const last = taskRun(runs, task, role)
   const run = last?.state !== 'ended' && last?.terminal ? last : undefined
   return { role, run, released: !run && role === 'worker' && !!last && (wasReleased(last) || (fix && worktree)), review: !run && role === 'reviewer' && fix && holder === 'reviewer' }
 }
@@ -311,7 +344,7 @@ function parseWords(argv: unknown): Command | { error: string } {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string
     if (!a.startsWith('--')) { words.push(a); continue }
-    if (a === '--spec' || a === '--archived' || a === '--remove' || a === '--until-user' || a === '--refresh' || a === '--for-room' || a === '--archive' || a === '--anyway') { flags[a.slice(2)] = 'yes'; continue } // the options without a value
+    if (a === '--spec' || a === '--archived' || a === '--remove' || a === '--until-user' || a === '--refresh' || a === '--for-room' || a === '--archive' || a === '--anyway' || a === '--back') { flags[a.slice(2)] = 'yes'; continue } // the options without a value
     const v = argv[i + 1] as string | undefined
     if (v === undefined) return { error: `${a} needs a value` }
     flags[a.slice(2)] = v
@@ -325,7 +358,7 @@ function parseWords(argv: unknown): Command | { error: string } {
   const verb = [w0, w1].join(' '), task = w2 ?? ''
   const usage = (u: string) => ({ error: `usage: wherdr pm ${COMMANDS.find(c => c.usage.startsWith(u))!.usage}` })
   const known = (...k: string[]) => Object.keys(flags).find(f => !k.includes(f))
-  const extra = known('project', ...({ 'tell': ['to', 'fix', 'reason', 'spec'], 'task edit': ['title', 'description', 'after', 'merge-after', 'context', 'agent', 'model', 'review-agent', 'review-model', 'effort', 'review-effort', 'reason'], 'read': ['to', 'lines'], 'pr merge': ['user-said', 'method'], 'task link': ['label'], 'step done': ['user-said', 'link'], 'step back': ['user-said'], 'step wait': ['for', 'until-user', 'reason'], 'task decide': ['reason'], 'task stop': ['reason', 'for-room', 'archive', 'user-said'], 'task archive': ['user-said', 'reason'], 'task remove': ['reason'], 'task add': ['type', 'after', 'merge-after', 'description', 'weight', 'files', 'from-branch', 'feature', 'refs', 'context', 'agent', 'model', 'review-agent', 'review-model', 'effort', 'review-effort'], 'feature add': ['description'], 'feature split': ['from'], 'feature close': ['reason', 'anyway'], 'task start': ['on'], 'list': ['archived'], 'automation propose': ['remove'], 'incidents': ['since'], 'ui open': ['target'], 'map set': ['does', 'talks', 'used-by'], 'map list': ['refresh'] }[w0 === 'tell' || w0 === 'read' || w0 === 'incidents' || w0 === 'list' ? w0 : verb] ?? []))
+  const extra = known('project', ...({ 'tell': ['to', 'fix', 'reason', 'spec'], 'task edit': ['title', 'description', 'after', 'merge-after', 'context', 'agent', 'model', 'review-agent', 'review-model', 'fallback-agent', 'fallback-model', 'effort', 'review-effort', 'reason'], 'read': ['to', 'lines'], 'pr merge': ['user-said', 'method'], 'task link': ['label'], 'step done': ['user-said', 'link'], 'step back': ['user-said'], 'step wait': ['for', 'until-user', 'reason'], 'task decide': ['reason'], 'task stop': ['reason', 'for-room', 'archive', 'user-said'], 'task archive': ['user-said', 'reason'], 'task move': ['to', 'back', 'reason'], 'task remove': ['reason'], 'task add': ['type', 'after', 'merge-after', 'description', 'weight', 'files', 'from-branch', 'feature', 'refs', 'context', 'agent', 'model', 'review-agent', 'review-model', 'fallback-agent', 'fallback-model', 'effort', 'review-effort'], 'feature add': ['description'], 'feature split': ['from'], 'feature close': ['reason', 'anyway'], 'task start': ['on'], 'list': ['archived'], 'automation propose': ['remove'], 'incidents': ['since'], 'ui open': ['target'], 'map set': ['does', 'talks', 'used-by'], 'map list': ['refresh'] }[w0 === 'tell' || w0 === 'read' || w0 === 'incidents' || w0 === 'list' ? w0 : verb] ?? []))
   if (extra) return { error: `unknown option --${extra}` }
   if (w0 === 'map') return parseMap(words.slice(1), flags)
   if (w0 === 'repo') return parseRepo(words.slice(1))
@@ -441,6 +474,12 @@ function parseWords(argv: unknown): Command | { error: string } {
     if (reason && (reason.length > 300 || reason.includes('\n'))) return { error: '--reason is one sentence (300 characters at most)' }
     return { name: 'task archive', task, userSaid: said.slice(0, 500), ...(reason ? { reason } : {}) }
   }
+  if (verb === 'task move') {
+    const reason = (flags.reason ?? '').trim(), to = flags.to?.trim()
+    if (!TASK_RE.test(task) || w3 || !reason || !to === !flags.back) return usage(verb)
+    if (reason.length > 300 || reason.includes('\n')) return { error: '--reason is one sentence (300 characters at most)' }
+    return to ? { name: verb, task, to, reason } : { name: verb, task, back: true, reason }
+  }
   if (verb === 'task stop' || verb === 'task remove') {
     if (flags['user-said'] !== undefined) return { error: '--user-said goes with task stop --archive' }
     const reason = (flags.reason ?? '').trim()
@@ -479,16 +518,16 @@ function parseWords(argv: unknown): Command | { error: string } {
   return { name: verb, task, choice, reason }
 }
 
-// --agent, --model, --review-agent, --review-model, --effort and --review-effort
+// --agent, --model, --review-agent, --review-model, --fallback-agent, --fallback-model, --effort and --review-effort
 // of task add and task edit: a program or a named agent's name, a model name, a
 // reasoning effort level, kept in the task's prefs
 // (they win over its task type's and project's). Whether the name exists, and
 // whether the model fits the agent's program, is checked by the server; ""
 // (task edit) puts back the workflow's.
-type TaskAgentPrefs = Pick<Prefs, 'agent' | 'model' | 'reviewAgent' | 'reviewModel' | 'effort' | 'reviewEffort'>
+type TaskAgentPrefs = Pick<Prefs, 'agent' | 'model' | 'reviewAgent' | 'reviewModel' | 'fallbackAgent' | 'fallbackModel' | 'effort' | 'reviewEffort'>
 // How task edit's log line names each one.
-export const PREF_WORDS: Record<keyof TaskAgentPrefs, string> = { agent: 'worker', model: 'worker model', reviewAgent: 'reviewer', reviewModel: 'reviewer model', effort: 'worker effort', reviewEffort: 'reviewer effort' }
-const AGENT_FLAGS = [['agent', 'agent'], ['model', 'model'], ['review-agent', 'reviewAgent'], ['review-model', 'reviewModel'], ['effort', 'effort'], ['review-effort', 'reviewEffort']] as const
+export const PREF_WORDS: Record<keyof TaskAgentPrefs, string> = { agent: 'worker', model: 'worker model', reviewAgent: 'reviewer', reviewModel: 'reviewer model', fallbackAgent: 'fallback worker', fallbackModel: 'fallback worker model', effort: 'worker effort', reviewEffort: 'reviewer effort' }
+const AGENT_FLAGS = [['agent', 'agent'], ['model', 'model'], ['review-agent', 'reviewAgent'], ['review-model', 'reviewModel'], ['fallback-agent', 'fallbackAgent'], ['fallback-model', 'fallbackModel'], ['effort', 'effort'], ['review-effort', 'reviewEffort']] as const
 export function agentFlags(flags: Record<string, string>): TaskAgentPrefs | { error: string } {
   const out: TaskAgentPrefs = {}
   for (const [flag, k] of AGENT_FLAGS) {
@@ -525,10 +564,12 @@ export function templateEditRefusal(old: Template | null, next: Template, turn: 
 // `step done` → the engine's event, or why it is refused. --user-said ends a
 // step that waits for the user, only in a turn that comes from them; otherwise
 // the coordinator ends only a step it holds.
-export function stepDoneEvent(step: PlannedStep | undefined, cmd: { userSaid?: string, link?: string }, turn: Turn): StepEvent | { refused: string } {
+// polling: the step's pipeline.watch only polls (onlyPolling): the user's words close the task, as Mark done.
+export function stepDoneEvent(step: PlannedStep | undefined, cmd: { userSaid?: string, link?: string }, turn: Turn, polling = false): StepEvent | { refused: string } {
   if (!step) return { refused: 'The task has no current step' }
   if (cmd.userSaid !== undefined) {
     if (turn !== 'user') return { refused: '--user-said is only for a turn that comes from the user, not a wake' }
+    if (polling) return { kind: 'close' }
     if (step.ends !== 'user') return { refused: `Step "${step.id}" does not wait for the user` }
     return { kind: 'user' }
   }
@@ -635,7 +676,18 @@ export const OMP_COORDINATOR_ROLE = 'You are a wherdr coordinator, not a worker.
 // terminal it runs in, which is new at each start, so it would open a new one).
 // OpenCode: -m provider/model; -c takes up the last session of its folder
 // (verified on 1.19.6: not another folder's). Its guard is in its environment (coordinatorEnv).
-export function coordinatorArgs(program: CoordinatorProgram, folder: string, repo?: string, works = false, resume: boolean | string = false, model?: string): string[] {
+// Kilo: the same flags (7.11.3, read from its source, not run).
+// Gemini: -m, the repository with --include-directories, its policy file for a
+// project's coordinator, -r latest: the newest session of its folder (Gemini keeps them per folder).
+// A --policy replaces the user's policies folder (0.74.1, getPolicyDirectories), so
+// that folder (userPolicies, found on its machine) is passed again beside wherdr's.
+// Qwen: -m, --include-directories, its file-writing tools turned off for a project's
+// coordinator, -c: the newest session of its folder (0.32, sessions kept per folder).
+// Copilot: --model, the repository with --add-dir, its writes there denied for a project's
+// coordinator (a workspace's root covers its members), --resume=<id>: the session to take up
+// (resume, found by COPILOT_LAST_SESSION: its own --continue falls back to any folder's session).
+// Copilot reads AGENTS.md itself.
+export function coordinatorArgs(program: CoordinatorProgram, folder: string, repo?: string, works = false, resume: boolean | string = false, model?: string, userPolicies?: string): string[] {
   const m = model ? ['--model', model] : []
   if (program === 'claude') return ['claude', ...m, ...(resume ? ['--continue'] : []), ...(repo ? ['--add-dir', repo] : [])]
   if (program === 'codex') return ['codex', ...CODEX_NO_UPDATE, ...m, '-C', folder, ...(repo && works ? ['--add-dir', repo] : []), '-c', 'default_permissions="wherdr"', '-c', 'permissions.wherdr.extends=":workspace"', '-c', 'permissions.wherdr.network.enabled=true', ...(resume ? ['resume', '--last'] : [])]
@@ -643,29 +695,44 @@ export function coordinatorArgs(program: CoordinatorProgram, folder: string, rep
   if (program === 'cursor') return ['cursor-agent', '--trust', ...(resume ? ['--continue'] : [])]
   if (program === 'agy') return ['agy', ...(resume ? ['-c'] : [])]
   if (program === 'omp') return ['omp', ...m, ...(repo && !works ? ['--tools', OMP_COORDINATOR_TOOLS] : []), ...(repo ? ['--add-dir', repo] : []), ...(repo && !works ? ['--append-system-prompt', OMP_COORDINATOR_ROLE] : []), ...(resume ? [`--resume=${resume}`] : [])]
-  if (program === 'opencode') return ['opencode', ...(model ? ['-m', model] : []), ...(resume ? ['-c'] : [])]
+  if (program === 'opencode' || program === 'kilo') return [program, ...(model ? ['-m', model] : []), ...(resume ? ['-c'] : [])]
+  if (program === 'gemini') return ['gemini', ...(model ? ['-m', model] : []), ...(repo ? ['--include-directories', repo] : []), ...(repo && !works ? ['--policy', `${folder}/${GEMINI_POLICY}`, ...(userPolicies ? ['--policy', userPolicies] : [])] : []), ...(resume ? ['-r', 'latest'] : [])]
+  if (program === 'qwen') return ['qwen', ...(model ? ['-m', model] : []), ...(repo ? ['--include-directories', repo] : []), ...(repo && !works ? ['--exclude-tools', QWEN_NO_WRITE] : []), ...(resume ? ['-c'] : [])]
+  if (program === 'copilot') return ['copilot', ...m, ...(repo ? ['--add-dir', repo] : []), ...(repo && !works ? ['--deny-tool', `write(${repo.replace(/\/$/, '')}/**)`] : []), ...(typeof resume === 'string' ? [`--resume=${resume}`] : [])]
   return [program]
 }
-// What a coordinator's program needs in its environment beside wherdr's. OpenCode:
+const QWEN_NO_WRITE = 'write_file,edit,notebook_edit'
+// The id of Copilot's newest session (by its log's last write) started in folder $1, on the machine
+// that runs it; none: a new conversation. workspace.yaml holds its folder (`cwd: <path>`).
+export const COPILOT_LAST_SESSION = 'f=$(cd "$1" 2>/dev/null && pwd -P) || exit 0; d="${COPILOT_HOME:-$HOME/.copilot}/session-state"; ls -t "$d"/*/events.jsonl 2>/dev/null | while IFS= read -r l; do s=${l%/events.jsonl}; if grep -qxF -e "cwd: $f" -e "cwd: $1" "$s/workspace.yaml" 2>/dev/null; then printf %s "${s##*/}"; break; fi; done'
+// What a coordinator's program needs in its environment beside wherdr's. Gemini:
+// its trusted folders file (GEMINI_TRUST, written at its start). OpenCode:
 // no self-update; a project's coordinator has its edit permission denied (no edit
 // or write tool, as omp's list) and may read its repository without a prompt
-// (external_directory); a plain folder (works) is its to change.
-export function coordinatorEnv(program: CoordinatorProgram, repo?: string, works = false): Record<string, string> {
-  if (program !== 'opencode') return {}
+// (external_directory); a plain folder (works) is its to change. Kilo: the same
+// variables named KILO_, off any running `kilo daemon` (which would not read them).
+// Qwen: its startup update check skipped, as a worker's (QWEN_ENV). Copilot: no CLI or plugin
+// update, no telemetry (a worker's COPILOT_ENV, without its allow-all: the user answers its prompts).
+export function coordinatorEnv(program: CoordinatorProgram, repo?: string, works = false, folder?: string): Record<string, string> {
+  if (program === 'gemini' && folder) return { GEMINI_CLI_TRUSTED_FOLDERS_PATH: `${folder}/${GEMINI_TRUST}` }
+  if (program === 'qwen') return { ...QWEN_ENV }
+  if (program === 'copilot') return { COPILOT_AUTO_UPDATE: COPILOT_ENV.COPILOT_AUTO_UPDATE, COPILOT_TELEMETRY_DISABLED: COPILOT_ENV.COPILOT_TELEMETRY_DISABLED }
+  if (program !== 'opencode' && program !== 'kilo') return {}
   const dir = repo?.replace(/\/$/, '')
   const permission = { ...(dir && !works ? { edit: 'deny' } : {}), ...(dir ? { external_directory: { [dir]: 'allow', [`${dir}/*`]: 'allow' } } : {}) }
-  return { OPENCODE_DISABLE_AUTOUPDATE: '1', ...(dir ? { OPENCODE_PERMISSION: JSON.stringify(permission) } : {}) }
+  const p = program === 'kilo' ? 'KILO' : 'OPENCODE'
+  return { [`${p}_DISABLE_AUTOUPDATE`]: '1', ...(program === 'kilo' ? { KILO_NO_DAEMON: '1' } : {}), ...(dir ? { [`${p}_PERMISSION`]: JSON.stringify(permission) } : {}) }
 }
-// Claude, Codex, Devin, Cursor, Antigravity, omp and OpenCode can take up their last
-// conversation again. Alfred's AGENTS.md is rewritten at each start, so
-// resuming omp or OpenCode is safe for it.
-export const canResume = (program: CoordinatorProgram) => program === 'claude' || program === 'codex' || program === 'devin' || program === 'cursor' || program === 'agy' || program === 'omp' || program === 'opencode'
-// Claude, Codex, Devin, Antigravity and OpenCode (its --prompt), and omp for a project's coordinator,
+// Claude, Codex, Devin, Cursor, Antigravity, omp, OpenCode, Kilo, Gemini, Qwen and Copilot can take up their last
+// conversation again. Alfred's resume types no greeting (its start prompt is for a new conversation) and its
+// AGENTS.md is rewritten at each start, so resuming omp, OpenCode, Gemini, Qwen or Copilot is safe for it.
+export const canResume = (program: CoordinatorProgram) => program === 'claude' || program === 'codex' || program === 'devin' || program === 'cursor' || program === 'agy' || program === 'omp' || program === 'opencode' || program === 'kilo' || program === 'gemini' || program === 'qwen' || program === 'copilot'
+// Claude, Codex, Devin, Antigravity, OpenCode and Kilo (--prompt), Gemini, Qwen and Copilot (-i), and omp for a project's coordinator,
 // take the first message as an argument; the others (Alfred on omp too) get it
 // typed once they are ready.
-export const promptAsArg = (program: CoordinatorProgram, key: string) => program === 'claude' || program === 'codex' || program === 'devin' || program === 'agy' || program === 'opencode' || (program === 'omp' && key !== MAIN)
-// The flag a program's command-line first message follows (Devin's `--`, Antigravity's `-i`, OpenCode's `--prompt`).
-export const PROMPT_ARG_FLAG: Partial<Record<CoordinatorProgram, string>> = { devin: '--', agy: '-i', opencode: '--prompt' }
+export const promptAsArg = (program: CoordinatorProgram, key: string) => program === 'claude' || program === 'codex' || program === 'devin' || program === 'agy' || program === 'opencode' || program === 'kilo' || program === 'gemini' || program === 'qwen' || program === 'copilot' || (program === 'omp' && key !== MAIN)
+// The flag a program's command-line first message follows (Devin's `--`, Antigravity/Gemini/Qwen/Copilot's `-i`, OpenCode/Kilo's `--prompt`).
+export const PROMPT_ARG_FLAG: Partial<Record<CoordinatorProgram, string>> = { devin: '--', agy: '-i', opencode: '--prompt', kilo: '--prompt', gemini: '-i', qwen: '-i', copilot: '-i' }
 // Antigravity loads no file by itself outside a git worktree (its home has
 // none): the line its start prompt begins with tells it to read its role file.
 export const PROMPT_LEAD: Partial<Record<CoordinatorProgram, string>> = { agy: "First read this folder's AGENTS.md: it is your role file." }
@@ -675,7 +742,9 @@ export const PROMPT_LEAD: Partial<Record<CoordinatorProgram, string>> = { agy: "
 export const promptArgOnResume = (program: CoordinatorProgram) => program === 'devin' || program === 'agy'
 // A command line with its first message as the last argument. Claude's
 // --add-dir takes every word after it as a folder (`--add-dir <directories...>`),
-// the message included: `--` ends its options first. OpenCode takes it with --prompt.
+// the message included: `--` ends its options first. OpenCode takes it with --prompt,
+// Gemini, Qwen and Copilot with -i, which stays interactive (their --include-directories and
+// Copilot's --deny-tool take a list too).
 export const withFirstMessage = (program: CoordinatorProgram, argv: string[], message: string): string[] =>
   [...argv, ...(program === 'claude' && argv.includes('--add-dir') ? ['--'] : []), ...(PROMPT_ARG_FLAG[program] ? [PROMPT_ARG_FLAG[program]!] : []), message]
 
@@ -786,7 +855,7 @@ export function coordinatorWake(plan: PlannedStep[], state: StepState, now: numb
 
 const stepLine = (s: PlannedStep) => `- ${s.id} (${s.column ?? s.id}): ${[
   `holder ${s.holder ?? 'none'}`, s.ends && `ends ${s.ends}`, s.userLabel && `button "${s.userLabel}"`, s.evidence?.length && `needs ${s.evidence.join(', ')}`,
-  s.action && `action ${s.action.kind} ${s.action.target ?? s.action.base ?? ''}`.trim(), s.guarded && 'guarded: only the user merges',
+  s.action && `action ${s.action.kind} ${s.action.target ?? s.action.base ?? ''}`.trim(), s.guarded && 'guarded: only the user merges', s.allowNoChange && 'may end with nothing to change',
   s.sendBack && `sends back to ${s.sendBack} (${s.rounds ?? 2} rounds)`, s.recheck && `recheck ${s.recheck}`, s.timeout && `timeout ${s.timeout}`,
 ].filter(Boolean).join(', ')}`
 
@@ -864,7 +933,7 @@ export function roleFiles(p: Project, t: Template | null, examples: Template[], 
     `What it cannot fix, a wake may unblock with \`tell --fix\` when the block is mechanical: ${FIX_KINDS.map(k => FIX_TEXT[k]).join(', ')}. With the autopilot on, at most ${FIXES_PER_STEP} times per task and step; then the block is the user's: tell them.`,
     ...(plain ? [''] : ['The engine also moves each started task through its steps: when the worker says it is done, it runs the next step (a PR, a reviewer of another model, a merge the branch rule allows) and sends a review\'s findings back to the worker. It starts a task with "after" once those tasks are done, and makes it wait for the user when one of them failed. It starts no other task: add the tasks your goal needs with `task add` (chain a follow-up with `--after`), and start the next one with `task start`.', '',
     '## Machines', '',
-    'The engine places each start on one of the machines the project allows (the user allows them in its settings), by the project\'s placement strategy, which the user sets (by default heavy work on the strongest that has room, light and standard work on the project\'s own machine when it has room). `autopilot show` gives the strategy, each machine and what it takes now. Leave placement to the engine; `task start <task> --on <machine>` picks one by its name when the user asks or a task needs that machine. A started task always stays on its machine (`show` gives it).',
+    'The engine places each start on one of the machines the project allows (the user allows them in its settings), by the project\'s placement strategy, which the user sets (by default heavy work on the strongest that has room, light and standard work on the project\'s own machine when it has room). `autopilot show` gives the strategy, each machine and what it takes now. Leave placement to the engine; `task start <task> --on <machine>` picks one by its name when the user asks or a task needs that machine. A started task stays on its machine (`show` gives it): the engine never moves it. The user moves it with “Move to…” in its sheet, and you with `task move <task> --to <machine>`, when the user asks or, in a wake, when that machine keeps it from going on (over its cap for long, about to go offline); it goes on there with its work and, for a Claude or omp worker, its conversation. When it only needs to wait for room, `task stop --for-room` is lighter.',
     'A task\'s weight says what it needs of a machine: light (docs, a study), standard (tests and typecheck), heavy (a build, e2e, screenshots). It comes from its task type and steps; set `task add --weight` only when the task differs from its type (a docs-only change in a type that takes screenshots: light).', '',
     '## Plans of this project\'s task types', '', `Workflow: ${isDefaultWorkflow(t) ? 'the minimal default, none accepted yet' : t ? `v${t.version ?? 1}${p.from ? `, copied from template ${p.from.template} v${p.from.version} (the original never changes it)` : ''}` : 'none'}`, `Working branch: ${p.base || 'none set'}`, '', ...plans]),
     ...rules,
@@ -873,6 +942,7 @@ export function roleFiles(p: Project, t: Template | null, examples: Template[], 
     'wherdr imposes no workflow: it knows ordered steps, who holds each (worker, reviewer, coordinator, none), how it ends (report, verdict, user, action), the proofs it needs (evidence) and the user\'s guards. What an agent must do is plain text in `instructions`.',
     `The project's working branch (set by the user in ${projectPlace(p.key, 'general', true)}) is where tasks start; a \`github.pr\`, \`git.land\` or \`git.verify-merged\` step without its own branch uses it, and \`{base}\` in any instructions becomes its name. Prefer these to a branch written in the workflow.`,
     'When the user says "after each task, create the PR with my Bitbucket tool, then wait until I say it is merged", write a worker step with that instruction and `evidence: ["link"]`, then a step `{ holder: "none", ends: "user", action: { kind: "git.verify-merged", target } }` (its badge and button say the user merges on their Git host, then presses "I merged it"). To have wherdr merge it on Bitbucket Cloud instead, the step is `{ holder: "none", ends: "action", action: { kind: "bitbucket.merge" } }` (a merge commit, once the builds of the PR are green; a protected base waits for the user; the machine needs BITBUCKET_TOKEN, or BITBUCKET_USERNAME and BITBUCKET_APP_PASSWORD). "Watch the deploy": when the pipeline can be polled, use the engine\'s `pipeline.watch` action (GitHub, or `source: "command"` for any CI with a CLI); it costs no model turn. Keep a step you hold (`holder: "coordinator", ends: "report", recheck: "5m"`) only for what needs judgment.',
+    'Tasks that sometimes find nothing to do (issues picked up by an automation, already fixed ones): `"allowNoChange": true` on the task type, or on one worker step, lets the worker end the task with "nothing to change" and its reason. The later steps that work on the branch or PR (git.push, github.pr, github.merge, bitbucket.merge, git.land, git.verify-merged, pipeline.watch) are then skipped; the others (reviews, a QA by the user, coordinator or worker steps) still run, and the task goes to Done without a PR or a merge; refused when its branch has commits.',
     'Read the project\'s workflow (`template show`), write the new one and run `template edit`: wherdr shows the user its diff as a card at the end of your reply, to accept or refuse there; `template show` tells you which. That card is enough: never open the Workflow tab (`ui open`) after a `template edit`, only when the user asks to see the current workflow. Examples to copy from:', '',
     ...examples.map(e => `\`\`\`json\n${JSON.stringify(e)}\n\`\`\``), '',
     '## A problem the user reports', '',
@@ -892,6 +962,7 @@ export function roleFiles(p: Project, t: Template | null, examples: Template[], 
     ...ROLE_POINTERS,
     '.claude/skills/wherdr-pm/SKILL.md': skill,
     '.claude/settings.json': `${JSON.stringify({ permissions: { deny } }, null, 2)}\n`,
+    [GEMINI_POLICY]: GEMINI_POLICY_TEXT,
     'bin/wherdr': WHERDR_SCRIPT,
   }
 }

@@ -1,0 +1,23 @@
+  > ask me
+  ? AskUserQuestion Ask user 1 question ←
+
+   Database
+
+   Which database should we use for the new reporting service that reads the event log?
+
+   ❯ 1. Postgres
+        Relational database
+     2. SQLite
+        File database
+     3. Type something...
+
+
+   ↑/↓: Navigate | Enter: Select | Esc: Cancel
+
+
+
+
+
+
+
+  ⠏ Waiting for user confirmation...

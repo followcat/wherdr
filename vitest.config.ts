@@ -38,6 +38,13 @@ export default defineConfig({
       },
       await defineVitestProject({
         server: { fs: { allow: [root, modules] } },
+        // Vitest externalizes the names in `builtinModules`; Node 22 leaves node:sqlite out of
+        // that list, so a component test that reads transcripts would not load there.
+        plugins: [{
+          name: 'external-node-sqlite',
+          enforce: 'pre',
+          resolveId: (id: string) => id === 'node:sqlite' ? { id, external: true } : undefined,
+        }],
         // Nuxt's app tsconfig given by path: without it, oxc looks up the
         // tsconfig of each test and .vue file, finds none that owns it here and
         // climbs past the repository, so a clone nested in another checkout

@@ -10,7 +10,7 @@ import { isTransient, prReady, type PrInfo } from './actions'
 import { isProtected, type ResolvedGuards } from './guards'
 import { NOT_PUSHED, mergeGoesOn } from './mergeQueue'
 import { DEFAULT_ROUNDS, waitsToMerge, type PlannedStep } from './steps'
-import type { Task } from './run'
+import { linkedMerge, type Task } from './run'
 import { blockOf } from './selfFix'
 
 export interface PrState extends PrInfo { mergeStateStatus?: string }
@@ -38,6 +38,7 @@ export type Move =
   | { kind: 'take-update' }
   | { kind: 'rerun-ci', checks: string[] }
   | { kind: 'ci-to-agent', checks: string[] }
+  | { kind: 'ci-to-user', checks: string[] }
   | { kind: 'merge', url: string, base: string }
 
 const RETRIED = ['git.push', 'github.pr', 'git.land']
@@ -114,9 +115,10 @@ export function nextMove(f: MechFacts): { move: Move, key: string } | undefined 
   if (step.ends === 'action' && !s.acting && s.yourTurn?.reason === 'action' && RETRIED.includes(step.action!.kind) && !step.guarded
     && isTransient(1, s.yourTurn.badge) && (s.tries?.[step.id] ?? 0) < 3)
     return pick(`retry:${step.id}:${s.tries?.[step.id] ?? 0}`, { kind: 'retry-action', step: step.id })
-  // The rest needs the task's open PR, at its commit, opened by an earlier step.
+  // The rest needs the task's open PR, at its commit, opened by an earlier step
+  // (its base is the step's), or by its worker and linked (its base is its own).
   const prStep = plan.slice(0, s.at).findLast(p => p.action?.kind === 'github.pr')
-  const base = prStep?.action?.base
+  const base = prStep?.action?.base ?? (linkedMerge(plan, s) ? pr?.baseRefName : undefined)
   if (!pr || !head || !base) return
   // The guards decide, a protected branch too (merge.protected: engine).
   // A merge step waiting for the user: watched while it waits; once the user
@@ -126,14 +128,17 @@ export function nextMove(f: MechFacts): { move: Move, key: string } | undefined 
   const held = (f.queue ?? 1) > 1 || !!f.queueOut
   const engineMerges = mergeGoesOn(step, s, guards, pr.baseRefName) && !(waits && s.catchUp) && !held
   // One per commit and merge attempt: a head reviewed again is merged on the step's next attempt.
-  const mergeKey = `merge:${head}${n > 1 ? `:${n}` : ''}`
+  // An approved merge refused for a mechanical reason (StepState.goesOn) tries again once the PR is ready, no new click.
+  const mergeKey = `merge:${head}${n > 1 ? `:${n}` : ''}${s.goesOn ? `:on${s.goesOn.n}` : ''}`
   const mergeMove = () => (engineMerges && (pr.merged || prReady(pr, head, step.action!.checks).ok)
     ? pick(mergeKey, { kind: 'merge', url: pr.url, base: pr.baseRefName })
     : undefined)
   // Merged on GitHub already, whatever its head: nothing to fix on it, the merge
-  // step records it, even after an attempt of its own that was refused, and
-  // even when the guard keeps that branch for the user (they merged it, or approved it).
-  const mergeStep = step.action?.kind === 'github.merge' && (step.ends === 'action' || (waits && !!s.approved))
+  // step records it, even after an attempt of its own that was refused, even
+  // when the guard keeps that branch for the user, and even before they approved
+  // it: whoever merged it, nothing is left to approve. A step that waited for the
+  // user's look stays in Tasks to review until they saw it (StepState.unseen).
+  const mergeStep = step.action?.kind === 'github.merge' && (step.ends === 'action' || waits)
   if (pr.merged) return mergeStep ? pick(`merged:${pr.url}`, { kind: 'merge', url: pr.url, base: pr.baseRefName }) : undefined
   // One catch-up at a time: run again once the agent committed its conflict resolution (a new head).
   if (waits && s.catchUp) {
@@ -171,13 +176,24 @@ export function nextMove(f: MechFacts): { move: Move, key: string } | undefined 
   // Run again once; red again after that, it goes to the agent.
   if (red.length && (red.every(c => INFRA.includes(c.conclusion || '')) || f.infra) && !done(`rerun:${head}`)) return pick(`rerun:${head}`, { kind: 'rerun-ci', checks: red.map(checkName) })
   if (red.length) {
-    // One send per commit, within the send-back rounds; past them, the user's.
-    const sent = Object.keys(task.mech ?? {}).filter(k => k.startsWith('red:')).length
-    return sent < DEFAULT_ROUNDS ? pick(`red:${head}`, { kind: 'ci-to-agent', checks: red.map(checkName) }) : undefined
+    // One send per commit, within the send-back rounds of this step (since it began);
+    // past them, the user's at the merge step (Tasks to review, where Try again is theirs), and the coordinator's (selfFix.ts).
+    // Their Try again refused on the same red checks keeps the approval (StepState.goesOn): handed to them again, never silent.
+    const sent = Object.entries(task.mech ?? {}).filter(([k, at]) => k.startsWith('red:') && at >= (s.since ?? 0)).length
+    const checks = red.map(checkName)
+    if (sent < DEFAULT_ROUNDS) return pick(`red:${head}`, { kind: 'ci-to-agent', checks })
+    return mergeStep ? pick(`red-out:${head}${s.goesOn ? `:${s.goesOn.at}` : ''}`, { kind: 'ci-to-user', checks }) : undefined
   }
   // A merge step the guards give the engine; any other waits for the user's gesture.
   return mergeMove()
 }
+
+// The user's turn once red CI is past the agent's rounds (pmMechanic.ts): the
+// reason on the card, Ask the agent to fix it or Try again (refusal.ts).
+export const redOutTurn = (checks: string[]) => ({
+  reason: 'action' as const, badge: `Checks failed (${checks.join(', ')})`,
+  error: `checks still failing after ${DEFAULT_ROUNDS} fixes by the agent: ${checks.join(', ')}`,
+})
 
 // What the agent is told when its CI is red.
 export const redCiText = (checks: string[], head: string) =>

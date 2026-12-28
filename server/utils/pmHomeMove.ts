@@ -93,7 +93,7 @@ async function moveHomeHeld(deps: Deps, key: unknown, machine: string, urls: Coo
     // What this move changed comes back: the Home (unless something else moved it since),
     // the record (the start issued a new token and dropped the old session), the old session.
     if ((await deps.store.project(p.key))?.machine === machine) await deps.store.setHome(p.key, old)
-    if (rec) await deps.store.saveCoordinator(rec)
+    if (rec) await deps.store.restoreCoordinator(rec)
     await paused?.resume()
     throw fail(running ? 'The coordinator did not start there' : 'Its role files were not written there', e)
   }

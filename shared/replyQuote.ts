@@ -12,23 +12,34 @@ export interface ReplyTarget {
 }
 
 // Readable text of a markdown message: without code tags, links, headings,
-// emphasis, and on a single line.
+// emphasis (markers at a word's edge only: `max_retry_count` stays), table
+// rules and cell bars, and on a single line.
 export function plainText(md: string): string {
   return String(md || '')
     .replace(/```[^\n]*\n?/g, ' ')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)/gm, '')
-    .replace(/(\*\*|__|\*|_|`|~~)/g, '')
+    .replace(/^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*$/gm, ' ')
+    .replace(/\|/g, ' ')
+    .replace(/`/g, '')
+    .replace(/(^|[^\w*~])(\*\*|__|\*|_|~~)(?=[^\s*_~])/g, '$1')
+    .replace(/([^\s*_~])(\*\*|__|\*|_|~~)(?=$|[^\w*~])/g, '$1')
     .replace(/[«»“”"]/g, '\'')
     .replace(/\s+/g, ' ')
     .trim()
 }
 
+// A cut never splits an emoji (a surrogate pair): half of one comes back from
+// the terminal as U+FFFD, and the excerpt then no longer matches its source.
+const low = (s: string, i: number) => /[\uDC00-\uDFFF]/.test(s[i] || '')
+export const sliceStart = (s: string, end: number) => s.slice(0, low(s, end) ? end - 1 : end)
+export const sliceEnd = (s: string, start: number) => s.slice(low(s, start) ? start + 1 : start)
+
 // Cuts at `max` characters at most, on a word end if possible, with "…".
 export function truncate(s: string, max: number): string {
   if (s.length <= max) return s
-  const cut = s.slice(0, Math.max(1, max - 1))
+  const cut = sliceStart(s, Math.max(1, max - 1))
   const space = cut.lastIndexOf(' ')
   return `${(space > max * 0.6 ? cut.slice(0, space) : cut).replace(/[\s,;:.]+$/, '')}…`
 }
@@ -40,7 +51,7 @@ export function truncateMiddle(s: string, max: number): string {
   const room = max - 2 // "… "
   const startLen = Math.ceil(room / 2)
   const start = truncate(s, startLen + 1).replace(/…$/, '')
-  let end = s.slice(s.length - (room - start.length))
+  let end = sliceEnd(s, s.length - (room - start.length))
   const space = end.indexOf(' ')
   if (space >= 0 && space < end.length * 0.4) end = end.slice(space + 1)
   return `${start}… ${end.replace(/^[\s,;:.]+/, '')}`

@@ -9,17 +9,21 @@ import { databaseSyncCtor, SQLITE_UNSUPPORTED, type DatabaseSyncCtor } from './s
 // file names the session of a process, so the session is picked from the
 // launch arguments, the folder, the start time and the terminal title.
 // Every rule returns null on empty, ambiguous or unknown input: never a guess.
+// Kilo Code (7.11.3) is an OpenCode fork with the same 1.x tables and flags,
+// renamed: `kilo`, ~/.local/share/kilo/kilo.db, KILO_DB, `kilo db`.
 
 export type OpencodeEnv = Record<string, string | undefined>
 
+export type OpencodeKind = 'opencode' | 'kilo'
+
 /** packages/core/src/database/database.ts path(), release channel. */
-export function opencodeDbPath(env: OpencodeEnv, home: string): string | null {
+export function opencodeDbPath(env: OpencodeEnv, home: string, kind: OpencodeKind = 'opencode'): string | null {
   const xdg = env.XDG_DATA_HOME?.trim()
   const base = xdg && path.isAbsolute(xdg) ? xdg : path.isAbsolute(home) ? path.join(home, '.local/share') : null
-  const override = env.OPENCODE_DB?.trim()
+  const override = env[kind === 'kilo' ? 'KILO_DB' : 'OPENCODE_DB']?.trim()
   if (override === ':memory:') return null
   if (override && path.isAbsolute(override)) return override
-  return base && path.join(base, 'opencode', override || 'opencode.db')
+  return base && path.join(base, kind, override || `${kind}.db`)
 }
 
 /** `-s/--session <id>` and `-c/--continue` (packages/opencode/src/cli/cmd/tui.ts). */
@@ -39,9 +43,15 @@ export function opencodeArgs(argv: string[]): { session: string | null, continue
 // past 40 characters to 37 plus "…", or `OpenCode` on the home screen and
 // while the session keeps its default title. A string: the shown title; '':
 // untitled or home; undefined: not an OpenCode title (turned off, or unknown).
+// Kilo's (packages/opencode/src/kilocode/cli/cmd/tui/terminal-title.ts): `Kilo CLI`
+// or `Kilo CLI | <title>`, cut past 40 to 37 plus "...", after a status icon
+// when title_icon is set; a cut one reads as OpenCode's cut (a title of exactly
+// 40 ending in "..." then matches none: no session, never a wrong one).
 export function opencodeScreenTitle(title: string | null | undefined): string | undefined {
   if (title == null) return undefined
   if (title === 'OpenCode') return ''
+  const kilo = /^(?:(?:[◔⚠✓]|💭|🔶|✅) )?Kilo CLI(?: \| (.+))?$/u.exec(title)
+  if (kilo) return !kilo[1] ? '' : kilo[1].length === 40 && kilo[1].endsWith('...') ? kilo[1].slice(0, 37) + '…' : kilo[1]
   return title.startsWith('OC | ') && title.length > 5 ? title.slice(5) : undefined
 }
 const DEFAULT_TITLE = /^(New session - |Child session - )\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
@@ -152,7 +162,7 @@ export function inlineSql(sql: string, params: (string | number)[]): string {
 
 // Remote reads run OpenCode's own binary over the machine's shell, so the
 // machine needs no sqlite3: the pane's executable when /proc names it, else
-// the one on PATH or in ~/.opencode/bin. `opencode db` opens the database as
+// the one on PATH ($5: opencode or kilo) or in ~/.opencode/bin. `opencode db` opens the database as
 // every OpenCode start does (migrations, a passive WAL checkpoint). OpenCode
 // 2.x has no `opencode db` (it reads `db` as a folder and refuses --format):
 // there the machine's python3 reads the database ($3) read-only, as
@@ -173,21 +183,21 @@ for attempt in range(2):
         print(json.dumps(rows)); sys.exit(0)
 sys.exit('OpenCode database moved during the read')`
 const REMOTE_SH = `oc=$(readlink "/proc/$1/exe" 2>/dev/null)
-[ -n "$oc" ] && [ -x "$oc" ] || oc=$(command -v opencode 2>/dev/null) || oc="$HOME/.opencode/bin/opencode"
+[ -n "$oc" ] && [ -x "$oc" ] || oc=$(command -v "$5" 2>/dev/null) || oc="$HOME/.$5/bin/$5"
 [ -x "$oc" ] || { echo '{"missing":true}'; exit 0; }
 t=$(mktemp -d) || exit 1
 trap 'rm -rf "$t"' EXIT
-OPENCODE_DISABLE_AUTOUPDATE=1 "$oc" db "$2" --format json </dev/null >"$t/out" 2>"$t/err" && { cat "$t/out"; exit 0; }
+OPENCODE_DISABLE_AUTOUPDATE=1 KILO_DISABLE_AUTOUPDATE=1 "$oc" db "$2" --format json </dev/null >"$t/out" 2>"$t/err" && { cat "$t/out"; exit 0; }
 grep -q 'Unrecognized flag: --format' "$t/err" || { cat "$t/err" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo '{"missing":true}'; exit 0; }
 python3 -I -c "$4" "$3" "$2" </dev/null`
 
 /** Remote queries through `opencode db`, else (2.x) python3; neither: SQLITE_UNSUPPORTED. Each reply stays under READ_CHUNK. */
-export function remoteOpencodeQuery(fs: MachineFs, db: string, pid?: number) {
+export function remoteOpencodeQuery(fs: MachineFs, db: string, pid?: number, kind: OpencodeKind = 'opencode') {
   return async <T = Record<string, unknown>>(sql: string, params: (string | number)[]): Promise<T[]> => {
     const unsupported = () => Object.assign(new Error('opencode is not available'), { code: SQLITE_UNSUPPORTED })
     if (!fs.run) throw unsupported()
-    const out = await fs.run(REMOTE_SH, [pid && Number.isSafeInteger(pid) && pid > 0 ? String(pid) : '', inlineSql(sql, params), db, REMOTE_PY], { timeoutMs: 20000, maxBytes: READ_CHUNK })
+    const out = await fs.run(REMOTE_SH, [pid && Number.isSafeInteger(pid) && pid > 0 ? String(pid) : '', inlineSql(sql, params), db, REMOTE_PY, kind], { timeoutMs: 20000, maxBytes: READ_CHUNK })
     const r = JSON.parse(out.toString('utf8')) as unknown
     if ((r as { missing?: unknown } | null)?.missing === true) throw unsupported()
     if (!Array.isArray(r)) throw new Error('Unexpected OpenCode reply')
@@ -195,8 +205,8 @@ export function remoteOpencodeQuery(fs: MachineFs, db: string, pid?: number) {
   }
 }
 
-export const opencodeQuery = (fs: MachineFs, db: string, pid?: number, sqlite?: DatabaseSyncCtor | null) =>
-  fs === localFs ? localOpencodeQuery(db, sqlite) : remoteOpencodeQuery(fs, db, pid)
+export const opencodeQuery = (fs: MachineFs, db: string, pid?: number, sqlite?: DatabaseSyncCtor | null, kind?: OpencodeKind) =>
+  fs === localFs ? localOpencodeQuery(db, sqlite) : remoteOpencodeQuery(fs, db, pid, kind)
 
 // OpenCode 2.x keeps sessions in `session_v2`, their messages in
 // `session_message` and, since 2.4.6, their parts in `session_part`; 1.x in
@@ -216,8 +226,8 @@ function opencodeSessionsCte(tables: Set<string>): string {
   return `WITH session AS (SELECT ${SESSION_COLS} FROM session_v2${v1}) `
 }
 
-export const opencodeSelect = (fs: MachineFs, db: string, pid?: number, sqlite?: DatabaseSyncCtor | null): OpencodeSelect => {
-  const query = opencodeQuery(fs, db, pid, sqlite)
+export const opencodeSelect = (fs: MachineFs, db: string, pid?: number, sqlite?: DatabaseSyncCtor | null, kind?: OpencodeKind): OpencodeSelect => {
+  const query = opencodeQuery(fs, db, pid, sqlite, kind)
   let tables: Promise<Set<string>> | undefined
   return async (sql, params) => {
     const t = await (tables ??= opencodeTables(query))

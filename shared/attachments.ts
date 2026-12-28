@@ -16,14 +16,12 @@
 export type AttachKind = 'image' | 'pdf' | 'notebook' | 'text'
 export type RefuseReason = 'archive' | 'video' | 'audio' | 'office' | 'executable' | 'binary' | 'pdf' | 'too_large' | 'empty'
 
-export const ATTACH_LIMITS: Record<AttachKind, number> = {
-  image: 20 * 1024 * 1024,
-  pdf: 30 * 1024 * 1024,
-  notebook: 20 * 1024 * 1024,
-  text: 10 * 1024 * 1024,
-}
-// Largest body the upload route accepts (the biggest limit above).
-export const ATTACH_MAX = Math.max(...Object.values(ATTACH_LIMITS))
+// A file goes through herdr-core's terminal.put, 8 MB at most (server/utils/corePut.ts
+// CORE_PUT_MAX); a photo is shrunk before it is sent, so its limit is on the original.
+const FILE_MAX = 8 * 1024 * 1024
+export const ATTACH_LIMITS: Record<AttachKind, number> = { image: 20 * 1024 * 1024, pdf: FILE_MAX, notebook: FILE_MAX, text: FILE_MAX }
+// Largest body the file upload route accepts (photos take their own).
+export const ATTACH_MAX = FILE_MAX
 // Bytes read to tell text from binary (like git: a NUL byte means binary).
 export const SNIFF_BYTES = 8192
 
@@ -98,7 +96,7 @@ export function checkAttachment(agent: string | null | undefined, file: { name: 
 // with its extension.
 export function safeAttachmentName(original: string): string {
   const clean = (x: string) => x.normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^A-Za-z0-9._-]+/g, '_').replace(/_+/g, '_').replace(/^[._-]+/, '').replace(/[._-]+$/, '')
+    .replace(/[^A-Za-z0-9._-]+/g, '_').replace(/_+/g, '_').replace(/\.{2,}/g, '.').replace(/^[._-]+/, '').replace(/[._-]+$/, '')
   const base = String(original || '').split(/[\\/]/).pop() || ''
   const rawExt = extensionOf(base)
   const ext = /^[a-z0-9]{1,10}$/.test(rawExt) ? rawExt : ''
@@ -121,6 +119,13 @@ export function attachmentDisplayName(stored: string): string {
   return base.replace(/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[0-9a-f]{6}-/, '')
 }
 
+// Last segment of a path, a stored attachment's under its original name
+// (`report.log`): a sent file's menu title and download name.
+export function pathDisplayName(p: string): string {
+  const base = p.replace(/\/+$/, '').split('/').pop() || p
+  return isStoredAttachmentName(base) ? attachmentDisplayName(base) : base
+}
+
 // Reference written in the message: `@<path>` puts a text file's content in
 // Claude's context; anything else goes as a plain path the agent opens.
 export function attachmentRef(agent: string | null | undefined, kind: AttachKind, path: string): string {
@@ -133,8 +138,9 @@ export function attachmentRef(agent: string | null | undefined, kind: AttachKind
 // folder: <state>/herdr-core/<session>/files/<terminal>/<stored name>. The
 // folder is core's, on the agent's machine; the name is the one wherdr gives
 // (STORED_NAME_RE), so a photo or a pasted file there is not taken for one.
-const V2_LINE_RE = /^@?(\/\S*\/\.cache\/herdr-web\/files\/[^\s/]+)$/
-const V3_LINE_RE = new RegExp(`^@?(/\\S*/herdr-core/[^\\s/]+/files/[^\\s/]+/(${STORED_NAME_RE.source.slice(1, -1)}))$`)
+// The folders may hold spaces (a home folder with a space); the line is the path alone.
+const V2_LINE_RE = /^@?(\/.*\/\.cache\/herdr-web\/files\/[^\s/]+)$/
+const V3_LINE_RE = new RegExp(`^@?(/.*/herdr-core/[^\\s/]+/files/[^\\s/]+/(${STORED_NAME_RE.source.slice(1, -1)}))$`)
 export function parseAttachmentLine(line: string): { path: string, name: string } | null {
   const l = String(line || '').trim()
   const v3 = V3_LINE_RE.exec(l)

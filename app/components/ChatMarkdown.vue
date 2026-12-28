@@ -17,6 +17,8 @@ import StatusCard from './StatusCard.vue'
 import UiOpenCard from './UiOpenCard.vue'
 import UiShowCard from './UiShowCard.vue'
 import ActionCard from './ActionCard.vue'
+import NoteBadge from './NoteBadge.vue'
+import { markTaskIds } from '~/utils/taskIds'
 import { QUESTIONS_HOST, type QuestionsHost } from '~/utils/questionsCard'
 import type { WherdrQuestion } from '~/utils/markdown'
 import { h, render } from 'vue'
@@ -36,7 +38,7 @@ let raf = 0
 // Reveal the SVG card and the choice buttons atomically so typing never rewrites their source or controls.
 const atomic = (n: RevealNode) => {
   const classes = (n as unknown as Element).classList
-  return Boolean(classes?.contains('code-head') || classes?.contains('svg-block') || classes?.contains('w-choices') || classes?.contains('w-questions') || classes?.contains('wherdr-block'))
+  return Boolean(classes?.contains('code-head') || classes?.contains('svg-block') || classes?.contains('w-choices') || classes?.contains('w-questions') || classes?.contains('wherdr-block') || classes?.contains('md-task-id'))
 }
 const keep = (n: RevealNode) => /^T[DH]$/.test((n as unknown as Element).tagName || '')
 
@@ -91,6 +93,7 @@ function stop() {
   dropBands()
   if (plan) finishReveal(plan)
   plan = null
+  mountTaskIds()
 }
 function start(at: number) {
   stop()
@@ -264,6 +267,28 @@ function mountCards() {
   }
 }
 
+// Task ids of a known project (WHR-12, utils/taskIds.ts): its key badge, as a
+// note's [[KEY-12]]; a tap opens the task's sheet (onAppLink). Marked again
+// when the projects load or change, never while the text is being revealed
+// (it would cut the text nodes the reveal holds): once it is done.
+const knownKey = (key: string) => Boolean(projectBadgeOf(key))
+let badges: HTMLElement[] = []
+function dropTaskIds() {
+  for (const slot of badges) render(null, slot)
+  badges = []
+}
+function mountTaskIds() {
+  if (plan || !el.value) return
+  for (const slot of markTaskIds(el.value, knownKey)) {
+    const badge = h(NoteBadge, { badge: { kind: 'project', key: slot.dataset.key!, task: slot.dataset.task! } })
+    badge.appContext = app
+    slot.textContent = ''
+    render(badge, slot)
+    badges.push(slot)
+  }
+}
+watch(projectCoordinators, () => mountTaskIds())
+
 // Run: "Running…" from the click until the command has finished, then
 // "Ran at 16:42" beside it. It stays a button: a command may be run again.
 function syncRuns() {
@@ -324,6 +349,7 @@ watch(() => checklist?.state.value[props.check?.key ?? '']?.items, () => syncChe
 // First state applied before display: no flash of the full text.
 onMounted(() => {
   mountCards()
+  mountTaskIds()
   syncRuns()
   syncChecks()
   fillTaskSlots()
@@ -342,9 +368,10 @@ watch(() => props.html, () => {
   plan = null
   emit('done')
 }, { flush: 'pre' })
-watch(() => props.html, () => { mountCards(); syncRuns(); syncChecks(); fillTaskSlots(); syncSvgTheme(true) }, { flush: 'post' })
+watch(() => props.html, () => { dropTaskIds(); mountTaskIds(); mountCards(); syncRuns(); syncChecks(); fillTaskSlots(); syncSvgTheme(true) }, { flush: 'post' })
 onBeforeUnmount(() => {
   dropCards()
+  dropTaskIds()
   themeObserver?.disconnect()
   cancelAnimationFrame(raf)
   dropBands()

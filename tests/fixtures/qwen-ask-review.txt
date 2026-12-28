@@ -1,0 +1,23 @@
+  > ask me
+  ? AskUserQuestion Ask user 2 questions ←
+
+     Database ✓   Features ✓ ▸ Submit
+
+   Your answers:
+     Database: SQLite
+     Features: Search
+
+
+   Ready to submit your answers?
+
+   ❯ 1. Submit answers
+     2. Cancel
+
+   ↑/↓: Navigate | ←/→: Switch tabs | Enter: Select
+
+
+
+
+
+
+  ⠏ Waiting for user confirmation...

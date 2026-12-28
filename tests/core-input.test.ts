@@ -783,6 +783,14 @@ describe('core input routes', () => {
     await expect(coreKill(dead.d, { pane_id: 't1' })).rejects.toMatchObject({ code: 'stale' })
     expect(dead.calls.map(c => c[0])).toEqual(['terminal.kill'])
   })
+
+  it('ends each terminal inside its Stop, up to one that it could not', async () => {
+    const ended: string[] = []
+    const t = deps((_, p) => ((p as { terminal: string }).terminal === 'm/t2' ? new CoreError('unreachable', 'machine unreachable') : {}))
+    t.d.stop = async (terminal, kill) => { await kill(); ended.push(terminal) }
+    await expect(coreKill(t.d, { pane_id: 't1', close_group: true })).rejects.toMatchObject({ code: 'unreachable' })
+    expect(ended).toEqual(['m/t1'])
+  })
 })
 
 describe('keep after restart', () => {

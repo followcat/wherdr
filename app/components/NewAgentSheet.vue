@@ -50,7 +50,7 @@ watch(canCoordinate, (can) => { if (!can && !newProjectOpen.value) coordinator.v
 // Settings › Agents: the offered agents of this machine, in the user's order (the first is the default).
 const kinds = computed(() => visibleAgentKinds(machineCfg.value?.kinds || appConfig.value.kinds || [], hiddenAgents.value, agentOrder.value))
 const shell = computed(() => kind.value === 'shell')
-const canResume = computed(() => kind.value === 'claude' || kind.value === 'codex' || kind.value === 'opencode')
+const canResume = computed(() => kind.value === 'claude' || kind.value === 'codex' || kind.value === 'opencode' || kind.value === 'kilo' || kind.value === 'gemini' || kind.value === 'qwen' || kind.value === 'copilot')
 
 // ------------------------------------------------------------ tab to create
 const targetWs = computed(() => (newTabSpace.value ? herdrState.value.workspaces.find(w => w.id === newTabSpace.value) : undefined))

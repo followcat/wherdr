@@ -2,6 +2,8 @@ import { afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import { readBody, setResponseStatus } from 'h3'
 import CoordinatorAutopilot from '~/components/CoordinatorAutopilot.vue'
+import { stopWokenCoordinators } from '~/composables/useCoordinators'
+import { settingsLoaded } from '~/composables/useSyncedSettings'
 import type { CoordinatorView } from '#shared/pm/coordinator'
 import type { Wake } from '#shared/pm/wakes'
 
@@ -133,6 +135,13 @@ it('cannot run a coordinator that is not started', async () => {
   expect(b.text()).toContain('Nothing yet today.')
 })
 
+it('wakes one never started when a wake may start it', async () => {
+  const b = await mount(view({ terminal: undefined, startable: true }))
+  expect(b.text()).not.toContain('Start the coordinator to wake it.')
+  await b.find('[data-testid="autopilot-run-now"]').trigger('click')
+  await vi.waitFor(() => expect(posts).toEqual([{ project: 'CO', runNow: true }]))
+})
+
 it('shows Active, or Asleep with its last wake when there is nothing to do', async () => {
   const on = { ...autopilot, on: true, events: [...autopilot.events] }
   const woke = new Date(); woke.setHours(9, 5, 0, 0)
@@ -226,4 +235,28 @@ it('Cancel takes an edited routine back to its days and time', async () => {
   await b.find('[data-testid="autopilot-cancel"]').trigger('click')
   expect(b.find('[data-testid="routine-day-mon"]').exists()).toBe(true)
   expect(b.find('[data-testid="routine-cron"]').exists()).toBe(false)
+})
+
+it('says what a wake does when it is stopped: wherdr\'s setting, or its own choice', async () => {
+  const b = await mount()
+  const choice = () => b.get('[data-testid="autopilot-stop-woken"]')
+  // wherdr's setting is not read yet: no value beside Default.
+  expect(choice().text()).toContain('Default')
+  expect(choice().text()).not.toContain('Default (')
+  settingsLoaded.value = true
+  await b.vm.$nextTick()
+  expect(choice().text()).toContain('Default (Off)')
+  stopWokenCoordinators.value = true
+  await vi.waitFor(() => expect(choice().text()).toContain('Default (On)'))
+  stopWokenCoordinators.value = false
+  await choice().get('[data-value="on"]').trigger('click')
+  expect(choice().text()).toContain('uses tokens')
+  await b.find('[data-testid="autopilot-save"]').trigger('submit')
+  await vi.waitFor(() => expect(posts).toEqual([{ project: 'CO', autopilot: { ...autopilot, routines: [], stopWoken: true } }]))
+  // Back to the default: the choice is dropped, not saved as off.
+  await b.setProps({ c: view({ autopilot: { ...autopilot, events: [...autopilot.events], stopWoken: true } }) })
+  await choice().get('[data-value="default"]').trigger('click')
+  await b.find('[data-testid="autopilot-save"]').trigger('submit')
+  await vi.waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]!.autopilot).not.toHaveProperty('stopWoken')
 })

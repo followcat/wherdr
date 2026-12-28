@@ -11,8 +11,11 @@ export type CoreDocs = Record<string, CoreAppDoc | null | undefined>
 export const SPACE_LABEL = 'herdr.space'
 export const TAB_LABEL = 'herdr.tab'
 // wherdr's own tab of terminals with no herdr.tab (a split of a folder-grouped tab).
-// herdr-app ignores it. A terminal's cwd stays its start folder, so no space label is needed.
+// herdr-app ignores it. A split may start in another folder than its source (Open in
+// split on a folder path), so it also carries the source workspace's folder in
+// wherdr.folder: the split is grouped by that folder, not by its cwd.
 export const WHERDR_TAB_LABEL = 'wherdr.tab'
+export const WHERDR_FOLDER_LABEL = 'wherdr.folder'
 export { SEEN_LABEL } from './coreInventory'
 import { SEEN_LABEL } from './coreInventory'
 import type { Pane } from './types'
@@ -234,13 +237,15 @@ const unkey = (hex: string) => new TextDecoder().decode(new Uint8Array((hex.matc
 // Labels that put a new terminal in the tab of `pane` (Split down): the tab's
 // herdr.space / herdr.tab (from labels or the document, both give a ":b" tab), else
 // a wherdr.tab label, which `relabel` also puts on the pane when its tab is its own.
-// Null when the tab cannot be read (no herdr space for a ":b" tab).
-export function splitLabels(pane: Pane, space: string | undefined, newId: () => string): { labels: Record<string, string>, relabel?: Record<string, string> } | null {
+// Null when the tab cannot be read (no herdr space for a ":b" tab). `folder`: the
+// source workspace's folder, kept on the new terminal (see WHERDR_FOLDER_LABEL).
+export function splitLabels(pane: Pane, space: string | undefined, newId: () => string, folder?: string): { labels: Record<string, string>, relabel?: Record<string, string> } | null {
   const tail = pane.tab.split(':').pop() ?? ''
   const kind = tail[0]
   const id = unkey(tail.slice(1))
   if (kind === 'b') return space && id ? { labels: { [SPACE_LABEL]: space, [TAB_LABEL]: id, [SEEN_LABEL]: '0' } } : null
-  if (kind === 'g' && id) return { labels: { [WHERDR_TAB_LABEL]: id } }
+  const at: Record<string, string> = folder ? { [WHERDR_FOLDER_LABEL]: folder } : {}
+  if (kind === 'g' && id) return { labels: { [WHERDR_TAB_LABEL]: id, ...at } }
   const own = { [WHERDR_TAB_LABEL]: newId() }
-  return { labels: own, relabel: own }
+  return { labels: { ...own, ...at }, relabel: own }
 }

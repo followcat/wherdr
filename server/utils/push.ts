@@ -15,7 +15,7 @@ import { type PushDelivery, type PushDeviceView, classifyPushError, expiredLongA
 
 const fsp = fs.promises
 const VAPID_FILE = path.join(DATA_DIR, 'vapid.json')
-const SUBS_FILE = path.join(DATA_DIR, 'push.json')
+export const SUBS_FILE = path.join(DATA_DIR, 'push.json')
 const QUIET_FILE = path.join(DATA_DIR, 'quiet.json')
 
 export interface PushSub {
@@ -169,6 +169,8 @@ const privateOn = () => loadSettings().then(s => (lastPrivate = s.privateNotific
 export async function pushSend(payload: PushPayload, audience?: PushAudience, force = false): Promise<number> {
   if (!pushReady()) return 0
   if (await privateOn()) payload = privatePayload(payload)
+  // As sent: in private mode, no title of a task or conversation in the log either.
+  const { tag, title } = payload
   const generation = auth.generation()
   const all = await readSubs()
   // Subscribed before a Lock all devices (saved in the meantime by a request
@@ -202,6 +204,7 @@ export async function pushSend(payload: PushPayload, audience?: PushAudience, fo
   // Re-read before writing: sending took time, and a subscription or
   // quiet setting saved in the meantime must not be overwritten by the old list.
   if (results.size) await updateSubs(list => recordDeliveries(list, results))
+  log(`push ${tag} "${title}" -> ${ok} device(s)`)
   return ok
 }
 

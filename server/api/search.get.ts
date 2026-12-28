@@ -1,6 +1,10 @@
 import type { ConversationHit, ConversationSearchResponse } from '../../shared/types'
 import { hasTranscript } from '../../shared/agentKind'
 import { SEARCH_DEADLINE_MS, SEARCH_MAX_RESULTS } from '../utils/conversationSearch'
+import { ownHits } from '../utils/agentMessages'
+import { deliveredMemory } from '../utils/delivered'
+import { conversationTerminals } from '../utils/agentSenders'
+import { pmStore } from '../utils/pmStore'
 import { getState } from '../utils/state'
 import { spaceTitle } from '../../shared/displayTitles'
 
@@ -24,7 +28,7 @@ export default defineApi(async (event): Promise<ConversationSearchResponse> => {
         ]).finally(() => clearTimeout(timer))
         if (!result) { limited = true; break }
         limited ||= result.limited
-        for (const hit of result.hits) {
+        for (const hit of ownHits(result.hits, result.hits.some(h => 'raw' in h) ? deliveredMemory().to(await conversationTerminals(p, pmStore())) : [])) {
           if (hits.length >= SEARCH_MAX_RESULTS) { limited = true; break }
           const title = spaceTitle(p, getState().workspaces.find(w => w.id === p.workspace))
           hits.push({ ...hit, pane: p.id, agent: result.kind || p.agent!, title })

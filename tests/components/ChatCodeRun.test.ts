@@ -4,7 +4,8 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import ChatView from '~/components/ChatView.vue'
-import { herdrState } from '~/composables/useHerdr'
+import { coarse, desk, herdrState } from '~/composables/useHerdr'
+import { menuState } from '~/composables/useUi'
 import { codeRuns } from '~/composables/useCodeRun'
 import { clearKeptChats } from '~/utils/chatKeep'
 import type { ChatItem, Pane } from '#shared/types'
@@ -14,6 +15,7 @@ const pane: Pane = { id: 'w1:p9', workspace: 'w1', tab: 'w1:t1', tabLabel: null,
 const reply: ChatItem = { role: 'assistant', text: `Then run:\n\n1. **Backend**\n   \`\`\`\n   ! ${CMD}\n   \`\`\``, ts: '2026-01-01T00:00:00Z' }
 let items: ChatItem[] = [reply]
 registerEndpoint('/api/chat', () => ({ available: true, token: `code-run-${items.length}`, file: '/tmp/demo/t.jsonl', items, queue: [] }))
+registerEndpoint('/api/open-terminal', () => ({ available: true }))
 
 async function mount() {
   herdrState.value = { ok: true, workspaces: [], panes: [pane] }
@@ -43,5 +45,27 @@ describe('Run from a reply', () => {
       expect(v.find('.code-run').text()).toBe('Run')
       expect(v.find('.code-ran').text()).toMatch(/^Ran at /)
     } finally { v.unmount() }
+  })
+
+  // WHR-913: the items that open a new shell are there for every agent; Run… needs its shell mode.
+  it('offers Run in my terminal and the splits for an agent without a shell mode', async () => {
+    const gem: Pane = { ...pane, id: 'w1:p10', agent: 'gemini', status: 'idle' }
+    items = [{ role: 'assistant', text: 'Then `npm run build`.', ts: '2026-01-01T00:00:00Z' }]
+    herdrState.value = { ok: true, workspaces: [], panes: [gem] }
+    coarse.value = true
+    const w = await mountSuspended(ChatView, { props: { pane: gem, localQueued: [] } })
+    try {
+      await expect.poll(() => w.find('.md-cmd').exists()).toBe(true)
+      await new Promise(r => setTimeout(r, 50)) // the open-terminal answer
+      await w.find('.md-cmd').trigger('click')
+      expect(menuState.items.map(i => 'label' in i ? i.label : '')).toEqual(['Run in my terminal', 'Run in split right', 'Run in split down', 'Copy command'])
+      menuState.open = false
+      // On a computer, the dropdown is bounded (main.css .code-menu).
+      coarse.value = false
+      desk.value = true
+      await w.vm.$nextTick()
+      await w.find('.md-cmd').trigger('click')
+      await expect.poll(() => document.querySelector('.hw-dropdown.code-menu') !== null).toBe(true)
+    } finally { w.unmount(); coarse.value = false; desk.value = false }
   })
 })

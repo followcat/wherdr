@@ -82,10 +82,10 @@ function verdictLine(text: string): string {
 const activityLine = computed(() => !props.agentSubtitle && !task.value && !more.value ? offline.value || preview.value || '' : '')
 const agentSubtitleLine = computed(() => props.agentSubtitle ? [kindLabel(props.pane.agent), offline.value || preview.value].filter(Boolean).join(' · ') : '')
 const subtitle = computed(() => (isAlfredPane(props.pane) ? '' : conversationSubtitle(props.pane, ws.value)))
-// Selection (computer): the pane being viewed, or for a space one of its panes / tabs.
+// Selection (computer): the pane being viewed (on a task's row, any of its agents), or for a space one of its panes / tabs.
 const route = useRoute()
 const selected = computed(() => {
-  if (!space.value) return props.pane.id === curPane.value
+  if (!space.value) return props.pane.id === curPane.value || !!props.agents?.some(a => a.pane.id === curPane.value)
   const tab = route.path.startsWith('/t/') ? String(route.params.tab || '') : null
   return space.value.panes.some(p => p.id === curPane.value || p.tab === tab)
 })
@@ -113,6 +113,9 @@ const screen = computed(() => knownScreen(props.pane))
 const limitText = computed(() => {
   const l = props.pane.usageLimit
   if (!l) return ''
+  // Continue with… picked: the new agent is on its way.
+  const next = props.pane.task && switching.value[props.pane.task]
+  if (next) return tl(`Starting ${kindLabel(next)}…`)
   const reset = l.resetsAt ? resetText({ used: 100, minutes: 0, resetsAt: l.resetsAt }, Date.now(), language) : null
   return [tl('Usage limit reached'), reset ? tl(`resets ${reset}`) : '', l.automatic ? tl('continues automatically') : ''].filter(Boolean).join(' · ')
 })
@@ -154,6 +157,7 @@ async function setRead(read: boolean, p = props.pane) {
 useNotificationClock()
 function paneItems(p: Pane, read: MenuItem | null): MenuItem[] {
   return [
+    ...(canContinueWith(p) ? [{ label: tl('Continue with…'), icon: 'i-lucide-arrow-right-left', run: () => void openContinueWith(p) }] : []),
     notificationMenuItem(p, true),
     ...(read ? [read, { kind: 'separator' as const }] : []),
     ...paneWorkspaceItems(p),
@@ -260,9 +264,9 @@ onUnmounted(list.unmount)
       role="button" tabindex="0" @pointerenter="hover" @pointerleave="intent.cancel" @pointerdown="down" @pointermove="lp.move" @pointerup="lp.cancel" @pointercancel="lp.cancel(); intent.cancel()"
       @contextmenu="onContext" @selectstart.prevent @click="open" @keydown.enter.self="open"
     >
-      <!-- A task's row: state, key, title and duration, then a line per agent. -->
-      <span v-if="task" class="card-state" :class="cardStatus" :title="stateTitle" role="img" :aria-label="stateTitle"><i /></span>
-      <AgentAvatar v-else :agent="pane.agent" />
+      <!-- State square first: a loose agent's before its logo, a task's on each agent line, before that agent's logo. -->
+      <span v-if="!task" class="card-state" :class="cardStatus" :title="stateTitle" role="img" :aria-label="stateTitle"><i /></span>
+      <AgentAvatar v-if="!task" :agent="pane.agent" />
       <ProjectBadge v-if="badge" class="card-key" :text="badge.text" :color="badge.color" />
       <span class="card-title">{{ title }}</span>
       <span v-if="machineBadge && !task" class="card-tag card-origin" :title="machineBadge">{{ machineBadge }}</span>
@@ -271,15 +275,14 @@ onUnmounted(list.unmount)
       <span v-if="compactDots.length" class="card-tab-dots" :title="counts" :aria-label="tl('Tab states', 'États des onglets')"><i v-for="(d, i) in compactDots" :key="i" :class="d" /></span>
       <span v-else-if="compact.panes" class="card-panes" :title="counts">{{ compact.panes }}</span>
       <span v-if="age && !offline" class="card-age" :title="tl(`${statusLabel(statePane)} for ${age}`)">{{ age }}</span>
-      <span v-if="!task" class="card-state" :class="cardStatus" :title="stateTitle" role="img" :aria-label="stateTitle"><i /></span>
       <div
         v-for="l in agentLines" :key="l.pane.id" class="task-agent-line" :class="{ reserve: l.reserve, link: grouped }" data-testid="task-agent-line"
         :role="grouped ? 'button' : undefined" :tabindex="grouped ? 0 : undefined"
         @click="grouped && ($event.stopPropagation(), openPane(l.pane))" @keydown.enter.self="grouped && ($event.stopPropagation(), openPane(l.pane))"
       >
+        <span class="card-state" :class="stateKey(l.pane)" :title="stateText(l.pane)" role="img" :aria-label="stateText(l.pane)"><i /></span>
         <AgentAvatar v-if="l.pane.agent" :agent="l.pane.agent" />
         <span class="task-agent-text"><b v-if="l.role" class="task-role" :class="l.role" :title="l.reserve ? tl('Reviewer kept for the next round') : roleTitleOf(l.role)" data-testid="agent-role">{{ tl(l.role) }}</b><template v-if="l.role && l.rest"> · </template>{{ l.rest }}</span>
-        <span v-if="grouped" class="card-state" :class="stateKey(l.pane)" :title="stateText(l.pane)" role="img" :aria-label="stateText(l.pane)"><i /></span>
       </div>
       <span v-if="activityLine" class="home-task-line" :title="activityLine">{{ activityLine }}</span>
       <span v-if="agentSubtitleLine" class="home-task-line card-subtitle" :title="agentSubtitleLine" data-testid="studio-role-subtitle">{{ agentSubtitleLine }}</span>
@@ -296,13 +299,13 @@ onUnmounted(list.unmount)
             </div>
             <div v-if="preview" class="card-preview">{{ preview }}</div>
             <div v-if="interactive" class="card-choices">
-              <button type="button" :disabled="!linkShown || offlineView || paneStale(pane)" @click.stop="openInteraction">
+              <button type="button" :disabled="!liveNow || paneStale(pane)" @click.stop="openInteraction">
                 <UIcon name="i-lucide-square-terminal" /><span class="l">{{ tl('Open interactive terminal', 'Ouvrir le terminal interactif') }}</span>
               </button>
             </div>
             <div v-else-if="quick.length" class="card-choices">
               <button
-                v-for="o in quick" :key="o.i" type="button" :disabled="busy || prompt?.unavailable || !linkShown || offlineView || paneStale(pane)"
+                v-for="o in quick" :key="o.i" type="button" :disabled="busy || prompt?.unavailable || !liveNow || paneStale(pane)"
                 @click.stop="pick(o.i, o.label)"
               >
                 <span class="n">{{ o.i + 1 }}</span><span class="l">{{ prompt?.kind === 'self-update' ? t(o.label) : o.label }}</span>
@@ -320,9 +323,9 @@ onUnmounted(list.unmount)
 .card.compact .resume-at { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
 .card-key { flex: none; }
 .card-age { flex: none; font: 500 10px/1 var(--mono); color: var(--dim); }
-/* Under the title (past the state square): 'ROLE · machine · last message', ellipsed. */
+/* Under the title: 'ROLE · machine · last message', ellipsed. */
 .task-agent-line {
-  order: 9; flex: 0 0 calc(100% - 18px); min-width: 0; margin-left: 18px; display: flex; align-items: center; gap: 6px;
+  order: 9; flex: 0 0 100%; min-width: 0; display: flex; align-items: center; gap: 6px;
   font-size: 12px; line-height: 1.3; color: var(--muted);
 }
 .task-agent-line.link { cursor: pointer; }
@@ -333,6 +336,9 @@ onUnmounted(list.unmount)
 .task-role { font: 500 9.5px/1 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--text-2); }
 .task-role.fix, .task-role.catch-up { color: var(--ochre); }
 /* A reviewer kept between rounds: dimmed, not mistaken for an active agent. */
-.card.task-reserve .card-title, .card.task-reserve .card-state, .task-agent-line.reserve { opacity: .5; }
-.card.task-row .card-more-in { padding-left: 18px; }
+.card.task-reserve .card-title, .task-agent-line.reserve { opacity: .5; }
+.card.task-row .card-more-in { padding-left: 0; }
+/* A loose agent: the square left of the logo, so its second line and answers start 18 px further (square 10 + gap 8). */
+.card.compact:not(.task-row) .home-task-line { margin-left: 44px; }
+.card.compact:not(.task-row) .card-more-in { padding-left: 44px; }
 </style>

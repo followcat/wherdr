@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { defineComponent, h, nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { restoreAtt, uploadedAt, useDraft } from '../app/composables/useDraft'
 
 describe('brouillons', () => {
@@ -49,6 +49,25 @@ describe('persistent conversation drafts', () => {
     await saved()
     expect(localStorage.getItem(`draft:${id}`)).toBeNull()
     second.wrapper.unmount(); other.wrapper.unmount()
+  })
+
+  it('keeps saving the words when a paste does not fit in storage', async () => {
+    const id = 'draft-quota'
+    const { wrapper, draft } = view(id)
+    draft.text = 'old draft'
+    await saved()
+    const real = localStorage.setItem.bind(localStorage)
+    const full = vi.spyOn(localStorage, 'setItem').mockImplementation((k: string, v: string) => {
+      if (v.length > 1000) throw new DOMException('full', 'QuotaExceededError')
+      real(k, v)
+    })
+    try {
+      draft.atts.push({ url: '', path: null, paste: 'x'.repeat(5000) })
+      draft.text = 'new words'
+      await saved()
+      expect(JSON.parse(localStorage.getItem(`draft:${id}`)!).text).toBe('new words')
+    } finally { full.mockRestore() }
+    wrapper.unmount()
   })
 
   it('persists completed uploads and pastes after the originating view unmounts', async () => {

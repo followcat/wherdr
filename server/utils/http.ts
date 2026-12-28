@@ -79,7 +79,7 @@ export function sendError(event: H3Event, status: number, body: Record<string, u
 interface ApiOptions {
   // Binary body accepted (photos): MIME type checked by the expression.
   raw?: RegExp
-  // Largest binary body (default 20 MB) and the error given beyond it.
+  // Largest body (binary: default 20 MB, JSON: 256 KB) and, binary, the error given beyond it.
   max?: number
   tooLarge?: string
   // Written to by an agent with its task's key, not by the app: no Origin to
@@ -111,7 +111,7 @@ export function defineApi<T>(
         // without a CORS preflight, which we never satisfy.
         const typeOk = opts.raw ? opts.raw.test(ctype) : ctype.startsWith('application/json')
         if (!typeOk) return sendError(event, 403, { error: 'Origin refused' })
-        const max = opts.raw ? opts.max || 20 * 1024 * 1024 : BODY_MAX
+        const max = opts.max || (opts.raw ? 20 * 1024 * 1024 : BODY_MAX)
         const tooLarge = opts.raw ? opts.tooLarge || 'Image too large (20 MB max)' : 'Request too large'
         const raw = await readBodyLimited(event.node.req, max)
         if (!raw) {

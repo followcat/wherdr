@@ -10,18 +10,23 @@
 // maps/<WS>.json (a workspace's map: shared/pm/workspaceMap.ts).
 // Atomic writes (temp file + rename), one at a time. Switched off, every
 // write is refused except turning it back on.
+import type { WokenBy } from './pmCoordinatorRest'
+import type { Pushed } from './pmFinish'
 import { namedAgents } from './settings'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { UiCard } from '../../shared/uiActions'
 import { allowedMachines, cleanProjectInput, isBranch, isGitBranch, machinesOf, isTemplateId, KEY_RE, type PmOverview, type Project, type ProjectUpdate, type TemplateInfo } from '../../shared/pm/project'
+import { changeReach } from '../../shared/pm/reach'
 import { defaultColor, keyClash, projectOf, renamed, showIds, shownKey, storedTaskId } from '../../shared/pm/projectKey'
 import type { RepoVisibility } from '../../shared/pm/visibility'
+import type { SharedInstall } from '../../shared/pm/sharedInstall'
 import { WEIGHTS, defaultWorkflow, isContextError, isWeight, readContext, startOverFrom, validateTemplate, type Template } from '../../shared/pm/workflow'
 import { checkTaskContext } from '../../shared/pm/context'
 import { templateChanges, type LogEntry } from '../../shared/pm/templateText'
 import { taskPlan, taskPrefsOf, type Run, type Task, type TaskLogEntry } from '../../shared/pm/run'
+import { runEnded } from '../../shared/pm/attempts'
 import { replan } from '../../shared/pm/steps'
 import { afterIds } from '../../shared/pm/advance'
 import { parseFiles } from '../../shared/pm/files'
@@ -52,13 +57,17 @@ import { writeFileAtomic, writeJsonAtomic } from './atomicWrite'
 // address), where its current turn comes from (said: the user's message), the
 // project's default agent, the agent its conversation ran with, and a template
 // change waiting for the user.
+export interface PastTerminal { terminal: string, from?: number, to: number }
 export interface CoordinatorRecord {
+  // since: when it took its terminal. past: its earlier ones, latest last (an address alone: when is not known). Who sent an agent message (agentSenders.ts).
   // cliHash: Alfred's `wherdr alfred` token (the main coordinator's record only).
-  project: string, tokenHash: string, cliHash?: string, terminal?: string, turn?: { kind: NotedTurn, at: number, said?: string, look?: true }
+  project: string, tokenHash: string, cliHash?: string, terminal?: string, since?: number, past?: (string | PastTerminal)[], turn?: { kind: NotedTurn, at: number, said?: string, look?: true }
   // answers: the last answers to its proposals, oldest first (answered: the one
   // kept before there were several).
   agent?: CoordinatorAgent, ran?: CoordinatorAgent, proposal?: Proposal, answers?: ProposalAnswer[], answered?: ProposalAnswer
   // userAt: the user's last message. seen: each task's status at the last tick; ranAt: the last interval wake.
+  // wroteAt: when the user's own last message reached it (userWroteTo); relayedAt: a relay's or a card's. pushed: what was told of its turns (pmFinish.ts).
+  wroteAt?: number, relayedAt?: number, pushed?: Pushed
   userAt?: number, autopilot?: Autopilot, seen?: Record<string, TaskStatus>, ranAt?: number
   atRan?: number // before routines: the last wake at autopilot.at, read as routine 'at''s
   routineRan?: Record<string, number> // each routine's last slot (run or skipped), or when its time was set
@@ -74,9 +83,32 @@ export interface CoordinatorRecord {
   cards?: UiCard[] // the action buttons it put in its replies (shared/uiActions.ts), newest first
   cardNotes?: string[] // what the user did with its cards while it did not run, said at its next start (cardOutcome.ts)
   visits?: { at: number, by: string, what: string }[] // what other coordinators did on its project since its last wake (reach.ts)
-  undelivered?: { texts: string[], why: string, at: number, queued?: true } // first messages its session never got; queued: still being typed (coordinatorFirst.ts)
+  undelivered?: { texts: string[], why: string, at: number, queued?: true, user?: true } // first messages its session never got; queued: still being typed; user: the user's own among them (coordinatorFirst.ts)
   openTab?: string // Alfred's: the home tab the user had open at their last message (a note scope: all, *group:…, machine:…)
   briefs?: Record<string, number> // Alfred's: when it last ran `brief` for each scope
+  wokenBy?: WokenBy // started by a wake while stopped: stops again once at rest (pmCoordinatorRest.ts)
+  wakeStarts?: DayCount & { full?: true } // those starts that day; full: the log said the cap (WAKE.STARTS_PER_DAY) was reached
+  rested?: { terminal: string, at: number, guessed?: true } // its terminal ended (the user's Stop, or stopped again after a wake): only a wake that came since `at` starts it again. guessed: only seen ended (noteStopped), when is not known
+}
+
+// A whole-record save from an older copy does not drop the Stop saved meanwhile.
+const keepRested = (c: CoordinatorRecord, now: CoordinatorRecord | null): CoordinatorRecord =>
+  now?.rested && now.rested.terminal === c.terminal && (c.rested?.terminal !== c.terminal || c.rested!.guessed) ? { ...c, rested: now.rested } : c
+// What was told of its turns, and the user's last message to it, are only ever changed in
+// place (pmFinish.ts): kept from disk, for its conversation only. A new one starts with none.
+const keepPushed = (c: CoordinatorRecord, now: CoordinatorRecord | null): CoordinatorRecord => {
+  const { pushed: _, wroteAt: __, ...rest } = c
+  return now && now.terminal === c.terminal ? { ...rest, ...(now.pushed ? { pushed: now.pushed } : {}), ...(now.wroteAt !== undefined ? { wroteAt: now.wroteAt } : {}) } : rest
+}
+const PAST_TERMINALS = 100
+const keepPast = (c: CoordinatorRecord, now: CoordinatorRecord | null): CoordinatorRecord => {
+  const { since: _, past: __, ...rest } = c
+  const same = now?.terminal === c.terminal, at = Date.now()
+  const since = c.terminal ? (same ? now?.since : at) : undefined
+  const past = now?.terminal && !same
+    ? [...(now.past ?? []), { terminal: now.terminal, ...(now.since !== undefined ? { from: now.since } : {}), to: at }].slice(-PAST_TERMINALS)
+    : now?.past
+  return { ...rest, ...(since !== undefined ? { since } : {}), ...(past ? { past } : {}) }
 }
 
 export interface AutomationsFile { automations: Automation[], seen?: Record<string, Mark>, proposals?: AutomationProposal[] }
@@ -249,11 +281,35 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
     }
     return out
   }
+  // In `write` only.
+  const appendWakes = async (changed: Wake[]) => {
+    if (!changed.length) return
+    const text = await fs.readFile(files.wakes, 'utf8').catch(() => '')
+    const lines = text.split('\n').filter(Boolean)
+    if (lines.length < 500) {
+      await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+      // A cut append left a line without its newline: the next wake starts
+      // on a line of its own, never glued to the cut one (both lost).
+      const cut = text && !text.endsWith('\n') ? '\n' : ''
+      return fs.appendFile(files.wakes, cut + changed.map(w => JSON.stringify(w) + '\n').join(''), { mode: 0o600 })
+    }
+    const ids = new Set(changed.map(w => w.id))
+    const keep = [...readQueue(lines, Date.now(), Date.now() - sinceYesterday(Date.now())).filter(w => !ids.has(w.id)), ...changed]
+    await writeFileAtomic(files.wakes, keep.map(w => JSON.stringify(w) + '\n').join(''))
+  }
   // Every write but the switch goes through here.
   const write = <T>(fn: () => Promise<T>) => serial(async () => {
     if (!await enabled()) throw new HerdrError('pm_off', 'Projects are switched off')
     return fn()
   })
+  // A run that ends settles which of its role is taken up again (attempts.ts), whoever ends it; one that runs is never spare.
+  const writeRun = async (r: Run) => {
+    const file = (x: Run) => path.join(files.runs, `${x.id}.json`)
+    if (r.state !== 'ended') return writeJson(file(r), r.spare ? { ...r, spare: undefined } : r)
+    const all = await runs(), ends = all.some(x => x.id === r.id && x.state !== 'ended')
+    const task = ends ? await readJson<Task>(path.join(files.tasks, `${r.task}.json`)) : null
+    for (const x of task ? runEnded(all, task, r) : [r]) await writeJson(file(x), x)
+  }
   // The task with the marks on disk (a caller's copy may be older) and a new one if its step or turn changed.
   // Its state changes since (onState.ts) are kept on it, and told once it is saved.
   const writeTask = async (t: Task) => {
@@ -365,6 +421,15 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
     return ex ? structuredClone(ex) as Template : knownTemplate(id)
   }
 
+  const workflowOf = async (key: string) => {
+    if (!KEY_RE.test(key)) return null
+    const list = await projects(), p = list.find(x => x.key === key), ws = p && workspaceOf(p, list)
+    const saved = await readJson<Template>(workflowFile(key)), shared = ws ? await readJson<Template>(workflowFile(ws.key)) : null
+    // With no accepted workflow (its own or its workspace's), the tasks run on the coordinator's own
+    // agent: a member's is its workspace's.
+    const c = saved || shared ? null : await readJson<CoordinatorRecord>(path.join(files.coordinators, `${ws?.key ?? key}.json`))
+    return effectiveWorkflow(key, saved, p, ws, shared, c?.ran ?? c?.agent)
+  }
   return {
     files,
     async overview(): Promise<PmOverview> {
@@ -399,21 +464,17 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
     // The project's own workflow (a Template), what its tasks follow: the
     // minimal default until the user accepts one. saved: the accepted one only (null: none yet).
     // A member without its own runs its workspace's (effectiveWorkflow).
-    workflow: async (key: string) => {
-      if (!KEY_RE.test(key)) return null
-      const list = await projects(), p = list.find(x => x.key === key), ws = p && workspaceOf(p, list)
-      const saved = await readJson<Template>(workflowFile(key)), shared = ws ? await readJson<Template>(workflowFile(ws.key)) : null
-      // With no accepted workflow (its own or its workspace's), the tasks run on the coordinator's own
-      // agent: a member's is its workspace's.
-      const c = saved || shared ? null : await readJson<CoordinatorRecord>(path.join(files.coordinators, `${ws?.key ?? key}.json`))
-      return effectiveWorkflow(key, saved, p, ws, shared, c?.ran ?? c?.agent)
-    },
+    workflow: workflowOf,
     savedWorkflow: (key: string) => (KEY_RE.test(key) ? readJson<Template>(workflowFile(key)) : Promise.resolve(null)),
     workflowLog: (key: string) => (KEY_RE.test(key) ? readLog(workflowLogFile(key)) : Promise.resolve([])),
     // by, said: as saveTemplate. Its id is always the project's (lowercased key).
     // A member's first one becomes its own: its tasks followed its workspace's.
+    // raw a function: a change of the workflow as it is now (the default, or its
+    // workspace's, until it has its own), read and saved in one step of the
+    // store's queue, so two changes at once (guards, agents, worktree setup) both stay.
     saveWorkflow: (key: string, raw: unknown, { by = 'user', said = '' } = {}) => write(async () => {
       const { list, i } = await findProject(key)
+      if (typeof raw === 'function') raw = (raw as (t: Template) => Template)((await workflowOf(list[i]!.key))!)
       const t = raw && typeof raw === 'object' && !Array.isArray(raw) ? ownWorkflow(raw as Template) : raw
       const errors = validateTemplate(t, await namedAgents())
       if (errors.length) throw badInput(errors)
@@ -482,11 +543,21 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
     coordinator: (key: string) => readJson<CoordinatorRecord>(path.join(files.coordinators, `${key}.json`)),
     coordinators: () => readAll<CoordinatorRecord>(files.coordinators),
     // Alfred (the main coordinator) also runs with projects off: its record is saved then too.
-    saveCoordinator: (c: CoordinatorRecord) => (c.project === MAIN ? serial : write)(() => writeJson(path.join(files.coordinators, `${c.project}.json`), c)),
+    saveCoordinator: (c: CoordinatorRecord) => (c.project === MAIN ? serial : write)(async () => {
+      const file = path.join(files.coordinators, `${c.project}.json`)
+      const now = await readJson<CoordinatorRecord>(file)
+      await writeJson(file, keepPushed(keepPast(keepRested(c, now), now), now))
+    }),
+    // Its record back as it was, when what changed it is undone (Make Home): it held its terminal all along.
+    // A Stop saved meanwhile stays, and so does what was told of its turns.
+    restoreCoordinator: (c: CoordinatorRecord) => write(async () => {
+      const file = path.join(files.coordinators, `${c.project}.json`), now = await readJson<CoordinatorRecord>(file)
+      await writeJson(file, keepPushed(keepRested(c, now), now))
+    }),
     // A change of a coordinator's record as it is on disk, in the store's queue: two changes at once both stay. null: none.
     updateCoordinator: (key: string, change: (c: CoordinatorRecord) => CoordinatorRecord | null) => (key === MAIN ? serial : write)(async () => {
       const file = path.join(files.coordinators, `${key}.json`), c = await readJson<CoordinatorRecord>(file)
-      const next = c && change(c)
+      const changed = c && change({ ...c }), next = changed && keepPast(changed, c)
       if (next) await writeJson(file, next)
       return next || null
     }),
@@ -502,20 +573,13 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
     // keepMs: ended wakes as old as this (default a day; the file keeps two).
     wakes: async (keepMs?: number) => readQueue((await fs.readFile(files.wakes, 'utf8').catch(() => '')).split('\n'), Date.now(), keepMs),
     // Appends the changed wakes; the file is rewritten (atomically) once it holds many old lines.
-    saveWakes: (changed: Wake[]) => write(async () => {
-      if (!changed.length) return
-      const text = await fs.readFile(files.wakes, 'utf8').catch(() => '')
-      const lines = text.split('\n').filter(Boolean)
-      if (lines.length < 500) {
-        await fs.mkdir(dir, { recursive: true, mode: 0o700 })
-        // A cut append left a line without its newline: the next wake starts
-        // on a line of its own, never glued to the cut one (both lost).
-        const cut = text && !text.endsWith('\n') ? '\n' : ''
-        return fs.appendFile(files.wakes, cut + changed.map(w => JSON.stringify(w) + '\n').join(''), { mode: 0o600 })
-      }
-      const ids = new Set(changed.map(w => w.id))
-      const keep = [...readQueue(lines, Date.now(), Date.now() - sinceYesterday(Date.now())).filter(w => !ids.has(w.id)), ...changed]
-      await writeFileAtomic(files.wakes, keep.map(w => JSON.stringify(w) + '\n').join(''))
+    saveWakes: (changed: Wake[]) => write(() => appendWakes(changed)),
+    // A change of one wake as it is on disk, in the store's queue (reasons added meanwhile stay). null back: nothing is saved.
+    updateWake: (id: string, change: (w: Wake) => Wake | null) => write(async () => {
+      const w = readQueue((await fs.readFile(files.wakes, 'utf8').catch(() => '')).split('\n'), Date.now()).find(x => x.id === id)
+      const next = w ? change(w) : null
+      if (next) await appendWakes([next])
+      return next
     }),
     incidents: async () => (await readJson<{ incidents?: Incident[] }>(files.incidents))?.incidents ?? [],
     addIncidents: (list: Omit<Incident, 'id'>[]) => write(async () => {
@@ -563,7 +627,15 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
       return next
     }),
     // An ended run's OpenCode API is forgotten: its address may be reused by another agent.
-    saveRun: (r: Run) => write(() => writeJson(path.join(files.runs, `${r.id}.json`), r)).then(() => { if (r.state === 'ended') forgetOpencodeAccess(r.id) }),
+    saveRun: (r: Run) => write(() => writeRun(r)).then(() => { if (r.state === 'ended') forgetOpencodeAccess(r.id) }),
+    // A change made on the run as it is on disk, in one write (as updateTask); null: nothing to write.
+    // Never ends a run: that goes through saveRun, which marks the spare ones (runEnded).
+    updateRun: (id: string, change: (r: Run) => Run | null) => write(async () => {
+      const file = path.join(files.runs, `${id}.json`), run = await readJson<Run>(file)
+      const next = run && change(run)
+      if (next) await writeJson(file, next)
+      return next || run
+    }),
     receipt: (id: string) => readJson<Receipt>(path.join(files.receipts, `${id}.json`)),
     saveReceipt: (r: Receipt) => write(() => writeJson(path.join(files.receipts, `${r.id}.json`), r)),
 
@@ -672,10 +744,13 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
 
     // A member's own agents (prefs) or worktree setup, from its General tab,
     // without a workflow of its own: kept on the member, never a workflow copy.
-    // The same as its workspace's (or none): back to the workspace's.
-    setMemberSetup: (key: unknown, setup: Pick<Project, 'prefs' | 'worktree'>) => write(async () => {
+    // The same as its workspace's (or none): back to the workspace's. setup a
+    // function: a change of its agents and setup as it runs them now, read and
+    // saved in one step of the queue, so two devices' changes at once both stay.
+    setMemberSetup: (key: unknown, raw: MemberSetup | ((t: Template) => MemberSetup)) => write(async () => {
       const { list, i } = await findProject(key)
       const p = list[i]!, ws = workspaceOf(p, list)
+      const setup = typeof raw === 'function' ? raw((await workflowOf(p.key))!) : raw
       const own = new Set(p.overrides ?? []), next = { ...p } as Project
       // The workspace's value as its members get it: its shared field, else its workflow's.
       const theirs = sharedSetup(ws, ws ? await readJson<Template>(workflowFile(ws.key)) : null)
@@ -710,7 +785,7 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
       // '' (or the project's own name) goes back to following the project's name.
       const coordinatorName = update.coordinatorName ?? list[i]!.coordinatorName
       // Only other projects that exist, never its own.
-      const reach = (update.reach ?? list[i]!.reach ?? []).filter(r => r.project !== rest.key && list.some(x => x.key === r.project))
+      const reach = (update.reach ?? changeReach(list[i]!.reach, update.reachChange)).filter(r => r.project !== rest.key && list.some(x => x.key === r.project))
       const ownName = coordinatorName && coordinatorName !== (update.name ?? rest.name) ? { coordinatorName } : {}
       const next = update.key ?? shownKey(list[i]!)
       const clash = keyClash(list, next, rest.key)
@@ -734,6 +809,8 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
       if (allowed.errors.length) throw badInput(allowed.errors)
       const overrides = memberOverrides(list[i]!, update)
       list[i] = { ...kept, ...overrides, ...renamed(list[i]!, next), ...(update.name ? { name: update.name } : {}), ...ownName, ...(base ? { base } : {}), ...(branchName ? { branchName } : {}), ...ownMessage, ...(update.color ? { color: update.color } : {}), ...(allowed.machines ? { machines: allowed.machines, clones: allowed.clones } : {}), ...(allowed.paused ? { paused: allowed.paused } : {}), ...(placement && placement !== 'strongest' ? { placement } : {}), ...(update.archiveAfter !== undefined ? { archiveAfter: update.archiveAfter } : {}), ...(keepBranch ? { deleteBranch: false as const } : {}), ...(releaseIdle !== undefined && releaseIdle !== DEFAULT_RELEASE_IDLE_MIN ? { releaseIdleMinutes: releaseIdle } : {}), ...(reach.length ? { reach } : {}), ...instr, ...sharedMessage }
+      if (update.stopWoken === null) delete list[i]!.stopWoken
+      else if (update.stopWoken !== undefined) list[i]!.stopWoken = update.stopWoken
       // A workspace's root skills: only None is kept (rootSkills: false).
       if (isWorkspace(rest) && update.rootSkills !== undefined) {
         const { rootSkills: _rs, ...others } = list[i]!.shared ?? {}
@@ -792,6 +869,14 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
       return list[i]!
     }),
 
+    // The project's shared install on a machine, from a task's worktree setup there (sharedInstall.ts).
+    setInstall: (key: unknown, machine: string, change: (s: SharedInstall | undefined) => SharedInstall) => write(async () => {
+      const { list, i } = await findProject(key)
+      list[i] = { ...list[i]!, installs: { ...list[i]!.installs, [machine]: change(list[i]!.installs?.[machine]) } }
+      await saveProjects(list)
+      return list[i]!
+    }),
+
     // A public repository's guardrails: its visibility, checked by wherdr or set by the user.
     setVisibility: (key: unknown, v: RepoVisibility) => write(async () => {
       if (!['public', 'private', 'unknown'].includes(v?.value)) throw badInput([{ path: 'value', message: 'public or private' }])
@@ -839,5 +924,6 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
 }
 
 export type PmStore = ReturnType<typeof createPmStore>
+type MemberSetup = Pick<Project, 'prefs' | 'worktree'>
 let store: PmStore | null = null
 export const pmStore = () => (store ??= createPmStore())

@@ -1,6 +1,6 @@
 // Waiting messages show in sending order, whatever their source (WHR-545).
 import { describe, expect, it } from 'vitest'
-import { pendingQueue } from '../app/utils/pendingQueue'
+import { type CarriedBubble, carryBubbles, pendingQueue } from '../app/utils/pendingQueue'
 
 describe('waiting messages: sending order', () => {
   it('a choice reply only in Claude\'s queue, then a typed message still in wherdr\'s records: the reply on top', () => {
@@ -43,5 +43,26 @@ describe('a record not delivered stays shown', () => {
     expect(ids({ id: 'w-5', text: 'yes', at, state: 'failed', local: true }, 'yes')).toEqual(['w-5'])
     expect(ids({ id: 'w-6', text: 'yes', at, state: 'failed', local: true, lost: true }, 'yes')).toEqual([])
     expect(ids({ id: 'w-4', text: 'the list', at, state: 'sending' }, 'the list, refreshed')).toEqual([])
+  })
+})
+
+// WHR-867: the waiting bubble and the transcript's copy of its message are one
+// element (its key carried over), with the photos already on screen.
+describe('one bubble from the tap to the transcript', () => {
+  it('hands a landed bubble\'s id and photos to its new transcript block, never to an older one', () => {
+    const carried = new Map<string, CarriedBubble>()
+    const gone = [{ id: 'w-1', text: 'yes', srcs: ['/uploads/a.jpg'] }]
+    // The older "yes" was already on screen: only the new block is fresh.
+    carryBubbles(gone, [{ key: 'u:9', text: '[Image #1] yes', srcs: ['/api/chat/image?i=0'] }], carried)
+    expect(carried.get('u:9')).toEqual({ id: 'w-1', srcs: ['/uploads/a.jpg'] })
+    carryBubbles([{ id: 'w-2', text: 'yes', srcs: [] }], [], carried)
+    expect(carried.size).toBe(1)
+  })
+
+  it('photos alone go to a fresh block with as many images and no text', () => {
+    const carried = new Map<string, CarriedBubble>()
+    const fresh = [{ key: 'u:1', text: 'other', srcs: ['x', 'y'] }, { key: 'u:2', text: '', srcs: ['x', 'y'] }]
+    carryBubbles([{ id: 'w-3', text: '', srcs: ['/uploads/a.jpg', '/uploads/b.jpg'] }], fresh, carried)
+    expect([...carried.keys()]).toEqual(['u:2'])
   })
 })

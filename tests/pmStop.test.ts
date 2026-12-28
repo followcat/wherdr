@@ -179,6 +179,7 @@ describe('stop and resume on the server', () => {
         const [, , script, , ...args] = p.argv as string[]
         if (script!.includes('command -v')) return { code: 0, stdout: Buffer.from('claude').toString('base64') }
         if (script!.includes('$HOME')) return { code: 0, stdout: Buffer.from('/home/u').toString('base64') }
+        if (script!.includes('df -Pk /tmp')) return { code: 0, stdout: Buffer.from(`tmp ${args[2]}`).toString('base64') }
         if (p.input) files[args[0]!] = Buffer.from(p.input as string, 'base64').toString()
         return { code: 0, stdout: '' }
       }

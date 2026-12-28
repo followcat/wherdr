@@ -1,0 +1,3 @@
+# Named like a built-in: Gemini keeps /clear for the built-in and offers this one as /user.clear.
+prompt = "Clear the scratch notes"
+description = "Clear my notes"

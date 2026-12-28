@@ -16,7 +16,7 @@ export async function noteTurn(store: Pick<PmStore, 'coordinator' | 'saveCoordin
   const c = await store.coordinator(key)
   if (!c) throw new HerdrError('not_found', 'No coordinator for this project')
   const at = Date.now()
-  await store.saveCoordinator({ ...c, turn: { kind, at, ...(kind !== 'wake' && said ? { said: said.slice(0, SAID_MAX) } : {}), ...(kind === 'wake' && look ? { look: true as const } : {}) }, ...(kind !== 'wake' ? { userAt: at } : {}), ...(tab ? { openTab: tab } : {}) })
+  await store.saveCoordinator({ ...c, turn: { kind, at, ...(kind !== 'wake' && said ? { said: said.slice(0, SAID_MAX) } : {}), ...(kind === 'wake' && look ? { look: true as const } : {}) }, ...(kind !== 'wake' ? { userAt: at } : {}), ...(kind === 'relay' || kind === 'card' ? { relayedAt: at } : {}), ...(tab ? { openTab: tab } : {}) })
 }
 
 // A start's first messages (replayed or sent again): starting the coordinator is the

@@ -7,6 +7,7 @@ import { agentChildren, agentDescendants, coreFailureKind, coreShell, createCore
 import { createShellFs, READ_CHUNK, type ExecResult, type ShellExec } from '../server/utils/fsx'
 import { DEVIN_PROCESS_SCRIPT } from '../server/utils/devinProcesses'
 import { CoreError } from '../server/utils/core'
+import { createCodexDaemonHistory } from '../server/utils/codexDaemon'
 import type { Pane } from '../shared/types'
 
 const fx = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8')
@@ -139,6 +140,25 @@ describe('conversations of core terminals', () => {
     const r = await t.chat({ id: 'p2', agent: 'codex', cwd }, {})
     expect(r.available).toBe(true)
     expect(r.file).toContain(CODEX_ID)
+  })
+
+  // Asked before a message that waited is sent: what was found a moment ago is not an answer.
+  it('tells the conversation there now when asked exactly, and none when it cannot look', async () => {
+    const now = { t1: { pid: 4242, argv: ['claude'], foreground: { pid: 4242, name: 'claude', argv: ['claude'], cwd } } }
+    const next = '99999999-2222-4333-8444-555555555555'
+    writeFileSync(path.join(home, '.claude/sessions', '4343.json'), JSON.stringify({ pid: 4343, sessionId: next, cwd }))
+    writeFileSync(path.join(home, '.claude/projects', cwd.replace(/[^A-Za-z0-9]/g, '-'), `${next}.jsonl`), fx('claude-session.jsonl'))
+    let down = false
+    const core = fakeCore(now)
+    const call: typeof core.call = (m, p) => (down ? Promise.reject(new CoreError('unavailable', 'x')) : core.call(m, p))
+    const t3 = createCoreTranscripts({ call, pane: id => panes.find(p => p.id === id), localHome: home })
+    const p = { id: 'p1', agent: 'claude', cwd }
+    expect((await t3.chat(p, {})).file).toBe(`${SESSION}.jsonl`)
+    now.t1 = { pid: 4343, argv: ['claude'], foreground: { pid: 4343, name: 'claude', argv: ['claude'], cwd } }
+    expect((await t3.chat(p, { exact: true })).file).toBe(`${next}.jsonl`)
+    down = true
+    expect(await t3.chat(p, { exact: true })).toEqual({ available: false, reason: 'not_found' })
+    expect((await t3.chat(p, {})).file).toBe(`${next}.jsonl`)
   })
 
   it('has no conversation for a Claude whose process left no session', async () => {
@@ -302,6 +322,53 @@ describe('a remote machine whose home lookup fails', () => {
     expect(r.available).toBe(true)
     expect(r.file).toBeTruthy()
     expect(r.items!.length).toBeGreaterThan(0)
+  })
+})
+
+// `/api/chat?identity=1`, asked before a message that waited is sent.
+describe('the identity of the conversation a message waited for', () => {
+  it('refuses the newest file after switching to an older session without a tty lookup, and a pinned thread', async ({ onTestFinished }) => {
+    const home = mkdtempSync(path.join(tmpdir(), 'hw-core-identity-'))
+    onTestFinished(() => { vi.unstubAllGlobals(); rmSync(home, { recursive: true, force: true }) })
+    const cwd = path.join(home, 'work')
+    const dir = path.join(home, '.omp/agent/sessions/-work')
+    const crumbs = path.join(home, '.omp/agent/terminal-sessions')
+    for (const d of [dir, crumbs]) mkdirSync(d, { recursive: true })
+    const born = Date.now() - 60_000
+    const a = path.join(dir, 'a.jsonl'), b = path.join(dir, 'b.jsonl')
+    for (const [file, at] of [[a, born + 2000], [b, born + 1000]] as const) {
+      writeFileSync(file, '{"type":"session","version":3}\n')
+      utimesSync(file, new Date(at), new Date(at))
+    }
+    const resume = (file: string) => writeFileSync(path.join(crumbs, 'pts-9'), `${cwd}\n${file}\n`)
+    const core = fakeCore(Object.fromEntries(['omp', 'codex'].map((n, i) => [`t${i}`, { pid: 77, argv: [n], created_ms: born, foreground: { pid: 77, name: n, argv: [n], cwd } }])))
+    let tty = 'pts/9\n'
+    const call: typeof core.call = async (m, p) => m === 'machine.exec' && p.argv[2].includes('ps -o tty=')
+      ? { code: tty ? 0 : 1, stdout: Buffer.from(tty).toString('base64') }
+      : core.call(m, p)
+    const thread = { id: CODEX_ID, cwd, name: 'demo task', historyMode: 'paginated' }
+    const codexHistory = createCodexDaemonHistory({ rpc: async method => method === 'thread/list' ? { data: [thread] } : method === 'thread/read' ? { thread } : { data: [] } })
+    const panes = [pane('p0', 't0', 'omp', cwd), pane('p1', 't1', 'codex', cwd, { title: 'demo task' })]
+    const t = createCoreTranscripts({ call, pane: id => panes.find(p => p.id === id), localHome: home, codexHistory })
+    vi.stubGlobal('defineApi', (h: unknown) => h)
+    vi.stubGlobal('getQuery', (q: unknown) => q)
+    vi.stubGlobal('findPane', (id: string) => panes.find(p => p.id === id))
+    vi.stubGlobal('transcripts', t)
+    // Imported here: the route calls the stubbed `defineApi` as it loads.
+    const route = (await import('../server/api/chat.get')).default as unknown as (q: object) => Promise<{ available: boolean, file?: string }>
+    const identity = (id: string) => route({ pane: id, identity: '1' })
+
+    resume(a)
+    expect(await identity('p0')).toEqual({ available: true, file: 'a.jsonl' })
+    resume(b)
+    tty = '' // The folder's newest file is still A.
+    expect((await t.chat(panes[0]!, {})).file).toBe('a.jsonl')
+    expect((await identity('p0')).available).toBe(false)
+    tty = 'pts/9\n'
+    expect(await identity('p0')).toEqual({ available: true, file: 'b.jsonl' })
+    // Codex bound by the pane's name: still shown, never proof of what is there now.
+    expect((await t.chat(panes[1]!, {})).available).toBe(true)
+    expect((await identity('p1')).available).toBe(false)
   })
 })
 

@@ -6,9 +6,9 @@ import type { Choices, ClaudeScreen, OmpActivity, OmpStatus, Pane, Quotas } from
 import { classifyScreen, confirmedInput } from '../../shared/interactiveScreen'
 import { codexError } from '../../shared/codexError'
 import { checkLimit, machineReadings, screenLimit, type PaneLimit } from '../../shared/usageLimit'
-import { hasTranscript } from '../../shared/agentKind'
+import { hasTranscript, opencodeLike } from '../../shared/agentKind'
 import { parseOmpStatus } from '../../shared/ompStatus'
-import { parseChoices, parseOmpPrompt, parseOpencodePrompt, parseGeminiPrompt, opencodeAllowLit, looseIdentity, callIdentity, pickCall, completeClaudeAsk, completeGeminiAsk, type ClaudeAsked } from './choices'
+import { parseChoices, parseOmpPrompt, parseOpencodePrompt, parseGeminiPrompt, parseQwenPrompt, parseCopilotPrompt, opencodeAllowLit, looseIdentity, callIdentity, pickCall, completeClaudeAsk, completeGeminiAsk, type ClaudeAsked } from './choices'
 import type { PendingCall } from './promptDetail'
 import { completeCodexAsk, parseCodexQueued } from './codexAsk'
 import { queueSendNow, readDraft, sameText } from './coreDraft'
@@ -80,14 +80,16 @@ export function readCoreScreen(text: string, agent: string | null | undefined, s
   if (!working) {
     choices = agent === 'omp' ? parseOmpPrompt(text)
       : agent === 'cline' ? parseClineApproval(text)
-        : agent === 'opencode' ? parseOpencodePrompt(text)
+        : opencodeLike(agent) ? parseOpencodePrompt(text)
           : agent === 'gemini' ? parseGeminiPrompt(text)
-            : parseChoices(text, {
-              agent,
-              strict: status !== 'blocked'
-                && !(agent === 'claude' && asksTrust(text))
-                && !(agent === 'agy' && AGY_PICKER.test(tail)),
-            })
+            : agent === 'qwen' ? parseQwenPrompt(text, false, status !== 'blocked')
+              : agent === 'copilot' ? parseCopilotPrompt(text)
+                : parseChoices(text, {
+                  agent,
+                  strict: status !== 'blocked'
+                    && !(agent === 'claude' && asksTrust(text))
+                    && !(agent === 'agy' && AGY_PICKER.test(tail)),
+                })
     if (choices) choices.identity = looseIdentity(choices)
   }
   const known = status && status !== 'unknown' ? status : null
@@ -286,7 +288,7 @@ export function createCoreScreens(deps: CoreScreenDeps) {
         c.open = status !== 'blocked' && status !== 'working'
         // An OpenCode wherdr started (its local API): the request itself, whatever the screen shows
         // of it (once per text, and only while a question or permission is drawn).
-        const api = p.agent === 'opencode' && !failed.has(p.id) && r.status !== 'working' && OC_ASKING.test(c.text.slice(-4000)) ? opencodeAt(p.coreAddress) : undefined
+        const api = opencodeLike(p.agent) && !failed.has(p.id) && r.status !== 'working' && OC_ASKING.test(c.text.slice(-4000)) ? opencodeAt(p.coreAddress) : undefined
         if (api && parsed.api === undefined) parsed.api = await opencodePending(api)
         const fromApi = api ? parsed.api : null
         // A prompt whose cursor only shows in color (OpenCode's permission): offered once the

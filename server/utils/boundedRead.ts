@@ -128,12 +128,14 @@ export function createBoundedReads<W>(fs: MachineFs, caps: { windowBytes?: numbe
 
   // Goes back from `end` by windows up to pageItems messages (or the start):
   // each window is parsed alone (a tool result in error whose call is in the
-  // previous window just loses its red mark), the parses joined in file order.
-  async function readBackwards(file: string, end: number, w: WindowReader<W>, guard?: ReadGuard): Promise<{ start: number, parsed: W }> {
+  // previous window just loses its red mark, unless `join` matches them), the
+  // parses joined in file order. With `enough`, it goes on until a window's
+  // parse is, whatever the caps.
+  async function readBackwards(file: string, end: number, w: WindowReader<W>, enough?: (parsed: W) => boolean, guard?: ReadGuard): Promise<{ start: number, parsed: W }> {
     let start = end
     const windows: W[] = []
     let total = 0
-    while (start > 0 && end - start < maxBytes) {
+    while (start > 0 && (enough || end - start < maxBytes)) {
       // Window widened as long as it contains no line start (a
       // multi-MB line: message with images), never exceeding the remaining span.
       let win = windowBytes
@@ -151,7 +153,7 @@ export function createBoundedReads<W>(fs: MachineFs, caps: { windowBytes?: numbe
       windows.unshift(parsed) // joined in file order, newest window last
       total += countOf(w, parsed)
       start = r.start
-      if (total >= pageItems) break
+      if (enough ? enough(parsed) : total >= pageItems) break
     }
     assertLive(guard, file)
     return { start, parsed: w.join(windows) }
@@ -317,7 +319,7 @@ export function createBoundedReads<W>(fs: MachineFs, caps: { windowBytes?: numbe
       const k = guard ? `${file}|${w.label}|${from}|${guard.stamp}` : `${file}|${w.label}|${from}`
       return await locked(k, () => readBelow(file, size, from, ino, w, guard))
     }
-    const r = await readBackwards(file, size, w, guard)
+    const r = await readBackwards(file, size, w, undefined, guard)
     return { ...r, anchor: await anchorAt(file, r.start, guard) }
   }
   function purge(file: string) {

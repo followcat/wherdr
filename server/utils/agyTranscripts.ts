@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import type { ChatItem, ChatResponse, ModelInfo } from '../../shared/types'
 import { clip } from './transcriptText'
+import { rawOf, saidItems } from './agentMessages'
 import type { TranscriptPane } from './transcripts'
 import { isMissing } from './transcriptReader'
 import { excerpt, matchAt } from '../../shared/searchText'
@@ -290,11 +291,12 @@ function stepMeta(buf: Uint8Array | null | undefined, payload: Uint8Array | null
 // by machine context blocks that are not part of what was typed.
 const USER_REQUEST = /^\s*<USER_REQUEST>\n?([\s\S]*?)\n?<\/USER_REQUEST>/
 const USER_CONTEXT = /\n\s*<(?:user|system|workspace|context|environment)[a-z_-]*[\s>][\s\S]*$/i
+// Whole: an agent's message is cut inside its wrapper (saidItems).
 export function agyUserText(f19: WireField | undefined): string {
   let text = textOf(subOf(f19).find(f => f.tag === 2)) || textOf(subOf(subOf(f19).find(f => f.tag === 3)).find(f => f.tag === 1))
   const wrapped = USER_REQUEST.exec(text)
   if (wrapped) text = wrapped[1]!
-  return clip(text.replace(USER_CONTEXT, '').trim())
+  return text.replace(USER_CONTEXT, '').trim()
 }
 
 interface AgyCall { id: string, name: string, args: string }
@@ -460,7 +462,7 @@ export function parseAgy(kept: AgyStep[], doc: AgyDoc): ChatItem[] {
   const items: ChatItem[] = []
   for (const s of kept) {
     const ref = (slot: string) => `${s.idx}:${slot}`
-    if (s.role === 'user') { items.push({ role: 'user', text: s.text, ts: s.ts, ref: ref('u') }); continue }
+    if (s.role === 'user') { items.push(...saidItems({ role: 'user', text: clip(s.text), ts: s.ts, ref: ref('u') }, s.text)); continue }
     if (s.role === 'agent') {
       if (s.thinking) items.push({ role: 'thinking', text: s.thinking, ts: s.ts, ref: ref('h'), ...(s.ms !== undefined ? { ms: s.ms } : {}) })
       if (s.text) items.push({ role: 'assistant', text: s.text, ts: s.ts, ref: ref('a') })
@@ -468,6 +470,7 @@ export function parseAgy(kept: AgyStep[], doc: AgyDoc): ChatItem[] {
         const hit = call.id ? doc.results.get(call.id) : undefined
         items.push({
           role: 'tool', name: call.name, text: agyToolSummary(call.name, call.args), ts: s.ts, ref: ref(`t${n}`),
+          ...(call.id ? { toolPending: !hit } : {}),
           ...(hit?.out ? { out: hit.out } : {}),
           ...(hit?.error ? { error: true } : {}),
         })
@@ -1029,18 +1032,19 @@ export function createAgyTranscripts({
     if (!pane.agentSession || Date.now() >= deadline || !(await ready())) return { hits: [], limited: Date.now() >= deadline, kind: 'agy' }
     const got = await load(pane.agentSession).catch(e => { if (isMissing(e) || isSqliteUnsupported(e)) return null; throw e })
     if (!got) return { hits: [], limited: false, kind: 'agy' }
-    const hits: { role: 'user' | 'assistant', text: string, excerpt: string, ts: string | null, offset: number }[] = []
+    const hits: { role: ChatItem['role'], text: string, excerpt: string, ts: string | null, offset: number, raw?: string }[] = []
     const steps = got.doc.steps
     for (let i = steps.length - 1, scanned = 0; i >= 0; i--, scanned++) {
       if (scanned && scanned % 256 === 0) await new Promise<void>(resolve => setImmediate(resolve))
       if (Date.now() >= deadline) return { hits, limited: true, kind: 'agy' }
       const s = steps[i]!
       const user = s.role === 'user'
-      const message = user || s.role === 'agent' ? s.text : ''
-      if (!message) continue
-      const at = matchAt(message, text)
-      if (at < 0) continue
-      hits.push({ role: user ? 'user' : 'assistant', text: message.slice(0, 180), excerpt: excerpt(message, at, 120, text), ts: s.ts, offset: s.idx })
+      if (!s.text || (!user && s.role !== 'agent')) continue
+      const said: ChatItem = { role: user ? 'user' : 'assistant', text: clip(s.text), ts: s.ts }
+      const parts = user ? saidItems(said, s.text) : [said], found = parts.find(i => matchAt(i.text, text) >= 0)
+      if (!found) continue
+      const { role, text: message } = found, at = matchAt(message, text)
+      hits.push({ raw: rawOf(found), role, text: message.slice(0, 180), excerpt: excerpt(message, at, 120, text), ts: s.ts, offset: s.idx })
       if (hits.length === 8) return { hits, limited: i > 0, kind: 'agy' }
     }
     return { hits, limited: false, kind: 'agy' }

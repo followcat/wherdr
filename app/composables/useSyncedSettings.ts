@@ -6,9 +6,10 @@ import type { SyncedSetting } from '#shared/settings'
 import { createSettingsSync } from '~/utils/syncedSettings'
 import { safeStorage } from '~/utils/safeStorage'
 
-export const settingsSync = createSettingsSync({
-  local: safeStorage,
-})
+// False until the server's settings were applied once since the page loaded: a
+// fresh device's defaults are not the user's values.
+export const settingsLoaded = ref(false)
+export const settingsSync = createSettingsSync({ local: safeStorage, onServer: () => { settingsLoaded.value = true } })
 // The server side (`api`) is plugged in by useHerdr.ts, which imports this file.
 if (import.meta.client) window.addEventListener('storage', e => settingsSync.storage(e.key, e.newValue))
 

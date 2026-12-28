@@ -55,11 +55,9 @@ onUnmounted(() => {
   <button v-if="state === 'broken'" type="button" class="thumb-missing thumb-reload" @click="retry">
     <UIcon name="i-lucide-image-off" /><span>{{ t('Tap to reload') }}</span>
   </button>
+  <!-- One element from the local preview to the uploaded copy: its src changes once that copy has loaded, no blank frame. -->
   <img
-    v-else-if="preview" class="msg-img" :src="preview" alt="" decoding="async" @click="emit('open')"
-  >
-  <img
-    v-else class="msg-img" :class="{ 'thumb-wait': state === 'retry' }" :src="url" alt="" loading="lazy" decoding="async"
-    @load="loaded" @error="failed" @click="emit('open')"
+    v-else class="msg-img" :class="{ 'thumb-wait': state === 'retry' && !preview }" :src="preview || url" alt="" :loading="preview ? 'eager' : 'lazy'" decoding="async"
+    @load="preview || loaded()" @error="preview || failed()" @click="emit('open')"
   >
 </template>

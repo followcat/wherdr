@@ -1,6 +1,7 @@
 // #1174: the inline chips under an active coordinator row: which show, and what their tooltip says (WHR-739).
 import { expect, it } from 'vitest'
-import { coordinatorActive, workChips } from '../app/utils/coordinatorChips'
+import { coordinatorChips, workChips } from '../app/utils/coordinatorChips'
+import { coordinatorActive } from '../shared/pm/coordinatorActivity'
 import type { TaskAgent } from '../shared/pm/taskAgents'
 import type { Pane } from '../shared/types'
 
@@ -38,4 +39,10 @@ it('an agent with no task known opens its conversation', () => {
 
 it('active: a running agent (working or waiting for the user), a task at work or waiting for the user', () => {
   expect([{ status: 'working' }, { status: 'blocked' }, { status: 'idle', working: 1 }, { waiting: 2 }, { status: 'idle', working: 0, waiting: 0 }, {}].map(coordinatorActive)).toEqual([true, true, true, true, false, false])
+})
+
+it('an idle coordinator with stale counts is active with a live task agent of its project (WHR-860)', () => {
+  const idle = { status: 'idle', working: 0, waiting: 0 }
+  expect(coordinatorChips(idle, [pane('c', 'ABC-14', 'working')], new Set(['ABC']), src(null)).map(c => c.shown)).toEqual(['ABC-14'])
+  expect(coordinatorChips(idle, [pane('d', 'ABC-15', 'idle')], new Set(['ABC']), src(null))).toEqual([])
 })

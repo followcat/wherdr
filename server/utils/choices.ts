@@ -55,6 +55,7 @@
 //   ↑/↓ to navigate · enter to select · esc to cancel
 //
 // Its last step lists the answers ("Colour:  Red") above "1. Submit answers".
+import { opencodeLike } from '../../shared/agentKind'
 import { createHash } from 'node:crypto'
 import type { ChoiceOption, Choices, PromptDetail } from '../../shared/types'
 import { geminiPendingTools, isPermissionQuestion, screenDetail, type PendingCall } from './promptDetail'
@@ -1115,6 +1116,196 @@ function readGeminiBox(rows: string[], full: boolean): Choices | null {
   }
 }
 
+// Qwen Code 0.32 (WHR-1004): not Gemini's boxes but Claude's numbered list (› or ❯
+// cursor), so parseChoices reads it, with a few differences of its own:
+//
+//   ? Shell rm -rf build && ls (Clean the build folder) ←     ? AskUserQuestion Ask user 2 questions ←
+//                                                              ▸ Database   Features  Submit     (tabs)
+//     rm -rf build && ls                                       Which features do you want?
+//   Allow execution of: 'rm'?                                  ❯ [ ] 1. Auth                     (box first)
+//   › 1. Yes, allow once                                            Sign in
+//     2. Always allow run 'rm *' commands in this project        [ ] 3. Type something...
+//     4. No, suggest changes (esc)                             ↑/↓: Navigate | … | Space: Toggle | Enter: Confirm
+//
+// The free answer is the last option, typed where the cursor stands ("❯ 3. > Maria");
+// checkboxes toggle with Space and Enter confirms the question from any row (no
+// Submit row: one is added). Its last step lists "Database: SQLite" above
+// "1. Submit answers". A permission's tool and command are the lines under its "? " title.
+const QW_TITLE = /^\s*\? (\S+) (.*?)\s*←?\s*$/
+const QW_FOOT = /^\s*↑\/↓: Navigate \|/
+const QW_FREE = 'Type something...'
+export function parseQwenPrompt(text: string | null | undefined, full = false, strict = false): Choices | null {
+  if (!text) return null
+  // Its checkbox goes before the number: "[ ] 1. Auth" read as Claude's "1. [ ] Auth"; the
+  // free answer's field marker ("3. > Maria") dropped.
+  const lines = text.replace(/\s+$/, '').split('\n').slice(-60)
+    .map(l => l.replace(/^(\s*(?:❯\s+)?)\[([ ✓])\] (\d{1,2}\.\s+)/, '$1$3[$2] ').replace(/^(\s*(?:[❯›]\s+)?\d{1,2}\.\s+(?:\[[ ✓]\] )?)> /, '$1'))
+  const c = parseChoices(lines.join('\n'), { full, strict, agent: 'qwen' })
+  if (!c) return null
+  const cut = (s: string) => s.slice(0, full ? undefined : 300)
+  const title = lines.findLastIndex(l => QW_TITLE.test(l))
+  const t = title >= 0 ? QW_TITLE.exec(lines[title]!)! : null
+  if (!lines.slice(title + 1).some(l => QW_FOOT.test(l))) {
+    // A permission: the tool, its description and what the box shows under them.
+    const q = lines.findLastIndex(l => l.trim() === c.question)
+    if (t && q > title) {
+      const shown = lines.slice(title + 1, q).map(l => l.trimEnd()).join('\n').replace(/^\n+|\n+$/g, '')
+      const box = shown.split('\n').map(l => l.replace(/^ {1,5}/, '')).join('\n')
+      c.detail = { tool: t[1]!, ...(t[2] ? { description: t[2] } : {}), ...(box ? { command: cut(box) } : {}) }
+    }
+    return c
+  }
+  // A question: its tabs (several questions), the one shown marked ▸.
+  const bar = lines.slice(title + 1).find(l => /(?:\S {2,}|▸ )Submit$/.test(l))?.trim()
+  if (bar) {
+    const parts = bar.replace(/▸ /, '\u0000').split(/ {2,}|(?=\u0000)/).map(p => p.trim()).filter(Boolean)
+    c.tabs = parts.map(p => p.replace('\u0000', '').replace(/ ✓$/, ''))
+    const at = parts.findIndex(p => p.startsWith('\u0000'))
+    if (at >= 0) c.tab = at
+  }
+  const answers = lines.slice(title + 1).filter(l => !QW_FOOT.test(l)).map(l => /^\s{3,}([^\s:][^:]*):\s+(\S.*?)\s*$/.exec(l)).filter(Boolean).map(m => `${m![1]}: ${m![2]}`)
+  if (c.options[0]?.label === 'Submit answers' && answers.length) c.options[0] = { ...c.options[0], hint: cut(answers.join(' · ')) }
+  // The free answer: the last option, its placeholder or the text typed there.
+  const free = c.options[c.options.length - 1]!
+  if (c.options[0]?.label !== 'Submit answers' && free.n) {
+    Object.assign(free, { label: QW_FREE, hint: free.label === QW_FREE ? null : [free.label, free.hint].filter(Boolean).join(' '), free: true })
+    c.form = true
+  }
+  if (c.multi) c.options.push({ label: 'Confirm', hint: null, keys: ['enter'] })
+  return c
+}
+
+// GitHub Copilot CLI 1.0 (WHR-1000). A permission or the folder trust is a box at the
+// bottom of the screen, its numbered options under the question (a long one wraps
+// under its number), the shell command or folder in an inner box, a file's diff above:
+//
+//   ╭──────────────────────────────╮       ask_user: no box, between rules
+//   │ Clean the build folder       │       Copilot needs information.
+//   │ ──────────────────────────── │       A few choices for the setup.
+//   │ ╭──────────────────────────╮ │
+//   │ │ rm -rf build && ls       │ │        Database  [Features]  Project name   (tabs)
+//   │ ╰──────────────────────────╯ │       Features:
+//   │ Do you want to run this      │         • Auth                             (• ✓ checkboxes)
+//   │ command?                     │       ❯ ✓ Search
+//   │ ❯ 1. Yes                     │         • Other (type your answer)
+//   │   2. Yes, and don't ask again│       ↑/↓ select · space toggle · enter accept · …
+//   │   3. No, and tell Copilot …  │       ──────────────────────────────────
+//   │ ↑/↓ to navigate · enter to … │
+//   ╰──────────────────────────────╯
+//
+// ask_user's Other opens a field under the form (typed there, Enter sends); a text
+// question is that field alone, between rules in the form.
+const CP_TOP = /^╭─+╮$/
+const CP_BOTTOM = /^╰─+╯$/
+const CP_ROW = /^│ (.*?) ?│$/
+const CP_OPTION = /^([❯ ]) (\d{1,2})\. (\S.*)$/
+const CP_BOX_FOOT = /^↑\/↓ to navigate · enter to select\b/
+const CP_FILE = /^(\S.*) \+(\d+) -(\d+)$/
+const CP_ASK = 'Copilot needs information.'
+const CP_ASK_FOOT = /\benter accept\b.*\bctrl\+d decline\b/
+const CP_ASK_OPTION = /^ ([❯ ]) (\S.*)$/
+const CP_ASK_FIELD = /^\s*❯(?: (.*))?$/
+const CP_OTHER = /^(?:([•✓]) )?Other \(type your answer(?: below)?\)$/
+const CP_PLACEHOLDER = 'Type your answer...'
+export const COPILOT_FREE = 'Type your answer'
+const copilotJoin = (rows: string[]) => rows.map(r => r.trim()).reduce((a, r) => (a && !a.endsWith('/') ? `${a} ${r}` : a + r), '')
+export function parseCopilotPrompt(text: string | null | undefined, full = false): Choices | null {
+  if (!text) return null
+  // Its diff rows indent with no-break spaces.
+  const lines = text.replace(/\s+$/, '').split('\n').slice(-60).map(l => l.replace(/\u00a0/g, ' ').trimEnd())
+  const cut = (s: string, n = 300) => s.slice(0, full ? undefined : n)
+  return readCopilotBox(lines, cut) ?? readCopilotAsk(lines, cut)
+}
+function readCopilotBox(lines: string[], cut: (s: string, n?: number) => string): Choices | null {
+  if (!CP_BOTTOM.test(lines[lines.length - 1]!)) return null
+  const top = lines.findLastIndex(l => CP_TOP.test(l))
+  const rows = lines.slice(top + 1, -1).map(l => CP_ROW.exec(l)?.[1]?.trimEnd())
+  if (top < 0 || rows.length < 4 || rows.some(r => r === undefined) || !CP_BOX_FOOT.test(rows[rows.length - 1]!)) return null
+  const body = rows as string[]
+  const options: (ChoiceOption & { line: number })[] = []
+  let cursor = -1
+  body.forEach((r, i) => {
+    const m = CP_OPTION.exec(r)
+    if (m) {
+      if (m[1] === '❯') cursor = options.length
+      options.push({ label: m[3]!, hint: null, n: Number(m[2]), line: i })
+    } else if (options.length && /^ {2}\S/.test(r) && options[options.length - 1]!.line === i - 1) {
+      const o = options[options.length - 1]!
+      Object.assign(o, { label: `${o.label} ${r.trim()}`, line: i })
+    }
+  })
+  if (options.length < 2 || cursor < 0 || options.some((o, i) => o.n !== i + 1)) return null
+  // The question: the paragraph just above the options.
+  let end = body.findIndex(r => CP_OPTION.test(r))
+  while (end > 0 && !body[end - 1]!.trim()) end--
+  let start = end
+  while (start > 2 && body[start - 1]!.trim()) start--
+  const question = copilotJoin(body.slice(start, end))
+  if (!question) return null
+  const title = body[0]!.trim()
+  const shown = body.slice(2, start)
+  const inner = shown.map(r => CP_ROW.exec(r)?.[1]?.trimEnd()).filter((r): r is string => r !== undefined)
+  const file = CP_FILE.exec(shown[0] || '')
+  const block = (rows: string[]) => cut(rows.join('\n').replace(/^\n+|\n+$/g, ''), 4000)
+  const detail: PromptDetail = inner.length
+    ? (/\brun this command\b/.test(question) ? { tool: 'Shell', description: title, command: block(inner) } : { tool: title, command: block(inner) })
+    : file && shown[1]?.trim()
+      ? { tool: title, file: `${shown[1].trim()}/${file[1]}`, added: Number(file[2]), removed: Number(file[3]), ...(shown.length > 2 ? { command: block(shown.slice(2)) } : {}) }
+      : { tool: title, ...(shown.some(r => r.trim()) ? { command: block(shown) } : {}) }
+  return { question: cut(question), cursor, options: options.map(({ line: _, ...o }) => ({ ...o, label: cut(o.label, 200) })), detail }
+}
+function readCopilotAsk(lines: string[], cut: (s: string, n?: number) => string): Choices | null {
+  const head = lines.findLastIndex(l => l.trim() === CP_ASK)
+  const foot = lines.findLastIndex(l => CP_ASK_FOOT.test(l))
+  if (head < 1 || foot < head || !RULE.test(lines[head - 1]!) || !RULE.test(lines[foot + 1] || '')) return null
+  // Below the form: nothing, or the field its Other opened (rule, ❯ text, rule).
+  const after = lines.slice(foot + 2)
+  if (after.length && !(after.length === 3 && RULE.test(after[0]!) && CP_ASK_FIELD.test(after[1]!) && RULE.test(after[2]!))) return null
+  const typed = (l: string | undefined) => {
+    const v = CP_ASK_FIELD.exec(l || '')?.[1]?.trim()
+    return v && v !== CP_PLACEHOLDER ? v : null
+  }
+  const rows = lines.slice(head + 1, foot)
+  let i = 0
+  const message: string[] = []
+  while (i < rows.length && rows[i]!.trim()) message.push(rows[i++]!)
+  while (i < rows.length && !rows[i]!.trim()) i++
+  // Several questions: their tabs, the one shown in brackets.
+  let tabs: string[] | undefined
+  let tab: number | undefined
+  if (/\[[^\]]+\]/.test(rows[i] || '')) {
+    const parts = rows[i++]!.trim().split(/ {2,}|(?<=\]) +| +(?=\[)/)
+    tabs = parts.map(p => p.replace(/^\[(.*)\]$/, '$1'))
+    tab = parts.findIndex(p => p.startsWith('['))
+    while (i < rows.length && !rows[i]!.trim()) i++
+  }
+  const field = rows[i++]?.trim().replace(/:$/, '')
+  if (!field || !message.length) return null
+  const described = rows[i] && !CP_ASK_OPTION.test(rows[i]!) && !RULE.test(rows[i]!) && rows[i]!.trim() ? rows[i++]!.trim() : null
+  // The field asked for stays in the question: a text field's card shows no tabs.
+  const question = cut(`${copilotJoin(message)} — ${field}` + (described ? ` (${described})` : ''))
+  const base = { question, form: true, ...(tabs ? { tabs, tab } : {}) }
+  // A text question: its field alone.
+  if (RULE.test(rows[i] || '') && CP_ASK_FIELD.test(rows[i + 1] || '')) {
+    return { ...base, cursor: 0, options: [{ label: COPILOT_FREE, hint: typed(rows[i + 1]), free: true }], typing: true }
+  }
+  const options: ChoiceOption[] = []
+  let cursor = -1
+  for (; i < rows.length && rows[i]!.trim(); i++) {
+    const m = CP_ASK_OPTION.exec(rows[i]!)
+    if (!m) return null
+    if (m[1] === '❯') cursor = options.length
+    const box = /^([•✓]) (\S.*)$/.exec(m[2]!)
+    const other = CP_OTHER.exec(m[2]!)
+    if (other) options.push({ label: COPILOT_FREE, hint: m[1] === '❯' ? typed(after[1]) : null, free: true, ...(other[1] ? { checked: other[1] === '✓' } : {}) })
+    else options.push({ label: cut(box ? box[2]! : m[2]!, 200), hint: null, ...(box ? { checked: box[1] === '✓' } : {}) })
+  }
+  if (options.length < 2 || cursor < 0) return null
+  const multi = options.some(o => o.checked !== undefined)
+  if (multi) options.push({ label: 'Confirm', hint: null, keys: ['enter'] })
+  return { ...base, cursor, options, ...(multi ? { multi: true } : {}) }
+}
+
 // omp's "ask" call still unanswered (JSON lines of its transcript):
 // its full questions and descriptions. The box folds a long question
 // ("…", ^O to unfold) and only the 1st line of a description can be read there.
@@ -1333,9 +1524,11 @@ export function promptIdentity(screen: string | null | undefined, agent?: string
   const text = screen?.split('\n').filter(l => !VOLATILE.test(l)).join('\n')
   const c = agent === 'omp' ? parseOmpPrompt(text, true)
     : agent === 'cline' ? parseClineApproval(text)
-      : agent === 'opencode' ? parseOpencodePrompt(text, true)
+      : opencodeLike(agent) ? parseOpencodePrompt(text, true)
         : agent === 'gemini' ? parseGeminiPrompt(text, true)
-          : agent ? parseChoices(text, { full: true, agent }) : parseChoices(text, { full: true }) || parseOmpPrompt(text, true)
+          : agent === 'qwen' ? parseQwenPrompt(text, true)
+            : agent === 'copilot' ? parseCopilotPrompt(text, true)
+              : agent ? parseChoices(text, { full: true, agent }) : parseChoices(text, { full: true }) || parseOmpPrompt(text, true)
   return identity(c ? { question: c.question, options: c.options.map(({ label, hint, n, free, key }) => ({ label, hint, n, free, key })), detail: c.detail, multi: c.multi, tabs: c.tabs } : null)
 }
 
@@ -1389,7 +1582,7 @@ export function pickCall(calls: PendingCall[], text: string, c: Choices): Pendin
 // On-screen prompt re-read before choose/nav; Claude questions can be
 // completed by the pending transcript call after their screen identity is set.
 export function screenChoices(text: string | null | undefined, agent: string | null | undefined, asked: ClaudeAsked[] = []): Choices | null {
-  const c = agent === 'omp' ? parseOmpPrompt(text) : agent === 'opencode' ? parseOpencodePrompt(text) : agent === 'gemini' ? parseGeminiPrompt(text) : parseChoices(text, { agent }) || parseChoices(text, { strict: true, agent })
+  const c = agent === 'omp' ? parseOmpPrompt(text) : opencodeLike(agent) ? parseOpencodePrompt(text) : agent === 'gemini' ? parseGeminiPrompt(text) : agent === 'qwen' ? parseQwenPrompt(text) : agent === 'copilot' ? parseCopilotPrompt(text) : parseChoices(text, { agent }) || parseChoices(text, { strict: true, agent })
   if (c) c.identity = looseIdentity(c)
   return c && agent === 'claude' ? completeClaudeAsk(c, asked) : c
 }

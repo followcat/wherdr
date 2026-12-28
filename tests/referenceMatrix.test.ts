@@ -58,9 +58,11 @@ describe('reference round trip matrix', () => {
     expect(refSegments(messageBody(draft.text, [], []))[0]).toEqual({ kind: 'quote', text: 'Keep the cache?' })
   })
   it('preserves lookalikes outside the recognized syntax', () => {
-    for (const s of ['↳ note —', '↳ Quote point 11:37 : words — answer', '> manually typed', ' ↳ Quote point 11:37 : words —', '\\↳ Quote point 11:37 : words —']) {
+    for (const s of ['↳ note —', '↳ Quote point 11:37 : words — answer', '> manually typed', '\\↳ Quote point 11:37 : words —']) {
       expect(refsIn(s)).toEqual([])
       expect(unreference(s)).toBe(s)
     }
+    // Indented, it is not one yet, but would be once sending trims it.
+    expect(unreference(' ↳ Quote point 11:37 : words —')).toBe(' \\↳ Quote point 11:37 : words —')
   })
 })

@@ -8,7 +8,7 @@
 // on a `.command` file, which the default terminal app of the Mac runs.
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs'
-import { stat } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { HerdrError } from './herdr'
@@ -83,12 +83,20 @@ export interface OpenTerminalDeps {
   openFolder: (dir: string) => Promise<boolean>
   shell: string
 }
+// The folder a written path names, inside `roots`, checked again once its
+// links are followed: a link inside them must not open a folder outside them.
+export async function allowedFolder(written: string, cwd: string | null | undefined, home: string, roots: string[]): Promise<string | null> {
+  const abs = resolveAgentPath(written, cwd, home, roots)
+  const real = abs ? await realpath(abs).catch(() => null) : null
+  if (!real) return null
+  const realRoots = await Promise.all(roots.map(r => realpath(r).catch(() => r)))
+  return resolveAgentPath(real, null, home, realRoots) && (await stat(real)).isDirectory() ? real : null
+}
 const defaultDeps: OpenTerminalDeps = {
   findPane,
   folder: async (written, cwd) => {
     const home = homedir()
-    const abs = resolveAgentPath(written, cwd, home, chatFilesRoots(home, (await chatFilesPolicy()).level))
-    return abs && (await stat(abs).catch(() => null))?.isDirectory() ? abs : null
+    return allowedFolder(written, cwd, home, chatFilesRoots(home, (await chatFilesPolicy()).level))
   },
   write: (text) => {
     const file = path.join(mkdtempSync(path.join(tmpdir(), 'wherdr-term-')), process.platform === 'darwin' ? 'open.command' : 'open.sh')

@@ -1,0 +1,649 @@
+// A wake starts a stopped coordinator, which stops again once at rest
+// (server/utils/pmCoordinatorRest.ts), through the wake tick.
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPmStore } from '../server/utils/pmStore'
+import { runNow, wakeTick, type WakeDeps } from '../server/utils/pmWakes'
+import { coordinatorStopped, leftOpen, stopTerminal, visitedWoken } from '../server/utils/pmCoordinatorRest'
+import { wakeIncidents } from '../server/utils/pmRecovery'
+import { askCoordinator } from '../server/utils/pmReport'
+import { startCoordinator } from '../server/utils/pmCoordinator'
+import { noteTurn } from '../server/utils/coordinatorTurn'
+import { chatPolled, forgetTalk, onFirstVisit, userWrote } from '../server/utils/pmTalk'
+import { HerdrError } from '../server/utils/herdr'
+import { DEFAULT_AUTOPILOT, dayKey } from '../shared/pm/autopilot'
+import { MAIN } from '../shared/pm/coordinator'
+import { WAKE, ackWakes, enqueue, startingWake } from '../shared/pm/wakes'
+import { company as example } from '../shared/pm/examples'
+import type { ChatItem, Pane } from '../shared/types'
+
+const settings = vi.hoisted(() => ({ value: {} as Record<string, string> }))
+vi.mock('../server/utils/settings', async orig => ({ ...(await orig<object>()), readSettings: async () => settings.value }))
+
+// The example with a step its coordinator holds.
+const company = structuredClone(example)
+company.taskTypes.feature!.steps.splice(-2, 1, { id: 'deploy', column: 'Deploy', holder: 'coordinator', ends: 'report', timeout: '90m', instructions: 'Watch the deploy.' })
+const SEC = 1000, MIN = 60 * SEC
+let dir = '', store: ReturnType<typeof createPmStore>
+// herdr-core's terminals by address, and what it was asked.
+let terminals: Record<string, { state: string, reason?: string, finished_ms?: number }> = {}
+let runs: string[] = [], sent: string[] = [], killed: string[] = [], pushes: string[] = []
+let pane: Partial<Pane> = {}, items: ChatItem[] | null = null, jobs: number | null = 0, runError: Error | null = null
+// Run while herdr-core starts a terminal, or while the engine reads the last conversation.
+let onRun: (() => Promise<unknown>) | null = null
+const said = (text: string, at = Date.now() + 5 * SEC): ChatItem => ({ role: 'assistant', text, ts: new Date(at).toISOString() })
+const deps = () => ({
+  store, pollMs: 1, readyWatchMs: 5, launchWatchMs: 1,
+  call: async (method: string, p: Record<string, unknown>) => {
+    if (method === 'machine.exec') return { code: 0, stdout: Buffer.from(String((p.argv as string[])[2]).includes('$HOME"') ? '/h' : '').toString('base64') }
+    if (method === 'terminal.get') { const t = terminals[p.terminal as string]; return t ? { ...t, status: t.state === 'live' ? pane.status ?? 'idle' : null } : Promise.reject(new HerdrError('not_found', 'not found')) }
+    if (method === 'terminal.read') return { text: '> ' }
+    if (method === 'terminal.send') { sent.push(String(p.text)); return {} }
+    if (method === 'terminal.kill') { if (terminals[p.terminal as string]?.state === 'live') killed.push(p.terminal as string); terminals[p.terminal as string] = { state: 'finished', reason: 'killed' }; return {} }
+    if (method === 'terminal.run') {
+      await onRun?.()
+      if (runError) throw runError
+      runs.push(p.line as string)
+      const address = `host/t${10 + runs.length}`
+      terminals[address] = { state: 'live' }
+      return { address }
+    }
+    return {}
+  },
+  machines: () => [{ key: '', label: 'here', local: true, status: 'online' }],
+  panes: () => Object.entries(terminals).filter(([, t]) => t.state === 'live').map(([coreAddress]) => ({ id: coreAddress, coreAddress, status: 'idle', agent: 'claude', ...pane })),
+  chat: async () => items, openJobs: async () => jobs,
+  notify: async (title: string) => { pushes.push(title) },
+}) as unknown as WakeDeps
+const rec = async () => (await store.coordinator('CO'))!
+const log = async () => (await store.projectLog('CO')).map(e => e.text)
+const wake = async (id = 'w1', at = Date.now()) => store.saveWakes([enqueue(await store.wakes(), 'CO', ['CO-1 (Fix): done'], at, id)])
+const ack = async (id = 'w1', at = Date.now()) => store.saveWakes(ackWakes(await store.wakes(), 'CO', [id], at).changed)
+const urls = { local: 'http://127.0.0.1:7690' }
+// CO as a workspace of API, whose own choice is `stopWoken`.
+const member = async (stopWoken?: boolean) => fs.writeFile(store.files.projects, JSON.stringify({ v: 1, projects: [
+  { key: 'CO', name: 'Company', machine: '', path: '/src/co', kind: 'workspace', git: false, template: 'company', addedAt: 1 },
+  { key: 'API', name: 'Api', machine: '', path: '/src/co/api', workspace: 'CO', addedAt: 1, ...(stopWoken === undefined ? {} : { stopWoken }) },
+] }))
+const choose = async (stopWoken: boolean | undefined) => store.saveCoordinator({ ...(await rec()), autopilot: { ...DEFAULT_AUTOPILOT, ...(stopWoken === undefined ? {} : { stopWoken }) } })
+// Woken while stopped, delivered, answered and acked: at rest from the next tick.
+async function handled(now = Date.now()) {
+  await wake()
+  await wakeTick(deps(), now)
+  await wakeTick(deps(), now + 30 * SEC)
+  expect(sent).toHaveLength(1)
+  items = [said('Placed the next task.')]
+  await ack('w1', now + 40 * SEC)
+}
+const rest = async (from: number) => { await wakeTick(deps(), from); await wakeTick(deps(), from + 2 * MIN) }
+
+beforeEach(async () => {
+  dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm-rest-'))
+  store = createPmStore(dir)
+  await store.setEnabled(true)
+  await store.saveTemplate(company)
+  await fs.writeFile(store.files.projects, JSON.stringify({ v: 1, projects: [{ key: 'CO', name: 'Company', machine: '', path: '/src/co', template: 'company', addedAt: 1 }] }))
+  await store.saveCoordinator({ project: 'CO', tokenHash: 'x', terminal: 'host/t1', ran: { program: 'claude' }, quiet: true, oneWake: true })
+  terminals = { 'host/t1': { state: 'finished', reason: 'killed', finished_ms: 1 } }
+  runs = []; sent = []; killed = []; pushes = []; pane = {}; items = null; jobs = 0; runError = null; onRun = null
+  settings.value = { stopWokenCoordinators: '1' }
+})
+afterEach(async () => {
+  vi.restoreAllMocks()
+  onFirstVisit(() => {})
+  for (const t of ['host/t1', 'host/t11', 'host/t12', 'host/t13']) forgetTalk(t)
+  await fs.rm(dir, { recursive: true, force: true })
+})
+
+describe('a wake of a stopped coordinator', () => {
+  it('off (the default), or off for the project: it stays stopped and the wake waits', async () => {
+    await wake()
+    settings.value = {}
+    await wakeTick(deps())
+    settings.value = { stopWokenCoordinators: '1' }
+    await choose(false)
+    await wakeTick(deps())
+    expect(runs).toEqual([])
+    expect((await store.wakes())[0]).toMatchObject({ id: 'w1', tries: 0 })
+    expect((await store.wakes())[0]).not.toHaveProperty('endedAt')
+  })
+
+  it('on: started with its last conversation, given the wake, then stopped again once at rest', async () => {
+    const now = Date.now()
+    await handled(now)
+    expect(runs).toHaveLength(1)
+    expect(runs[0]).toContain('--continue')
+    expect(sent[0]).toContain('wake w1')
+    await wakeTick(deps(), now + MIN)
+    await wakeTick(deps(), now + 2 * MIN)
+    expect(killed).toEqual([])
+    await wakeTick(deps(), now + 3 * MIN)
+    expect(killed).toEqual(['host/t11'])
+    expect(await rec()).toMatchObject({ terminal: 'host/t11' })
+    expect(await rec()).not.toHaveProperty('wokenBy')
+    expect(await log()).toEqual(['started the stopped coordinator for wake w1', 'stopped again after wake w1: nothing to coordinate'])
+    // Its next wake starts it again; the stop never reads as "not answering".
+    await wakeTick(deps(), now + 30 * MIN)
+    expect(pushes).toEqual([])
+    await wake('w2', now + 31 * MIN)
+    await wakeTick(deps(), now + 31 * MIN)
+    expect(runs).toHaveLength(2)
+  })
+
+  it('on for the project alone does the same, Wake now too', async () => {
+    settings.value = {}
+    await choose(true)
+    await runNow(deps(), 'CO')
+    expect(runs).toHaveLength(1)
+    expect((await rec()).wokenBy).toMatchObject({ terminal: 'host/t11' })
+  })
+
+  it('a start that fails is said once and not looped; a machine away is tried again', async () => {
+    await wake()
+    runError = new HerdrError('offline', 'offline')
+    await wakeTick(deps())
+    runError = new HerdrError('refused', 'no such program')
+    await wakeTick(deps())
+    runError = null
+    await wakeTick(deps())
+    expect(runs).toEqual([])
+    expect((await log()).filter(x => x.startsWith('could not start'))).toHaveLength(1)
+    // Its stopped conversation is still there to resume.
+    expect(await rec()).toMatchObject({ terminal: 'host/t1', ran: { program: 'claude' } })
+  })
+
+  it('one that waited before the user stopped it does not start it; a new reason does', async () => {
+    const stopped = Date.now()
+    terminals['host/t1'] = { state: 'finished', reason: 'killed', finished_ms: stopped }
+    await wake('w1', stopped - MIN)
+    await wakeTick(deps(), stopped + SEC)
+    expect(runs).toEqual([])
+    // The same reason again says nothing new.
+    await wake('w2', stopped + SEC)
+    await wakeTick(deps(), stopped + 2 * SEC)
+    expect(runs).toEqual([])
+    await store.saveWakes([enqueue(await store.wakes(), 'CO', ['CO-2 (Next): done'], stopped + 3 * SEC, 'w3')])
+    await wakeTick(deps(), stopped + 4 * SEC)
+    expect(runs).toHaveLength(1)
+    expect((await store.wakes()).map(w => [w.id, w.reasons.length])).toEqual([['w1', 2]])
+  })
+
+  it('one that waited before Stop never starts it, even once herdr-core forgot its terminal', async () => {
+    const now = Date.now()
+    terminals['host/t1'] = { state: 'live' }
+    pane = { status: 'working' }
+    await wake('w1', now)
+    await wakeTick(deps(), now + SEC)
+    // Stopped: herdr-core says so once, then no longer knows the terminal.
+    terminals['host/t1'] = { state: 'finished', reason: 'killed', finished_ms: now + 2 * SEC }
+    const d = deps(), call = d.call
+    d.call = (async (method: string, p: Record<string, unknown>, ms?: number) => {
+      const r = await call(method, p, ms)
+      if (method === 'terminal.get') delete terminals['host/t1']
+      return r
+    }) as typeof call
+    await wakeTick(d, now + 3 * SEC)
+    await wakeTick(deps(), now + 4 * SEC)
+    expect(runs).toEqual([])
+    // Forgotten at once: no older than the look that found it gone.
+    await store.updateCoordinator('CO', f => f && { ...f, rested: undefined })
+    await wakeTick(deps(), now + 5 * SEC)
+    expect(runs).toEqual([])
+  })
+
+  it('Stop during the reads of a Wake now counts from when it ended, not from the Wake now', async () => {
+    const now = Date.now() - MIN
+    terminals['host/t1'] = { state: 'finished', reason: 'killed', finished_ms: now + 100 }
+    await runNow(deps(), 'CO', now)
+    expect(runs).toEqual([])
+    expect((await rec()).rested).toEqual({ terminal: 'host/t1', at: now + 100 })
+  })
+
+  it('Stop in wherdr is saved at once: a wake from before it stays, whatever herdr-core forgets', async () => {
+    const now = Date.now() - MIN
+    await wake('w1', now)
+    await coordinatorStopped(store, 'host/t1', now + 100)
+    terminals = {}
+    await wakeTick(deps(), now + 50)
+    expect(runs).toEqual([])
+    // The first time known is kept; another terminal's end is not its own.
+    await coordinatorStopped(store, 'host/t1', now + 300)
+    await coordinatorStopped(store, 'host/t2', now + 400)
+    expect((await rec()).rested).toEqual({ terminal: 'host/t1', at: now + 100 })
+    await store.saveWakes([enqueue(await store.wakes(), 'CO', ['CO-2 (Next): done'], now + 200, 'w2')])
+    await wakeTick(deps(), now + 250)
+    expect(runs).toHaveLength(1)
+  })
+
+  it('Stop in wherdr replaces a time only guessed from seeing the terminal ended', async () => {
+    const now = Date.now() - MIN
+    for (const end of [undefined, { state: 'finished', reason: 'killed' }]) {
+      await store.updateCoordinator('CO', f => f && { ...f, rested: undefined })
+      terminals = end ? { 'host/t1': end } : {}
+      await wakeTick(deps(), now)
+      expect((await rec()).rested).toEqual({ terminal: 'host/t1', at: now, guessed: true })
+      await coordinatorStopped(store, 'host/t1', now + 100)
+      expect((await rec()).rested).toEqual({ terminal: 'host/t1', at: now + 100 })
+    }
+    await wake('w1', now)
+    await wakeTick(deps(), now + SEC)
+    expect(runs).toEqual([])
+  })
+
+  it('no tick starts it for an earlier wake while Stop runs', async () => {
+    const now = Date.now()
+    await wake('w1', now)
+    await stopTerminal(store, 'host/t1', async () => {
+      terminals = {}
+      await wakeTick(deps(), now)
+      expect(await rec()).not.toHaveProperty('rested')
+    })
+    await wakeTick(deps(), now)
+    expect(runs).toEqual([])
+    expect((await rec()).rested).toEqual({ terminal: 'host/t1', at: expect.any(Number) })
+    // One that failed leaves nothing.
+    await expect(stopTerminal(store, 'host/t1', async () => { throw new Error('unreachable') })).rejects.toThrow('unreachable')
+  })
+
+  it('a second Stop that ends first leaves the one still running guarded', async () => {
+    const now = Date.now()
+    await wake('w1', now)
+    const failed = () => expect(stopTerminal(store, 'host/t1', async () => { throw new Error('unreachable') })).rejects.toThrow('unreachable')
+    await stopTerminal(store, 'host/t1', async () => {
+      await failed()
+      terminals = {}
+      await wakeTick(deps(), now)
+      expect(await rec()).not.toHaveProperty('rested')
+    })
+    await wakeTick(deps(), now)
+    expect(runs).toEqual([])
+    // Once none runs, a tick sees the end by itself again.
+    await store.updateCoordinator('CO', f => f && { ...f, rested: undefined })
+    await failed()
+    await wakeTick(deps(), now + SEC)
+    expect((await rec()).rested).toEqual({ terminal: 'host/t1', at: now + SEC, guessed: true })
+  })
+
+  it('Stop during a tick\'s reads is kept when the tick, or an older copy, is saved or restored', async () => {
+    terminals['host/t1'] = { state: 'live' }
+    pane = { status: 'idle' }
+    const now = Date.now(), older = await rec(), d = deps()
+    let reads = 0
+    d.store = { ...store, coordinator: async (key: string) => {
+      if (key === 'CO' && ++reads === 2) await coordinatorStopped(store, 'host/t1', now + 100)
+      return store.coordinator(key)
+    } }
+    await wakeTick(d, now)
+    expect(await rec()).toMatchObject({ seen: {}, rested: { terminal: 'host/t1', at: now + 100 } })
+    await store.saveCoordinator(older)
+    expect((await rec()).rested).toEqual({ terminal: 'host/t1', at: now + 100 })
+    // A failed Make Home puts back the record it read before (pmHomeMove.ts).
+    await store.restoreCoordinator(older)
+    expect((await rec()).rested).toEqual({ terminal: 'host/t1', at: now + 100 })
+    // Not once it runs in another terminal; that one is kept as an earlier terminal (agentSenders.ts).
+    await store.saveCoordinator({ ...older, terminal: 'host/t2' })
+    expect(await rec()).not.toHaveProperty('rested')
+    expect((await rec()).past).toMatchObject([{ terminal: 'host/t1' }])
+  })
+
+  it('an older wake about one project counts from its last reason, about several from its first', () => {
+    const old = { id: 'old', coordinator: 'CO', reasons: ['a', 'b'], createdAt: 500, askedAt: 2000, tries: 0 }
+    const starts = (projects?: string[]) => startingWake([{ ...old, ...(projects ? { projects } : {}) }], 'CO', 3000, 1000, k => k === (projects?.[0] ?? 'CO'))?.projects
+    expect(starts(['API'])).toEqual(['API'])
+    expect(starts()).toEqual(['CO'])
+    expect(starts(['API', 'CO'])).toBeUndefined()
+  })
+
+  it('a wake queued by an older version keeps the member it is about', async () => {
+    const createdAt = Date.now()
+    await member(false)
+    await store.saveWakes([{ id: 'old', coordinator: 'CO', kind: 'autopilot', reasons: ['API-1 (Fix): done'], createdAt, tries: 0, projects: ['API'] }])
+    await wakeTick(deps())
+    expect(runs).toEqual([])
+    // Joined by the workspace's own reason, each still counts for itself.
+    await choose(false)
+    await member(true)
+    await store.saveWakes([enqueue(await store.wakes(), 'CO', ['CO-1 (Fix): done'], createdAt + 1, 'x')])
+    await wakeTick(deps())
+    expect(runs).toHaveLength(1)
+    expect((await rec()).wokenBy).toMatchObject({ what: 'wake old', projects: ['API'] })
+  })
+
+  it('one project\'s reason from before Stop and another\'s, off, from after it do not add up to a start', async () => {
+    const now = Date.now()
+    await member(true)
+    await choose(false)
+    terminals['host/t1'] = { state: 'finished', reason: 'killed', finished_ms: now }
+    const say = async (project: string, at: number, text: string) => store.saveWakes([enqueue(await store.wakes(), 'CO', [text], at, `w${at}`, false, { projects: [project] })])
+    await say('API', now - MIN, 'API-1 (Fix): done')
+    await say('CO', now + SEC, 'CO-1 (Fix): done')
+    expect(await store.wakes()).toHaveLength(1)
+    await wakeTick(deps(), now + 2 * SEC)
+    expect(runs).toEqual([])
+    await say('API', now + 3 * SEC, 'API-2 (Next): done')
+    await wakeTick(deps(), now + 4 * SEC)
+    expect(runs).toHaveLength(1)
+    expect((await rec()).wokenBy).toMatchObject({ projects: ['API'] })
+  })
+
+  it('a reason that joins its wake during the start is kept', async () => {
+    onRun = async () => store.saveWakes([enqueue(await store.wakes(), 'CO', ['CO-2 (Next): done'], Date.now(), 'x')])
+    await wake()
+    await wakeTick(deps())
+    expect((await store.wakes())[0]!.reasons).toHaveLength(2)
+    // A start that fails for a while keeps it too.
+    terminals = { 'host/t11': { state: 'finished', reason: 'killed', finished_ms: 1 } }
+    onRun = async () => {
+      await store.saveWakes([enqueue(await store.wakes(), 'CO', ['CO-3 (Last): done'], Date.now(), 'x')])
+      throw new HerdrError('offline', 'offline')
+    }
+    await wakeTick(deps())
+    expect((await store.wakes())[0]!.reasons).toHaveLength(3)
+    expect((await store.wakes())[0]).not.toHaveProperty('started')
+  })
+
+  it('the user starts it at the same moment: one start, theirs, which stays', async () => {
+    await wake()
+    // Their start runs while the wake's looks at the stopped terminal.
+    const d = deps(), call = d.call
+    let mine: Promise<unknown> | undefined
+    d.call = (async (method: string, p: Record<string, unknown>, ms?: number) => {
+      const r = await call(method, p, ms)
+      if (method === 'terminal.get' && !mine) { mine = startCoordinator(deps(), 'CO', { resume: true }, urls); await mine }
+      return r
+    }) as typeof call
+    await wakeTick(d)
+    await mine
+    expect(runs).toHaveLength(1)
+    expect(killed).toEqual([])
+    expect(await rec()).not.toHaveProperty('wokenBy')
+  })
+
+  it('one never started takes its first wake once its agent is chosen, then stops', async () => {
+    await store.saveCoordinator({ project: 'CO', tokenHash: '', quiet: true, oneWake: true })
+    const now = Date.now()
+    await wake('w0', now)
+    await wakeTick(deps(), now)
+    expect(runs).toEqual([])
+    await expect(runNow(deps(), 'CO')).rejects.toThrow('not running')
+    await store.saveCoordinator({ project: 'CO', tokenHash: '', quiet: true, oneWake: true, agent: { program: 'omp' } })
+    await wakeTick(deps(), now + SEC)
+    expect(runs).toHaveLength(1)
+    expect(runs[0]).toContain('omp')
+    expect(runs[0]).not.toContain('--continue')
+    // Its start's own first messages are not the user coming to it.
+    const c = await rec()
+    expect(c.wokenBy).toMatchObject({ terminal: 'host/t11' })
+    expect(c.wokenBy!.userAt).toBe(c.userAt)
+    expect(await log()).toContain('started the coordinator for wake w0')
+  })
+
+  it('one never started runs the agent its row shows, when none was chosen', async () => {
+    settings.value = { ...settings.value, hiddenAgents: '["claude"]' }
+    await store.saveCoordinator({ project: 'CO', tokenHash: '', quiet: true, oneWake: true, autopilot: { ...DEFAULT_AUTOPILOT, on: true } })
+    await runNow(deps(), 'CO')
+    expect(runs[0]).toContain('codex')
+    expect(await rec()).toMatchObject({ ran: { program: 'codex' } })
+  })
+
+  it('one never started takes no agent of a machine whose home is not known, as its row', async () => {
+    const real = Date.now
+    // Past the installed agents read by the tests before.
+    vi.spyOn(Date, 'now').mockImplementation(() => real() + MIN)
+    const d = deps(), call = d.call
+    d.machines = () => [{ key: '', label: 'here', local: true, status: 'online' }, { key: 'b', label: 'host-b', local: false, status: 'online' }] as never
+    d.recent = async () => []
+    d.call = (async (method: string, p: { argv: string[], on?: string }, ms?: number) => {
+      if (method !== 'machine.exec') return call(method, p, ms as number)
+      if (p.argv[2]!.includes('$HOME"')) return p.on ? { code: 1, stdout: '' } : call(method, p, ms as number)
+      return { code: 0, stdout: Buffer.from(p.on ? 'claude\n' : 'codex\n').toString('base64') }
+    }) as typeof call
+    await store.saveCoordinator({ project: 'CO', tokenHash: '', quiet: true, oneWake: true, autopilot: { ...DEFAULT_AUTOPILOT, on: true } })
+    settings.value = { ...settings.value, agentOrder: '["claude","codex"]' }
+    await runNow(d, 'CO')
+    expect(await rec()).toMatchObject({ ran: { program: 'codex' } })
+  })
+
+  it('past its starts of the day, the wake waits and the log says so once', async () => {
+    await store.saveCoordinator({ ...(await rec()), wakeStarts: { day: dayKey(Date.now()), n: WAKE.STARTS_PER_DAY } })
+    // An incident wake waits first: the user's Wake now still goes past it.
+    await store.saveWakes([enqueue(await store.wakes(), 'CO', ['Machine lost'], Date.now(), 'w1', false, { kind: 'incident', about: 'i1' })])
+    await wakeTick(deps())
+    await wakeTick(deps())
+    expect(runs).toEqual([])
+    expect((await store.wakes())[0]).not.toHaveProperty('started')
+    expect((await log()).filter(t => t.includes('times today'))).toEqual([expect.stringContaining('dropped after an hour')])
+    // The user's Wake now still starts it, and does not count toward the cap.
+    await store.saveCoordinator({ ...(await rec()), autopilot: { ...DEFAULT_AUTOPILOT, on: true } })
+    await runNow(deps(), 'CO')
+    expect(runs).toHaveLength(1)
+    expect((await rec()).wakeStarts).toMatchObject({ n: WAKE.STARTS_PER_DAY })
+  })
+
+  it('off: a member\'s incident wakes its workspace coordinator only while it runs, once', async () => {
+    settings.value = {}
+    await member()
+    const { terminal: _, ...stopped } = await rec()
+    await store.saveCoordinator(stopped)
+    const task = await store.addTask({ project: 'API', title: 'Fix', type: 'feature' })
+    const hit = async () => store.addIncidents([{ at: Date.now(), machine: '', label: 'here', cause: 'killed', evidence: ['x'], tasks: [task.id], runs: [] }])
+    await hit()
+    await wakeIncidents(deps() as never, new Set())
+    expect(await store.wakes()).toEqual([])
+    await store.saveCoordinator({ ...stopped, terminal: 'host/t1' })
+    const [i] = await hit()
+    await wakeIncidents(deps() as never, new Set())
+    expect(await store.wakes()).toMatchObject([{ coordinator: 'CO', kind: 'incident', about: i!.id, asked: { API: expect.any(Number) }, reasons: expect.arrayContaining([expect.stringContaining('Resumed: none')]) }])
+  })
+
+  it('a member\'s own choice wakes its workspace, never started, for its task\'s events', async () => {
+    const now = Date.now()
+    await member(true)
+    await store.saveCoordinator({ project: 'CO', tokenHash: '', quiet: true, oneWake: true, autopilot: { ...DEFAULT_AUTOPILOT, on: true, keepBusy: false, stopWoken: false } })
+    const task = await store.addTask({ project: 'API', title: 'Fix', type: 'feature' })
+    await store.saveTask({ ...task, state: 'working' })
+    await wakeTick(deps(), now)
+    runError = new HerdrError('offline', 'offline')
+    await store.saveTask({ ...(await store.task(task.id))!, state: 'waiting', waitKind: 'question', waiting: 'Which one?' })
+    await wakeTick(deps(), now + SEC)
+    expect(await store.wakes()).toMatchObject([{ coordinator: 'CO', asked: { API: now + SEC }, reasons: [expect.stringContaining(task.id)] }])
+  })
+
+  it('a workspace member chooses for the wakes about its tasks, over its workspace', async () => {
+    const about = async (id: string, projects?: string[]) => store.saveWakes([enqueue(await store.wakes(), 'CO', [id], Date.now(), id, false, { kind: 'reply', about: id, projects })])
+    await member(false)
+    await about('m1', ['API'])
+    await wakeTick(deps())
+    expect(runs).toEqual([])
+    await about('own')
+    await wakeTick(deps())
+    expect(runs).toHaveLength(1)
+    terminals = { 'host/t11': { state: 'finished', reason: 'killed', finished_ms: 1 } }
+    // The other way round: the workspace off, the member on. It stops again too.
+    await choose(false)
+    await member(true)
+    await wakeTick(deps())
+    expect(runs).toHaveLength(2)
+    expect((await rec()).wokenBy).toMatchObject({ what: 'wake m1', projects: ['API'] })
+    const now = Date.now()
+    for (const w of await store.wakes()) await store.saveWakes([{ ...w, deliveredAt: now, ackedAt: now, endedAt: now, ended: 'ack' }])
+    items = [said('Done.')]
+    await rest(now + MIN)
+    expect(killed).toEqual(['host/t12'])
+  })
+
+  it('the user stops it before the wake went: that wake does not start it again', async () => {
+    await wake()
+    await wakeTick(deps())
+    terminals['host/t11'] = { state: 'finished', reason: 'killed' }
+    await wakeTick(deps())
+    expect(runs).toHaveLength(1)
+  })
+
+  it('never Antigravity, whose conversation would be lost, nor Alfred', async () => {
+    await store.saveCoordinator({ ...(await rec()), ran: { program: 'agy', model: 'm' } })
+    await wake()
+    await store.saveCoordinator({ project: MAIN, tokenHash: '', terminal: 'host/t1', ran: { program: 'claude' } })
+    await store.saveWakes([enqueue([], MAIN, ['x'], Date.now(), 'm1')])
+    await wakeTick(deps())
+    expect(runs).toEqual([])
+  })
+})
+
+describe('it is not stopped', () => {
+  const now = Date.now()
+  const cases: [string, () => unknown][] = [
+    ['the user opened its conversation', () => chatPolled('host/t11')],
+    ['the user wrote to it', () => userWrote('host/t11')],
+    ['a message reached it for the user (Alfred, a card)', () => noteTurn(store, 'CO', 'relay', 'Do this')],
+    ['a background job of its own runs', () => { jobs = 1 }],
+    ['its jobs are not known', () => { jobs = null }],
+    ['its screen shows a job', () => { pane = { background: '1 shell' } }],
+    ['it asks in a card', () => { items = [said('```wherdr\nchoices Yes | No\n```'), said('Noted.')] }],
+    ['it asks in prose', () => { items = [said('Which one should go first?')] }],
+    ['it asked before its last words', () => { items = [said('Shall I start step 1 now? A slot is free.'), said('Acked.')] }],
+    ['a permission prompt waits', () => { pane = { prompt: { question: 'Run?', cursor: 0, options: [] } } }],
+    ['a turn runs', () => { pane = { status: 'working' } }],
+    ['another wake waits', () => store.saveWakes([{ id: 'w9', coordinator: 'CO', reasons: ['x'], createdAt: now, tries: 0, deliveredAt: now + 6 * MIN }])],
+    ['the setting went off', () => { settings.value = {} }],
+  ]
+  it.each(cases)('%s', async (_, change) => {
+    await handled(now)
+    await change()
+    await rest(now + MIN)
+    await wakeTick(deps(), now + 6 * MIN)
+    expect(killed).toEqual([])
+  })
+
+  it('the user opens it during the very last reads', async () => {
+    await handled(now)
+    const read = store.automations
+    let reads = 0
+    // Read once per look: the third is the last one before the stop.
+    vi.spyOn(store, 'automations').mockImplementation(async (key) => { const r = await read(key); if (++reads === 3) chatPolled('host/t11'); return r })
+    await rest(now + MIN)
+    expect(reads).toBe(3)
+    expect(killed).toEqual([])
+  })
+
+  it('the user opened it before wherdr restarted', async () => {
+    await handled(now)
+    let saved: Promise<unknown> | undefined
+    onFirstVisit((t) => { saved = visitedWoken(store, t) })
+    chatPolled('host/t11')
+    await saved
+    forgetTalk('host/t11') // what a restart forgets
+    await rest(now + MIN)
+    expect(killed).toEqual([])
+  })
+
+  it('a wake that comes as it stops starts it again', async () => {
+    await handled(now)
+    const at = Date.now()
+    await rest(now + MIN)
+    expect(killed).toEqual(['host/t11'])
+    terminals['host/t11'] = { state: 'finished', reason: 'killed', finished_ms: at + 5 * MIN }
+    await wake('w2', Date.now())
+    await wakeTick(deps(), now + 4 * MIN)
+    expect(runs).toHaveLength(2)
+  })
+
+  it('until its job ends: looked at again 2 min later', async () => {
+    await handled(now)
+    jobs = 1
+    await rest(now + MIN)
+    expect(killed).toEqual([])
+    jobs = 0
+    await wakeTick(deps(), now + 5 * MIN)
+    expect(killed).toEqual(['host/t11'])
+  })
+
+  it('one the user started, whatever its wakes', async () => {
+    terminals['host/t1'] = { state: 'live' }
+    await wake()
+    await wakeTick(deps(), now)
+    items = [said('Done.')]
+    await ack()
+    await rest(now + MIN)
+    expect(sent).toHaveLength(1)
+    expect(killed).toEqual([])
+  })
+
+  it('while its wake has no ack: it goes a second time first', async () => {
+    await wake()
+    await wakeTick(deps(), now)
+    await wakeTick(deps(), now + 30 * SEC)
+    items = [said('Done.')]
+    await rest(now + MIN)
+    await rest(now + 10 * MIN)
+    expect(killed).toEqual([])
+    await wakeTick(deps(), now + 16 * MIN)
+    expect(sent).toHaveLength(2)
+  })
+})
+
+describe('its other starts', () => {
+  const asked = async () => {
+    const task = await store.addTask({ project: 'CO', title: 'Fix', type: 'feature' })
+    const plan = company.taskTypes.feature!.steps, at = plan.findIndex(s => s.holder === 'coordinator')
+    await store.saveTask({ ...task, state: 'working', step: { at, started: true, since: 1, proofs: {}, rounds: {}, yourTurn: { reason: 'timeout', badge: 'over 90m' } } })
+    await askCoordinator(deps(), task.id, urls)
+  }
+
+  it('your message about a task starts it: it is yours, and stays up', async () => {
+    await asked()
+    items = [said('Ended the step.')]
+    const now = Date.now()
+    // The step's own wake (past its limit), handled too.
+    await wakeTick(deps(), now + MIN + SEC)
+    for (const w of await store.wakes()) await ack(w.id)
+    await rest(now + 2 * MIN)
+    expect(killed).toEqual([])
+    expect(await rec()).not.toHaveProperty('wokenBy')
+  })
+
+  it('your message during a wake\'s start goes to that session, no second start', async () => {
+    onRun = async () => { onRun = null; void (sending = asked()) }
+    let sending: Promise<void> | undefined
+    await wake()
+    await wakeTick(deps())
+    await sending
+    expect(runs).toHaveLength(1)
+    expect(sent).toHaveLength(1)
+    expect(killed).toEqual([])
+  })
+})
+
+it('leftOpen: no answer yet, or a question', () => {
+  const tool: ChatItem = { role: 'tool', text: 'wherdr pm ack w1', ts: new Date(2000).toISOString(), toolPending: false }
+  // Several calls at once: one of them still runs. Older ones, before its last words, do not count.
+  expect(leftOpen([{ ...tool, toolPending: true }, tool], 1000)).toBe(true)
+  expect(leftOpen([{ ...tool, toolPending: true }, said('Done.', 2500), { ...tool, ts: new Date(3000).toISOString() }], 1000)).toBe(false)
+  expect(leftOpen([{ ...tool, toolPending: true }], 1000)).toBe(true)
+  // A decision table asks, bold and links or not; another table does not, nor one in code.
+  expect(leftOpen([said('To decide:\n\n| # | Question |\n|---|---|\n| 1 | Shall I deploy now? |\n\nThe rest is done.', 2000)], 1000)).toBe(true)
+  expect(leftOpen([said('No. | Topic | My advice\n:-- | --- | ---\n**1** | [Merge it](https://example.com) | Yes', 2000)], 1000)).toBe(true)
+  expect(leftOpen([said('| File | Size |\n|---|---|\n| a.ts | 3 kB |', 2000)], 1000)).toBe(false)
+  expect(leftOpen([said('```\n| # | Question |\n|---|---|\n| 1 | Deploy? |\n```', 2000)], 1000)).toBe(false)
+  // What starts another block ends the table, no blank line needed.
+  for (const after of ['- Waiting on you.', '* Waiting.', '1. Waiting.', '---', '    code', '<details>'])
+    expect(leftOpen([said(`| # | Question |\n|---|---|\n| 1 | Shall I deploy now? |\n${after}`, 2000)], 1000), after).toBe(true)
+  expect(leftOpen([said('| File | Size |\n|---|---|\n| a.ts | 3 kB |\n- Shall I merge it?', 2000)], 1000)).toBe(true)
+  expect(leftOpen([said('| File | Size |\n|---|---|\n| a.ts | 3 kB |\n- Merged.', 2000)], 1000)).toBe(false)
+  expect(leftOpen([said('# | Question\n---|---\n2. | Shall I deploy now?\n3. | Tag it?', 2000)], 1000)).toBe(true)
+  // It only acked: over, nothing said.
+  expect(leftOpen([{ role: 'user', text: 'wake', ts: new Date(1500).toISOString() }, tool], 1000)).toBe(false)
+  expect(leftOpen([{ role: 'user', text: 'wake', ts: new Date(1500).toISOString() }], 1000)).toBe(true)
+  expect(leftOpen([said('CO-1 is ready.\n```WHERDR\nchoices "Merge" | "Wait"\n```', 2000)], 1000)).toBe(true)
+  const at = 1000, a = (text: string, ts = 2000) => said(text, ts)
+  expect(leftOpen([], at)).toBe(true)
+  expect(leftOpen([a('Done.', 500)], at)).toBe(true)
+  expect(leftOpen([a('Done.')], at)).toBe(false)
+  expect(leftOpen([a('Shall I do it?'), a('Done.')], at)).toBe(true)
+  expect(leftOpen([a('**Shall I go on?**')], at)).toBe(true)
+  expect(leftOpen([a('Pick one.\n```wherdr\nquestions\n```')], at)).toBe(true)
+  expect(leftOpen([a('Fixed.\n```js\nok?\n```\n> Shall I?\n\nRan `a ? b : c?`. Why? Because it broke.')], at)).toBe(false)
+  expect(leftOpen([a('- Done: the fix\n- Shall I merge it?\n- Next: the docs')], at)).toBe(true)
+})

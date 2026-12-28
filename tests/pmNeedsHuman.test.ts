@@ -5,7 +5,7 @@ import { stallOf, IDLE_WAIT_MS } from '../shared/pm/blocked'
 import { cardOf, toHandle } from '../shared/pm/board'
 import { needsHumanDue, parseNeedsHuman } from '../shared/pm/needsHuman'
 import type { Task } from '../shared/pm/run'
-import { needsHumanTick } from '../server/utils/pmNeedsHuman'
+import { needsHumanDone, needsHumanTick } from '../server/utils/pmNeedsHuman'
 
 const plan = planSteps(github, { type: 'simple' })
 const at = (i: number): StepState => ({ at: i, started: true, since: 1000, proofs: {}, rounds: {} })
@@ -68,4 +68,23 @@ it('ends with its step: the card and the tick drop an ask said in an earlier ste
   const store = { projects: async () => [], tasks: async () => [t], saveTask: async (x: Task) => x, logTask: async (x: Task) => { saved.set(x.id, x); return x } }
   await needsHumanTick(store as never, 99 * MIN, (async () => 1) as never)
   expect(saved.get('CO-1')!.needsHuman).toBeUndefined()
+})
+
+it('Done, go on clears the ask and tells the running worker, keeping what changed while it sends', async () => {
+  let cur = task({ run: 'r1', needsHuman: { kind: 'login', url: 'https://example.com', at: 5, pushed: 1, step: 1 } })
+  const sent: unknown[] = []
+  const store = {
+    projects: async () => [], task: async () => cur, runs: async () => [{ id: 'r1', terminal: 'w1', state: 'running' }],
+    updateTask: async (_id: string, change: (t: Task) => Task | null) => { const next = change(cur); if (next) cur = next; return next },
+  }
+  // A Stop saved while the message is on its way stays.
+  const call = async (_m: string, p: unknown) => { sent.push(p); cur = { ...cur, stopped: { by: 'user', why: 'Stop', at: 2 } as never } }
+  const out = await needsHumanDone({ store, call } as never, 'CO-1')
+  expect([out.needsHuman, out.stopped]).toEqual([undefined, { by: 'user', why: 'Stop', at: 2 }])
+  expect(sent).toEqual([{ terminal: 'w1', text: 'I did it: login. Go on.' }])
+  await expect(needsHumanDone({ store, call: async () => {} } as never, 'CO-1')).rejects.toThrow('no longer needs a person')
+  // A new ask said while it sends is not the one ended.
+  cur = task({ run: 'r1', needsHuman: { kind: 'login', at: 5, pushed: 1, step: 1 } })
+  const asks = async () => { cur = { ...cur, needsHuman: { kind: 'payment', at: 9, pushed: 0, step: 1 } } }
+  expect((await needsHumanDone({ store, call: asks } as never, 'CO-1')).needsHuman?.kind).toBe('payment')
 })

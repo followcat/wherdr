@@ -5,7 +5,8 @@
 // the running coordinators get this version's role files. Then,
 // every 30 s, the coordinators' wake queue ticks (pmWakes.ts; held while a
 // coordinator is on a usage limit) and so do the
-// snoozes and resumes at a limit's reset of plain conversations (resumeAtReset.ts), and every
+// snoozes and resumes at a limit's reset of plain conversations (resumeAtReset.ts), and a
+// task's move that a restart cut or that waited for a machine ends or goes back (pmMove.ts), and every
 // minute the engine makes its mechanical moves (pmMechanic.ts), its step actions
 // started outside the tick (pmBoard.ts startAction). Every 30 s,
 // one grouped push for what newly waits for the user (pmDecisions.ts), and the projects'
@@ -17,11 +18,14 @@
 // and a shutdown first waits a little for a merge that runs.
 import { coreAdminDeps } from '../utils/coreAdminDeps'
 import { reconcileRuns } from '../utils/pmLaunch'
+import { recoverMoves } from '../utils/pmMove'
 import { rewriteRoleFiles } from '../utils/pmCoordinator'
 import { sweepWorktrees } from '../utils/pmCleanup'
 import { repairDoneTasks } from '../utils/pmStop'
 import { holdWakesOnLimit, wakeTick } from '../utils/pmWakes'
 import { mechanicTick } from '../utils/pmMechanic'
+import { visitedWoken } from '../utils/pmCoordinatorRest'
+import { onFirstVisit } from '../utils/pmTalk'
 import { pmStore } from '../utils/pmStore'
 import { decisionsTick } from '../utils/pmDecisions'
 import { needsHumanTick } from '../utils/pmNeedsHuman'
@@ -61,6 +65,7 @@ const every = (name: string, ms: number, fn: (doing: (what: string) => void) => 
 export default defineNitroPlugin((nitroApp) => {
   // A project's On state change command, in the background (pmOnState.ts).
   pmStore().onStateChanges((t, states) => { void runOnState({ ...coreAdminDeps(), store: pmStore() }, t, states).catch(() => {}) })
+  onFirstVisit((terminal) => { void visitedWoken(pmStore(), terminal).catch(() => {}) })
   void repairDoneTasks(pmStore()).catch(() => {})
   // Every 10 s for 5 min, then once a minute until herdr-core answers (said once in the log).
   let tries = 0
@@ -90,12 +95,13 @@ export default defineNitroPlugin((nitroApp) => {
   const mechanic = every('mechanic', 60_000, doing => mechanicTick({ ...coreAdminDeps(), store: pmStore() }, Date.now(), doing))
   const decisions = every('decisions', 30_000, () => decisionsTick(pmStore()))
   const needsHuman = every('needs-human', 30_000, () => needsHumanTick(pmStore()))
+  const moves = every('moves', 30_000, () => recoverMoves({ ...coreAdminDeps(), store: pmStore() }))
   const automations = every('automations', 30_000, () => automationTick({ ...coreAdminDeps(), store: pmStore() }))
   const summaries = every('summaries', 60_000, () => summaryTick({ store: pmStore() }))
   const resumes = every('resume-at-reset', 30_000, () => resumeAtReset().tick(getState()))
   const orphans = every('orphans', 300_000, () => sweepOrphans({ ...coreAdminDeps(), store: pmStore() }))
   nitroApp.hooks.hook('close', async () => {
-    clearInterval(timer); clearInterval(wakes); clearInterval(mechanic); clearInterval(decisions); clearInterval(needsHuman); clearInterval(automations); clearInterval(summaries); clearInterval(orphans); clearInterval(resumes)
+    clearInterval(timer); clearInterval(wakes); clearInterval(mechanic); clearInterval(decisions); clearInterval(needsHuman); clearInterval(moves); clearInterval(automations); clearInterval(summaries); clearInterval(orphans); clearInterval(resumes)
     await mergesSettled(MERGE_WAIT_MS)
   })
 })

@@ -16,6 +16,8 @@ import { PHONE_QUERY } from '~/utils/layoutMode'
 // folder · size and controls, FilesView).
 // `actions` slot: the sheet's own controls, just before the close cross (a project's ⋯ menu).
 // `routed`: the route already gives the sheet its back entry (?task): no other.
+// Every sheet has the close cross at its header's top right, beside the title's
+// first line; a sheet without a title keeps a header row with the cross only.
 // `clamp`: a long title (a task's) on the phone: two lines in smaller type, a tap
 // shows it whole; one line once the body is scrolled or a field is typed in.
 import { kbOpen } from '~/composables/useViewport'
@@ -123,9 +125,9 @@ const overlay = computed(() => phone.value
         v-if="!screen" type="button" class="hw-sheet-handle" :aria-label="tl('Close', 'Fermer')"
         @pointerdown="handleY = $event.clientY" @click="handleTap"
       />
-      <div v-if="title" data-slot="header" class="hw-sheet-head" :class="{ compact }">
+      <div data-slot="header" class="hw-sheet-head" :class="{ compact, bare: !title }">
         <span v-if="slots.lead" class="hw-sheet-lead"><slot name="lead" /></span>
-        <span class="hw-sheet-title" :class="{ clamp, open: fullTitle }" :title="clamp ? title : undefined" aria-hidden="true" data-testid="sheet-title" @click="fullTitle = !!clamp && !fullTitle">{{ title }}</span>
+        <span v-if="title" class="hw-sheet-title" :class="{ clamp, open: fullTitle }" :title="clamp ? title : undefined" aria-hidden="true" data-testid="sheet-title" @click="fullTitle = !!clamp && !fullTitle">{{ title }}</span>
         <span v-if="slots.actions" class="hw-sheet-actions"><slot name="actions" /></span>
         <UButton icon="i-lucide-x" color="neutral" variant="ghost" data-slot="close" class="hw-sheet-close" :aria-label="tl('Close', 'Fermer')" @click="open = false" />
         <div v-if="slots.sub" class="hw-sheet-sub"><slot name="sub" /></div>

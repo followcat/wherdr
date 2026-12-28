@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { actionFix, agentCatchingUp, refusalSaid, thrownReason, turnText, blockSaid, modelRefusal } from '../shared/pm/refusal'
+import { HOLDS_APPROVAL, actionFix, agentCatchingUp, refusalSaid, thrownReason, turnText, blockSaid, modelRefusal } from '../shared/pm/refusal'
 import { CoreError } from '../bin/lib/hc.mjs'
 import { initialState } from '../shared/pm/steps'
 
@@ -10,12 +10,17 @@ it('says each merge refusal in plain words, never a command', () => {
   expect(refusalSaid('merge: the PR conflicts with v3', 'updating').waits).toBe(true)
   expect(short('merge: the PR conflicts with v3', 'updated')).toBe('The agent brought the PR up to date with v3')
   expect(short('catch-up: conflict with v3 in app.vue')).toBe('The PR conflicts with v3')
-  expect(short('merge: X Pull request #5 is not mergeable')).toBe('The PR conflicts with its target branch')
+  expect(short('merge: X Pull request #5 is not mergeable: the merge commit cannot be cleanly created')).toBe('The PR conflicts with its target branch')
   expect(short('merge: 2 check(s) failed')).toBe('checks failed')
   expect(short('merge: checks still running')).toBe('checks still running')
   expect(short('merge: waiting for check smoke')).toBe('checks still running')
   expect(short('merge: the PR head is not the task\'s commit')).toBe('The PR is not at the task\'s latest commit')
   expect(short('merge: base branch policy prohibits the merge')).toBe('GitHub\'s branch rules refuse the merge')
+  // The branch rules are not a conflict: the approval waits for the user, no update runs.
+  const rules = 'merge: GitHub\'s branch rules refuse the merge (base branch policy prohibits the merge)'
+  expect(short(rules)).toBe('GitHub\'s branch rules refuse the merge')
+  expect(HOLDS_APPROVAL.test(rules)).toBe(false)
+  expect(short('checks still failing after 2 fixes by the agent: unit')).toBe('Checks still failing after 2 fixes (unit)')
   expect(short('merge: no open PR for this task')).toBe('no open PR')
   expect(refusalSaid('merge: github.merge was interrupted before its result was known: check by hand, then try again')).toEqual({
     short: 'The merge was interrupted', long: 'The merge was interrupted before wherdr knew its result: check the PR, then Try again.',
@@ -84,4 +89,16 @@ it('says each block in one plain sentence, with only the buttons that can end it
   // A model refusal: Continue with the same model.
   expect(blockSaid({ waiting: modelRefusal('x', 'codex'), fixable: true, pr: true })).toMatchObject({ detail: 'The agent refused model x (codex): start it again with another model.', acts: ['continue'] })
   expect(blockSaid({ waiting: 'Its agent asks a question', fixable: false, pr: false })).toBeUndefined()
+})
+
+it('a pipeline watch past its time limit says so and leads with Mark done, never the unknown message', () => {
+  const raw = 'pipeline: still running after 3h. status command hit its 60s limit'
+  expect(blockSaid({ error: raw, fixable: true, pr: true })).toEqual({
+    say: 'The pipeline did not finish within its time limit (3h). Mark the task done to end it without this step, or watch again: wherdr waits up to 3h more.',
+    detail: raw, acts: ['done', 'watch'], limit: '3h',
+  })
+  expect(refusalSaid('pipeline: still running after 90m').short).toBe('The pipeline did not finish within 90m')
+  // A merge past its wait for GitHub to show the push: its own words, not the unknown message.
+  expect(blockSaid({ error: 'merge: GitHub still shows the PR head at abc1234, origin/task/X-1 is at def5678 after 15 min', fixable: false, pr: true })?.say).toMatch(/^The merge waited 15 min for GitHub/)
+  expect(refusalSaid('merge: still waiting after 15 min').short).toBe('GitHub did not show the push within 15 min')
 })

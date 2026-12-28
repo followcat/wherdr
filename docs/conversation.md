@@ -2,13 +2,13 @@
 
 [Documentation](README.md) · [Project](../README.md)
 
-Claude Code, Codex, omp, Devin, Command Code, Antigravity, Cline, Hermes Agent, OpenCode, Gemini CLI and Pi terminals open in conversation mode; any other terminal shows only its
+Claude Code, Codex, omp, Devin, Command Code, Antigravity, Cline, Hermes Agent, OpenCode, Kilo Code, Gemini CLI, Qwen Code, GitHub Copilot CLI and Pi terminals open in conversation mode; any other terminal shows only its
 [terminal](terminal.md). Command Code conversations are Linux-only for now. How wherdr finds the conversation file on herdr-core is described in
 [herdr-core › Conversations](core.md#conversations). Cline's data-folder variables
 (`CLINE_DATA_DIR`, `CLINE_SESSION_DATA_DIR`) are read from wherdr's own environment, never
 from the pane's: they count only when the wherdr service has them too.
 
-- **Conversation view**: the agent's real transcript (Claude Code, Codex, omp, Devin, Command Code, Antigravity, Cline, Hermes Agent, OpenCode, Gemini CLI and Pi), rendered as
+- **Conversation view**: the agent's real transcript (Claude Code, Codex, omp, Devin, Command Code, Antigravity, Cline, Hermes Agent, OpenCode, Kilo Code, Gemini CLI, Qwen Code, GitHub Copilot CLI and Pi), rendered as
   Markdown, with grouped tool calls, images (full-screen viewer with pinch / wheel zoom and pan; it closes
   with its cross, Escape, a tap outside the image and, on a phone, a swipe down or the back gesture,
   and closing it leaves the sheet it was opened from open, such as Tasks to review or a task's sheet),
@@ -18,7 +18,8 @@ from the pane's: they count only when the wherdr service has them too.
   row or of its end-of-turn line (`✓ 27 s · 1 action … 21:39`), with the day for an earlier one (*Yesterday 21:39*, then a short
   date); hover or tap it for the full date and time. Reading a conversation never
   touches the terminal, so it never resizes it. A command the agent proposes (shell code block,
-  or inline `! command`) can be copied without its prompt, and, with Claude Code, Codex, omp or Pi,
+  or inline `! command`) can be copied without its prompt (`$ `, `❯ `, `% ` in a shell block, and root's `# ` in a
+  `console` block with no other prompt, where `# ` next to `$ ` stays a comment or output), and, with Claude Code, Codex, omp or Pi,
   run in the agent's shell mode with **▷ Run** (shown on every such block, after a confirmation).
   The button then says *Running…*, and *Ran at 16:42* once it has finished; it stays a button, to
   run the command again. The run shows at once in the conversation as omp shows its actions: a
@@ -30,7 +31,7 @@ from the pane's: they count only when the wherdr service has them too.
   ends; until then it shows only as its queued bubble, and the card starts when Claude runs it.
   An inline command (`~/tools/update.sh 3.2.2`, `./script --flag`) is a command, not a path: an
   executable path followed by arguments opens the command menu, while a bare path stays a path.
-  A command in an agent's reply also has **Run in split right**, **Run in split down** (a new shell
+  A command in any agent's reply (with or without **▷ Run**) also has **Run in split right**, **Run in split down** (a new shell
   pane beside the conversation) and, in a browser on the agent's own computer, **Run in my terminal**:
   each asks you to confirm, runs the command in the agent's folder, and stays open when it ends
   (**Run in my terminal** is refused when that folder is outside the folders chat files may use).
@@ -78,7 +79,7 @@ from the pane's: they count only when the wherdr service has them too.
 - <a id="live-status-cards"></a>**Live status cards**: a code fence labelled `wherdr` whose lines are all `status …` shows one
   card per line, read from wherdr's own data, never from what the agent wrote:
   `status machine:<key or name>` (online or offline, free memory, load, agents),
-  `status quota:claude` or `status quota:codex` (5-hour and week windows left),
+  `status quota:claude` or `status quota:codex` (5-hour and week windows, each number marked *left*),
   `status pr:<KEY>#<n>` (the PR of a task of project KEY, as the engine last read it) and
   `status op:<task id>` (the step the task's engine runs now, such as a watched pipeline, and
   since when). Up to 8 lines. Cards refresh every 15 s while they are on screen; a source that
@@ -109,6 +110,12 @@ from the pane's: they count only when the wherdr service has them too.
   an action in a task's sheet), never what the message says. A tap opens the task's sheet over
   the conversation. A task that is not on the board says so; a block with any other line stays
   plain code. Alfred and coordinators get this in their instructions.
+- **Task ids as badges**: a task id written in a message, an agent's or your own (`WHR-861`,
+  **WHR-855**), shows as its project's key badge in the project's colour, as a note's `[[KEY-12]]`,
+  when its key (2 to 8 capitals or digits, a capital first) is a project or workspace of this
+  wherdr; any other key stays text. A tap opens the task's sheet over the conversation (one not
+  on the board says so). Code, links, `wherdr` blocks, a quote's reference line and the Terminal
+  view keep the id as text, and copy, quote and read-aloud keep it as written.
 - <a id="places-an-agent-opens-for-you"></a>**Places an agent opens for you**: when you ask Alfred or a project's coordinator to show you
   a place, it can open it in the wherdr you are on (`wherdr alfred ui open
   '#/settings?section=phone'`, `wherdr pm ui open '…'`): of the apps showing its conversation,
@@ -224,7 +231,14 @@ from the pane's: they count only when the wherdr service has them too.
 - **While the agent works**: the line under the conversation shows what it is doing, read from
   its screen: Claude Code's own verb with its spinning star (*✻ Orbiting…*, orange), omp's running
   step and the turn's time; other agents, or a Claude conversation that is not open, show
-  *… is working…*. The line goes once the turn ends.
+  *… is working…*. The line goes once the turn ends, together with the reply that ends it when
+  the conversation brings that reply within 0.6 s (the list does not bounce); the conversation is
+  read again a second after the turn ends, for a reply written just after.
+- **Sending a message**: the message shows in the conversation at once, photos included (from
+  the device's own copy), and stays one bubble until the agent's transcript has it: its states
+  (*Sending…*, queued, sent) ease into each other, its tag gives way to its time without moving
+  anything, its photos never reload, and the input box adds no second *Sending…* line under it.
+  Under `prefers-reduced-motion` the changes are instant.
 - **Background jobs**: when Claude Code's turn is over but jobs it started still run (its footer
   counts them, *· 1 shell*), the line says so with a still dot, *1 shell running in the
   background*, instead of *Claude is working…*; the composer is at rest, messages go at once.
@@ -286,10 +300,10 @@ from the pane's: they count only when the wherdr service has them too.
   in the agent's queue.
   Slash commands typed in the field (`/compact`, `/clear`…) are sent as text; **+** also lists
   the common ones of Claude Code, Codex, omp, Pi and Antigravity. Typing `/` at the start of an omp,
-  Claude Code, OpenCode or Pi field lists the commands, skills and prompts that agent has, so that a skill is found without
+  Claude Code, OpenCode, Pi, Gemini CLI or Copilot field lists the commands, skills and prompts that agent has, so that a skill is found without
   knowing its name (`/ret` offers `/skill:retro`): the list narrows as you type, `↑` `↓` move, `Tab`
   or `Enter` complete the highlighted one, `Esc` closes it, a tap picks on a phone, and **+** opens it
-  too. It is read from the agent itself, on the pane's own machine and in its folder (OpenCode: a short-lived `opencode serve` answering its command list, about a second; Pi: offline RPC), followed by a short fixed list of the commands the agent keeps to its screen (`/new`, `/resume`, `/permissions`, OpenCode's `/models`, `/undo`…; the agent's own entry wins). An OpenCode pane's header shows its `provider/model` (`anthropic/claude-sonnet-4-5`) after its state, as OpenCode names it: its session's once wherdr reads it, else the folder's `opencode.json` or the user's config, read again every 30 s. A command that opens a panel or a
+  too. It is read from the agent itself, on the pane's own machine and in its folder (OpenCode: a short-lived `opencode serve` answering its command list, about a second; Pi: offline RPC; Gemini CLI: its `.toml` command files in `~/.gemini/commands` and the folder's `.gemini/commands`, read and never run, named as Gemini names them: a user and a project command of the same name, or one named like a built-in, become `/user.<name>` and `/workspace.<name>`; Copilot: its skills, from `copilot skill list --json`), followed by a short fixed list of the commands the agent keeps to its screen (`/new`, `/resume`, `/permissions`, OpenCode's `/models`, `/undo`…; the agent's own entry wins). A Gemini CLI conversation's model badge shows the model of its session, else the one the folder's or the user's `.gemini/settings.json` names. An OpenCode pane's header shows its `provider/model` (`anthropic/claude-sonnet-4-5`) after its state, as OpenCode names it: its session's once wherdr reads it, else the folder's `opencode.json` or the user's config, read again every 30 s. A command that opens a panel or a
   picker (`/context`, `/model`…) shows the interactive terminal over the conversation, once two screen
   reads in a row agree. It opens at the pane's current size and only takes control (and fits the
   terminal to this screen) on your first key, text or tap; a failed screen read leaves it open, and a
@@ -297,7 +311,10 @@ from the pane's: they count only when the wherdr service has them too.
   in the empty field) interrupts the agent (right after a send the button stays Send for 1.5 s,
   so a double tap does not stop it) and says what core observed. Stopped before Claude replied,
   the message comes back into the field: its *Sending…* bubble goes, and sending it again is
-  not refused as *Already sent*. When Claude Code
+  not refused as *Already sent*. A message Claude refuses (usage policy) and puts back into its
+  input shows once, as that input's card: *Refused by Claude — put back in its input to edit*,
+  with **Edit** (into wherdr's field, Claude's input emptied), **Send now** and **Clear**; its sent
+  bubble goes, and comes back if Claude's input no longer holds it. When Claude Code
   suggests a reply (grayed-out in the empty field), `Tab` takes it on a computer and **Use**,
   inside the field on its right, on a phone. A long pasted text (log, output) becomes a
   tile in the field (*N lines*), sent to the agent as it is and shown as the same tile in the
@@ -483,7 +500,7 @@ field, so nothing moves when it comes or goes.
 - **Display** (`#/settings?section=conversation&tab=display`, the default): default pane view,
   **Copy on select** (selecting text with the mouse, in a conversation or the terminal, copies it at
   once and shows *Copied*; never in a text field; on by default on a computer, off on a phone),
-  typewriter, reply style and quoted replies. The typewriter's sample reply sits under **Show me**
+  typewriter, reply style, quoted replies and **Notices**. The typewriter's sample reply sits under **Show me**
   (closed by default; it plays once on opening, ↻ replays it, **Hide** folds it).
 - **Dictation** (`#/settings?section=conversation&tab=dictation`): off, on this device (its
   models), online, and the rewrite pass ([Dictation design](dictation.md)). A dictation error's
@@ -493,3 +510,25 @@ field, so nothing moves when it comes or goes.
   The voice list and Test.
 
 Each setting says whether it is saved on this device or follows you on every device.
+
+**Notices** follows you across devices. It covers what omp shows outside its replies (PR monitor
+reports, agent messages, processes, diagnostics) and, with every agent, the messages other agents
+sent it with `hc send`:
+
+- **Compacted** (default): one line per notice: its icon, its label and its first line, with a PR
+  monitor report's link, title and state (*MERGED*), and an agent message's sender and the first
+  line of what it says. Click or tap the line to read the rest; a link on it (the PR) opens its
+  page instead.
+- **Expanded**: shows each notice in full.
+
+A message sent with `hc send` names its sender: the task and role (*SHOP-12 worker*), the coordinator
+(*Shop coordinator*), else the terminal (*t7*, *host-b/t7* on another machine), also once that terminal
+is finished. A long sender shows whole on hover, and wraps once the message is open. It keeps its time (on a phone, once opened), its photos and files. While it waits in Claude's queue it is not shown.
+Open, it has **Copy** and **Reply**, and a selected passage can be quoted, as in the agent's own replies.
+A wrapper (`<hc from=…>`) you send from wherdr yourself stays your message, also once the conversation goes on in
+another terminal (a restarted worker, a moved task, a coordinator's new terminal). Several wrappers in one text are
+one message from the first sender (herdr-core does not escape what it wraps, so a message cannot pass for another
+sender's), unless Claude queued them apart; the `<hc …>` and `</hc>` tags left in it show as code, folded or open.
+
+Advisor findings, errors, compaction and branch summaries look the same with both, and so does
+every other agent's own notice (Gemini's info, warnings and errors).

@@ -10,6 +10,7 @@ import type { ChatResponse, Pane } from '../../shared/types'
 import { DEVIN_PROCESS_SCRIPT, devinProcesses } from './devinProcesses'
 import { createCmdCore } from './commandCodeCore'
 import { geminiArgvIndex } from './geminiSessions'
+import { copilotArgvIndex } from '../../shared/agentKind'
 import type { CodexHistory } from './codexDaemon'
 
 type Call = <T>(method: string, params: object, timeout: number) => Promise<T>
@@ -44,14 +45,14 @@ export function processInfo(d: CoreDetail) {
 
 // Cline runs as `node …/bin/cline` (its argv[1]) with the engine `.cline` under
 // it: both names count as its programs.
-const AGENT_PROGRAMS = new Set(['claude', 'codex', 'omp', 'pi', 'devin', 'agy', 'antigravity', 'antigravity-cli', 'cline', '.cline', 'hermes', 'opencode', 'gemini'])
+const AGENT_PROGRAMS = new Set(['claude', 'codex', 'omp', 'pi', 'devin', 'agy', 'antigravity', 'antigravity-cli', 'cline', '.cline', 'hermes', 'opencode', 'kilo', '.kilo', 'gemini', 'qwen', 'copilot'])
 const baseName = (s: string | undefined) => (s || '').split('/').pop() || ''
 // Programs under the terminal's process, from `ps -e -o pid=,ppid=,args=`: an agent started by a
 // shell, or hosted by a helper, is not the foreground process of the terminal.
 const psRows = (ps: string) => ps.split('\n').map(l => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).filter(Boolean)
   .map(m => ({ pid: Number(m![1]), ppid: Number(m![2]), argv: m![3]!.split(/\s+/) }))
 const agentRow = (r: { pid: number, argv: string[] }): CoreProcess | null => {
-  const name = [baseName(r.argv[0]), baseName(r.argv[1])].find(n => AGENT_PROGRAMS.has(n)) || (geminiArgvIndex(r.argv) >= 0 ? 'gemini' : '')
+  const name = [baseName(r.argv[0]), baseName(r.argv[1])].find(n => AGENT_PROGRAMS.has(n)) || (geminiArgvIndex(r.argv) >= 0 ? 'gemini' : copilotArgvIndex(r.argv) >= 0 ? 'copilot' : '')
   return name ? { pid: r.pid, name, argv: r.argv, argvExact: false } : null
 }
 
@@ -166,8 +167,8 @@ export function createCoreTranscripts(deps: CoreTranscriptDeps) {
     const d = await detail(address)
     const info = processInfo(d)
     const procs = info.process_info.foreground_processes
-    // Gemini's relaunched child puts node flags before its script.
-    const names = (p: CoreProcess) => [baseName(p.name), ...(p.argv?.slice(0, 2).map(baseName) || []), ...(geminiArgvIndex(p.argv) >= 0 ? ['gemini'] : [])]
+    // Gemini's relaunched child and Copilot's npm loader can put node flags before their script.
+    const names = (p: CoreProcess) => [baseName(p.name), ...(p.argv?.slice(0, 2).map(baseName) || []), ...(geminiArgvIndex(p.argv) >= 0 ? ['gemini'] : []), ...(copilotArgvIndex(p.argv) >= 0 ? ['copilot'] : [])]
     const psTable = () => cachedPs(machineOfAddress(address))
     if (!procs.some(p => names(p).some(n => AGENT_PROGRAMS.has(n))) && typeof d.pid === 'number') {
       const ps = await psTable()
@@ -191,7 +192,7 @@ export function createCoreTranscripts(deps: CoreTranscriptDeps) {
       const kids = agentChildren(await psTable(), p.pid!).filter(isDevin).map(k => k.pid!)
       if (kids.length) p.childPids = kids
     }
-    const snapshotNames = new Set(['devin', 'agy', 'antigravity', 'antigravity-cli', 'cline', '.cline', 'opencode', 'gemini'])
+    const snapshotNames = new Set(['devin', 'agy', 'antigravity', 'antigravity-cli', 'cline', '.cline', 'opencode', 'kilo', '.kilo', 'gemini', 'qwen', 'copilot'])
     const snapshotted = procs.filter(p => names(p).some(n => snapshotNames.has(n)) && Number.isSafeInteger(p.pid) && p.pid! > 0)
     if (snapshotted.length) {
       // Exact argv and a conservative birth bound for Devin and Antigravity
@@ -287,7 +288,7 @@ export function createCoreTranscripts(deps: CoreTranscriptDeps) {
     throw e
   })
   type Fn<K extends keyof Transcripts> = Transcripts[K] extends (p: TranscriptPane, ...a: infer A) => infer R ? (p: TranscriptPane, ...a: A) => R : never
-  const viaPane = <K extends 'chat' | 'preview' | 'latestReply' | 'locate' | 'model' | 'title' | 'jobs' | 'pendingTool' | 'pendingAsk' | 'pendingClaudeQuestions' | 'search' | 'opencodeModels' | 'opencodePatchModel'>(k: K) =>
+  const viaPane = <K extends 'chat' | 'preview' | 'latestReply' | 'locate' | 'ompSession' | 'model' | 'title' | 'jobs' | 'openJobs' | 'pendingTool' | 'pendingAsk' | 'pendingClaudeQuestions' | 'search' | 'opencodeModels' | 'opencodePatchModel'>(k: K) =>
     (async (p: TranscriptPane, ...a: unknown[]) => {
       if (k === 'model' && (a[0] as { walTailOnly?: boolean } | undefined)?.walTailOnly) {
         if (p.agent !== 'agy') return null
@@ -300,15 +301,25 @@ export function createCoreTranscripts(deps: CoreTranscriptDeps) {
     }) as unknown as Fn<K>
 
   return {
-    chat: viaPane('chat'),
+    chat: (async (p, opts) => {
+      // The process there now, not the one seen a moment ago.
+      const address = opts?.exact ? deps.pane(p.id)?.coreAddress : undefined
+      if (address) {
+        details.delete(address)
+        psCache.delete(machineOfAddress(address))
+      }
+      return viaPane('chat')(p, opts)
+    }) as Fn<'chat'>,
     preview: viaPane('preview'),
     latestReply: viaPane('latestReply'),
     locate: viaPane('locate'),
+    ompSession: viaPane('ompSession'),
     model: viaPane('model'),
     title: viaPane('title'),
     opencodeModels: viaPane('opencodeModels'),
     opencodePatchModel: viaPane('opencodePatchModel'),
     jobs: viaPane('jobs'),
+    openJobs: viaPane('openJobs'),
     pendingTool: viaPane('pendingTool'),
     pendingAsk: viaPane('pendingAsk'),
     pendingClaudeQuestions: viaPane('pendingClaudeQuestions'),

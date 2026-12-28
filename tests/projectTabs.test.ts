@@ -97,6 +97,25 @@ describe('tab counts', () => {
     expect(countsTotal(tab(BAR_ALL))).toBe(6)
     expect(countsTotal(tab('*group:work'))).toBe(3)
   })
+
+  // docs/home.md (States): the counters are the list's rows, plus Alfred and the running coordinators (WHR-912).
+  it('counts the rows the list shows: a task\'s agents are one row, an offline machine keeps only its task agents', () => {
+    const listed = [
+      { base: 'laptop', group: 'working' as const, task: 'API-12', urgency: 2 }, // worker
+      { base: 'laptop', group: 'ready' as const, task: 'API-12', urgency: 3 }, // its reviewer, same row
+      { base: 'devbox', group: 'working' as const, task: 'API-7', urgency: 2, offline: true }, // keeps its card
+      { base: 'devbox', group: 'ready' as const, offline: true }, // no card
+    ]
+    const alfred = [{ tabMachines: null, group: 'ready' as const }]
+    expect(tabCounts(listed, alfred, null)).toEqual({ blocked: 0, working: 2, ready: 1 })
+    expect(tabCounts(listed, alfred, ['laptop'])).toEqual({ blocked: 0, working: 1, ready: 1 })
+    expect(tabCounts(listed, alfred, ['devbox'])).toEqual({ blocked: 0, working: 1, ready: 1 })
+    // A worker and its reviewer on two machines: one row on each machine's tab, one on both.
+    const split = [{ ...listed[0]!, base: 'devbox' }, listed[1]!]
+    expect(tabCounts(split, [], ['devbox'])).toEqual({ blocked: 0, working: 1, ready: 0 })
+    expect(tabCounts(split, [], ['laptop'])).toEqual({ blocked: 0, working: 0, ready: 1 })
+    expect(tabCounts(split, [], null)).toEqual({ blocked: 0, working: 1, ready: 0 })
+  })
 })
 
 // Settings › Projects' list (WHR-442): the tab filter's rule, then its search.

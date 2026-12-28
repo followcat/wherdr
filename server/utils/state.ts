@@ -14,6 +14,7 @@ import { notificationAllowed } from './notificationRules'
 import { DATA_DIR, HOME, NOTIFY_SETTLE_MS, POLL_MS, log } from './env'
 import { HerdrError, sleep } from './herdr'
 import { deliveredMemory } from './delivered'
+import { ownSends } from './agentMessages'
 import { takeBackInterrupted } from './interruptRestore'
 import { uploadNames } from '../../shared/queuedMatch'
 import { startingState } from '../../shared/stateReady'
@@ -32,6 +33,7 @@ import { localMachine, localMachineLabel, machineOfPane } from './machines'
 import { createCodexStatus, dirWritable } from './codexStatus'
 import { runLocal, setCodexKnownWeek } from './quotas'
 import { pmStore } from './pmStore'
+import { asksNotTold, finishOf, holdFinish, userWroteTo, type Finish } from './pmFinish'
 import { projectCoordinatorName } from '../../shared/pm/project'
 import { HeldCancelledError, createHeld, heldFile, readyForHeld } from './coreHeld'
 import { writeFileAtomic } from './atomicWrite'
@@ -134,7 +136,6 @@ function watchBacklotSettings() {
     if ('backlotEnabled' in changed) void refreshBacklotPushGate()
   })
 }
-
 function handleCoreEvent(entry: CoreEntry, event: CoreEvent) {
   if (event.type !== 'doc') return
   const data: Record<string, unknown> = event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : {}
@@ -159,7 +160,7 @@ export const corePool = createCorePool({
   hostLabel: localMachineLabel,
   settleMs: NOTIFY_SETTLE_MS,
   enrich: enrichEntryState,
-  onAlert: (entry, machineKey, address, kind) => { notifyCorePane(entry, machineKey, address, kind).catch(e => log('notification:', e.message)) },
+  onAlert: (entry, machineKey, address, kind, since) => { notifyCorePane(entry, machineKey, address, kind, since).catch(e => log('notification:', e.message)) },
   onEvent: (entry, event) => { handleCoreEvent(entry, event) },
   onChange: (entry, what) => {
     if (what === 'snapshot' && backlotPushEnabled) {
@@ -206,6 +207,8 @@ export const transcripts = {
   image: (p: TranscriptPane, file: string | null, ref: string | null, i: number) => coreTranscriptsOf(p).image(p, file, ref, i),
   model: (p: TranscriptPane, o?: Parameters<CoreTranscripts['model']>[1]) => coreTranscriptsOf(p).model(p, o),
   jobs: (p: TranscriptPane) => coreTranscriptsOf(p).jobs(p),
+  openJobs: (p: TranscriptPane, since: number) => coreTranscriptsOf(p).openJobs(p, since),
+  ompSession: (p: TranscriptPane) => coreTranscriptsOf(p).ompSession(p),
   opencodeModels: (p: TranscriptPane) => coreTranscriptsOf(p).opencodeModels(p),
   opencodePatchModel: (p: TranscriptPane, model: { id: string, providerID: string, variant?: string }) => coreTranscriptsOf(p).opencodePatchModel(p, model),
   locate: (p: TranscriptPane) => coreTranscriptsOf(p).locate(p),
@@ -399,7 +402,7 @@ export function takeBackFromClaude(p: Pane, io: { screen: () => Promise<string>,
   return takeBackInterrupted({
     screen: io.screen,
     keys: io.keys,
-    chat: async () => (await transcripts.chat(p, { fresh: true })).items || [],
+    chat: async () => ownSends((await transcripts.chat(p, { fresh: true })).items || [], p.coreAddress ? deliveredMemory().to([p.coreAddress]) : []),
     sleep,
     pending: () => [],
   }).catch(() => null)
@@ -415,6 +418,7 @@ export const heldMessages: ReturnType<typeof createHeld> = createHeld((p, q, hoo
   { pane_id: p.id, text: q.text, client_id: q.id, force: true },
   {
     held: q,
+    typed: () => userWroteTo(pmStore(), p.coreAddress),
     beforeType: () => {
       hooks?.beforeType()
       const latest = findPane(p.id)
@@ -656,31 +660,70 @@ function notifyScreenQuestions(coreStatus: Map<string, string | null | undefined
   for (const id of screenAsked.keys()) if (!state.panes.some(p => p.id === id)) screenAsked.delete(id)
 }
 
-async function notifyCorePane(entryOrMachine: CoreEntry | string, machineKeyOrAddress: string, addressOrKind: string, kindArg?: CoreAlertKind) {
-  const legacy = typeof entryOrMachine === 'string'
-  const entry = legacy ? undefined : entryOrMachine
-  const machineKey = legacy ? entryOrMachine : machineKeyOrAddress
-  const address = legacy ? machineKeyOrAddress : addressOrKind
-  const kind = (legacy ? addressOrKind : kindArg) as CoreAlertKind
-  const p = state.panes.find(x => entry && x.session === entry.sessionName && x.coreAddress === address)
-    ?? state.panes.find(x => (x.machine ?? '') === machineKey && x.coreAddress === address)
-  if (!p || isViewed(p.id)) return
+// The agent's last message, whole.
+const lastSaid = async (p: Pane) => (await transcripts.chat(p)).items?.findLast(i => i.role === 'assistant' && i.text.trim())?.text ?? ''
+
+async function notifyCorePane(entryOrMachine: CoreEntry | string, machineKeyOrAddress: string, addressOrKind?: string | number, kindArg?: CoreAlertKind | number, sinceArg?: number) {
+  let entry: CoreEntry | undefined
+  let machineKey: string | undefined
+  let address: string
+  let kind: CoreAlertKind
+  let since: number | undefined
+  if (typeof entryOrMachine === 'string') {
+    if (machineKeyOrAddress === 'finished' || machineKeyOrAddress === 'needs-you') {
+      // Upstream 2/3-arg form: (address, kind, since?)
+      address = entryOrMachine
+      kind = machineKeyOrAddress
+      since = typeof addressOrKind === 'number' ? addressOrKind : undefined
+    } else {
+      // Legacy 3-arg form: (machineKey, address, kind)
+      machineKey = entryOrMachine
+      address = machineKeyOrAddress
+      kind = addressOrKind as CoreAlertKind
+      since = typeof kindArg === 'number' ? kindArg : undefined
+    }
+  } else {
+    entry = entryOrMachine
+    machineKey = machineKeyOrAddress
+    address = String(addressOrKind || '')
+    kind = kindArg as CoreAlertKind
+    since = sinceArg
+  }
+  const p = (entry ? state.panes.find(x => x.session === entry!.sessionName && x.coreAddress === address) : undefined)
+    ?? (machineKey !== undefined ? state.panes.find(x => (x.machine ?? '') === machineKey && x.coreAddress === address) : undefined)
+    ?? state.panes.find(x => x.coreAddress === address)
+  if (!p) return
   if (isBacklotDaemonTerminal(p)) return
-  const m = state.machines?.find(x => x.key === machineKey)
+  const m = state.machines?.find(x => x.key === (machineKey ?? p.machine ?? ''))
   const primary = !m || m.baseKey === undefined
+  const labels = entry?.session?.get?.(address)?.labels ?? corePool.primary()?.session?.get?.(address)?.labels
+  // Before anything is left out: a turn seen on screen is told too.
+  const about: Finish | null = kind === 'finished'
+    ? (primary ? await finishOf(pmStore(), address, labels, () => lastSaid(p)) : { event: 'finished' })
+    : { event: 'ask' }
+  if (!about || isViewed(p.id)) return
   // A project task's agent waiting for the user goes into the grouped push of what waits for the user (pmDecisions.ts).
   if (kind === 'needs-you' && primary && await isTaskAgent(address)) return
-  const event: NotificationEvent = kind === 'needs-you' ? 'needs-you' : 'finished'
+  const { event, or, task, asks } = about
   const coordinator = primary ? await coordinatorAt(address) : undefined
-  if (!await notificationAllowed(event, state, p, { machine: p.machine ?? '', ...(coordinator ? { coordinator: coordinator.target } : {}) })) return
+  const allowed = (e: NotificationEvent) => notificationAllowed(e, state, p, { machine: p.machine ?? '', ...(coordinator ? { coordinator: coordinator.target } : {}) })
   const ws = state.workspaces.find(w => w.id === p.workspace)
   const where = [ws && ws.label, notificationTitle(p.title)].filter(Boolean).join(' · ')
   const label = m?.label ?? p.machine
   const on = state.machines && state.machines.length > 1 && p.machine ? `${label} · ` : ''
-  const { title, titleFr } = agentNotificationTitle(kind === 'needs-you' ? 'blocked' : 'done', `${on}${coordinator?.name || agentLabel(p.agent)}`)
-  const badge = state.panes.filter(x => x.status === 'blocked' || x.status === 'done').length
-  const sent = await pushSend({ title, titleFr, body: where || p.id, tag: `pane-${p.id}`, url: `/#/a/${encodeURIComponent(p.id)}`, badge })
-  log(`notification ${p.id} ${kind} "${title}" -> ${sent} device(s)`)
+  const send = async () => {
+    // What it counts as says what it is told as: a question switched off is a plain finish.
+    const as = await allowed(event) ? event : or && await allowed(or) ? or : null
+    if (!as) return
+    const { title, titleFr } = agentNotificationTitle(as === 'ask' ? 'blocked' : 'done', `${on}${coordinator?.name || agentLabel(p.agent)}`)
+    const badge = state.panes.filter(x => x.status === 'blocked' || x.status === 'done').length
+    const sent = await pushSend({ title, titleFr, body: where || p.id, tag: `pane-${p.id}`, url: `/#/a/${encodeURIComponent(p.id)}`, badge })
+    log(`notification ${p.id} ${kind} "${title}" -> ${sent} device(s)`)
+    return sent ? as : undefined
+  }
+  // Held: the switches and exceptions as they are when it goes.
+  if (task) holdFinish(task, async () => { if (!isViewed(p.id)) await send() }, undefined, since)
+  else if (await send() !== 'ask' && asks) await asksNotTold(pmStore(), address, asks)
 }
 
 registerPoolRuntime({

@@ -172,9 +172,9 @@ const menuOf = (c: SummaryCard): MenuItem[] => (c.kind === 'feature' ? [] : [
 ])
 // A project that allows other machines: Start on one of them (Start alone: its own).
 const machinesOf = (c: Pick<Card, 'project'>) => data.value?.projects.find(p => p.key === c.project)?.machines
-const machineNote = (m: BoardMachine, home: boolean) => (!m.online ? tl('Offline') : home ? tl('The project\'s own machine') : m.unready ? `${tl('Not ready')}: ${m.unready}` : m.unready === '' ? tl('Ready') : tl('Checked when the task starts'))
+const startNote = (m: BoardMachine, home: boolean) => (m.online && home ? tl('The project\'s own machine') : machineNote(m, tl('Checked when the task starts')))
 const startOn = (c: SummaryCard): MenuItem[] => (machinesOf(c) ?? []).map((m, i) => ({
-  label: m.label, desc: machineNote(m, i === 0), disabled: !m.online, run: () => act(() => startTaskApi(c.id, m.key, c.sameFiles ? true : undefined)),
+  label: m.label, desc: startNote(m, i === 0), disabled: !m.online, run: () => act(() => startTaskApi(c.id, m.key, c.sameFiles ? true : undefined)),
 }))
 const waiting = (c: Pick<Card, 'phase' | 'after'>) => (c.phase === 'todo' ? waitsFor(c, data.value?.cards ?? []) : [])
 
@@ -336,7 +336,8 @@ onBeforeUnmount(() => { headerSize?.disconnect(); headerKids?.disconnect() })
           <small v-else-if="waiting(c).length" class="muted" data-testid="board-waits">{{ tl('Waits for', 'Attend') }} <TaskIds :ids="waiting(c)" :project="c.project" /></small>
           <!-- Stalled, the machine may still fix it: a warning only; after 30 min it is Your turn. -->
           <small v-if="c.stall && !c.yourTurn" class="board-stall" :title="c.stall.reason" data-testid="board-stall"><UIcon name="i-lucide-triangle-alert" aria-hidden="true" />{{ t(c.stall.reason) }}</small>
-          <span v-if="c.tags.length || c.links.length" class="board-tags">
+          <span v-if="c.tags.length || c.links.length || c.ownInstall" class="board-tags">
+            <span v-if="c.ownInstall" class="board-chip board-chip-warn" :title="tl(`Own install: ${c.ownInstall}`)" data-testid="board-own-install"><UIcon name="i-lucide-package" aria-hidden="true" />{{ tl('Own install') }}</span>
             <span v-for="tag in c.tags.slice(0, 2)" :key="tag" class="board-chip">{{ tag }}</span>
             <span v-if="c.tags.length > 2" class="board-chip">+{{ c.tags.length - 2 }}</span>
             <a v-if="mainLink(c)" :href="mainLink(c)!.url" target="_blank" rel="noopener" class="board-chip" data-testid="board-link" @click.stop>{{ linkLabel(mainLink(c)!) }}</a>

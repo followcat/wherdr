@@ -1,11 +1,13 @@
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createPmStore, type PmStore } from '../server/utils/pmStore'
-import { FETCH_BRANCH_SCRIPT, START_BRANCH_SCRIPT, WORKTREE_SCRIPT, reconcileRuns, startTask, wherdrBase, type PmLaunchDeps } from '../server/utils/pmLaunch'
+import { FETCH_BRANCH_SCRIPT, GEMINI_SCRIPT, START_BRANCH_SCRIPT, WORKTREE_SCRIPT, reconcileRuns, startTask, wherdrBase, type PmLaunchDeps } from '../server/utils/pmLaunch'
+import { shortTmps } from '../server/utils/pmHome'
 import { uploadShot } from '../server/utils/pmBoard'
-import { agentEnv, agentLine, duplicateAgents, opencodeAllow, publicTask, reconcile, workerPlan, type Run, type Task } from '../shared/pm/run'
+import { agentEnv, agentLine, duplicateAgents, geminiTrust, outsideDirs, publicTask, reconcile, workerPlan, type Run, type Task } from '../shared/pm/run'
 import type { Template } from '../shared/pm/workflow'
 import { wherdr } from '../shared/pm/examples'
 import { planSteps } from '../shared/pm/steps'
@@ -37,7 +39,7 @@ describe('worker plan and command line', () => {
     expect(workerPlan(template, task({ prefs: { model: 'haiku' } }))).toEqual({ program: 'claude', model: 'haiku' })
     expect(workerPlan(template, task({ type: 'talk' }))).toEqual({ reason: 'Task type "talk" has no worker step' })
     expect(workerPlan({ ...template, prefs: { agent: 'claude' } }, task())).toMatchObject({ reason: expect.stringMatching(/^No model set/) })
-    expect(workerPlan(template, task({ prefs: { agent: 'pi' } }))).toEqual({ reason: 'The engine cannot start "pi": claude, codex, omp, opencode or a named agent of Settings › Agents' })
+    expect(workerPlan(template, task({ prefs: { agent: 'pi' } }))).toEqual({ reason: 'The engine cannot start "pi": claude, codex, omp, opencode, kilo, gemini, qwen, copilot or a named agent of Settings › Agents' })
     // omp starts with a pinned model too (a provider/model name is a valid model).
     expect(workerPlan(template, task({ prefs: { agent: 'omp', model: 'anthropic/claude-sonnet-5-5' } }))).toEqual({ program: 'omp', model: 'anthropic/claude-sonnet-5-5' })
     expect(workerPlan(template, task({ prefs: { model: 'x; rm -rf ~' } }))).toMatchObject({ reason: expect.stringMatching(/^Invalid model/) })
@@ -54,17 +56,107 @@ describe('worker plan and command line', () => {
     expect(agentLine('opencode', 'opencode/big-pickle', '/h/t/W-1/instructions.md', undefined, undefined, ['/h/ctx'], ['--port', '20001']))
       .toBe(`exec opencode '--port' '20001' '--model' 'opencode/big-pickle' '--prompt' 'Read /h/t/W-1/instructions.md and follow it.'`)
     expect(agentLine('opencode', 'opencode/big-pickle', '/h/i.md', { id: 'ses_1', resume: true })).toBe(`exec opencode '--model' 'opencode/big-pickle' '--session' 'ses_1'`)
-    const env = agentEnv('/w', { password: 'pw', allow: opencodeAllow('/h/t/W-1/instructions.md', ['/h/ctx']) })
+    const env = agentEnv('/w', '/t/1', { password: 'pw', allow: outsideDirs('/h/t/W-1/instructions.md', ['/h/ctx']) })
     expect(env).toMatchObject({ DISABLE_AUTOUPDATER: '1', OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_SERVER_USERNAME: 'opencode', OPENCODE_SERVER_PASSWORD: 'pw' })
     expect(JSON.parse(env.OPENCODE_PERMISSION!)).toEqual({ external_directory: { '/h/t/W-1': 'allow', '/h/t/W-1/*': 'allow', '/h/ctx': 'allow', '/h/ctx/*': 'allow' } })
-    expect(agentEnv('/w')).not.toHaveProperty('OPENCODE_SERVER_PASSWORD')
+    expect(agentEnv('/w', '/t/1')).not.toHaveProperty('OPENCODE_SERVER_PASSWORD')
+  })
+
+  it('launches Kilo as OpenCode, with --auto and its KILO_ variables off any running daemon', () => {
+    expect(workerPlan(template, task({ prefs: { agent: 'kilo', model: 'sonnet' } }))).toMatchObject({ misfit: true, reason: expect.stringMatching(/kilo needs a provider\/model id/) })
+    expect(agentLine('kilo', 'kilo/auto', '/h/i.md', undefined, undefined, [], ['--port', '20001']))
+      .toBe(`exec kilo '--auto' '--port' '20001' '--model' 'kilo/auto' '--prompt' 'Read /h/i.md and follow it.'`)
+    expect(agentLine('kilo', 'kilo/auto', '/h/i.md', { id: 'ses_1', resume: true })).toBe(`exec kilo '--auto' '--model' 'kilo/auto' '--session' 'ses_1'`)
+    const env = agentEnv('/w', '/t/1', { password: 'pw', allow: ['/h/t'], kilo: true })
+    expect(env).toMatchObject({ KILO_DISABLE_AUTOUPDATE: '1', KILO_NO_DAEMON: '1', KILO_SERVER_USERNAME: 'opencode', KILO_SERVER_PASSWORD: 'pw' })
+    expect(JSON.parse(env.KILO_PERMISSION!)).toEqual({ external_directory: { '/h/t': 'allow', '/h/t/*': 'allow' } })
+    expect(env).not.toHaveProperty('OPENCODE_SERVER_PASSWORD')
+  })
+
+  it('starts Gemini on a Gemini model only, and refuses one for another program', () => {
+    expect(workerPlan(template, task({ prefs: { agent: 'gemini', model: 'gemini-2.5-pro' } }))).toEqual({ program: 'gemini', model: 'gemini-2.5-pro' })
+    // Its own aliases and routers too, refused for another program.
+    for (const model of ['auto', 'pro', 'flash', 'flash-lite', 'auto-gemini-3', 'auto-gemini-2.5']) expect(workerPlan(template, task({ prefs: { agent: 'gemini', model } }))).toEqual({ program: 'gemini', model })
+    expect(workerPlan(template, task({ prefs: { agent: 'claude', model: 'flash' } }))).toMatchObject({ misfit: true, reason: expect.stringMatching(/a Gemini model; claude needs/) })
+    expect(workerPlan(template, task({ prefs: { agent: 'gemini', model: 'sonnet' } }))).toMatchObject({ misfit: true, reason: expect.stringMatching(/a Claude model; gemini needs a Gemini model/) })
+    expect(workerPlan(template, task({ prefs: { agent: 'codex', model: 'gemini-2.5-pro' } }))).toMatchObject({ misfit: true, reason: expect.stringMatching(/a Gemini model; codex needs a Codex model/) })
+  })
+
+  it('launches Gemini pinned to its session, in yolo, with its task folder included and trusted', () => {
+    expect(agentLine('gemini', 'gemini-2.5-pro', '/h/t/W-1/instructions.md', { id: 'u1' }, undefined, ['/h/ctx']))
+      .toBe(`exec gemini '--approval-mode' 'yolo' '--include-directories' '/h/t/W-1' '--include-directories' '/h/ctx' '--model' 'gemini-2.5-pro' '--session-id' 'u1' '--prompt-interactive' 'Read /h/t/W-1/instructions.md and follow it.'`)
+    expect(agentLine('gemini', 'gemini-2.5-pro', '/h/t/W-1/i.md', { id: 'u1', resume: true })).toBe(`exec gemini '--approval-mode' 'yolo' '--include-directories' '/h/t/W-1' '--model' 'gemini-2.5-pro' '--resume' 'u1'`)
+    expect(agentLine('gemini', 'gemini-2.5-pro', '/h/t/W-1/i.md', { id: 'u1', resume: 'Go on.' })).toMatch(/'--resume' 'u1' '--prompt-interactive' 'Go on\.'$/)
+    expect(agentEnv('/w', '/t/1', undefined, 'gemini')).toMatchObject({ DISABLE_AUTOUPDATER: '1', GEMINI_CLI_TRUSTED_FOLDERS_PATH: '/w/.wherdr-tmp/gemini-trusted.json', GEMINI_CLI_SYSTEM_SETTINGS_PATH: '/w/.wherdr-tmp/gemini/settings.json' })
+    expect(agentEnv('/w', '/t/1')).not.toHaveProperty('GEMINI_CLI_TRUSTED_FOLDERS_PATH')
+    expect(JSON.parse(geminiTrust('/w', outsideDirs('/h/t/W-1/i.md', ['/h/ctx'])))).toEqual({ '/w': 'TRUST_FOLDER', '/h/t/W-1': 'TRUST_FOLDER', '/h/ctx': 'TRUST_FOLDER' })
+  })
+
+  it('launches Qwen as Gemini: pinned session, yolo, its task folder included, no update check', () => {
+    expect(agentLine('qwen', 'qwen3-coder-plus', '/h/t/W-1/instructions.md', { id: 'u1' }, undefined, ['/h/ctx']))
+      .toBe(`exec qwen '--approval-mode' 'yolo' '--include-directories' '/h/t/W-1' '--include-directories' '/h/ctx' '--model' 'qwen3-coder-plus' '--session-id' 'u1' '--prompt-interactive' 'Read /h/t/W-1/instructions.md and follow it.'`)
+    expect(agentLine('qwen', 'qwen3-coder-plus', '/h/t/W-1/i.md', { id: 'u1', resume: true })).toMatch(/'--model' 'qwen3-coder-plus' '--resume' 'u1'$/)
+    expect(agentEnv('/w', '/t/1', undefined, 'qwen')).toMatchObject({ DISABLE_AUTOUPDATER: '1', QWEN_CODE_SKIP_UPDATE_CHECK_ONCE: 'true' })
+    // Any model of its provider: no family is refused.
+    expect(workerPlan(template, task({ prefs: { agent: 'qwen', model: 'gpt-4o' } }))).toEqual({ program: 'qwen', model: 'gpt-4o' })
+  })
+
+  it('launches Copilot with its id pinned, yolo, its task folder added, -i, no update and its folder trusted', () => {
+    expect(agentLine({ program: 'copilot', effort: 'high' }, 'claude-sonnet-4.5', '/h/t/W-1/instructions.md', { id: 'u1' }, undefined, ['/h/ctx']))
+      .toBe(`exec copilot '--yolo' '--add-dir' '/h/t/W-1' '--add-dir' '/h/ctx' '--model' 'claude-sonnet-4.5' '--reasoning-effort' 'high' '--session-id' 'u1' '-i' 'Read /h/t/W-1/instructions.md and follow it.'`)
+    expect(agentLine('copilot', 'gpt-5', '/h/t/W-1/i.md', { id: 'u1', resume: true })).toMatch(/'--model' 'gpt-5' '--session-id' 'u1'$/)
+    expect(agentLine('copilot', 'gpt-5', '/h/t/W-1/i.md', { id: 'u1', resume: 'Go on.' })).toMatch(/'--session-id' 'u1' '-i' 'Go on.'$/)
+    expect(agentEnv('/w', '/t/1', undefined, 'copilot')).toMatchObject({ DISABLE_AUTOUPDATER: '1', COPILOT_ALLOW_ALL: 'true', COPILOT_AUTO_UPDATE: 'false', COPILOT_TELEMETRY_DISABLED: 'true' })
+    // Copilot serves Claude, GPT and Gemini models: no family is refused.
+    expect(workerPlan(template, task({ prefs: { agent: 'copilot', model: 'gemini-2.5-pro' } }))).toEqual({ program: 'copilot', model: 'gemini-2.5-pro' })
+  })
+
+  it("writes Gemini's trusted folders and no-update settings of its own, never touching the repository's or git", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pm-gemini-'))
+    const w = `${root}/w`, sys = `${root}/sys`, home = `${root}/home`, out = `${w}/.wherdr-tmp/gemini/settings.json`
+    const sh = (env: Record<string, string> = {}) => execFileSync('sh', ['-c', GEMINI_SCRIPT, 'sh', w, `${w}/.wherdr-tmp/g.json`, out], { input: '{"x":1}\n', encoding: 'utf8', env: { ...process.env, GEMINI_CLI_SYSTEM_SETTINGS_PATH: `${sys}/settings.json`, GEMINI_CLI_HOME: home, ...env } })
+    const git = (...a: string[]) => execFileSync('git', ['-C', w, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { encoding: 'utf8' })
+    const settings = async () => JSON.parse(await fs.readFile(out, 'utf8'))
+    const own = '// keep vim on\n{"general":{"vimMode":true},"context":{"fileName":"CUSTOM.md"}}'
+    try {
+      await fs.mkdir(`${w}/.gemini`, { recursive: true }); await fs.mkdir(sys); await fs.mkdir(`${home}/.gemini`, { recursive: true })
+      execFileSync('git', ['init', '-q', '-b', 'main', w])
+      await fs.writeFile(`${w}/.gemini/settings.json`, own)
+      git('add', '.'); git('commit', '-qm', 'own')
+      // No settings anywhere else: the repository's list (with comments), wherdr's keys.
+      expect(sh()).toBe('')
+      expect(await fs.readFile(`${w}/.wherdr-tmp/g.json`, 'utf8')).toBe('{"x":1}\n')
+      expect(await settings()).toEqual({ general: { enableAutoUpdate: false, enableAutoUpdateNotification: false }, context: { fileName: ['CUSTOM.md', 'AGENTS.md', 'GEMINI.md'] } })
+      expect(await fs.readFile(`${w}/.gemini/settings.json`, 'utf8')).toBe(own)
+      expect(git('status', '--porcelain')).toBe('?? .wherdr-tmp/\n')
+      expect(await fs.readFile(`${w}/.git/info/exclude`, 'utf8')).not.toContain('.gemini')
+      // The worker commits its edit to the file, then rebases on a base that changed it too.
+      git('checkout', '-qb', 'task'); await fs.writeFile(`${w}/.gemini/settings.json`, '{"a":1}'); git('commit', '-qam', 'mine')
+      expect(git('show', 'HEAD:.gemini/settings.json')).toBe('{"a":1}')
+      git('checkout', '-q', 'main'); await fs.writeFile(`${w}/x`, '1'); git('add', 'x'); git('commit', '-qm', 'base')
+      git('checkout', '-q', 'task'); git('rebase', '-q', 'main')
+      // The real system file wins and keeps its keys; its defaults are copied next to wherdr's file.
+      await fs.writeFile(`${sys}/settings.json`, '{"general":{"enableAutoUpdate":true},"ui":{"theme":"x"},"context":{"fileName":["SYS.md"]}}')
+      await fs.writeFile(`${sys}/system-defaults.json`, '{"d":1}')
+      sh()
+      expect(await settings()).toEqual({ general: { enableAutoUpdate: false, enableAutoUpdateNotification: false }, ui: { theme: 'x' }, context: { fileName: ['SYS.md', 'AGENTS.md', 'GEMINI.md'] } })
+      expect(await fs.readFile(`${w}/.wherdr-tmp/gemini/system-defaults.json`, 'utf8')).toBe('{"d":1}')
+      // Neither system nor repository list: the user's.
+      await fs.rm(sys, { recursive: true }); await fs.rm(`${w}/.gemini`, { recursive: true })
+      await fs.writeFile(`${home}/.gemini/settings.json`, '{"context":{"fileName":"USER.md"}}')
+      sh()
+      expect((await settings()).context).toEqual({ fileName: ['USER.md', 'AGENTS.md', 'GEMINI.md'] })
+      await expect(fs.access(`${w}/.wherdr-tmp/gemini/system-defaults.json`)).rejects.toThrow()
+    } finally { await fs.rm(root, { recursive: true, force: true }) }
   })
 
   it('quotes everything after the program', () => {
-    // omp: the model and the first message only; no session flag, so its conversation is never taken up again.
+    // omp: the model and the first message only; its session is known later, and taken up again by its file.
     expect(agentLine('omp', 'anthropic/claude-sonnet-5-5', "/h/it's.md")).toBe(`exec omp '--model' 'anthropic/claude-sonnet-5-5' 'Read /h/it'\\''s.md and follow it.'`)
     expect(agentLine('omp', 'sonnet', '/h/i.md', { id: 's1' }, 'Then stop.')).toBe(`exec omp '--model' 'sonnet' 'Read /h/i.md and follow it. Then stop.'`)
     expect(agentLine('codex', 'gpt-5', "/h/it's.md")).toBe(`exec codex '-c' 'check_for_update_on_startup=false' '--model' 'gpt-5' 'Read /h/it'\\''s.md and follow it.'`)
+    expect(agentLine({ program: 'omp', agent: 'omp-sub', command: 'omp-sub --thinking medium' }, 'x/y', '/h/i.md', { id: '/s/a b.jsonl', resume: 'Go on.' }, undefined, ['/ctx'])).toBe(`exec omp-sub '--thinking' 'medium' '--add-dir' '/ctx' '--model' 'x/y' '--resume=/s/a b.jsonl' 'Go on.'`)
+    expect(agentLine('omp', 'x/y', '/h/i.md', { id: '/s/a.jsonl', resume: true })).toBe(`exec omp '--model' 'x/y' '--resume=/s/a.jsonl'`)
     // A released worker reopened: its conversation taken up again with no first message (no model turn).
     expect(agentLine('claude', 'opus', '/h/i.md', { id: 's1', resume: true })).toBe(`exec claude '--model' 'opus' '--resume' 's1'`)
     expect(agentLine('codex', 'gpt-5', '/h/i.md', { id: 's1', resume: true })).toBe(`exec codex '-c' 'check_for_update_on_startup=false' '--model' 'gpt-5' 'resume' 's1'`)
@@ -108,7 +200,7 @@ let dir = '', n = 0
 beforeEach(async () => { dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm-launch-')) })
 afterEach(() => fs.rm(dir, { recursive: true, force: true }))
 
-async function setup(opts: { installed?: string[], exits?: (number | null)[], template?: Template, screen?: string, tmpFreeKb?: number, exec?: (script: string) => string | undefined, fails?: (script: string) => number | undefined } = {}) {
+async function setup(opts: { installed?: string[], exits?: (number | null)[], template?: Template, screen?: string, tmpFreeKb?: number, tmpLine?: string, exec?: (script: string) => string | undefined, fails?: (script: string) => number | undefined } = {}) {
   const store: PmStore = createPmStore(dir)
   await store.setEnabled(true)
   await store.saveTemplate(opts.template ?? template)
@@ -126,7 +218,7 @@ async function setup(opts: { installed?: string[], exits?: (number | null)[], te
       if (failed) return { code: failed, stdout: '' }
       if (script!.includes('command -v')) return { code: 0, stdout: Buffer.from(args.filter(a => (opts.installed ?? ['claude']).includes(a)).join('\n')).toString('base64') }
       if (script!.includes('printf %s "$HOME"')) return { code: 0, stdout: Buffer.from('/home/u').toString('base64') }
-      if (script!.includes('df -Pk /tmp')) return { code: 0, stdout: Buffer.from(String(opts.tmpFreeKb ?? 9e6)).toString('base64') }
+      if (script!.includes('df -Pk /tmp')) return { code: 0, stdout: Buffer.from(`${opts.tmpLine ?? `tmp ${args[2]}`}\n${opts.tmpFreeKb ?? 9e6}`).toString('base64') }
       if (p.input) files[args[0]!] = Buffer.from(p.input as string, 'base64').toString()
       return { code: 0, stdout: Buffer.from(opts.exec?.(script!) ?? '').toString('base64') }
     }
@@ -189,7 +281,7 @@ describe('startTask', () => {
     expect(runs).toHaveLength(1)
     const install = await store.install()
     expect(runs[0]).toMatchObject({
-      cwd: '/home/u/.wherdr/pm/worktrees/WEB-1', env: { DISABLE_AUTOUPDATER: '1', TMPDIR: '/home/u/.wherdr/pm/worktrees/WEB-1/.wherdr-tmp' }, no_parent: true,
+      cwd: '/home/u/.wherdr/pm/worktrees/WEB-1', env: { DISABLE_AUTOUPDATER: '1', TMPDIR: shortTmps('/home/u/.wherdr/pm/worktrees/WEB-1')[0], CLAUDE_CODE_TMPDIR: '/home/u/.wherdr/pm/worktrees/WEB-1/.wherdr-tmp' }, no_parent: true,
       labels: { 'wherdr.install': install, 'wherdr.task': 'WEB-1', 'wherdr.run': t.run, 'wherdr.role': 'worker' },
     })
     expect(runs[0]!.line).toContain(`'--model' 'opus' '--session-id' '${(await store.runs())[0]!.session}' 'Read /home/u/.wherdr/pm/tasks/WEB-1/instructions.md and follow it.'`)
@@ -300,6 +392,14 @@ describe('startTask', () => {
     expect(runs).toHaveLength(0)
   })
 
+  it('no short link could be made: the agent starts with the temp folder\'s own path, and the task says why', async () => {
+    const { store, deps, runs } = await setup({ tmpLine: 'tmp-none /tmp/wherdr-x-3 is not a folder of this user\'s own' })
+    expect(await startTask(deps, 'WEB-1')).toMatchObject({ state: 'working' })
+    expect(runs[0]!.env).toMatchObject({ TMPDIR: '/home/u/.wherdr/pm/worktrees/WEB-1/.wherdr-tmp' })
+    expect(runs[0]!.line).not.toContain('/tmp/wherdr-')
+    expect((await store.task('WEB-1'))!.log?.map(l => l.text)).toContain('TMPDIR is the temp folder\'s own path: its short link could not be made (/tmp/wherdr-x-3 is not a folder of this user\'s own); headless Chrome may not start')
+  })
+
   it('a failing worktree setup command: the task waits for the user with its output, no terminal', async () => {
     const exec = (s: string) => (s.includes('ls-files') ? 'share no node_modules differs\nneed' : s.includes('sh -c "$cmd"') ? 'run 1 4\nout npm ERR! boom' : undefined)
     const { store, deps, runs } = await setup({ template: { ...template, worktree: { command: 'npm ci' } }, exec })
@@ -398,7 +498,7 @@ describe('startTask', () => {
     expect(runs[0]!.line).toContain('OSC7577_TOKEN')
     expect(runs[0]!.line).toMatch(new RegExp(`'--session-id' '${worker.session}' '[^']+'$`))
     expect(env.WHERDR_RESUME).toContain(`'--model' 'opus' '--resume' "$1" 'You were interrupted (herdr-core or wherdr restarted`)
-    expect([runs[0]!.line, env.WHERDR_RESUME].map(l => (l as string).includes("exec claude '--settings' '{\"hooks\""))).toEqual([true, true])
+    expect([runs[0]!.line, env.WHERDR_RESUME].map(l => (l as string).includes(`exec claude '--add-dir' '${shortTmps('/home/u/.wherdr/pm/worktrees/WEB-1')[0]}' '--settings' '{"hooks"`))).toEqual([true, true])
     expect(runs[0]!.line).toContain(`printf %s '${worker.session}' > "$WHERDR_SESSION_FILE"`)
     expect(env.DISABLE_AUTOUPDATER).toBe('1')
     // A reboot: the engine saw the agent gone, then its core brought the kept terminal back.
@@ -436,6 +536,19 @@ describe('startTask', () => {
     expect((await resumeInterrupted(deps)).resumed).toEqual(['WEB-1'])
     expect(killed).toEqual([worker.terminal])
     expect(runs).toHaveLength(2)
+  })
+
+  it('a Gemini worker interrupted goes on in its pinned session', async () => {
+    const { store, deps, runs, machine } = await setup({ installed: ['gemini'], template: { ...template, prefs: { agent: 'gemini', model: 'gemini-2.5-pro' } } })
+    await startTask(deps, 'WEB-1')
+    const worker = (await store.runs())[0]!
+    expect(runs[0]!.line).toContain(`'--session-id' '${worker.session}'`)
+    const [i] = await store.addIncidents([{ at: Date.now(), machine, label: machine, cause: 'restart', evidence: [], tasks: ['WEB-1'], runs: [worker.id] }])
+    await store.saveRun({ ...worker, state: 'ended', endedBy: 'lost' })
+    await interruptTask(deps, (await store.task('WEB-1'))!, i!)
+    expect((await resumeInterrupted(deps)).resumed).toEqual(['WEB-1'])
+    expect(runs[1]!.line).toMatch(new RegExp(`'--resume' '${worker.session}' '--prompt-interactive' 'You were interrupted`))
+    expect((await store.runs()).at(-1)!.session).toBe(worker.session)
   })
 
   it('a kept terminal herdr-core never respawns (a bare shell, the restart\'s reason still set) is killed after a few minutes, and the worker starts again', async () => {
@@ -566,7 +679,9 @@ describe('reconcileRuns after a restart', () => {
     await reconcileRuns(list([{ address: 'm/t9', labels: { 'wherdr.install': install, 'wherdr.run': t.run } }]))
     expect((await restarted.runs())[0]).toMatchObject({ id: t.run, terminal: 'm/t9', state: 'running' })
     expect(await restarted.task('WEB-1')).toMatchObject({ state: 'working' })
-    await reconcileRuns(list([]))
+    // Started an hour ago (a terminal not listed in an agent's first seconds is not lost), no grace wait.
+    await restarted.saveRun({ ...(await restarted.runs())[0]!, startedAt: Date.now() - 3_600_000 })
+    await reconcileRuns({ ...list([]), graceMs: 0 } as PmLaunchDeps)
     expect(await restarted.task('WEB-1')).toMatchObject({ state: 'waiting', waiting: expect.stringContaining('gone') })
     expect((await restarted.runs())[0]).toMatchObject({ state: 'ended', endedBy: 'lost' })
     // Recorded as an incident, with the facts it used.

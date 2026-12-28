@@ -63,6 +63,7 @@ export interface Step {
   recheck?: string // duration, for a coordinator step
   timeout?: string // duration, then the task goes to Your turn
   sendBack?: string // ends: verdict, an earlier step
+  allowNoChange?: boolean // a worker's report step: it may end the task with nothing to change (noChange.ts); left out, its task type's
   rounds?: number // ends: verdict, send-backs before the after-N rule
   action?: StepAction
 }
@@ -77,32 +78,36 @@ export interface Guards {
   contributorPrs?: typeof CONTRIBUTOR_PRS[number]
 }
 
-// reviewFallbackAgent and reviewFallbackModel (both, or none): the reviewer
-// started instead when the review agent's account is at its limit. models: the
+// fallbackAgent and fallbackModel, reviewFallbackAgent and reviewFallbackModel
+// (each pair both, or none): the worker, the reviewer started instead when its
+// agent's account is at its limit. models: the
 // worker's model per program, taken when its agent is another program than the
 // one `model` was set for (task add --agent codex on a Claude workflow).
 // effort, reviewEffort: the reasoning effort of the worker, of the reviewer
 // (its fallback too); left out, the program's own default (nothing passed).
-export interface Prefs { agent?: string, model?: string, models?: Partial<Record<Program, string>>, reviewAgent?: string, reviewModel?: string, reviewFallbackAgent?: string, reviewFallbackModel?: string, effort?: string, reviewEffort?: string, browser?: string }
-export const PREF_KEYS = ['agent', 'model', 'reviewAgent', 'reviewModel', 'reviewFallbackAgent', 'reviewFallbackModel', 'effort', 'reviewEffort', 'browser'] as const
+export interface Prefs { agent?: string, model?: string, models?: Partial<Record<Program, string>>, reviewAgent?: string, reviewModel?: string, fallbackAgent?: string, fallbackModel?: string, reviewFallbackAgent?: string, reviewFallbackModel?: string, effort?: string, reviewEffort?: string, browser?: string }
+export const PREF_KEYS = ['agent', 'model', 'reviewAgent', 'reviewModel', 'fallbackAgent', 'fallbackModel', 'reviewFallbackAgent', 'reviewFallbackModel', 'effort', 'reviewEffort', 'browser'] as const
 // The prefs that hold one text (all but models).
 export type TextPref = typeof PREF_KEYS[number]
 
 // Agents the engine knows how to start with a pinned model and a first message.
-export const PROGRAMS = ['claude', 'codex', 'omp', 'opencode'] as const
+export const PROGRAMS = ['claude', 'codex', 'omp', 'opencode', 'kilo', 'gemini', 'qwen', 'copilot'] as const
 export type Program = typeof PROGRAMS[number]
 // Reasoning effort levels, and how each program takes one (checked against each
 // one's own help: claude --help `--effort low|medium|high|xhigh|max`; omp --help
-// `--thinking off|minimal|low|medium|high|xhigh|max|auto`; codex: the setting
+// `--thinking off|minimal|low|medium|high|xhigh|max|auto`; copilot --help (1.0.129)
+// `--reasoning-effort none|minimal|low|medium|high|xhigh|max`; codex: the setting
 // model_reasoning_effort, by `-c`, and `codex debug models` lists low, medium,
 // high, xhigh and max for every model). Every level is one each program has, so
-// none is mapped to another; a program missing here is passed none.
+// none is mapped to another; a program missing here is passed none (Gemini CLI
+// 0.74 has no effort option, only a settings key).
 export const EFFORTS = ['low', 'medium', 'high', 'max'] as const
 export type Effort = typeof EFFORTS[number]
 const EFFORT_ARGS: Record<string, (e: string) => string[]> = {
   claude: e => ['--effort', e],
   codex: e => ['-c', `model_reasoning_effort="${e}"`],
   omp: e => ['--thinking', e],
+  copilot: e => ['--reasoning-effort', e],
 }
 // The launch arguments for `effort` (none when unset or not supported).
 export const effortArgs = (program: string, effort?: string) => (effort && EFFORT_ARGS[program]?.(effort)) || []
@@ -118,16 +123,20 @@ const OMP_ROLE_RE = /^(?=.{2,64}$)@[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?$/
 export const validModel = (program: string | undefined, model: string) => MODEL_RE.test(model) || (program === 'omp' && OMP_ROLE_RE.test(model))
 // The program a model name belongs to, by its family; undefined when unknown
 // (omp takes any provider's model, so a name tells nothing of it).
-export function modelProgram(model: string): 'claude' | 'codex' | undefined {
+export function modelProgram(model: string): 'claude' | 'codex' | 'gemini' | undefined {
   if (/^(claude-|sonnet|opus|haiku)/i.test(model)) return 'claude'
   if (/^(gpt-|o\d|codex-)/i.test(model)) return 'codex'
+  // Gemini's own names too (0.74.1): its aliases and auto-gemini-3 / auto-gemini-2.5 routers.
+  if (/^gemini-/i.test(model) || /^(pro|flash|flash-lite|auto-gemini-[\w.]+)$/.test(model)) return 'gemini'
 }
 // Why `program` cannot run `model` (another program's family), or undefined.
 // fix: where to set another one, for the reason.
 export function modelMisfit(program: string, model: string, fix: string): string | undefined {
   const of = modelProgram(model)
-  // OpenCode takes any provider's model, always named provider/model (anthropic/claude-sonnet-4-5).
-  if (program === 'opencode') return OPENCODE_MODEL_RE.test(model) ? undefined : `model ${model} is ${of ? `a ${programName(of)} model` : 'not a provider/model id'}; opencode needs a provider/model id such as anthropic/claude-sonnet-4-5: set ${fix}`
+  // OpenCode (and Kilo) take any provider's model, always named provider/model (anthropic/claude-sonnet-4-5).
+  if (program === 'opencode' || program === 'kilo') return OPENCODE_MODEL_RE.test(model) ? undefined : `model ${model} is ${of ? `a ${programName(of)} model` : 'not a provider/model id'}; ${program} needs a provider/model id such as anthropic/claude-sonnet-4-5: set ${fix}`
+  // Gemini: a gemini-* model, an alias (pro, flash) or a router (auto, auto-gemini-3).
+  if (program === 'gemini') return of === 'gemini' || model === 'auto' ? undefined : `model ${model} is ${of ? `a ${programName(of)} model` : 'not a Gemini model'}; gemini needs a Gemini model such as gemini-2.5-pro (or auto): set ${fix}`
   if (!of || of === program || (program !== 'claude' && program !== 'codex')) return
   return `model ${model} is a ${programName(of)} model; ${program} needs a ${programName(program)} model: set ${fix}`
 }
@@ -138,16 +147,18 @@ export const programName = (program: string) => (program === 'omp' ? 'OMP' : pro
 // A reviewer's agent and model (`field` asked for it): another model than the
 // worker's, or "same" with the worker's program. agent: a program or a named
 // agent (named: the list, when known). Returns the reason it cannot run.
-export function reviewerCheck(worker: { program: string, model: string }, agent: string, asked: string, field: 'reviewModel' | 'reviewFallbackModel', named?: readonly NamedAgent[]): AgentRef & { model: string } | { reason: string, misfit?: true } {
+export function reviewerCheck(worker: { program: string, model: string, agent?: string }, agent: string, asked: string, field: 'reviewModel' | 'reviewFallbackModel' | 'fallbackModel', named?: readonly NamedAgent[]): AgentRef & { model: string } | { reason: string, misfit?: true } {
   const same = asked === SAME_MODEL, model = same ? worker.model : asked
   const ref = resolveAgent(agent, named)
   if ('reason' in ref) return ref
   const program = 'unknown' in ref ? '' : ref.program
   if (same && program && program !== worker.program) return { reason: `${field} "${SAME_MODEL}" needs the worker's agent (${worker.program})` }
+  // The worker's fallback runs when the worker's account is out: never on that account (a named agent may wrap another).
+  if (field === 'fallbackModel' && program === worker.program && ('agent' in ref ? ref.agent : undefined) === worker.agent) return { reason: `The fallback worker must use another account than the worker (${agent}): it starts when the worker's account is out` }
   if (!validModel(program, model)) return { reason: model ? `Invalid review model "${model}"` : `No review model set: add prefs.${field} to the template` }
-  const misfit = program ? modelMisfit(program, model, field === 'reviewModel' ? '--review-model or prefs.reviewModel' : 'prefs.reviewFallbackModel') : undefined
+  const misfit = program ? modelMisfit(program, model, field === 'reviewModel' ? '--review-model or prefs.reviewModel' : `prefs.${field}`) : undefined
   if (misfit) return { reason: misfit, misfit: true }
-  if (!same && model === worker.model) return { reason: `The reviewer must use another model than the worker (${model}), or set ${field} to "${SAME_MODEL}"` }
+  if (!same && model === worker.model) return { reason: `The ${field === 'fallbackModel' ? 'fallback worker' : 'reviewer'} must use another model than the worker (${model}), or set ${field} to "${SAME_MODEL}"` }
   return 'unknown' in ref ? { program: '', agent, model } : { ...ref, model }
 }
 
@@ -158,6 +169,7 @@ export interface TaskType {
   prefs?: Prefs
   childType?: string // the type of the tasks this one proposes (a split)
   context?: ContextSpec // read-only context folders for its tasks (context.ts); a task's own setting wins
+  allowNoChange?: boolean // its worker steps may end the task with nothing to change (noChange.ts); a step's own setting wins
   start?: string // the branch its tasks start from (origin's tip at their first start) instead of the working branch: a promotion
   steps: (Step | string)[] // a string reuses a shared step by its id
 }
@@ -283,9 +295,9 @@ export function checkPrefs(p: unknown, path: string, errs: WorkflowError[], name
     else if (AGENT_PREFS.includes(k)) { const r = resolveAgent(v as string, named); if ('reason' in r) errs.push({ path: `${path}.${k}`, message: r.reason }) }
   }
 }
-const AGENT_PREFS = ['agent', 'reviewAgent', 'reviewFallbackAgent']
+const AGENT_PREFS = ['agent', 'reviewAgent', 'fallbackAgent', 'reviewFallbackAgent']
 
-const STEP_KEYS = ['id', 'column', 'holder', 'instructions', 'ends', 'userLabel', 'badge', 'evidence', 'screenshots', 'recheck', 'timeout', 'sendBack', 'rounds', 'action']
+const STEP_KEYS = ['id', 'column', 'holder', 'instructions', 'ends', 'userLabel', 'badge', 'evidence', 'screenshots', 'recheck', 'timeout', 'sendBack', 'rounds', 'allowNoChange', 'action']
 
 function checkStep(s: unknown, path: string, earlier: string[], errs: WorkflowError[]) {
   const err = (field: string, message: string) => errs.push({ path: field ? `${path}.${field}` : path, message })
@@ -311,6 +323,10 @@ function checkStep(s: unknown, path: string, earlier: string[], errs: WorkflowEr
     if (s.rounds !== undefined && !(Number.isInteger(s.rounds) && (s.rounds as number) > 0)) err('rounds', 'must be a whole number above 0')
   }
   else for (const k of ['sendBack', 'rounds']) if (s[k] !== undefined) err(k, 'only for a step that ends with verdict')
+  if (s.allowNoChange !== undefined) {
+    if (typeof s.allowNoChange !== 'boolean') err('allowNoChange', 'must be true or false')
+    else if (s.holder !== 'worker' || s.ends !== 'report') err('allowNoChange', 'only for a worker step that ends with report')
+  }
   if (s.ends === 'action' && s.action === undefined) err('action', 'is required for a step that ends with action')
   if (s.action === undefined) return
   if (!isObj(s.action) || !ACTIONS.includes(s.action.kind as ActionKind)) return err('action.kind', `must be one of ${ACTIONS.join(', ')}`)
@@ -382,7 +398,8 @@ export function validateTemplate(t: unknown, named?: readonly NamedAgent[]): Wor
   for (const [name, tt] of Object.entries(t.taskTypes)) {
     const path = `taskTypes.${name}`
     if (!isObj(tt)) { errs.push({ path, message: 'must be an object' }); continue }
-    checkKeys(tt, ['instructions', 'weight', 'guards', 'prefs', 'childType', 'context', 'start', 'steps'], path, errs)
+    checkKeys(tt, ['instructions', 'weight', 'guards', 'prefs', 'childType', 'context', 'start', 'allowNoChange', 'steps'], path, errs)
+    if (tt.allowNoChange !== undefined && typeof tt.allowNoChange !== 'boolean') errs.push({ path: `${path}.allowNoChange`, message: 'must be true or false' })
     if (tt.start !== undefined && !(typeof tt.start === 'string' && isGitBranch(tt.start))) errs.push({ path: `${path}.start`, message: 'must be a branch name, such as develop' })
     if (tt.context !== undefined) { const c = readContext(tt.context); if (!c || isContextError(c)) errs.push({ path: `${path}.context`, message: c ? c.error : 'must be "all" or a list of member project keys' }) }
     if (tt.weight !== undefined && !isWeight(tt.weight)) errs.push({ path: `${path}.weight`, message: `must be one of ${WEIGHTS.join(', ')}` })
@@ -407,24 +424,29 @@ export function validateTemplate(t: unknown, named?: readonly NamedAgent[]): Wor
   return errs
 }
 
-// A task type's reviewer fallback, as its levels set it: both prefs or none,
-// and the reviewer's rules against the worker of that type.
+// A task type's fallbacks (its worker's, its reviewer's), as its levels set
+// them: both prefs of a pair or none, and the reviewer's rules against the worker of that type.
+const FALLBACKS = [['worker', 'fallbackAgent', 'fallbackModel'], ['reviewer', 'reviewFallbackAgent', 'reviewFallbackModel']] as const
 function checkFallback(t: Template, name: string, shared: Record<string, unknown>, errs: WorkflowError[], named?: readonly NamedAgent[]) {
   const tt = t.taskTypes[name]!
   const steps = Array.isArray(tt.steps) ? tt.steps.map(s => (typeof s === 'string' ? shared[s] : s)) : []
-  if (!steps.some(s => isObj(s) && s.holder === 'reviewer')) return
   const own = (k: TextPref) => (isObj(tt.prefs) && isStr(tt.prefs[k]) ? tt.prefs[k] as string : '')
   const pick = (k: TextPref) => own(k) || (isObj(t.prefs) && isStr(t.prefs[k]) ? t.prefs[k] as string : '')
   const at = (k: TextPref) => (own(k) ? `taskTypes.${name}.prefs.${k}` : `prefs.${k}`)
-  const agent = pick('reviewFallbackAgent'), model = pick('reviewFallbackModel')
-  if (!agent && !model) return
   const add = (path: string, message: string) => { if (!errs.some(e => e.path === path && e.message === message)) errs.push({ path, message }) }
-  if (!agent || !model) return add(at(agent ? 'reviewFallbackAgent' : 'reviewFallbackModel'), 'reviewFallbackAgent and reviewFallbackModel go together')
-  const ref = resolveAgent(pick('agent'), named)
-  const worker = { program: 'program' in ref ? ref.program : '', model: pick('model') }
-  if (!worker.program || !worker.model) return
-  const r = reviewerCheck(worker, agent, model, 'reviewFallbackModel', named)
-  if ('reason' in r) add(at(r.reason.startsWith('The engine') ? 'reviewFallbackAgent' : 'reviewFallbackModel'), `${r.reason} (task type ${name})`)
+  for (const [holder, a, m] of FALLBACKS) {
+    if (!steps.some(s => isObj(s) && s.holder === holder)) continue
+    const agent = pick(a), model = pick(m)
+    if (!agent && !model) continue
+    if (!agent || !model) { add(at(agent ? a : m), `${a} and ${m} go together`); continue }
+    const ref = resolveAgent(pick('agent'), named)
+    const worker = { program: 'program' in ref ? ref.program : '', model: pick('model'), ...('agent' in ref && ref.agent ? { agent: ref.agent } : {}) }
+    if (!worker.program || !worker.model) continue
+    const r = reviewerCheck(worker, agent, model, m, named)
+    if ('reason' in r) add(at(/^The (engine|fallback worker must use another account)/.test(r.reason) ? a : m), `${r.reason} (task type ${name})`)
+    // The worker's fallback writes what the reviewer reviews: another model than the reviewer's, unless the reviewer is "same".
+    else if (holder === 'worker' && steps.some(s => isObj(s) && s.holder === 'reviewer') && pick('reviewModel') !== SAME_MODEL && pick('reviewModel') === r.model) add(at(m), `The fallback worker must use another model than the reviewer (${r.model}) (task type ${name})`)
+  }
 }
 
 export function validateTaskInput(input: unknown): WorkflowError[] {

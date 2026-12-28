@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { LEVEL_EVENTS, NOTIFICATION_EVENTS, NotificationPresence, compareEvents, coordinatorKey, coordinatorTarget, defaultNotifications, levelOf,
-  migrateCoordinatorExceptions, notificationEvents, paneNotificationSource, parseNotificationSettings, tidyNotificationExceptions,
-  type NotificationException, type NotificationSettings, type NotificationSource } from '../shared/notificationRules'
+import { LEVEL_EVENTS, NOTIFICATION_EVENTS, NotificationPresence, chooseLevel, compareEvents, coordinatorKey, coordinatorTarget, defaultNotifications,
+  migrateCoordinatorExceptions, notificationEvents, notifies, paneNotificationSource, parseNotificationSettings, tidyNotificationExceptions,
+  type NotificationEvent, type NotificationException, type NotificationSettings, type NotificationSource } from '../shared/notificationRules'
 import type { MachineLinks } from '../shared/boardLinks'
 
 const MAIN = coordinatorKey({ session: 'default', level: 'top' })
@@ -10,38 +10,64 @@ const main: NotificationSource = { machine: '', conversation: 'w1:p1', coordinat
 const shopCoordinator: NotificationSource = { machine: '', project: 'shop', conversation: 'w1:p2', coordinator: SHOP }
 const agent: NotificationSource = { machine: '', project: 'example', conversation: 'w3:p1' }
 const worker: NotificationSource = { machine: '', project: 'shop', conversation: 'w2:p1', subagent: true }
+// What these events make, as parseNotificationSettings reads them.
+const choice = (events: readonly string[]) => events.length % 6 ? chooseLevel('custom', events as NotificationEvent[]) : chooseLevel(events.length ? 'all' : 'none')
 const exception = (id: string, opts: Partial<NotificationException> = {}): NotificationException => ({
-  kind: id.includes(':') ? 'conversation' : 'coordinator', machine: '', id, label: 'Example', events: [...LEVEL_EVENTS.finished], subagents: false, until: null, ...opts,
+  kind: id.includes(':') ? 'conversation' : 'coordinator', machine: '', id, label: 'Example', subagents: false, until: null, ...choice(LEVEL_EVENTS.custom), ...opts, ...(opts.events ? choice(opts.events) : {}),
 })
 const settings = (events: readonly string[], ...exceptions: NotificationException[]): NotificationSettings =>
-  ({ version: 2, default: { events: [...events] as NotificationSettings['default']['events'], subagents: false }, exceptions })
+  ({ version: 3, default: { ...choice(events), subagents: false }, exceptions })
 
-describe('one scale of levels', () => {
-  it('orders muted, needs you, needs you + finished, all activity', () => {
-    expect(levelOf([])).toBe('muted')
-    expect(levelOf(['needs-you'])).toBe('needs-you')
-    expect(levelOf(['finished', 'needs-you'])).toBe('finished')
-    expect(levelOf([...NOTIFICATION_EVENTS])).toBe('all')
-    expect(levelOf(['message'])).toBe('custom')
+describe('none, all or custom', () => {
+  const save = (s: unknown) => parseNotificationSettings(JSON.stringify(s))
+  const picked = (version: number, events: string[]) => {
+    const s = save({ version, default: { events, subagents: false }, exceptions: [{ kind: 'conversation', machine: '', id: 'w3:p1', label: 'x', events, until: null }] })
+    const { level, custom } = s.default
+    expect(s.exceptions[0]).toMatchObject({ level, custom, events: s.default.events })
+    return [level, custom]
+  }
+  it('a new install is Custom with the first four types on', () => {
+    const first = ['ask', 'review', 'stuck', 'finished']
+    expect(parseNotificationSettings(null).default).toEqual({ level: 'custom', custom: first, events: first, subagents: false })
+  })
+  it('settings saved with the older levels change over with the same types on', () => {
+    expect(picked(3, [])).toEqual(['none', LEVEL_EVENTS.custom])
+    expect(picked(3, LEVEL_EVENTS.all)).toEqual(['all', LEVEL_EVENTS.custom])
+    for (const events of [['ask', 'review', 'stuck'], LEVEL_EVENTS.custom, ['scheduled']]) expect(picked(3, events)).toEqual(['custom', events])
+    expect(picked(2, [])).toEqual(['none', LEVEL_EVENTS.custom])
+    expect(picked(2, ['needs-you', 'finished', 'message', 'scheduled'])).toEqual(['all', LEVEL_EVENTS.custom])
+    expect(picked(2, ['needs-you'])).toEqual(['custom', ['ask', 'review', 'stuck']])
+    expect(picked(2, ['finished'])).toEqual(['custom', ['finished', 'task-finished', 'scheduled']])
+    expect(picked(2, ['message', 'scheduled'])).toEqual(['custom', []])
+    // It sent every type there is now, but was a choice of its own.
+    expect(picked(2, ['needs-you', 'finished'])).toEqual(['custom', LEVEL_EVENTS.all])
+  })
+  it('None and All keep the switches; Custom stays Custom all off or all on, once saved too', () => {
+    for (const custom of [['stuck'], [], LEVEL_EVENTS.all] as NotificationEvent[][]) for (const level of ['none', 'all', 'custom'] as const) {
+      const s = { ...defaultNotifications(), default: { ...chooseLevel(level, custom), subagents: false } }
+      expect(save(s)).toEqual(s)
+      expect(s.default.events).toEqual(level === 'none' ? [] : level === 'all' ? LEVEL_EVENTS.all : custom)
+      expect(chooseLevel('custom', save(s).default.custom).events).toEqual(custom)
+    }
   })
   it('says whether an exception is louder or quieter than the default', () => {
-    expect(compareEvents(LEVEL_EVENTS.finished, [])).toBe(1)
+    expect(compareEvents(LEVEL_EVENTS.custom, [])).toBe(1)
     expect(compareEvents([], LEVEL_EVENTS.all)).toBe(-1)
-    expect(compareEvents(['finished', 'needs-you'], LEVEL_EVENTS.finished)).toBe(0)
-    expect(compareEvents(['message'], ['needs-you'])).toBeNull()
+    expect(compareEvents(['finished', 'stuck', 'review', 'ask'], LEVEL_EVENTS.custom)).toBe(0)
+    expect(compareEvents(['scheduled'], ['ask'])).toBeNull()
   })
 })
 
 describe('a default and exceptions', () => {
   it('applies the default to everything; fresh settings are needs you + finished, sub-agents off', () => {
     const s = defaultNotifications()
-    for (const source of [main, shopCoordinator, agent]) expect(notificationEvents(s, source)).toEqual(LEVEL_EVENTS.finished)
+    for (const source of [main, shopCoordinator, agent]) expect(notificationEvents(s, source)).toEqual(LEVEL_EVENTS.custom)
     expect(notificationEvents(s, worker)).toEqual([])
-    expect(notificationEvents(s, { machine: '' })).toEqual(LEVEL_EVENTS.finished)
+    expect(notificationEvents(s, { machine: '' })).toEqual(LEVEL_EVENTS.custom)
   })
   it('default muted + main coordinator → needs you + finished', () => {
     const s = settings([], exception(MAIN))
-    expect(notificationEvents(s, main)).toEqual(LEVEL_EVENTS.finished)
+    expect(notificationEvents(s, main)).toEqual(LEVEL_EVENTS.custom)
     expect(notificationEvents(s, shopCoordinator)).toEqual([])
     expect(notificationEvents(s, agent)).toEqual([])
     expect(notificationEvents(s, worker)).toEqual([])
@@ -54,13 +80,13 @@ describe('a default and exceptions', () => {
   })
   it('keys a coordinator exception on its identity, not its pane: a recreated coordinator keeps it', () => {
     const s = settings([], exception(MAIN))
-    expect(notificationEvents(s, { ...main, conversation: 'w9:p7' })).toEqual(LEVEL_EVENTS.finished)
+    expect(notificationEvents(s, { ...main, conversation: 'w9:p7' })).toEqual(LEVEL_EVENTS.custom)
     // One coordinator of each across machines: its exception follows it.
-    expect(notificationEvents(s, { ...main, machine: 'abcd' })).toEqual(LEVEL_EVENTS.finished)
+    expect(notificationEvents(s, { ...main, machine: 'abcd' })).toEqual(LEVEL_EVENTS.custom)
   })
   it('a standalone agent exception follows its conversation', () => {
-    const s = settings([], exception('w3:p1', { events: ['message'] }))
-    expect(notificationEvents(s, agent)).toEqual(['message'])
+    const s = settings([], exception('w3:p1', { events: ['scheduled'] }))
+    expect(notificationEvents(s, agent)).toEqual(['scheduled'])
     expect(notificationEvents(s, { ...agent, conversation: 'w3:p2' })).toEqual([])
   })
   it.each(NOTIFICATION_EVENTS)('customizes %s independently', event => {
@@ -76,7 +102,7 @@ describe('the Sub-agents switch', () => {
     expect(notificationEvents(s, worker)).toEqual(LEVEL_EVENTS.all)
   })
   it('board events notify even with sub-agents off', () => {
-    expect(notificationEvents(settings(LEVEL_EVENTS.finished), { ...worker, board: true })).toEqual(LEVEL_EVENTS.finished)
+    expect(notificationEvents(settings(LEVEL_EVENTS.custom), { ...worker, board: true })).toEqual(LEVEL_EVENTS.custom)
   })
   it('an exception with sub-agents on takes its board’s task agents along; off leaves them on the default', () => {
     const s = settings([], exception(SHOP, { events: LEVEL_EVENTS.all, subagents: true }))
@@ -86,9 +112,9 @@ describe('the Sub-agents switch', () => {
     expect(notificationEvents(s, worker)).toEqual([])
   })
   it('the main coordinator’s sub-agents switch covers every project without its own exception', () => {
-    const s = settings(LEVEL_EVENTS.all, exception(MAIN, { events: [], subagents: true }), exception(SHOP, { events: ['needs-you'], subagents: true }))
+    const s = settings(LEVEL_EVENTS.all, exception(MAIN, { events: [], subagents: true }), exception(SHOP, { events: ['ask'], subagents: true }))
     s.default.subagents = true
-    expect(notificationEvents(s, worker)).toEqual(['needs-you'])
+    expect(notificationEvents(s, worker)).toEqual(['ask'])
     expect(notificationEvents(s, { ...worker, project: 'other' })).toEqual([])
   })
   it('a board event follows its project coordinator’s exception', () => {
@@ -103,7 +129,7 @@ describe('the Sub-agents switch', () => {
 
 describe('review cases', () => {
   it('a project exception with sub-agents off sends its tasks to the default, not to the main coordinator’s exception', () => {
-    const s = settings([], exception(MAIN, { events: LEVEL_EVENTS.all, subagents: true }), exception(SHOP, { events: ['needs-you'], subagents: false }))
+    const s = settings([], exception(MAIN, { events: LEVEL_EVENTS.all, subagents: true }), exception(SHOP, { events: ['ask'], subagents: false }))
     expect(notificationEvents(s, worker)).toEqual([])
     expect(notificationEvents(s, { ...worker, project: 'other' })).toEqual(LEVEL_EVENTS.all)
   })
@@ -124,7 +150,7 @@ describe('review cases', () => {
   })
   it('a migrated rule on a task agent never bypasses the Sub-agents switch, and is dropped once the board names it', () => {
     const s = parseNotificationSettings(JSON.stringify({ defaults: [], muteSubagents: true, rules: [
-      { scope: 'conversation', mode: 'on', machine: '', id: 'w2:p1', label: 'Worker', events: ['message'], until: null },
+      { scope: 'conversation', mode: 'on', machine: '', id: 'w2:p1', label: 'Worker', events: ['scheduled'], until: null },
     ] }))
     expect(notificationEvents(s, worker)).toEqual([])
     const boards: MachineLinks[] = [{ machine: '', coordinators: [], tasks: [
@@ -143,7 +169,7 @@ describe('timed mutes', () => {
   it('mutes until then, and then the exception’s own level', () => {
     const s = settings([], exception(MAIN, { until: 5000 }))
     expect(notificationEvents(s, main, 4999)).toEqual([])
-    expect(notificationEvents(s, main, 5000)).toEqual(LEVEL_EVENTS.finished)
+    expect(notificationEvents(s, main, 5000)).toEqual(LEVEL_EVENTS.custom)
   })
   it('a mute with no exception before it goes back to the default', () => {
     const s = settings(LEVEL_EVENTS.all, exception(MAIN, { events: null, until: 5000 }))
@@ -161,10 +187,10 @@ describe('timed mutes', () => {
 describe('saved settings', () => {
   it('rejects malformed settings and sanitizes unknown events and duplicate targets', () => {
     expect(parseNotificationSettings('{')).toEqual(defaultNotifications())
-    const s = parseNotificationSettings(JSON.stringify({ version: 2, default: { events: ['message', 'other'], subagents: true }, exceptions: [
+    const s = parseNotificationSettings(JSON.stringify({ version: 3, default: { events: ['scheduled', 'other'], subagents: true }, exceptions: [
       exception(MAIN), exception(MAIN, { events: [] }), { ...exception(SHOP), until: -1 }, { kind: 'machine', machine: '', id: 'x', label: '' },
     ] }))
-    expect(s.default).toEqual({ events: ['message'], subagents: true })
+    expect(s.default).toEqual({ ...chooseLevel('custom', ['scheduled']), subagents: true })
     expect(s.exceptions).toEqual([exception(MAIN, { events: [] })])
   })
   it('round-trips', () => {
@@ -173,21 +199,31 @@ describe('saved settings', () => {
   })
 })
 
+it('an agent’s own exception has one switch for its finish, a worker’s too', () => {
+  const s = settings([], exception('w3:p1', { events: ['finished'] }))
+  expect((['finished', 'task-finished', 'scheduled', 'ask'] as const).map(e => notifies(s, agent, e))).toEqual([true, true, true, false])
+  expect(notifies(settings(['finished']), agent, 'task-finished')).toBe(false)
+})
+
 describe('migration of #156 rules', () => {
   const old = (rules: object[], extra: object = {}) => parseNotificationSettings(JSON.stringify({ defaults: [], muteSubagents: true, rules, ...extra }))
-  const rule = (scope: string, mode: string, opts: object = {}) => ({ scope, mode, machine: '', id: scope === 'conversation' ? 'w1:p1' : scope === 'project' ? 'shop' : '', label: 'Main coordinator', events: [...NOTIFICATION_EVENTS], until: null, ...opts })
-  it('“Only main coordinators” (machine muted + main on) becomes default muted + one exception', () => {
-    const s = old([rule('machine', 'muted'), rule('conversation', 'on', { events: ['needs-you', 'finished'] })])
-    expect(s.default).toEqual({ events: [], subagents: false })
-    expect(s.exceptions).toEqual([{ kind: 'conversation', machine: '', id: 'w1:p1', label: 'Main coordinator', events: ['needs-you', 'finished'], subagents: false, until: null }])
+  it('a choice that never sent anything stays silent; none made is the old default', () => {
+    for (const defaults of [['message'], ['scheduled'], ['message', 'scheduled']]) expect(old([], { defaults }).default.events).toEqual([])
+    for (const defaults of [[], ['other'], undefined]) expect(old([], { defaults }).default.events).toEqual([...NOTIFICATION_EVENTS])
   })
-  it('without rules, keeps what coordinators did (needs you + finished), or the chosen default', () => {
-    expect(old([]).default.events).toEqual(LEVEL_EVENTS.finished)
-    expect(old([], { defaults: [...NOTIFICATION_EVENTS], muteSubagents: false }).default).toEqual({ events: LEVEL_EVENTS.all, subagents: true })
+  const rule = (scope: string, mode: string, opts: object = {}) => ({ scope, mode, machine: '', id: scope === 'conversation' ? 'w1:p1' : scope === 'project' ? 'shop' : '', label: 'Main coordinator', events: ['needs-you', 'finished', 'message', 'scheduled'], until: null, ...opts })
+  it('“Only main coordinators” (machine muted + main on) becomes default None + one exception', () => {
+    const s = old([rule('machine', 'muted'), rule('conversation', 'on', { events: ['needs-you', 'finished'] })])
+    expect(s.default).toEqual({ ...chooseLevel('none'), subagents: false })
+    expect(s.exceptions).toEqual([{ kind: 'conversation', machine: '', id: 'w1:p1', label: 'Main coordinator', ...chooseLevel('custom', LEVEL_EVENTS.all), subagents: false, until: null }])
+  })
+  it('without rules, keeps what coordinators did (needs you + every finish), or the chosen default', () => {
+    expect(old([]).default.events).toEqual(LEVEL_EVENTS.all)
+    expect(old([], { defaults: ['needs-you', 'finished', 'message', 'scheduled'], muteSubagents: false }).default).toEqual({ ...chooseLevel('all'), subagents: true })
   })
   it('drops project rules and timed machine rules, keeps timed and permanent conversation mutes', () => {
     const s = old([rule('project', 'muted'), rule('machine', 'on', { until: 9e12 }), rule('conversation', 'muted', { until: 9e12 }), rule('conversation', 'muted', { id: 'w3:p1' })])
-    expect(s.default.events).toEqual(LEVEL_EVENTS.finished)
+    expect(s.default.events).toEqual(LEVEL_EVENTS.all)
     expect(s.exceptions).toEqual([
       expect.objectContaining({ id: 'w1:p1', events: null, until: 9e12 }),
       expect.objectContaining({ id: 'w3:p1', events: [], until: null }),
@@ -198,13 +234,13 @@ describe('migration of #156 rules', () => {
     const boards: MachineLinks[] = [{ machine: '', tasks: [], coordinators: [{ level: 'top', session: 'default', pane: 'w1:p1', workspace: 'w1' }] }]
     const next = tidyNotificationExceptions(s, boards)!
     expect(next.exceptions).toEqual([
-      expect.objectContaining({ kind: 'coordinator', id: MAIN, events: ['needs-you'] }),
+      expect.objectContaining({ kind: 'coordinator', id: MAIN, events: ['ask', 'review', 'stuck'] }),
       expect.objectContaining({ kind: 'conversation', id: 'w3:p1' }),
     ])
     expect(tidyNotificationExceptions(next, boards)).toBeNull()
     // The same intent as before the move, and after a restart on a new pane.
-    expect(notificationEvents(next, main)).toEqual(['needs-you'])
-    expect(notificationEvents(next, { ...main, conversation: 'w8:p1' })).toEqual(['needs-you'])
+    expect(notificationEvents(next, main)).toEqual(['ask', 'review', 'stuck'])
+    expect(notificationEvents(next, { ...main, conversation: 'w8:p1' })).toEqual(['ask', 'review', 'stuck'])
   })
 })
 
@@ -213,17 +249,17 @@ describe('coordinator exceptions of the older model', () => {
   const old = (id: string, opts: Partial<NotificationException> = {}) => exception(id, { machine: '0a1b2c3d', label: 'Main coordinator', ...opts })
   it('move to Alfred or a project coordinator by key, with its current name, merged; the rest go', () => {
     const s = settings([], old('default/top/', { events: [] }), old('other/top/'), old('default/machine/'),
-      old('default/project/SHOP', { events: ['needs-you'] }), old('default/project/GONE'), exception('w1:p1'))
+      old('default/project/SHOP', { events: ['ask'] }), old('default/project/GONE'), exception('w1:p1'))
     const next = migrateCoordinatorExceptions(s, ['SHOP'], name)!
     expect(next.exceptions).toEqual([
       exception(coordinatorTarget('_main'), { label: 'Alfred' }),
-      exception(coordinatorTarget('SHOP'), { label: 'SHOP coordinator', events: ['needs-you'] }),
+      exception(coordinatorTarget('SHOP'), { label: 'SHOP coordinator', events: ['ask'] }),
       exception('w1:p1'),
     ])
     expect(migrateCoordinatorExceptions(next, ['SHOP'], name)).toBeNull()
     // They now apply to today's coordinator panes, wherever they run.
-    expect(notificationEvents(next, { machine: 'm2', conversation: 'w5:p1', coordinator: coordinatorTarget('_main') })).toEqual(LEVEL_EVENTS.finished)
-    expect(notificationEvents(next, { machine: '', conversation: 'w6:p1', coordinator: coordinatorTarget('SHOP') })).toEqual(['needs-you'])
+    expect(notificationEvents(next, { machine: 'm2', conversation: 'w5:p1', coordinator: coordinatorTarget('_main') })).toEqual(LEVEL_EVENTS.custom)
+    expect(notificationEvents(next, { machine: '', conversation: 'w6:p1', coordinator: coordinatorTarget('SHOP') })).toEqual(['ask'])
   })
   it('keep project ones while the projects are unknown, and drop a deleted project’s', () => {
     const s = settings([], old('default/project/SHOP'))

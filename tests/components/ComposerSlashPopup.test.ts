@@ -143,6 +143,17 @@ describe('Composer: "/" lists the agent’s commands and skills', () => {
     await c.w.find('.slash-retry').trigger('click')
     await vi.waitFor(() => expect(c.rows().length).toBe(4))
     expect(asked).toBe(2)
+    // A refresh that fails, once that list is old, keeps it.
+    reply = { agent: 'omp', commands: [], error: 'unreachable' }
+    const now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000)
+    try {
+      await c.field.setValue('')
+      await c.field.setValue('/')
+      await vi.waitFor(() => expect(asked).toBe(3))
+      await new Promise(r => setTimeout(r, 0))
+      expect(c.rows().length).toBe(4)
+    } finally { clock.mockRestore() }
   })
 
   it('has a way in from the + menu, for omp and Claude Code with an empty field', async () => {

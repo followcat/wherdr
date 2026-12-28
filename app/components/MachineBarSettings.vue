@@ -31,8 +31,9 @@ function editGroup(group?: TabBarModel['groups']['value'][number]) {
   editing.value = group ? { id: group.id, name: group.name, members: [...membersOf(group)] } : { id: newGroupId(), name: '', members: [] }
   draftOrder.value = [...new Set([...editing.value.members, ...bar.members.value])]
 }
-// Home › a group tab's menu › Group settings: `?group=<id>` opens its editor,
+// Home › a group tab's menu › Edit group…: `?group=<id>` opens its editor,
 // scrolled into view. The query goes once read, so Back or a reload keeps the list.
+// (A tab's Tab settings… points at this block: `appearance.machine-tabs|project-tabs`.)
 const route = useRoute()
 const root = ref<HTMLElement | null>(null)
 // Groups kept on the server may arrive after the page opens.
@@ -54,13 +55,7 @@ function saveGroup() {
   editing.value = null
 }
 function deleteGroup() {
-  const id = editing.value!.id
-  groups.value = groups.value.filter(g => g.id !== id)
-  barOrder.value = barOrder.value.filter(x => x !== id)
-  barHidden.value = barHidden.value.filter(x => x !== id)
-  if (bar.saved.value === id) bar.saved.value = BAR_ALL
-  // Projects shown in a machine group go back to Automatic.
-  if (!props.projects && Object.values(projectTabs.value).includes(id)) projectTabs.value = Object.fromEntries(Object.entries(projectTabs.value).filter(([, v]) => v !== id))
+  deleteBarGroup(bar, editing.value!.id)
   editing.value = null
 }
 const list = ref<HTMLElement | null>(null)

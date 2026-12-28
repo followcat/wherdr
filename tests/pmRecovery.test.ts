@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { causeGone, interrupted, resumeOrder } from '../shared/pm/recovery'
-import { recovering, type Incident } from '../shared/pm/incident'
+import { causeGone, interrupted, loginRenewed, resumeOrder } from '../shared/pm/recovery'
+import { openLogins, recovering, type Incident } from '../shared/pm/incident'
 import { chainState } from '../shared/pm/advance'
 import { autopilotEvents, coordinatorStartRefusal } from '../shared/pm/autopilot'
 import { healthSummary } from '../shared/pm/health'
@@ -63,6 +63,28 @@ describe('crash recovery: the engine resumes the work by itself', () => {
     // Another cause, or hours later: resumed again.
     expect(interrupted(resumed(first.task), incident('restart'), NOW + 60_000).escalate).toBeUndefined()
     expect(interrupted(resumed(first.task), incident('killed'), NOW + 2 * 3_600_000).escalate).toBeUndefined()
+  })
+
+  it('I logged in restarts a task escalated on its login, never one stopped for another cause; the notice clears once it runs (WHR-879)', () => {
+    const login = (id: string, at: number): Incident => ({ ...incident('login'), id, at, program: 'claude', tasks: ['CO-1'], runs: ['r-CO-1'] })
+    // Second login failure within the hour: a new incident, the task escalated (Start again in its review card).
+    const first = interrupted(task('CO-1'), login('i1', NOW), NOW).task
+    const again = interrupted(resumed(first), login('i2', NOW + 60_000), NOW + 60_000).task
+    const i2 = { ...login('i2', NOW + 60_000), runs: [again.run!] }
+    const killed = interrupted(resumed(interrupted(task('CO-2'), incident('killed'), NOW).task), incident('killed'), NOW + 60_000).task
+    expect(cardOf(again, [], []).loginStop).toBe('host-b')
+    expect(cardOf(killed, [], []).loginStop).toBeUndefined()
+    const other = { ...login('i3', NOW), machine: 'c' }
+    const { renew, restart } = loginRenewed(i2, [{ ...login('i1', NOW), renewed: NOW + 1 }, i2, other], [again, killed])
+    expect(renew).toEqual(['i2'])
+    expect(restart.map(t => t.id)).toEqual(['CO-1'])
+    // It waits for the engine again, which restarts it once the login is renewed.
+    expect(recovering(restart[0]!)).toBe(true)
+    expect(restart[0]!.waiting).toMatch(/^Waiting for login: .*wherdr resumes it once the login is renewed$/)
+    expect(causeGone(restart[0]!.recovery!, { online: true, limited: false, renewed: NOW + 120_000 })).toBe(true)
+    // The notice stays while it is on the incident's run, and goes once it runs again.
+    expect(openLogins([i2], [restart[0]!])).toHaveLength(1)
+    expect(openLogins([i2], [resumed(restart[0]!, NOW + 120_000)])).toEqual([])
   })
 
   it('a Claude worker keeps its conversation id, and takes it up again', () => {

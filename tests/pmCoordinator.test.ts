@@ -16,7 +16,7 @@ import { execFileSync } from 'node:child_process'
 import { trustKeys } from '../shared/pm/run'
 import { coordinatorStart, setupDone } from '../shared/pm/setup'
 import { WORKSPACE_FIRST } from '../shared/pm/workspace'
-import { FIRST_REPLY, MAIN, OMP_COORDINATOR_ROLE, OMP_COORDINATOR_TOOLS, canResume, canRunCoordinator, commandList, defaultProjectProgram, parseCommand, promptAsArg, roleFiles, coordinatorArgs, coordinatorEnv, withFirstMessage, tellTarget, updateNotice } from '../shared/pm/coordinator'
+import { COPILOT_LAST_SESSION, FIRST_REPLY, MAIN, OMP_COORDINATOR_ROLE, OMP_COORDINATOR_TOOLS, canResume, canRunCoordinator, commandList, defaultProjectProgram, geminiTrusted, parseCommand, promptAsArg, roleFiles, coordinatorArgs, coordinatorEnv, withFirstMessage, tellTarget, updateNotice } from '../shared/pm/coordinator'
 import pkg from '../package.json'
 import { EXAMPLES, common, company as example, github } from '../shared/pm/examples'
 import { DONE_CMD, reviewFile } from '../shared/pm/advance'
@@ -146,7 +146,7 @@ describe('other projects (WHR-311)', () => {
     await store.saveCoordinator({ ...(await store.coordinator('ST'))!, terminal: 'host/t2' })
     const sent: string[] = []
     const call = async (method: string, params: Record<string, string>) => (method === 'terminal.get' ? { status: 'idle' } : (sent.push(params.text!), {}))
-    const d = { store, call, notify: async () => {}, machines: () => [] } as unknown as Parameters<typeof runNow>[0]
+    const d = { store, call, notify: async () => {}, machines: () => [], panes: () => [] } as unknown as Parameters<typeof runNow>[0]
     await runNow(d, 'ST', 5000)
     expect(sent[0]).toContain(`Other coordinators acted on your project since your last wake (each action is in its task's or the project's log): coordinator CO: task tag ${st.id}; coordinator CO: task add "More".`)
     expect((await store.coordinator('ST'))!.visits).toEqual([])
@@ -318,7 +318,7 @@ describe('the main coordinator (WHR-398)', () => {
     await store.saveCoordinator({ ...(await store.coordinator(MAIN))!, terminal: 'host/t1', ranAt: 0, autopilot: { ...DEFAULT_AUTOPILOT, on: true, goal: 'Ship', every: '30m' } })
     const sent: unknown[] = []
     const call = async (method: string, params: unknown) => { if (method === 'terminal.send') sent.push(params); return method === 'terminal.get' ? { status: 'idle' } : {} }
-    expect(await wakeTick({ store, call } as unknown as Parameters<typeof wakeTick>[0], 3_600_000)).toEqual([])
+    expect(await wakeTick({ store, call, panes: () => [] } as unknown as Parameters<typeof wakeTick>[0], 3_600_000)).toEqual([])
     expect(sent).toEqual([])
     expect((await store.coordinator(MAIN))!.autopilot!.on).toBe(false)
     const [alfred] = await coordinatorsView(store)
@@ -341,7 +341,7 @@ describe('the main coordinator (WHR-398)', () => {
     await fs.writeFile(own.files.projects, await fs.readFile(store.files.projects))
     await fresh({}, { project: 'ST', autopilot: { ...DEFAULT_AUTOPILOT, on: true, every: 'off' } })
     expect(await own.coordinator('ST')).toMatchObject({ oneWake: true, autopilot: { on: true } })
-    await wakeTick({ store: own, call: async () => ({}), machines: () => [] } as unknown as Parameters<typeof wakeTick>[0], 3_600_000)
+    await wakeTick({ store: own, call: async () => ({}), machines: () => [], panes: () => [] } as unknown as Parameters<typeof wakeTick>[0], 3_600_000)
     expect((await own.coordinator('ST'))!.autopilot!.every).toBeUndefined()
     vi.unstubAllEnvs()
     vi.unstubAllGlobals()
@@ -386,6 +386,8 @@ describe('the main coordinator (WHR-398)', () => {
     await startCoordinator(d, MAIN, {}, { local: 'http://127.0.0.1:7690' })
     expect(runs[3]!.line).toMatch(/as Jeeves\.\n\nFrom the card: since your last conversation, on your cards: Applied: New project WEB'$/)
     expect(await store.coordinator(MAIN)).toMatchObject({ turn: { kind: 'card' } })
+    // Those clicks are the user's: its reply is told as an answer to them once its session is up (pmFinish.ts).
+    await vi.waitFor(async () => expect((await store.coordinator(MAIN))!.wroteAt).toBeTypeOf('number'))
     expect((await store.coordinator(MAIN))!.cardNotes).toBeUndefined()
     await expect(startCoordinator(d, MAIN, { program: 'cline' }, { local: 'http://127.0.0.1:7690' })).rejects.toThrow('program')
     const view = await coordinatorsView(store)
@@ -709,6 +711,12 @@ describe('Ask the coordinator', () => {
     await store.saveTask({ ...task, state: 'working', step: state(5, { since: 1, rechecks: 4, yourTurn: over }) })
     const plan = planSteps(company, { type: 'feature' })
     expect(toHandle([cardOf((await store.task(task.id))!, plan, [])])).toHaveLength(1)
+    // The user's own message once it may have reached the coordinator, never when it was refused.
+    for (const kind of ['blocked', 'timeout']) {
+      const lost = async (m: string) => { if (m === 'terminal.send') throw new CoreError(kind, kind); return { state: 'idle' } }
+      await expect(askCoordinator({ ...d, call: lost as never }, task.id, urls)).rejects.toMatchObject({ kind })
+      expect(typeof (await store.coordinator('CO'))!.wroteAt).toBe(kind === 'timeout' ? 'number' : 'undefined')
+    }
     const saved = await askCoordinator(d, task.id, urls)
     expect(sent).toEqual([{ terminal: 'host/t9', text: 'Check where CO-1 (Fix) stands at its deploy step and end the step or tell me what blocks it.' }])
     expect((await store.coordinator('CO'))!.turn).toMatchObject({ kind: 'user' })
@@ -785,22 +793,22 @@ it('tell goes to the step\'s agent, else the worker; --to picks one', () => {
   expect(parseCommand(['tell', 'CO-1', 'retry', '--fix', 'approve', '--reason', 'x'])).toEqual({ error: '--fix is one of base, ci, machine, stall' })
   expect(parseCommand(['tell', 'CO-1', 'retry', '--fix', 'ci'])).toEqual({ error: '--fix and --reason "<one sentence>" go together' })
   const run = (id: string, role: 'worker' | 'reviewer', startedAt: number, more = {}) => ({ id, task: 'CO-1', role, program: 'claude', model: 'opus', machine: '', worktree: '/w', branch: 'b', instructions: '', terminal: `host/${id}`, attempt: 1, state: 'running' as const, startedAt, ...more })
-  const runs = [run('w', 'worker', 1), run('r', 'reviewer', 2)] // the reviewer is the latest
-  for (const holder of ['none', 'coordinator', 'worker', undefined] as const) expect(tellTarget(runs, 'CO-1', holder)).toMatchObject({ role: 'worker', run: { id: 'w' } })
-  expect(tellTarget(runs, 'CO-1', 'reviewer')).toMatchObject({ role: 'reviewer', run: { id: 'r' } })
-  expect(tellTarget(runs, 'CO-1', 'none', 'reviewer')).toMatchObject({ role: 'reviewer', run: { id: 'r' } })
+  const CO1 = { id: 'CO-1' }, runs = [run('w', 'worker', 1), run('r', 'reviewer', 2)] // the reviewer is the latest
+  for (const holder of ['none', 'coordinator', 'worker', undefined] as const) expect(tellTarget(runs, CO1, holder)).toMatchObject({ role: 'worker', run: { id: 'w' } })
+  expect(tellTarget(runs, CO1, 'reviewer')).toMatchObject({ role: 'reviewer', run: { id: 'r' } })
+  expect(tellTarget(runs, CO1, 'none', 'reviewer')).toMatchObject({ role: 'reviewer', run: { id: 'r' } })
   // A worker let go while the task waited is started again; one that exited is not running.
-  expect(tellTarget([run('w', 'worker', 1, { state: 'ended', endedBy: 'released' })], 'CO-1', 'none')).toEqual({ role: 'worker', run: undefined, released: true, review: false })
-  expect(tellTarget([run('w', 'worker', 1, { state: 'ended', endedBy: 'exit' })], 'CO-1', 'none')).toEqual({ role: 'worker', run: undefined, released: false, review: false })
+  expect(tellTarget([run('w', 'worker', 1, { state: 'ended', endedBy: 'released' })], CO1, 'none')).toEqual({ role: 'worker', run: undefined, released: true, review: false })
+  expect(tellTarget([run('w', 'worker', 1, { state: 'ended', endedBy: 'exit' })], CO1, 'none')).toEqual({ role: 'worker', run: undefined, released: false, review: false })
   // A fix starts again a worker that ended, not only one let go.
-  expect(tellTarget([run('w', 'worker', 1, { state: 'ended', endedBy: 'exit' })], 'CO-1', 'none', undefined, true)).toEqual({ role: 'worker', run: undefined, released: true, review: false })
+  expect(tellTarget([run('w', 'worker', 1, { state: 'ended', endedBy: 'exit' })], CO1, 'none', undefined, true)).toEqual({ role: 'worker', run: undefined, released: true, review: false })
   // At any step (the merge: held by nobody), however it ended, a stop too; only a removed worktree is not running.
-  expect(tellTarget([run('w', 'worker', 1, { state: 'ended', endedBy: 'stopped' })], 'CO-1', 'none', undefined, true)).toEqual({ role: 'worker', run: undefined, released: true, review: false })
-  expect(tellTarget([run('w', 'worker', 1, { state: 'ended', endedBy: 'exit' })], 'CO-1', 'none', undefined, true, false)).toEqual({ role: 'worker', run: undefined, released: false, review: false })
+  expect(tellTarget([run('w', 'worker', 1, { state: 'ended', endedBy: 'stopped' })], CO1, 'none', undefined, true)).toEqual({ role: 'worker', run: undefined, released: true, review: false })
+  expect(tellTarget([run('w', 'worker', 1, { state: 'ended', endedBy: 'exit' })], CO1, 'none', undefined, true, false)).toEqual({ role: 'worker', run: undefined, released: false, review: false })
   // A fix at the review step, its reviewer not running: the review starts again; without a fix it is not running.
   const gone = [run('r', 'reviewer', 1, { state: 'ended', endedBy: 'exit' })]
-  expect(tellTarget(gone, 'CO-1', 'reviewer', undefined, true)).toMatchObject({ role: 'reviewer', run: undefined, review: true })
-  expect(tellTarget(gone, 'CO-1', 'reviewer')).toMatchObject({ role: 'reviewer', run: undefined, review: false })
+  expect(tellTarget(gone, CO1, 'reviewer', undefined, true)).toMatchObject({ role: 'reviewer', run: undefined, review: true })
+  expect(tellTarget(gone, CO1, 'reviewer')).toMatchObject({ role: 'reviewer', run: undefined, review: false })
 })
 
 
@@ -871,6 +879,11 @@ describe('role files', () => {
     expect(trustKeys((await fixture('codex-trust')).replace('/home/user/code/example', folder), folder)).toEqual(['enter'])
     expect(trustKeys((await fixture('claude-trust-folder')).replace('/home/user/projects/new-folder', `/tmp/team ${folder}`), folder)).toBeUndefined()
     expect(trustKeys((await fixture('codex-trust')).replace('/home/user/code/example', `/tmp/team ${folder}`), folder)).toBeUndefined()
+    // Gemini (0.74): its folder named by its last part, in a box; trusting its parent or another folder never.
+    const gemini = (name: string, at = 0) => ['╭──╮', '│ Do you trust the files in this folder? │', ...[`Trust folder (${name})`, 'Trust parent folder (coordinators)', 'Don\'t trust'].map((o, i) => `│ ${i === at ? '●' : ' '} ${i + 1}. ${o} │`), '╰──╯'].join('\n')
+    expect(trustKeys(gemini('CO'), '/h/.wherdr/pm/coordinators/CO')).toEqual(['enter'])
+    expect(trustKeys(gemini('CO', 2), '/h/.wherdr/pm/coordinators/CO')).toEqual(['up', 'up', 'enter'])
+    expect(trustKeys(gemini('project'), '/h/.wherdr/pm/coordinators/CO')).toBeUndefined()
     // Setup step 3 follows the agent: starting, asking (the dialog left unanswered), then running.
     expect([undefined, { status: null }, { status: 'unknown' }, { status: 'blocked' }, { status: null, screen: {} }, { status: 'idle' }].map(x => coordinatorStart(x as never)))
       .toEqual(['none', 'starting', 'starting', 'asks', 'asks', 'runs'])
@@ -945,8 +958,8 @@ describe('role files', () => {
     expect((await setCoordinatorAgent(store, 'CO', { program: 'opencode', model: 'anthropic/claude-sonnet-5-5' })).agent).toEqual({ program: 'opencode', model: 'anthropic/claude-sonnet-5-5' })
     await setCoordinatorAgent(store, 'CO', { program: 'codex' })
     // The others start bare, so they run Alfred but not a project's coordinator.
-    await refused(setCoordinatorAgent(store, 'CO', { program: 'pi' }), 'claude, codex, omp or opencode')
-    await refused(startCoordinator(deps, 'CO', { program: 'pi' }, urls), 'claude, codex, omp or opencode')
+    await refused(setCoordinatorAgent(store, 'CO', { program: 'pi' }), 'claude, codex, omp, opencode, kilo, gemini, qwen or copilot')
+    await refused(startCoordinator(deps, 'CO', { program: 'pi' }, urls), 'claude, codex, omp, opencode, kilo, gemini, qwen or copilot')
     await setCoordinatorAgent(store, MAIN, { program: 'omp' })
     await refused(setCoordinatorAgent(store, 'CO', { program: 'cline' }), 'an agent that can coordinate')
     await refused(setCoordinatorAgent(store, 'NOPE', { program: 'claude', model: 'opus' }), 'Unknown project')
@@ -986,6 +999,36 @@ describe('role files', () => {
     expect(line()).not.toContain('--continue')
     await startCoordinator(deps, 'CO', { resume: true }, urls)
     expect(line()).toMatch(new RegExp(`exec 'omp' '--tools' '${OMP_COORDINATOR_TOOLS}' '--add-dir' '/src/co' '--append-system-prompt' '[^']*coordinator, not a worker[^']*' '--resume=/h/.omp/agent/sessions/x/CO.jsonl'$`))
+  })
+
+  it('a Copilot coordinator takes its first message with -i, and resumes its folder\'s newest session by id (none: a new one)', async () => {
+    const { runs, deps } = fakeCore()
+    let found = 'b225242c-50f6-464e-a0b0-11badd6f324a'
+    const copilot = { ...deps, call: (async (method: string, params: { argv?: string[] }) =>
+      method === 'machine.exec' && params.argv?.[2]?.includes('session-state') ? { code: 0, stdout: Buffer.from(found).toString('base64') } : deps.call(method, params)) as typeof deps.call }
+    const line = () => String(runs.filter(r => r.method === 'terminal.run').at(-1)!.line)
+    await startCoordinator(copilot, 'CO', { program: 'copilot', model: 'gpt-5.6' }, urls, ['A task was reported'])
+    expect(line()).toMatch(/exec 'copilot' '--model' 'gpt-5\.6' '--add-dir' '\/src\/co' '--deny-tool' 'write\(\/src\/co\/\*\*\)' '-i' '[^']*A task was reported[^']*'$/)
+    await startCoordinator(copilot, 'CO', { resume: true }, urls)
+    expect(line()).toMatch(/'--deny-tool' 'write\(\/src\/co\/\*\*\)' '--resume=b225242c-50f6-464e-a0b0-11badd6f324a'$/)
+    found = ''
+    await startCoordinator(copilot, 'CO', { resume: true }, urls)
+    expect(line()).not.toContain('--resume')
+  })
+
+  it('finds Copilot\'s newest session of a folder from its workspace.yaml', async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'copilot-')), folder = path.join(home, 'co')
+    await fs.mkdir(folder)
+    const real = await fs.realpath(folder)
+    for (const [id, cwd, at] of [['old', real, 1000], ['new', real, 3000], ['other', '/elsewhere', 4000]] as const) {
+      await fs.mkdir(path.join(home, 'session-state', id), { recursive: true })
+      await fs.writeFile(path.join(home, 'session-state', id, 'workspace.yaml'), `id: ${id}\ncwd: ${cwd}\n`)
+      await fs.writeFile(path.join(home, 'session-state', id, 'events.jsonl'), '{}\n')
+      await fs.utimes(path.join(home, 'session-state', id, 'events.jsonl'), at, at)
+    }
+    const run = (f: string) => execFileSync('sh', ['-c', COPILOT_LAST_SESSION, 'sh', f], { env: { PATH: process.env.PATH, COPILOT_HOME: home } }).toString()
+    expect([run(folder), run(path.join(home, 'none'))]).toEqual(['new', ''])
+    await fs.rm(home, { recursive: true, force: true })
   })
 
   it('a restart of omp with no session file yet starts a new conversation, for a coordinator and for Alfred', async () => {
@@ -1078,7 +1121,7 @@ describe('role files', () => {
 
   it('say who it is, its commands, each plan and the user\'s instructions, all inside its own folder', () => {
     const files = roleFiles({ key: 'CO', name: 'Company', machine: '', path: '/src/co', from: { template: 'company', version: 1 }, addedAt: 1 }, company, EXAMPLES)
-    expect(Object.keys(files).sort()).toEqual(['.claude/settings.json', '.claude/skills/wherdr-pm/SKILL.md', 'AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'QWEN.md', 'bin/wherdr'])
+    expect(Object.keys(files).sort()).toEqual(['.claude/settings.json', '.claude/skills/wherdr-pm/SKILL.md', '.gemini/settings.json', '.gemini/wherdr-policy.toml', '.qwen/settings.json', 'AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'QWEN.md', 'bin/wherdr'])
     const agents = files['AGENTS.md']!
     expect(agents).toContain('You coordinate project CO only')
     expect(agents).toContain('`memory.md` in your folder is yours')
@@ -1128,6 +1171,13 @@ describe('role files', () => {
     expect(JSON.parse(coordinatorEnv('opencode', '/src/co/').OPENCODE_PERMISSION!)).toEqual({ edit: 'deny', external_directory: { '/src/co': 'allow', '/src/co/*': 'allow' } })
     expect(JSON.parse(coordinatorEnv('opencode', '/src/co', true).OPENCODE_PERMISSION!).edit).toBeUndefined()
     expect([coordinatorEnv('opencode'), coordinatorEnv('claude', '/src/co')]).toEqual([{ OPENCODE_DISABLE_AUTOUPDATE: '1' }, {}])
+    // Kilo: OpenCode's flags and guard, its variables named KILO_, off any running daemon.
+    expect(canRunCoordinator('kilo', 'CO')).toBe(true)
+    expect(coordinatorArgs('kilo', '/h/c', '/src/co', false, true, 'kilo/auto')).toEqual(['kilo', '-m', 'kilo/auto', '-c'])
+    expect(withFirstMessage('kilo', ['kilo'], 'Hi')).toEqual(['kilo', '--prompt', 'Hi'])
+    expect([canResume('kilo'), promptAsArg('kilo', MAIN)]).toEqual([true, true])
+    expect(coordinatorEnv('kilo', '/src/co')).toEqual({ KILO_DISABLE_AUTOUPDATE: '1', KILO_NO_DAEMON: '1',
+      KILO_PERMISSION: JSON.stringify({ edit: 'deny', external_directory: { '/src/co': 'allow', '/src/co/*': 'allow' } }) })
     expect(canRunCoordinator('pi', MAIN)).toBe(true)
     // Nobody chose: a Claude or Codex first, even when the user's order puts omp first; omp only when it is all there is.
     expect(defaultProjectProgram(['omp', 'codex', 'claude'])).toBe('codex')
@@ -1135,6 +1185,31 @@ describe('role files', () => {
     expect(defaultProjectProgram(['omp', 'pi'])).toBe('omp')
     expect(defaultProjectProgram(['pi'])).toBeUndefined()
     expect(defaultProjectProgram(['opencode', 'claude'])).toBe('claude')
+    // Gemini: its model with -m, the repository included, its write tools denied by its policy file
+    // (not in a plain folder, nor for Alfred), -r latest for its folder's newest session, the first message with -i.
+    expect(coordinatorArgs('gemini', '/h/c', '/src/co', false, false, 'gemini-2.5-pro')).toEqual(['gemini', '-m', 'gemini-2.5-pro', '--include-directories', '/src/co', '--policy', '/h/c/.gemini/wherdr-policy.toml'])
+    // The user's own policies are kept: a --policy replaces their folder.
+    expect(coordinatorArgs('gemini', '/h/c', '/src/co', false, false, undefined, '/h/.gemini/policies')).toEqual(['gemini', '--include-directories', '/src/co', '--policy', '/h/c/.gemini/wherdr-policy.toml', '--policy', '/h/.gemini/policies'])
+    expect([coordinatorArgs('gemini', '/h/c', '/src/co', true, true), coordinatorArgs('gemini', '/h/c')]).toEqual([['gemini', '--include-directories', '/src/co', '-r', 'latest'], ['gemini']])
+    expect(files['.gemini/wherdr-policy.toml']).toMatch(/toolName = \["write_file", "replace"\]\ndecision = "deny"/)
+    expect(withFirstMessage('gemini', ['gemini', '--include-directories', '/src/co'], 'Hi')).toEqual(['gemini', '--include-directories', '/src/co', '-i', 'Hi'])
+    expect([canResume('gemini'), promptAsArg('gemini', MAIN), promptAsArg('gemini', 'CO'), canRunCoordinator('gemini', 'CO')]).toEqual([true, true, true, true])
+    expect(coordinatorEnv('gemini', '/src/co', false, '/h/c')).toEqual({ GEMINI_CLI_TRUSTED_FOLDERS_PATH: '/h/c/.gemini/trusted.json' })
+    expect(JSON.parse(geminiTrusted('/h/c', '/src/co/'))).toEqual({ '/h/c': 'TRUST_FOLDER', '/src/co': 'TRUST_FOLDER' })
+    expect(defaultProjectProgram(['gemini', 'claude'])).toBe('claude')
+    // Qwen: -m, the repository included, its file-writing tools turned off (not in a plain folder,
+    // nor for Alfred), -c for its folder's newest session, the first message with -i, no self-update.
+    expect(coordinatorArgs('qwen', '/h/c', '/src/co', false, false, 'qwen3-coder-plus')).toEqual(['qwen', '-m', 'qwen3-coder-plus', '--include-directories', '/src/co', '--exclude-tools', 'write_file,edit,notebook_edit'])
+    expect([coordinatorArgs('qwen', '/h/c', '/src/co', true, true), coordinatorArgs('qwen', '/h/c')]).toEqual([['qwen', '--include-directories', '/src/co', '-c'], ['qwen']])
+    expect(withFirstMessage('qwen', ['qwen'], 'Hi')).toEqual(['qwen', '-i', 'Hi'])
+    expect([canResume('qwen'), promptAsArg('qwen', MAIN), canRunCoordinator('qwen', 'CO'), defaultProjectProgram(['qwen', 'codex'])]).toEqual([true, true, true, 'codex'])
+    expect(coordinatorEnv('qwen', '/src/co')).toEqual({ QWEN_CODE_SKIP_UPDATE_CHECK_ONCE: 'true' })
+    // Copilot: its writes in the repository denied (not in a plain folder, nor for Alfred), no update, no
+    // telemetry and no allow-all (the user answers its prompts).
+    expect([coordinatorArgs('copilot', '/h/c', '/src/co/', true, true), coordinatorArgs('copilot', '/h/c', undefined, false, false, 'gpt-5.6')]).toEqual([['copilot', '--add-dir', '/src/co/'], ['copilot', '--model', 'gpt-5.6']])
+    expect([canResume('copilot'), promptAsArg('copilot', MAIN), canRunCoordinator('copilot', 'CO'), defaultProjectProgram(['copilot', 'claude'])]).toEqual([true, true, true, 'claude'])
+    expect(coordinatorEnv('copilot', '/src/co')).toEqual({ COPILOT_AUTO_UPDATE: 'false', COPILOT_TELEMETRY_DISABLED: 'true' })
+    expect([files['QWEN.md'], JSON.parse(files['.qwen/settings.json']!)]).toEqual(['@AGENTS.md\n', { general: { enableAutoUpdate: false } }])
     expect(codex).not.toContain('--add-dir')
     expect(codex).not.toContain('-s') // a sandbox mode would bring back the profile-less sandbox, without network
     expect(codex).toEqual(expect.arrayContaining(['default_permissions="wherdr"', 'permissions.wherdr.extends=":workspace"', 'permissions.wherdr.network.enabled=true']))
@@ -1287,7 +1362,7 @@ describe('wakes', () => {
       return {}
     }
     const notify = async (title: string, body: string) => { pushed.push(title); bodies.push(body) }
-    const d = { store, call, notify, machines: () => [] } as unknown as Parameters<typeof wakeTick>[0]
+    const d = { store, call, notify, machines: () => [], panes: () => [] } as unknown as Parameters<typeof wakeTick>[0]
     return { sent, pushed, bodies, d, run: () => wakeTick(d, now) }
   }
   const atDeploy = async (since: number) => {
@@ -1671,8 +1746,12 @@ describe('commands of lot 10', () => {
     await store.saveRun({ id: 'r1', task: task.id, role: 'worker', program: 'claude', model: 'opus', machine: '', worktree: '/w', branch: 'b', instructions: '', terminal: 'host/t3', attempt: 1, state: 'running', startedAt: 1 })
     const asking = { ...task, run: 'r1', state: 'waiting' as const, waiting: 'The agent asks a question: Docker?', waitKind: 'question' as const, question: 'Docker?' }
     await store.saveTask(asking)
-    expect(cardOf(asking, [], await store.runs()).asks).toMatchObject({ kind: 'question', full: 'Docker?' })
-    const answered = await answerQuestion({ store, call } as unknown as Parameters<typeof answerQuestion>[0], task.id, 'Stop here')
+    const shown = cardOf(asking, [], await store.runs()).asks
+    expect(shown).toMatchObject({ kind: 'question', full: 'Docker?' })
+    // A stale answer, to the question shown before this one: refused, nothing typed.
+    await expect(answerQuestion({ store, call } as never, task.id, 'Two months free', undefined, 'The agent asks a question: Pricing?')).rejects.toMatchObject({ code: 'stale' })
+    expect(calls).toEqual([])
+    const answered = await answerQuestion({ store, call } as unknown as Parameters<typeof answerQuestion>[0], task.id, 'Stop here', undefined, shown!.text)
     expect(calls).toEqual([['terminal.send', { terminal: 'host/t3', text: 'Stop here' }], ['terminal.label', { terminal: 'host/t3', labels: { 'wherdr.report': '' } }]])
     expect([answered.state, answered.question, toHandle([cardOf(answered, [], await store.runs())])]).toEqual(['working', undefined, []])
     await expect(answerQuestion({ store, call } as never, task.id, 'Again')).rejects.toThrow('no longer waits')

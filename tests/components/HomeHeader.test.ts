@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mockNuxtImport, mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import HomeView from '~/components/HomeView.vue'
-import { eventsOpen, herdrState } from '~/composables/useHerdr'
+import { connecting, eventsOpen, herdrState } from '~/composables/useHerdr'
 import { machineBarOn } from '~/composables/useMachineBar'
 import { newAgentMachine, newAgentOpen } from '~/composables/useUi'
 import type { MachineInfo, Pane } from '#shared/types'
@@ -57,6 +57,20 @@ describe('home list header', () => {
     expect(w.find('.state-machines').exists()).toBe(false)
     expect(w.find('.state-away').exists()).toBe(false)
     w.unmount()
+  })
+
+  it('coming back: the header says Connecting… and New waits, until the live state', async () => {
+    connecting.value = true
+    const w = await mountHome()
+    try {
+      const news = () => w.findAll('button[aria-label="New"], .fab')
+      expect(news().length).toBeGreaterThan(0)
+      expect(news().every(b => b.attributes('disabled') !== undefined)).toBe(true)
+      await vi.waitFor(() => expect(w.find('.home-title-row .eyebrow').text()).toBe('Connecting…'))
+      connecting.value = false
+      await vi.waitFor(() => expect(w.find('.home-title-row .eyebrow').text()).toBe('wherdr v3'))
+      expect(news().every(b => b.attributes('disabled') === undefined)).toBe(true)
+    } finally { connecting.value = false; w.unmount() }
   })
 
   it('an offline machine gets one line with Reconnect', async () => {

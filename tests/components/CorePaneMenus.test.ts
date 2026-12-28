@@ -1,9 +1,9 @@
-import { afterEach, beforeAll, expect, it } from 'vitest'
+import { afterEach, beforeEach, beforeAll, expect, it } from 'vitest'
 import { nextTick } from 'vue'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import AgentCard from '~/components/AgentCard.vue'
 import PhoneIdentity from '~/components/PhoneIdentity.vue'
-import { desk, herdrState } from '~/composables/useHerdr'
+import { desk, herdrState, eventsOpen } from '~/composables/useHerdr'
 import { currentPaneItems, paneItems, splitAgentPane } from '~/composables/useSpaces'
 import { newAgentOpen } from '~/composables/useUi'
 import type { Pane } from '#shared/types'
@@ -21,7 +21,10 @@ const LAYOUT = /^(Move to…|Swap with)/
 let cfg: { core?: boolean }
 let was: boolean | undefined
 beforeAll(() => { cfg = useRuntimeConfig().public as { core?: boolean }; was = cfg.core })
+// A live link: splits start only from a live screen (useSpaces splitOff).
+beforeEach(() => { eventsOpen.value = true })
 afterEach(() => {
+  eventsOpen.value = false
   cfg.core = was
   desk.value = false
   herdrState.value = { ok: false, panes: [], workspaces: [] }

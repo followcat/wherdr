@@ -24,22 +24,25 @@ export function geminiRoot(env: GeminiEnv, home: string): string | null {
 // or one executable. The index of its `gemini` entry in argv, or -1.
 const NODE = /^(?:node|nodejs)(?:\d+)?(?:\.exe)?$/
 const GEMINI = new Set(['gemini', 'gemini.js'])
-export function geminiArgvIndex(argv: readonly string[] | undefined): number {
+/** The index in argv of a node script named one of `names`, past node's flags, or -1. */
+export function scriptArgvIndex(argv: readonly string[] | undefined, names: ReadonlySet<string>): number {
   const base = (s: string | undefined) => (s || '').split('/').pop() || ''
   if (!argv?.length) return -1
-  if (GEMINI.has(base(argv[0]))) return 0
+  if (names.has(base(argv[0]))) return 0
   if (!NODE.test(base(argv[0]))) return -1
   let i = 1
   while (i < argv.length && argv[i]!.startsWith('-')) i++
-  return GEMINI.has(base(argv[i])) ? i : -1
+  return names.has(base(argv[i])) ? i : -1
 }
+export const geminiArgvIndex = (argv: readonly string[] | undefined) => scriptArgvIndex(argv, GEMINI)
 
 // `--session-id <id>` and `-r/--resume [latest|<n>|<id>]` (cli/src/config/config.ts).
 // A bare `--resume` means latest; `<n>` is a list index, not matched here.
 export type GeminiPin = { session: string } | { resume: string } | { latest: true } | null
 const SESSION_ID = /^[A-Za-z0-9_-]+$/
-export function geminiArgs(argv: readonly string[]): GeminiPin | undefined {
-  const at = geminiArgvIndex(argv)
+export const geminiArgs = (argv: readonly string[]) => sessionArgs(argv, geminiArgvIndex(argv))
+/** The same two flags after argv[at] (Qwen Code has them too). */
+export function sessionArgs(argv: readonly string[], at: number): GeminiPin | undefined {
   if (at < 0) return undefined
   let pin: GeminiPin | undefined
   for (let i = at + 1; i < argv.length && argv[i] !== '--'; i++) {

@@ -264,12 +264,22 @@ export function opencodeModel(texts: string[]): ModelInfo | null {
   return null
 }
 
+// Gemini CLI: the folder's .gemini/settings.json overrides the user's; `model.name` (or an older
+// plain `model`). Labelled as a model read from its session is ("Gemini 2.5 pro").
+export function geminiModel(texts: string[]): ModelInfo | null {
+  for (const t of texts) {
+    const id = AGENT_MODEL_SETTINGS.gemini!.read(t)
+    if (id) return { id, label: ompModelLabel(id), effort: null, at: null }
+  }
+  return null
+}
+
 async function readAll(read: (p: string) => Promise<string>, files: string[]): Promise<string[]> {
   return Promise.all(files.map(f => read(f).catch(() => '')))
 }
 
 // Codex without a reply yet: the model from its config on the agent's machine.
-// OpenCode without a model read from its session: the one its config names.
+// OpenCode or Gemini without a model read from its session: the one its config names.
 async function fallbackModel(p: Pane): Promise<ModelInfo | null> {
   const m = machineOfPane(p.id)
   const home = m?.home || (!p.machine ? os.homedir() : null)
@@ -281,6 +291,10 @@ async function fallbackModel(p: Pane): Promise<ModelInfo | null> {
       ...AGENT_MODEL_SETTINGS.opencode!.files.map(f => path.posix.join(home, f)),
     ]
     return opencodeModel(await readAll(f => fs.readFile(f), files))
+  }
+  if (p.agent === 'gemini') {
+    const files = [...(p.cwd ? [p.cwd] : []), home].map(d => path.posix.join(d, AGENT_MODEL_SETTINGS.gemini!.files[0]!))
+    return geminiModel(await readAll(f => fs.readFile(f), files))
   }
   if (p.agent !== 'codex') return null
   try { return codexConfigModel(await fs.readFile(path.posix.join(home, '.codex/config.toml'))) }

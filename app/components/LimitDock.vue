@@ -6,6 +6,8 @@
 // - Claude continues by itself: its own resume is mirrored, Cancel sends Esc (never a second resume);
 // - reset known: Snooze until reset, Resume at reset… (a confirm showing exactly what is typed);
 // - reset unknown: no timer; Check limits (Codex) and Dismiss.
+// A task's worker or reviewer also gets Continue with… (another agent takes its
+// step, useContinueWith.ts): once picked, "Starting <agent>…" until its pane goes.
 // A change of the composer draft cancels a resume, like a message would.
 import type { Pane } from '#shared/types'
 import { RESUME_TEXT, type ResumeMode } from '#shared/resumeAtReset'
@@ -27,7 +29,10 @@ const arm = computed(() => props.pane.resumeAt?.armedAt === gone.value ? undefin
 const limitKey = computed(() => limit.value ? `${limit.value.program}:${limit.value.resetsAt}` : null)
 const clock = (ms: number) => new Date(ms).toLocaleTimeString(language, { hour: '2-digit', minute: '2-digit' })
 const resetLabel = (ms: number) => resetText({ used: 100, minutes: 0, resetsAt: ms }, Date.now(), language) || clock(ms)
+const next = computed(() => props.pane.task ? switching.value[props.pane.task] : undefined)
+const other = computed(() => canContinueWith(props.pane) && !arm.value)
 const state = computed(() => {
+  if (next.value && props.pane.usageLimit) return 'switching'
   if (arm.value) return 'armed'
   const l = limit.value
   if (!l || props.pane.status === 'working') return null
@@ -40,6 +45,7 @@ const reset = computed(() => {
   return at ? resetLabel(at) : ''
 })
 const title = computed(() => {
+  if (state.value === 'switching') return tl(`Starting ${kindLabel(next.value)}…`)
   if (state.value === 'armed') return arm.value!.mode === 'resume' ? tl(`Resumes at ${reset.value}`) : tl(`Snoozed until ${reset.value}`)
   if (state.value === 'automatic') return reset.value ? tl(`Claude continues by itself at ${reset.value}`) : tl('Claude continues by itself at the reset')
   return reset.value ? tl(`Usage limit reached · resets ${reset.value}`) : tl('Usage limit reached · reset time unknown')
@@ -49,6 +55,7 @@ const detail = computed(() => {
     const set = tl(`set at ${clock(arm.value!.armedAt)}`)
     return arm.value!.mode === 'resume' ? `“${arm.value!.text}” · ${set}` : `${tl('You are told when it lifts')} · ${set}`
   }
+  if (state.value === 'switching') return tl('This agent stops; the new one goes on in the same worktree.')
   if (state.value === 'automatic') return tl('Cancel stops it (Esc in its terminal).')
   if (state.value === 'unknown') return tl('No timer without a reset time.')
   return tl('Sending now fails until then.')
@@ -102,17 +109,21 @@ watch(() => draft.text, (now) => {
       <small>{{ detail }}</small>
     </div>
     <div class="limit-dock-actions">
-      <template v-if="state === 'armed'">
+      <template v-if="state === 'switching'" />
+      <template v-else-if="state === 'armed'">
         <UButton size="sm" color="neutral" variant="outline" class="mono-btn" data-testid="limit-cancel" @click="cancel()">{{ t('Cancel') }}</UButton>
       </template>
       <template v-else-if="state === 'automatic'">
+        <UButton v-if="other" size="sm" color="neutral" variant="outline" class="mono-btn" data-testid="limit-other" @click="openContinueWith(pane as Pane & { task: string })">{{ tl('Continue with…') }}</UButton>
         <UButton size="sm" color="neutral" variant="outline" class="mono-btn" :loading="busy" data-testid="limit-esc" @click="esc">{{ t('Cancel') }}</UButton>
       </template>
       <template v-else-if="state === 'unknown'">
         <UButton v-if="limit?.program === 'codex'" size="sm" color="neutral" variant="outline" class="mono-btn" :loading="busy" data-testid="limit-check" @click="checkLimits">{{ tl('Check limits') }}</UButton>
+        <UButton v-if="other" size="sm" color="neutral" variant="outline" class="mono-btn" data-testid="limit-other" @click="openContinueWith(pane as Pane & { task: string })">{{ tl('Continue with…') }}</UButton>
         <UButton size="sm" color="neutral" variant="ghost" class="mono-btn" data-testid="limit-dismiss" @click="dismissed = limitKey">{{ tl('Dismiss') }}</UButton>
       </template>
       <template v-else>
+        <UButton v-if="other" size="sm" color="neutral" variant="outline" class="mono-btn" data-testid="limit-other" @click="openContinueWith(pane as Pane & { task: string })">{{ tl('Continue with…') }}</UButton>
         <UButton size="sm" color="neutral" variant="outline" class="mono-btn" :loading="busy" data-testid="limit-snooze" @click="armIt('snooze')">{{ tl('Snooze') }}</UButton>
         <UButton size="sm" color="primary" variant="solid" class="mono-btn hw-cta" data-testid="limit-resume" @click="openConfirm">{{ tl('Resume at reset…') }}</UButton>
       </template>
@@ -142,6 +153,11 @@ watch(() => draft.text, (now) => {
 .limit-dock-text small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .limit-dock-actions { display: flex; flex: none; gap: 8px; margin-left: auto; }
 .limit-dock-actions :deep(button) { min-height: 44px; }
+/* Phone: the buttons take the row under the text and share it, wrapping rather than overflowing. */
+@media (max-width: 699px) {
+  .limit-dock-actions { flex: 1 1 100%; flex-wrap: wrap; }
+  .limit-dock-actions > :deep(button) { flex: 1 1 auto; justify-content: center; }
+}
 .limit-confirm { display: grid; gap: 12px; min-width: 0; }
 .limit-confirm .rename-actions { margin-top: 4px; }
 /* By touch: the window's choice and buttons reach 44 px too. */

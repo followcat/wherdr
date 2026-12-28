@@ -64,7 +64,8 @@ their cwd, else a new one. A tab of one terminal not named in herdr-app's layout
 through that terminal's `herdr.title`; closing a tab or a space kills each of its terminals.
 **Split right**, **Split down** and **Split with agent…** start the new terminal with its tab's `herdr.space` / `herdr.tab` (from the labels or
 the layout); a folder tab gets a wherdr-own `wherdr.tab` label on both terminals, which herdr-app
-ignores (a terminal's `cwd` stays its start folder, so the space holds). The split layout is
+ignores; the new terminal also gets `wherdr.folder` (its source's folder), so a split started in
+another folder (**Open in split** on a folder path) stays in the source's tab. The split layout is
 wherdr's own: a tree per tab (leaves are core addresses) in the synced setting `tabSplits`, never
 written to herdr-app's document; a pane missing from it goes at the bottom. Move and renaming a tab
 named in the layout stay in herdr-app.
@@ -116,7 +117,7 @@ after each reply and have a three-second deadline and a 16 MiB reply limit.
 
 ## Conversations
 
-Claude Code, Codex, omp, Devin, Command Code, Antigravity, Cline, Hermes Agent, OpenCode, Gemini CLI and Pi terminals open in conversation mode, as in v2, with the same
+Claude Code, Codex, omp, Devin, Command Code, Antigravity, Cline, Hermes Agent, OpenCode, Kilo Code, Gemini CLI, Qwen Code and Pi terminals open in conversation mode, as in v2, with the same
 conversation view, search, queued messages and quotas. The conversation file is found
 the way v2 does for Herdr panes, from what core gives: `terminal.get` supplies the
 foreground process and pid (Claude Code's `~/.claude/sessions/<pid>.json` names its
@@ -420,6 +421,31 @@ offers no edit or write tool; its shell can still write) and its repository allo
 sheet's OpenCode takes `-c` for *Resume the last conversation* and its first message as
 `--prompt`.
 
+Kilo Code (`kilo`, an OpenCode fork; read from the 7.11.3 source, not yet run against a real
+model) goes through the same code with its renames: its sessions in
+`~/.local/share/kilo/kilo.db` (OpenCode 1.x's tables), read remotely by `kilo db`; its
+terminal title `Kilo CLI | <title>` (cut to 37 characters plus `...`, after a status icon
+when `title_icon` is set) to tell sessions apart; its npm install's process `.kilo` as well
+as `kilo`. Its questions and permissions are read like OpenCode's (from the screen, or from
+the local API of a Kilo wherdr started). Alfred or a project's coordinator on Kilo starts as
+`kilo [-m <provider/model>] [-c] --prompt '<first message>'` with `KILO_DISABLE_AUTOUPDATE=1`,
+`KILO_NO_DAEMON=1` (a running `kilo daemon` would otherwise serve it, without this
+environment) and, for a project, `KILO_PERMISSION` with `edit` denied, as OpenCode. The New
+sheet's Kilo takes `-c` and `--prompt` too.
+
+Alfred or a project's coordinator on Gemini CLI starts as
+`gemini [-m <model>] [--include-directories <repo> --policy <folder>/.gemini/wherdr-policy.toml [--policy ~/.gemini/policies]] [-r latest] -i '<first message>'`:
+its first message with `-i` (it stays interactive), `-r latest` to take up the newest
+session of its own folder (a resume types any message once it is ready). The policy file
+denies its `write_file` and `replace` tools for a project's coordinator (its shell can
+still write; a plain folder keeps them). A `--policy` replaces your own policies folder, so
+`~/.gemini/policies` (under `GEMINI_CLI_HOME` when set) is passed again when it exists on
+the coordinator's machine: your own rules still apply. `GEMINI_CLI_TRUSTED_FOLDERS_PATH` points at
+`.gemini/trusted.json` in its folder, which trusts that folder and the repository for this
+process only, so no trust dialog shows (an older Gemini that ignores it gets its folder
+dialog answered, as Claude's and Codex's are); `.gemini/settings.json` there turns its
+self-update off. The New sheet's Gemini takes `-r latest` for *Resume the last conversation*.
+
 An OpenCode started by hand has no API port, so its questions and permission
 requests are read from its screen (`parseOpencodePrompt`). A single question
 with one answer becomes a choices card, each option answered by its digit key
@@ -449,6 +475,67 @@ request gone since then is refused. Several questions,
 checkboxes, an API that does not answer, or a wherdr restart (the password is
 gone) fall back to the screen as for one started by hand.
 
+GitHub Copilot CLI (`copilot`) is being added in steps. It opens in
+Conversation view, on this machine and on another one, its questions and
+permissions as cards. Its process is recognised as the `copilot` binary or the
+npm package's node loader (`node …/bin/copilot`, also past node flags), never
+`gh copilot` itself. Each session is one folder,
+`~/.copilot/session-state/<id>/` (`$COPILOT_HOME/session-state` when set),
+holding `workspace.yaml` (its `cwd` and `created_at`) and the event log
+`events.jsonl`. `server/utils/copilotSessions.ts` picks the terminal's session,
+read-only and never by a guess: the one `--session-id <id>` names, or
+`--resume <id>` (also a unique prefix of an id); else the session the pane
+reported to herdr; with `--continue`, the one older session of the folder
+written since the terminal started; with a bare `--resume` (its picker), the
+one older session, from any folder, written since then; else the one session
+of the terminal's folder created within 15 seconds of its start. Two such
+sessions (two Copilots started together in one folder) give none, and a
+session created later (`/clear`, `/resume` inside Copilot) is not followed yet.
+A `COPILOT_HOME` set only in Copilot's own environment is not followed yet.
+`server/utils/copilotTranscripts.ts` reads the session's `events.jsonl`
+incrementally, as Gemini's: prompts, replies with their reasoning, tool calls
+with their results (an edit's diff over its short result; Copilot's
+`report_intent` left out), a tool the user ran without the model, errors and
+warnings, paging, search and the model badge (the last reply's model, else the
+one chosen). Streaming events are never written, a sub-agent's own events are
+left out (its `task` call shows), and a log rewritten by a rewind or a
+truncation (also to the same size or larger) is read again from its start: a
+checksum of everything read so far, taken on the machine that holds the file,
+must still match before reading on, and is checked at each read when the
+machine gives modification times in whole seconds only. A
+long session that rolled over to a numbered journal shows from its latest file
+only. The event shapes come from the `@github/copilot-sdk` types, not yet from a
+real Copilot log.
+Its screens are read by `parseCopilotPrompt` (checked on screens of a real 1.0.129
+run, offline against a local model): a permission or the folder trust is a box at
+the bottom of the screen with numbered options (a long one wrapped under its
+number), its detail the shell command and the intention above it, the file with
+its `+N -N` and diff, or the folder; an `ask_user` form (*Copilot needs
+information.*, between rules) gives its message and the field asked for (kept in the question: a text field's card shows no tabs), its tabs (several fields, the
+one shown in brackets), unnumbered options, checkboxes (`•`/`✓`) toggled with
+Space and a *Confirm* card for its Enter, *Other* as *Type your answer* (the
+cursor moves there and the text goes to the field it opens, Enter sends) and a
+text field as that answer alone. Its input (`❯` between rules, its footer below)
+is recognised, so an idle pane does not open the terminal window; any other
+layout stays in the terminal. Copilot writes `permission.requested` to its log
+but not an `ask_user` request: the cards come from the screen only.
+A task's worker or reviewer can run on Copilot ([Worker and reviewer
+agents](project-management.md#worker-and-reviewer-agents)); its launch line pins
+the session with `--session-id`, which the rules above read first.
+Alfred or a project's coordinator on Copilot starts as `copilot [--model <model>]
+[--add-dir <repository>] [--deny-tool 'write(<repository>/**)'] [--resume=<id>] -i
+'<first message>'`, with `COPILOT_AUTO_UPDATE=false` and `COPILOT_TELEMETRY_DISABLED=true`
+but without a worker's allow-all: you answer its prompts, its folder trust the first time.
+The deny rule (a project's coordinator only; a workspace's root covers its members) wins
+over every allow, so its `create` and `edit` tools are refused in the repository; its own
+folder and its shell still write (checked on 1.0.129 against a local model). A resume takes
+up the newest session whose `workspace.yaml` names the coordinator's folder (by its
+`events.jsonl`'s last write), found on its machine, else starts a new one: Copilot's own
+`--continue` falls back to another folder's session. Copilot reads `AGENTS.md` itself. The
+New sheet's Copilot resumes with `--continue`. Typing `/` in a Copilot field lists its
+skills (`copilot skill list --json`, no model call; every skill is a `/<name>` command),
+then its common built-ins.
+
 Gemini CLI (`gemini`) opens in Conversation view, on this machine and on
 another one. Its process is recognised also as the node child it relaunches
 (`node --max-old-space-size=N …/bin/gemini`). Each session is one JSONL file,
@@ -476,6 +563,9 @@ their thoughts folded, each tool call with its result (an edit's diff, a
 shell command's output) and Gemini's notices, with paging, search and the
 model; a session over 64 MB is not read, and a `GEMINI_CLI_HOME` set only in
 Gemini's own environment is not followed yet.
+A task's Gemini worker or reviewer is started with `--session-id` (and taken up
+again with `--resume <id>`), so its conversation is always the one it names
+([Worker and reviewer agents](project-management.md#worker-and-reviewer-agents)).
 
 Gemini's question, permission and folder-trust boxes become Your turn cards
 (`parseGeminiPrompt` in `server/utils/choices.ts`), answered with digit keys, which do not
@@ -489,6 +579,34 @@ this session* (2) and *No, suggest changes* (its digit), with the command the pe
 names; *Modify with external editor* stays in the terminal. The folder trust question
 offers its three answers. A box laid out otherwise (a text question, no legend) stays in
 the terminal.
+
+Qwen Code (`qwen`, a node script) opens in Conversation view, on this machine and on
+another one. A session is one JSONL file,
+`~/.qwen/projects/<folder, each non-alphanumeric character as ->/chats/<id>.jsonl`
+(`$QWEN_HOME` when set), written from the first message. The process names its
+session itself, and `server/utils/qwenSessions.ts` reads that, never a guess:
+`~/.qwen/sessions/<pid>.json` (its id and project root, rewritten on `/clear` and
+`/resume`), else the newest `<id>.runtime.json` beside the chats that the same pid
+wrote since the process started (Qwen never deletes these), else the id
+`--session-id` or `-r <id>` names. A claim written before the process started is
+another process's. `server/utils/qwenTranscripts.ts` reads only the appended bytes,
+in 2 MiB chunks, as Gemini's: a record whose uuid comes again adds its parts, and
+the conversation is the branch from the last conversation record up through
+`parentUuid`, so a retried turn drops the old one. The view shows your messages,
+the replies with their thoughts folded, each tool call with its result (an edit's
+diff, a shell command's output), paging, search and the model; Qwen's input box
+is recognised, so an idle pane does not open the terminal window. Its questions and
+permissions are not Gemini's boxes but Claude-style numbered lists (`›`/`❯` cursor), read by
+`parseQwenPrompt` (checked on screens of a real 0.32.0 run): a permission's tool, description and
+command or diff from the lines under its `? <Tool> …` title; a question's tabs, its last
+option *Type something...* typed in place, checkboxes (box before the number) toggled with
+Space and a *Confirm* card for its Enter, and the last step's answers under *Submit answers*.
+Alfred or a project's coordinator on Qwen starts as `qwen [-m <model>] [--include-directories
+<repository>] [--exclude-tools write_file,edit,notebook_edit] [-c] -i '<first message>'` (the
+tools turned off for a project's coordinator, `-c` its folder's newest session), with
+`QWEN_CODE_SKIP_UPDATE_CHECK_ONCE=true` and wherdr's no-update `.qwen/settings.json` in its
+folder; the New sheet's Qwen takes `-c` too. Not yet: `QWEN_HOME` or `QWEN_RUNTIME_DIR` set
+only in Qwen's own environment or settings.
 
 Pi (`pi`, `pi-coding-agent`) is read on `herdr-core` from its tree-branched JSONL sessions under `~/.pi/agent/sessions/<encoded-cwd>/` (or `--agent-dir` / `--session-dir` and `/proc/<pid>/environ` allowlisted exclusively to `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`). Session matching checks the running `pi` process (including `MainThread` and ancestor shell wrappers) for `--no-session`, `--session`, `--session-id`, and `-c`/`--continue`/`-r`/`--resume`, never guessing past the creation-time slack when no resume flag is present. Transcript reads follow the `id`/`parentId` tree to the latest leaf via an incremental branch index so abandoned branches never leak into messages, search, model, or pending tools, and `compaction` / `branch_summary` entries render as conversation notices. Settings, keys, prompts (`auth.json`, `models.json`, `settings.json`, `prompts/`), and `~/.omp/agent/blobs/` are never accessed; live `pi` panes open in Conversation view with a read-only model status badge and serialized prompt input.
 
@@ -598,8 +716,10 @@ log (terminal and Enter count; when it failed, the sizes of what the box held an
 was expected: characters, images, lines, never the text). A send in progress is noted in
 `data/submitting.json` until it ends: if wherdr restarts meanwhile (an update), it resumes
 it at startup, the same way and only on a box that holds that message alone.
-A message another terminal sent with `hc send` (wrapped in `<hc from="…">`, whatever its other attributes) is shown
-without that wrapper, its photos as photos.
+A message another terminal sent with `hc send` (wrapped in `<hc from="…">`, whatever its other attributes) is another
+agent's, not yours: it shows without that wrapper as an *Agent message* notice that names its sender, its photos as
+photos ([Notices](conversation.md#settings)). Text of yours that quotes such a wrapper, and a wrapper that is broken or
+names no terminal, show as written. Only the display changes: the agent gets the message as it was sent.
 A message only tells what wherdr knows: from the tap until it is in the agent's transcript,
 its bubble reads **Sending…** with a small turning loader, whatever the send answered or the
 screen shows, also on another device or after a reload (the server marks the terminal as
@@ -745,4 +865,5 @@ Push alerts come from core's events (`events.subscribe`), with herdr-app's rules
 when a terminal becomes blocked (or errors), **finished** when it goes from working to idle or
 done. Nothing for a sub-agent (a terminal with a parent), nothing before the first snapshot,
 nothing while someone views that agent, one alert per terminal, turn and kind, and only if the
-state still holds after a short settle. See [Notifications](notifications.md).
+state still holds after a short settle. What the agent is (yours, a coordinator, a task's) gives
+the push its type: see [Notifications](notifications.md#a-default-and-exceptions).

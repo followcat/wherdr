@@ -32,7 +32,9 @@ export interface CoreAdminDeps {
   settle: () => Promise<unknown> // fresh inventory, published
   recent: (m: MachineInfo) => Promise<string[]>
   remember: (dir: string, m: MachineInfo) => Promise<unknown>
-  chat?: (pane: Pane) => Promise<ChatItem[] | null> // an agent's conversation, on any machine (pmRead.ts)
+  chat?: (pane: Pane, since?: number) => Promise<ChatItem[] | null> // the end of an agent's conversation, on any machine (pmRead.ts), read back to `since` when given; null: not known
+  openJobs?: (pane: Pane, since: number) => Promise<number | null> // its background jobs started since then and still open; null: not known (pmCoordinatorRest.ts)
+  ompSession?: (pane: Pane) => Promise<{ file: string | null } | null> // the session its omp is in now, on any machine (file null: cannot be kept); null: not known (pmSession.ts)
   launchWatchMs?: number // how long a new agent is watched for an immediate failure (default 2 s)
   queueWatchMs?: number // how long a first message waits for a dialog to be answered (default 10 min)
   onQueued?: (watch: Promise<unknown>) => void // test hook: the background wait of a queued first message
@@ -151,7 +153,8 @@ interface CoreFacts { state?: string, exit_code?: number | null, signal?: string
 
 // An agent that ends with a failure within a couple of seconds did not start: say so with
 // the exit code and the last lines it printed, rather than leaving a dead entry to find.
-export async function launchFailure(deps: CoreAdminDeps, address: string, ms: number): Promise<{ code: string, lines: string } | null> {
+// killed: a signal ended it (or its shell says so, 128 + the signal), it did not exit by itself.
+export async function launchFailure(deps: CoreAdminDeps, address: string, ms: number): Promise<{ code: string, lines: string, killed: boolean } | null> {
   const end = Date.now() + ms
   do {
     const t = await deps.call<CoreFacts>('terminal.get', { terminal: address }, 3000).catch(() => null)
@@ -159,7 +162,7 @@ export async function launchFailure(deps: CoreAdminDeps, address: string, ms: nu
       if (t.exit_code === 0) return null
       const out = await deps.call<{ text?: string }>('terminal.read', { terminal: address, lines: 20 }, 3000).catch(() => null)
       const lines = String(out?.text || '').split('\n').map(l => l.trimEnd()).filter(Boolean).slice(-8).join('\n')
-      return { code: t.exit_code == null ? String(t.signal || t.reason || '?') : String(t.exit_code), lines }
+      return { code: t.exit_code == null ? String(t.signal || t.reason || '?') : String(t.exit_code), lines, killed: t.exit_code == null || (t.exit_code > 128 && t.exit_code < 160) }
     }
     if (Date.now() < end) await new Promise(r => setTimeout(r, 250))
   } while (Date.now() < end)
@@ -261,8 +264,8 @@ export function creationLabels(deps: CoreAdminDeps, m: MachineInfo, cwd: string,
 async function besideLabels(deps: CoreAdminDeps, m: MachineInfo, paneId: string) {
   const pane = deps.panes().find(p => p.id === paneId)
   if (!pane?.coreAddress || (pane.machine || '') !== m.key) throw new HerdrError('not_found', 'Pane not found')
-  const space = deps.workspaces().find(w => w.id === pane.workspace)?.coreSpace
-  const split = splitLabels(pane, space, () => newId('wt'))
+  const ws = deps.workspaces().find(w => w.id === pane.workspace)
+  const split = splitLabels(pane, ws?.coreSpace, () => newId('wt'), ws?.path)
   if (!split) throw new HerdrError('not_found', 'Tab not found')
   if (split.relabel) await deps.call('terminal.label', { terminal: pane.coreAddress, labels: split.relabel }, 8000)
   return split.labels
@@ -311,8 +314,8 @@ export async function coreCreate(deps: CoreAdminDeps, body: CreateBody) {
   // The proxy goes as env (HTTP(S)_PROXY…), never in the line: it stays out of
   // titles and argv, credentials included.
   const env = (await deps.proxyEnv?.(m.key, body.proxy)) || {}
-  // OpenCode submits its first message itself (--prompt): nothing to type once it is up.
-  const onLine = kind === 'opencode' && first !== ''
+  // OpenCode and Kilo submit their first message themselves (--prompt): nothing to type once up.
+  const onLine = (kind === 'opencode' || kind === 'kilo') && first !== ''
   const placement = body.beside ? await besideLabels(deps, m, String(body.beside)) : creationLabels(deps, m, cwd, body.workspace)
   // Started at the viewer's size when core takes one (0.1.18+): the first paint is at the
   // right width, not 200×120 then a resize. Not asked when no size came.

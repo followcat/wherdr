@@ -7,7 +7,8 @@
 // has nothing else to be recognized by: it is matched by its photos.
 
 const UPLOAD = '/.cache/herdr-web/uploads/'
-const CORE_PHOTO = /^\/\S*\/\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[0-9a-f]{6}\.(?:jpg|png|webp|gif|heic)$/
+// The folders may hold spaces (a home folder with a space).
+const CORE_PHOTO = /^\/.*\/\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[0-9a-f]{6}\.(?:jpg|png|webp|gif|heic)$/
 export const isUploadLine = (l: string) => l.includes(UPLOAD) || CORE_PHOTO.test(l.trim())
 
 // Stored names of the photos of a message.

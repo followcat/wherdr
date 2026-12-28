@@ -13,7 +13,8 @@ import { sentSplit } from '~/utils/attachTiles'
 import { folderGuesses } from '~/utils/pathFallback'
 import { uploadNames, uploadSrc } from '#shared/queuedMatch'
 import { userMessageParts } from '~/utils/userMessage'
-import { type PendingMessage, type WaitingOn, inputShown, pendingLabel, pendingQueue, rememberSent } from '~/utils/pendingQueue'
+import { AGENT_MESSAGE, isAgentMessage, senderOf, showWrappers } from '#shared/agentMessage'
+import { type CarriedBubble, type PendingMessage, type WaitingOn, carryBubbles, inputShown, pendingLabel, pendingQueue, rememberSent, rolledBack, withoutRolledBack } from '~/utils/pendingQueue'
 import { clampRange, createSelectionSettler, lastLineRect, selectionReplyPos } from '~/utils/selectionReply'
 import { addAnswer, addQuote, answerEnd, answerOf, forgetReply, isQuoted, replyTargets, rowOf, rowRef, rowSettled, tableRank, tableRef, tappedAnswer, toggleOkAll, unansweredCount, withQuestions, type Answer } from '~/utils/questionReply'
 import { applyToolUpdates, chatReadTimeoutMs, createFlipGuard, createTailLoader, itemKeys, mergeToolUpdates, nextTail, restartsTail, retainToolUpdates, swapTail, tailQuery } from '~/utils/chatTail'
@@ -38,6 +39,7 @@ import { OMP_CONSOLE_SHOWN, isOmpGroup, ompConsoleRows, ompTotalMs, ompWall, she
 import { keepIfSame, keyedMemo, weakMemo } from '~/utils/keepIfSame'
 import { duplicateImages } from '#shared/imageDupes'
 import { PLACE_LABELS, stripPosition, type PathFound } from '#shared/filePaths'
+import { pathDisplayName } from '#shared/attachments'
 import { resolveWritten, writtenFound } from '~/composables/useWrittenPaths'
 import { turnOpens as openCards } from '#shared/uiOpen'
 import { readAloudEngine, stopSpeaking } from '~/composables/useReadAloud'
@@ -100,11 +102,13 @@ watch(() => items.value.length, (n) => { if (n) forgetFirstPrompt(props.pane.id)
 const olderBusy = ref(false)
 const savedAt = ref<number | null>(null)
 const readOnly = computed(() => offlineView.value || paneStale(props.pane))
+// A Command Code end kept on this device may show: offline, or until the live state is in.
+const copyAllowed = computed(() => readOnly.value || connecting.value)
 // OpenCode's conversation is read-only by design for now: no reply, quote,
 // ask, queue or draft affordance — ever, not just when offline.
 const noInput = computed(() => readOnly.value || props.pane.agent === 'opencode')
 // The end kept on this device, still not read again after 600 ms: "Read at" over the list.
-const cachedTag = useDelayedFlag(computed(() => savedAt.value !== null && !readOnly.value && !netDown.value), 600, 0)
+const cachedTag = useDelayedFlag(computed(() => savedAt.value !== null && !readOnly.value && !netDown.value && !connecting.value), 600, 0)
 // Nothing kept and the end still loading: its shapes, after 300 ms (ChatSkeleton).
 const skeleton = useDelayedFlag(computed(() => !rendered.value && !unavailable.value && !loadError.value))
 // The conversation belongs to one process identity: the same id showing
@@ -113,9 +117,7 @@ const skeleton = useDelayedFlag(computed(() => !rendered.value && !unavailable.v
 // title, status, preview or working directory alone changes none of it
 // (a `cd` in the pane keeps its transcript), so the identity is compared
 // by value (like the status/preview watcher below).
-const identityOf = (p: Pane) => JSON.stringify([
-  herdrState.value.session, p.id, p.agent, p.coreAddress, p.agentSession, p.machine, p.bornAt,
-])
+const identityOf = (p: Pane) => paneIdentity(p, herdrState.value.session)
 // Everything shown and every request in flight belongs to this generation.
 // A reset turns the old work's success, error and cleanup into no-ops, even
 // when file, start and cursor happen to coincide with the new conversation's.
@@ -180,7 +182,7 @@ async function restoreChat() {
   // Online, a kept tail cannot prove it came from the live Command Code or
   // OpenCode process. The explicit offline / stale-pane read-only policy
   // still applies.
-  if ((props.pane.agent === 'cmd' || props.pane.agent === 'opencode') && !readOnly.value) return
+  if ((props.pane.agent === 'cmd' || props.pane.agent === 'opencode') && !copyAllowed.value) return
   const id = props.pane.id
   const gen = resetGen
   const saved = await readChat(id)
@@ -188,7 +190,7 @@ async function restoreChat() {
   if (!mayReadOffline(readOfflineAccess())) return
   if (!saved || unavailable.value || staleGen(gen) || id !== props.pane.id) return
   // Offline when the read began is not enough: it must still be read-only.
-  if ((props.pane.agent === 'cmd' || props.pane.agent === 'opencode') && !readOnly.value) return
+  if ((props.pane.agent === 'cmd' || props.pane.agent === 'opencode') && !copyAllowed.value) return
   // The server answered first: the kept end still tells what this device missed.
   if (synced || rendered.value) { markMissed(saved.items); return }
   // Its replies are known: one that arrives with the server's answer is new,
@@ -204,8 +206,8 @@ async function restoreChat() {
     savedAt.value = saved.at
     keptFile = saved.file
   })
-  if (!mayReadOffline(readOfflineAccess()) || staleGen(gen) || id !== props.pane.id
-    || ((props.pane.agent === 'cmd' || props.pane.agent === 'opencode') && !readOnly.value)) return
+  if (staleGen(gen) || id !== props.pane.id
+    || ((props.pane.agent === 'cmd' || props.pane.agent === 'opencode') && !copyAllowed.value)) return
   touchChat(props.pane.id)
 }
 
@@ -338,6 +340,9 @@ function leaveEnd() {
 }
 function onUserScroll(e: Event) {
   onGesture()
+  // The path/command menu is anchored where the chip was: the reader scrolling
+  // closes it; the conversation scrolling by itself (following the end) does not.
+  codeMenu.open = false
   held = false
   keptAnchor = false
   if (e instanceof WheelEvent && e.deltaY < 0) stick = false
@@ -387,7 +392,6 @@ function onScroll() {
   const b = box.value
   if (!b) return
   lastScroll = Date.now()
-  codeMenu.open = false
   if (!held && Date.now() - jumpedAt >= JUMP_MS) {
     if (atEnd(b)) stick = true
     else if (b.scrollTop < lastTop - 1) {
@@ -728,12 +732,10 @@ watch(() => identityOf(props.pane), () => {
   tailLoader.invalidate()
   if (!offlineView.value) loadChat()
 })
-// A Command Code view painted offline from the kept tail is unvalidated:
-// back online (or the machine reachable again) it must not pass for the
-// live conversation — drop it and read the identity fresh before showing
-// anything as current. The authorized snapshot itself is never deleted.
-watch(readOnly, (ro, was) => {
-  if (ro || !was || (props.pane.agent !== 'cmd' && props.pane.agent !== 'opencode') || savedAt.value === null) return
+// A Command Code transcript is only shown from a kept copy while read-only:
+// once live again, drop the offline copy and load the live selection.
+watch(copyAllowed, (ok, was) => {
+  if (ok || !was || (props.pane.agent !== 'cmd' && props.pane.agent !== 'opencode') || savedAt.value === null) return
   resetChat()
   tailLoader.invalidate()
   loadChat()
@@ -925,22 +927,30 @@ const cutAttrs = (it: ChatItem) => (it.outFull && !fullOut(paneId.value, it) ? o
 const NOTICE: Record<string, [string, string]> = {
   'advisor': ['Advisor', 'i-lucide-lightbulb'],
   'async-result': ['Background job done', 'i-lucide-circle-check'],
+  'async-notify': ['Job output', 'i-lucide-terminal'],
   'branch_summary': ['Branch summary', 'i-lucide-git-branch'],
   'compaction': ['Conversation compacted', 'i-lucide-archive'],
   'irc:incoming': ['Agent message', 'i-lucide-message-square'],
+  [AGENT_MESSAGE]: ['Agent message', 'i-lucide-message-square'],
   'launch-completion': ['Process', 'i-lucide-cpu'],
   'lsp-late-diagnostic': ['Diagnostics', 'i-lucide-triangle-alert'],
   'background-tan-dispatch': ['Background task', 'i-lucide-bot'],
+  'pr-monitor': ['PR monitor', 'i-lucide-git-pull-request'],
   // Prompt a scheduled task gave Claude Code (see server/utils/transcripts.ts).
   'scheduled': ['Scheduled task', 'i-lucide-clock'],
 }
 
 // `in`: the folds (a wake, a run of routine wakes) that must be open for it to show.
+// The only notices Notices on Compacted folds to one line: omp's own (an allowlist). Any other
+// agent's notice (Gemini's info, warning, error), the advisor's findings, the summaries and a
+// scheduled prompt (its own fold) always show whole, so an error is never missed.
+const FOLDING_NOTICES = new Set(['async-result', 'async-notify', 'irc:incoming', 'launch-completion', 'lsp-late-diagnostic', 'background-tan-dispatch', 'pr-monitor'])
 type Block = ({ k: 'day', key: string, label: string }
   // `own`: it opens a turn the agent took by itself (a background task finished…).
   | { k: 'who', key: string, own?: boolean }
   // `shared`: a wake Claude took in one turn with the user's own message (its answer is the user's too).
-  | { k: 'user', key: string, text: string, pasted?: string[], srcs: string[], files: { path: string, name: string }[], time: string | null, at: string | null, ts: string | null, reply: ReplyTarget | null, origin: string | null, wake: WakeKind | null, ms?: number, shared?: true }
+  // `vkey`: its element's key, a waiting bubble's it continues (listBlocks); `pending`: a bubble still waiting.
+  | { k: 'user', key: string, text: string, pasted?: string[], srcs: string[], files: { path: string, name: string }[], time: string | null, at: string | null, ts: string | null, reply: ReplyTarget | null, origin: string | null, wake: WakeKind | null, ms?: number, shared?: true, vkey?: string, pending?: Bubble }
   // `rid`: its code in the references to it (shared/reference.ts messageId).
   | { k: 'assistant', key: string, id: string, rid: string, text: string, html: string, time: string | null, ts: string | null, endsTurn: boolean, ms?: number }
   | { k: 'thinking', key: string, id: string, text: string, html: string, ms: number | undefined }
@@ -949,7 +959,9 @@ type Block = ({ k: 'day', key: string, label: string }
   | { k: 'system', key: string, text: string, full?: string, cmd?: boolean, item?: ChatItem, ms?: number }
   // Claude Code's recap ("※ recap: …"): a quiet line, never a reply; `latest`: the last one stands out.
   | { k: 'recap', key: string, text: string, html: string, latest?: boolean }
-  | { k: 'notice', key: string, label: string, icon: string, html: string, long: boolean, scheduled?: boolean, ms?: number }
+  // `folds`: one line when Notices is Compacted (see FOLDING_NOTICES).
+  // `from`: another agent's message (hc send): who sent it, its photos and files; it starts a turn, as the user's does.
+  | { k: 'notice', key: string, label: string, icon: string, text: string, html: string, long: boolean, folds: boolean, scheduled?: boolean, ms?: number, from?: string, srcs?: string[], files?: { path: string, name: string }[], ts?: string | null, time?: string | null, rid?: string }
   // Devin's /usage, /context or /session-stats, kept by wherdr (see devinCards.ts): not the agent's turn.
   | { k: 'devinCard', key: string, card: DevinCommandCard, time: string | null, ts: string | null }
   // The agent's turn failed (omp: usage limit, credit balance, stalled stream…).
@@ -1006,6 +1018,32 @@ function lazyHtml<T extends object>(b: T, render: () => string): T & { html: str
 }
 
 const openTools = reactive(new Set<string>())
+type NoticeBlock = Block & { k: 'notice' }
+// Search reads the page: a folded notice shows its text while searching, as a wake does.
+const noticeShown = (b: NoticeBlock) => isOpen(b.key) || searching.value
+// A folded notice's first line; for an agent message, its sender and what it says, not
+// omp's header. A PR monitor report comes in parts, so a narrow line shortens the repository
+// and the title, never the number (`pr`) or what the title ends with (`state`: MERGED, CLOSED…).
+const noticeLine = weakMemo((b: NoticeBlock) => {
+  const irc = b.text.match(/^Incoming IRC message from agent `([^`\n]+)`[^\n]*:\s*\n(?:#+\s+)?([^\n]+)/)
+  const said = b.from ? b.text.split('\n').find(l => l.trim())?.replace(/^\s*#+\s+/, '') || (b.srcs?.length ? t('Photo') : b.files?.[0]?.name || '') : null
+  const first = said !== null ? said : irc ? `${irc[1]}: ${irc[2]}` : b.text.split('\n', 1)[0]!.replace(/^(?:\[PR Monitor\]|#+)\s+/, '')
+  const m = first.match(/^\[([^\]/]+\/)([^\]#]+)(#\d+)\]\((https:\/\/[^)\s]+)\) — (".*")(?: — ([^"]+))?$/)
+  return {
+    pr: m ? { owner: m[1], repo: m[2], number: m[3], url: m[4] } : null,
+    html: md(m?.[5] ?? (b.from ? showWrappers(first) : first), { inline: true }),
+    state: m?.[6] ?? '',
+  }
+})
+// From what shows, not isOpen: closing during a search leaves it folded after.
+const toggleNotice = (b: NoticeBlock) => setOpen(b.key, !noticeShown(b))
+function onNoticeLine(e: MouseEvent, b: NoticeBlock) {
+  if ((e.target as HTMLElement).closest('a, .msg-stamp')) return
+  // Releasing the mouse after selecting the line's text also clicks it.
+  const sel = window.getSelection()
+  if (sel && !sel.isCollapsed && (e.currentTarget as Node).contains(sel.focusNode)) return
+  toggleNotice(b)
+}
 // Small flags read by `blocks` instead of the pane itself: a live state push
 // (new preview, new screen…) changes the pane object, but rebuilds the blocks
 // only when one of these flips.
@@ -1048,6 +1086,7 @@ const TOOL_GROUP_UI = { root: 'tool group', trigger: 'tool-trigger', label: 'too
 // live state re-reads it at once (the agent started, replied or stopped).
 const CHAT_POLL_ACTIVE_MS = 1500
 const CHAT_POLL_IDLE_MS = 6000
+const TURN_END_READ_MS = 1000
 const pollDelay = computed(() => (working.value || blocked.value || pendingPrompt.value ? CHAT_POLL_ACTIVE_MS : CHAT_POLL_IDLE_MS))
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let pollStopped = false
@@ -1063,13 +1102,23 @@ watch(pollDelay, schedulePoll)
 // Two sources, compared one by one: a getter returning a new array would fire
 // on every push (a new pane object), not only when one of them changes.
 watch([() => props.pane.status, () => props.pane.preview], () => { pollNow(); schedulePoll() })
+// The turn's reply often reaches the transcript just after the read its end
+// starts: one more read a second later, not the idle period's (WHR-867).
+let turnEnd: ReturnType<typeof setTimeout> | undefined
+watch(() => props.pane.status, (now, before) => {
+  clearTimeout(turnEnd)
+  if (before === 'working' && now !== 'working') turnEnd = setTimeout(pollNow, TURN_END_READ_MS)
+})
+onUnmounted(() => clearTimeout(turnEnd))
 
 // The list the blocks show (createFlipGuard): never empty while it alternates.
 let steadyItems = createFlipGuard()
 watch(() => props.pane.id, () => { steadyItems = createFlipGuard() })
-const steadyList = computed(() => steadyItems(items.value))
+// A message Claude refused and put back into its field shows there only (WHR-880).
+const chatItems = computed(() => withoutRolledBack(items.value, props.pane.draft?.text))
+const steadyList = computed(() => steadyItems(chatItems.value))
 // The guard keeps a list the reads just emptied: no empty state over it either.
-const holding = computed(() => steadyList.value !== items.value)
+const holding = computed(() => steadyList.value !== chatItems.value)
 const shownUnavailable = computed(() => (holding.value ? null : unavailable.value))
 const blocks = computed<Block[]>(() => {
   const out: Block[] = []
@@ -1136,13 +1185,13 @@ const blocks = computed<Block[]>(() => {
       if (day !== lastDay) {
         if (it.role !== 'tool') {
           flush()
-          if (it.role === 'user') closeTurn()
+          if (it.role === 'user' || isAgentMessage(it)) closeTurn()
         }
         if (lastDay) out.push({ k: 'day', key: `d:${day}`, label: dayLabel(it.ts) })
         lastDay = day
       }
     }
-    if (it.role === 'user' || it.role === 'cmd' || it.role === 'bash' || (it.role === 'notice' && it.name === 'scheduled')) {
+    if (it.role === 'user' || it.role === 'cmd' || it.role === 'bash' || (it.role === 'notice' && it.name === 'scheduled') || isAgentMessage(it)) {
       flush()
       closeTurn()
       needWho = true
@@ -1199,10 +1248,16 @@ const blocks = computed<Block[]>(() => {
     } else if (it.role === 'notice' && it.name === 'error' && it.error) {
       // The provider's own message (often raw JSON): shown as plain text.
       out.push({ k: 'error', key, text: it.text, long: it.text.split('\n').length > SHELL_LINES || it.text.length > 1200 })
+    } else if (isAgentMessage(it)) {
+      const [label, icon] = NOTICE[AGENT_MESSAGE]!, { name, role } = senderOf(it)
+      const { text, srcs, files } = userMessageParts(it.text, itemImageSrcs(it))
+      const time = it.ts ? fmtTime(it.ts) : null, rid = messageId(it)
+      out.push(lazyHtml({ k: 'notice' as const, key, label: t(label), icon, text, folds: true, long: false, time, rid, from: role ? `${name} ${t(role)}` : name, srcs, files, ts: it.ts, ...msOf(it) }, () => md(showWrappers(text))))
+      replies.push({ key, time, text, rid })
     } else if (it.role === 'notice') {
       const [label, icon] = NOTICE[it.name || ''] || [it.name || 'Note', 'i-lucide-info']
       // A scheduled prompt starts folded: it is not what the user wrote.
-      out.push(lazyHtml({ k: 'notice' as const, key, label: t(label), icon, scheduled: it.name === 'scheduled', long: it.name === 'scheduled' || it.text.split('\n').length > SHELL_LINES || it.text.length > 1200, ...msOf(it) }, () => md(it.text)))
+      out.push(lazyHtml({ k: 'notice' as const, key, label: t(label), icon, text: it.text, folds: FOLDING_NOTICES.has(it.name || ''), scheduled: it.name === 'scheduled', long: it.name === 'scheduled' || it.text.split('\n').length > SHELL_LINES || it.text.length > 1200, ...msOf(it) }, () => md(it.text)))
     } else if (it.role === 'devinCard' && it.card) {
       out.push({ k: 'devinCard', key, card: it.card, time: it.ts ? fmtTime(it.ts) : null, ts: it.ts || null })
     } else if (it.role === 'system' && it.name === 'recap') {
@@ -1254,7 +1309,7 @@ const changes = (it: ChatItem) => /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(i
 // Its answer asks the user: a question line, or questions the reply bar offers.
 const asks = (b: Block & { k: 'assistant' }) => asksQuestion(b.text) || replyTargets(b.html).questions.length > 0
 // A block the user started: it ends a wake's turn.
-const fromUser = (b: Block) => b.k === 'user' || b.k === 'card' || b.k === 'ompRun' || (b.k === 'notice' && !!b.scheduled) || (b.k === 'system' && !!b.cmd)
+const fromUser = (b: Block) => b.k === 'user' || b.k === 'card' || b.k === 'ompRun' || (b.k === 'notice' && (!!b.scheduled || !!b.from)) || (b.k === 'system' && !!b.cmd)
 const plainLine = (text: string) => text.replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim()
 // Ends a wake's turn: the user's input, or a turn the agent took by itself.
 const endsWakeTurn = (b: Block) => fromUser(b) || (b.k === 'who' && !!b.own)
@@ -1349,12 +1404,14 @@ function setOpen(key: string, v: boolean) {
 // question (utils/questionReply.ts): several references, each with its answer
 // (shared/reference.ts).
 const msgEl = (key: string) => [...(listEl.value?.querySelectorAll<HTMLElement>('[data-hit-key]') || [])].find(el => el.dataset.hitKey === key) || null
-// The agent message an element sits in, as a reference names it: the time
+// A message the user can reply to: the agent's, or one another agent sent it.
+const quotable = (b: Block | null | undefined) => (b && (b.k === 'assistant' || (b.k === 'notice' && b.from)) ? { key: b.key, text: b.text, time: b.time ?? null, rid: b.rid! } : null)
+// The message an element sits in, as a reference names it: the time
 // shown on it, and its code.
 const sourceAt = (el: Element | null) => {
   const key = el?.closest<HTMLElement>('[data-hit-key]')?.dataset.hitKey
-  const b = key ? blocks.value.find(x => x.key === key) : null
-  return b && b.k === 'assistant' ? { time: b.time, id: b.rid } : { time: null, id: null }
+  const b = key ? quotable(blocks.value.find(x => x.key === key)) : null
+  return { time: b?.time ?? null, id: b?.rid ?? null }
 }
 // What a button of a reply refers to: a row of a decision table, the whole
 // table ("OK to all"), or a question or point.
@@ -1366,8 +1423,8 @@ function refOf(el: HTMLElement): Reference | null {
   return el.dataset.q ? pointRef(el.dataset.q, time, id) : null
 }
 function replyTo(key: string) {
-  const b = blocks.value.find(x => x.key === key)
-  if (!b || b.k !== 'assistant') return
+  const b = quotable(blocks.value.find(x => x.key === key))
+  if (!b) return
   quote(messageRef(b.text, b.time, b.rid))
 }
 function quote(ref: Reference | null) {
@@ -1449,7 +1506,7 @@ function choiceRef(btn: HTMLElement): Reference | null {
   if (btn.dataset.q) return pointRef(btn.dataset.q, b.time, b.rid)
   // Quoted to the message: a card after the first adds its rank (utils/questionReply.ts markChoices).
   const card = btn.closest<HTMLElement>('.w-choices, .w-questions')?.dataset.card || null
-  return { ...messageRef(b.text.replace(/^```wherdr\n[\s\S]*?^```$/gm, ''), b.time, b.rid), n: card }
+  return { ...messageRef(b.text, b.time, b.rid), n: card }
 }
 function sentAnswer(key: string, ref: Reference): string | null {
   const at = blocks.value.findIndex(b => b.key === key)
@@ -1468,14 +1525,14 @@ function syncChoices() {
     const live = given === null && !readOnly.value
     group.classList.toggle('done', !live)
     for (const b of buttons) {
-      b.disabled = !live
+      b.disabled = !live || connecting.value
       b.setAttribute('aria-pressed', String(given !== null && given === (b.dataset.a || '').toLowerCase()))
     }
   }
 }
 function choose(btn: HTMLButtonElement) {
   const ref = choiceRef(btn)
-  if (!ref || btn.disabled || !btn.dataset.a) return
+  if (!ref || btn.disabled || connecting.value || !btn.dataset.a) return
   // Locked at once, before the bubble of the answer shows (syncChoices then keeps it so).
   for (const b of btn.parentElement?.querySelectorAll<HTMLButtonElement>('.q-choice') || []) {
     b.disabled = true
@@ -1512,7 +1569,6 @@ provide<QuestionsHost>(QUESTIONS_HOST, {
 const wordsOf = (btn: HTMLElement) => btn.closest('.md-body')?.querySelectorAll<HTMLElement>(`.q-text[data-n="${btn.dataset.n}"]`) || []
 const draftText = computed(() => useDraft(props.pane.id).text)
 watch(draftText, (text) => { if (!text) held = false; clearFresh() })
-watch([() => useDraft(props.pane.id).text, visibleBlocks], () => nextTick(syncQuoted), { flush: 'post' })
 const selReply = ref<{ text: string, time: string | null, id: string | null, sig: string, top: number, left: number } | null>(null)
 // "New agent" beside "Reply" where this pane can be split (machine online, folder known).
 const canAskNew = computed(() => canSplit(props.pane))
@@ -1524,7 +1580,7 @@ function currentSelection() {
   const range = sel && !sel.isCollapsed && sel.rangeCount ? sel.getRangeAt(0) : null
   const start = range ? (range.startContainer.nodeType === 1 ? range.startContainer as Element : range.startContainer.parentElement) : null
   // Message at the start of the selection; the range is trimmed to its content (see clampRange).
-  const host = start?.closest<HTMLElement>('.msg-ai[data-hit-key]')
+  const host = start?.closest<HTMLElement>('.msg-ai[data-hit-key]') ?? start?.closest('.msg-notice-body')?.closest<HTMLElement>('.msg-notice[data-hit-key]')
   if (!range || !host || noInput.value || !listEl.value?.contains(host)) return null
   const clamped = clampRange(range, host.querySelector('.md') || host)
   const text = clamped?.toString().trim() || ''
@@ -1621,7 +1677,7 @@ provide('gotoRef', (ref: Reference, el: HTMLElement) => {
   gotoOrigin(originOf(ref, at < 0 ? blocks.value : blocks.value.slice(0, at)))
 })
 const originOf = (ref: Reference, among: typeof blocks.value) => findReplyOrigin(
-  among.flatMap(b => (b.k === 'assistant' ? [{ key: b.key, time: b.time, text: b.text, rid: b.rid }] : [])),
+  among.flatMap(b => quotable(b) ?? []),
   { time: ref.time || '', excerpt: ref.excerpt, id: ref.id && messageOf(ref.id) },
 )?.key || null
 // Opened from such a link: the message, once the conversation is shown.
@@ -1742,11 +1798,13 @@ async function runOutside(cmd: string, where: 'terminal' | 'right' | 'down') {
     } catch (err) { toast((err as Error).message, true) }
   } else splitPane(props.pane, where, undefined, cmd)
 }
+// Run… goes through the agent's own shell mode (`runnable`); the others open a new
+// shell, so they are there for every agent, like a folder chip's (WHR-913).
 function cmdMenuItems(cmd: string, runnable: boolean): MenuItem[] {
   const items: MenuItem[] = []
   if (runnable) items.push({ label: tl('Run…', 'Lancer…'), icon: 'i-lucide-play', run: () => runCommand(cmd) })
-  if (runnable && !props.pane.machine && canOpenTerminal.value) items.push({ label: tl('Run in my terminal'), icon: 'i-lucide-square-terminal', run: () => runOutside(cmd, 'terminal') })
-  if (runnable && splitPaneItems.value) {
+  if (canOpenTerminal.value) items.push({ label: tl('Run in my terminal'), icon: 'i-lucide-square-terminal', run: () => runOutside(cmd, 'terminal') })
+  if (splitPaneItems.value) {
     items.push(
       { label: tl('Run in split right'), icon: 'i-lucide-columns-2', run: () => runOutside(cmd, 'right') },
       { label: tl('Run in split down'), icon: 'i-lucide-rows-2', run: () => runOutside(cmd, 'down') },
@@ -1795,7 +1853,7 @@ async function openFolderOn(route: string, path: string, done: string) {
 }
 const openInTerminal = (path: string) => openFolderOn('/api/open-terminal', path, tl('Opened in your terminal'))
 const openInFileManager = (path: string) => openFolderOn('/api/open-folder', path, tl('Opened in your file manager'))
-const fileName = (p: string) => p.replace(/\/+$/, '').split('/').pop() || p
+const fileName = pathDisplayName
 // Where the server found it (useWrittenPaths.ts): its absolute path, one set
 // of actions per folder when it is in several; found nowhere, muted.
 const MISSING_PATH = tl('Not found in the agent’s folder, the repository or the notes')
@@ -1870,7 +1928,6 @@ async function markPaths() {
   const guesses = chips.filter(c => writtenFound(props.pane.id, c.p)?.length === 0).flatMap(c => c.guesses)
   if (await resolveWritten(props.pane.id, guesses)) paintPaths()
 }
-watch(visibleBlocks, () => nextTick(markPaths), { flush: 'post', immediate: true })
 function openPathMenu(el: HTMLElement, path?: string) {
   const p = path || el.dataset.path || (el.textContent || '').trim()
   if (p) openCodeMenu(el, pathMenuItems(p), fileName(p))
@@ -1939,15 +1996,47 @@ function queuedNow() {
     }
   })
 }
-const queuedBubbles = computed(() => queuedList.value.filter(q => !q.note))
+// Sent ones first (visible as sent on screen), then the ones still queued.
+const queuedBubbles = computed(() => queuedList.value.filter(q => !q.note && q.phase === 'sent').concat(queuedList.value.filter(q => !q.note && q.phase !== 'sent')))
+type Bubble = ReturnType<typeof queuedNow>[number]
+// The conversation's blocks, then the waiting bubbles, in one keyed list
+// (WHR-867): a bubble keeps its element from the tap to the transcript's copy
+// of its message (carryBubbles), through every state in between.
+const carried = new Map<string, CarriedBubble>()
+let lastBubbles: Bubble[] = []
+let lastUsers = new Set<string>()
+watch(paneId, () => { carried.clear(); lastBubbles = []; lastUsers = new Set() })
+const listBlocks = computed<Block[]>(() => {
+  const shown = skeleton.value || shownUnavailable.value ? [] : shownBlocks.value
+  const users = shown.filter(b => b.k === 'user')
+  const now = queuedBubbles.value
+  const gone = lastBubbles.filter(q => !now.some(x => x.id === q.id)).map(q => ({ id: q.id, text: q.body, srcs: q.srcs }))
+  carryBubbles(gone, users.filter(b => !lastUsers.has(b.key)), carried)
+  lastBubbles = now
+  lastUsers = new Set(users.map(b => b.key))
+  const out = shown.map((b) => {
+    const c = b.k === 'user' ? carried.get(b.key) : undefined
+    return c && b.k === 'user' ? { ...b, vkey: `q:${c.id}`, srcs: c.srcs.length === b.srcs.length ? c.srcs : b.srcs } : b
+  })
+  return out.concat(now.map(q => ({ k: 'user' as const, key: `q:${q.id}`, vkey: `q:${q.id}`, text: q.body, pasted: q.pasted, srcs: q.srcs, files: q.files, time: null, at: null, ts: null, reply: q.reply, origin: q.origin, wake: null, pending: q })))
+})
+// A "!" command still running sits above the messages sent while it runs.
+const firstBubble = computed(() => (queuedBubbles.value[0] ? `q:${queuedBubbles.value[0].id}` : null))
+// Claude's input box: nothing of its own while the server still submits a
+// message the conversation shows (its bubble says so already, WHR-867).
+const unsentHere = computed(() => !readOnly.value && hasDraft.value && !(props.pane.draft && props.pane.sending && inputShown(queuedList.value, props.pane.draft.text)))
+const restartCard = computed(() => !readOnly.value && Boolean(props.pane.stopped) && Boolean(queuedList.value.length || liveRun.value || hasDraft.value))
+const runAt = (key: string) => Boolean(liveRun.value) && (key === liveRunAt.value || (liveRunAt.value === null && key === firstBubble.value))
 // An answer of a `choices` card on its way, or cancelled: the card follows (syncChoices).
-watch(() => queuedBubbles.value.map(q => q.raw).join('\0'), () => nextTick(syncChoices), { flush: 'post' })
+watch([() => queuedBubbles.value.map(q => q.raw).join('\0'), connecting, readOnly], () => nextTick(syncChoices), { flush: 'post' })
 // wherdr's own notes in Claude's queue (a card's outcome, a wake), tagged like
 // their row in the conversation: Claude's Send now has the message it sends (WHR-550).
 const queuedNotes = computed(() => queuedList.value.filter(q => q.note))
-// Same bubble as a message in the conversation (attachments above it), so
-// nothing moves when it lands.
-const pendingParts = (q: { body: string }) => [{ type: 'text' as const, text: q.body || ' ' }]
+// Edit on Claude's field card: its text, emptied there, goes to wherdr's field.
+function editUnsent(text: string) {
+  restoreDraft(useDraft(props.pane.id), text)
+  emit('restored')
+}
 // A message the server never got: "Cancel" puts the app's copy back into the
 // field, "Retry" sends it again.
 // Its text back in the field, free to go again at once (never "Already sent").
@@ -1960,7 +2049,7 @@ function cancelQueued(q: { id: string, raw: string }) {
 const retrying = ref<string | null>(null)
 // "Send anyway" for a message refused as already sent (its `repeatAt`).
 async function retryQueued(q: { id: string, repeatAt?: number }) {
-  if (retrying.value) return
+  if (retrying.value || connecting.value) return
   retrying.value = q.id
   haptic()
   try {
@@ -2013,8 +2102,21 @@ function waitingNow() {
 }
 
 const status = computed<ReturnType<typeof statusNow>>(old => keepIfSame(old, statusNow()))
+// The working line ends with the turn, often before the transcript read that
+// brings the answer: it stays until that read (at most HOLD_MS), so the line and the
+// answer swap in one frame instead of the list bouncing down then up (WHR-867).
+const HOLD_MS = 600
+const lastLine = shallowRef<ReturnType<typeof statusNow>>(null)
+let holdTimer: ReturnType<typeof setTimeout> | undefined
+const release = () => { clearTimeout(holdTimer); lastLine.value = null }
+watch(status, (now, before) => {
+  release()
+  if (!now && before?.typing && items.value.at(-1)?.role !== 'assistant') { lastLine.value = before; holdTimer = setTimeout(release, HOLD_MS) }
+})
+watch(() => `${items.value.length}:${items.value.at(-1)?.role}:${items.value.at(-1)?.ts}`, release)
+onUnmounted(release)
 // Read by ChatStatusLine itself (its own render), not by the conversation's slot.
-const readStatus = () => status.value
+const readStatus = () => status.value || lastLine.value
 function statusNow() {
   if (readOnly.value) return null
   const p = props.pane
@@ -2048,6 +2150,11 @@ watch(() => props.pane.status, () => nextTick(() => scrollToEnd(false)))
 // Highlight API: nothing is modified in the DOM rendered by Vue) and lets
 // you step through them.
 const search = reactive({ q: '', hits: [] as Range[], cur: -1, loading: false })
+// (Here, after `search`, which the list reads.) The DOM passes follow what the list
+// renders, empty while the skeleton is up (WHR-913): the path chips once the conversation
+// is live, the cards' answered state on each draft change.
+watch([listBlocks, offlineView], () => nextTick(markPaths), { flush: 'post', immediate: true })
+watch([() => useDraft(props.pane.id).text, listBlocks, readOnly], () => nextTick(syncQuoted), { flush: 'post' })
 let jumping = false
 const searchInput = ref<{ inputRef?: HTMLInputElement } | null>(null)
 const fold = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
@@ -2264,7 +2371,7 @@ const RECENT_REPLIES = 5
 const recentTaskList = computed(() => blocks.value.filter(b => b.k === 'assistant').slice(-RECENT_REPLIES).some(b => hasTaskList(b as Block & { k: 'assistant' })))
 useChecklistSync(() => paneId.value, () => recentTaskList.value)
 
-defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch, gotoUnanswered })
+defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch, gotoUnanswered, file: computed(() => chat.value.file) })
 </script>
 
 <template>
@@ -2282,7 +2389,8 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
 
   <div class="chat-wrap" data-wherdr="conversation">
     <OfflineNote v-if="readOnly || netDown" :label="readOnly ? t('Offline reading') : undefined" :at="savedAt" />
-    <OfflineNote v-else-if="isStale(misses)" :label="t('Conversation not up to date — reconnecting…')" />
+    <OfflineNote v-else-if="isStale(misses) && !connecting" :label="t('Conversation not up to date — reconnecting…')" />
+    <ConnectingTag />
     <!-- The end kept on this device while the network is slow to answer: said, over the list (nothing moves). -->
     <span v-if="cachedTag && savedAt" class="cached-tag chat-cached" role="status">{{ tl(`Read at ${fmtTime(savedAt)}`, `Lu à ${fmtTime(savedAt)}`) }}</span>
     <div ref="box" class="chat" @scroll.passive="onScroll" @wheel.passive="onUserScroll" @touchmove.passive="onUserScroll" @pointerdown="onPointerDown" @click.capture="onJump">
@@ -2340,10 +2448,15 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
               </UButton>
             </div>
             <div v-else-if="chat.older.length" class="chat-note">{{ t('Start of conversation') }}</div>
-
-            <template v-for="b in (skeleton ? [] : shownBlocks)" :key="b.key">
+            <div v-if="rendered && !steadyList.length && !loadError" class="chat-empty">
+              <UIcon name="i-lucide-message-square-dashed" class="chat-empty-icon" />
+              <p>{{ t('No messages yet.') }}</p>
+            </div>
+          </template>
+          <!-- The conversation, then the messages still on their way: one keyed list, so a bubble keeps its element until the transcript has it. -->
+          <template v-for="b in listBlocks" :key="(b.k === 'user' && b.vkey) || b.key">
               <!-- "!" command running, with messages written after it started: above them. -->
-              <ChatShellRun v-if="liveRun && b.key === liveRunAt" :tool="liveRun" :agent="agent" live />
+              <ChatShellRun v-if="runAt(b.key)" :tool="liveRun!" :agent="agent" live />
               <Transition name="new-sep"><div v-if="b.key === freshKey" class="day-sep new-sep" data-testid="new-sep"><span>{{ t('New') }}</span></div></Transition>
               <div v-if="b.k === 'day'" class="day-sep"><span>{{ b.label }}</span></div>
 
@@ -2399,21 +2512,36 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
                 <p v-else-if="b.answer && b.loud" class="wake-answer">{{ b.answer }}</p>
               </div>
 
-              <div v-else-if="b.k === 'user'" class="msg-user-wrap" :data-hit-key="b.key">
+              <!-- A message on its way (b.pending) and the transcript's copy of it: the same element, its state changes eased (main.css). -->
+              <div v-else-if="b.k === 'user'" class="msg-user-wrap" :data-hit-key="b.pending ? undefined : b.key">
                 <button v-if="b.reply" type="button" class="msg-quote" :aria-label="t('Show original message')" @click="gotoOrigin(b.origin)">
                   <UIcon name="i-lucide-corner-left-up" class="msg-quote-time" /><span class="msg-quote-time">{{ b.reply.time }}</span><span class="msg-quote-text">{{ b.reply.excerpt }}</span>
                 </button>
-                <MsgAttachments :srcs="b.srcs" :files="b.files" :text="b.text" :pasted="b.pasted" :offline="readOnly" @file="openPathMenu" />
+                <MsgAttachments :srcs="b.srcs" :files="b.files" :text="b.text" :pasted="b.pasted" :missing="b.pending?.missing" :offline="readOnly && !b.pending" @file="openPathMenu" />
                 <UChatMessage
                   :id="b.key" role="user" side="right" variant="soft"
                   :parts="userParts(b)"
-                  :ui="userUi(userRoot(b))"
+                  :ui="b.pending ? pendingUi(`${userRoot(b)} msg-pending ${b.pending.phase === 'sent' ? 'sent' : 'queued'}`) : userUi(userRoot(b))"
                 >
                   <template #content>
                     <UserText :text="b.text" :pasted="b.pasted" />
                   </template>
                 </UChatMessage>
-                <MsgStamp v-if="b.ts" :ts="b.ts" />
+                <Transition name="msg-tag">
+                  <div v-if="b.pending && b.pending.state === 'failed' && !b.pending.inInput" key="failed" class="queued-tag failed" role="alert">
+                    <UIcon name="i-lucide-circle-alert" /><span>{{ failedLabel(b.pending) }}</span>
+                    <button type="button" class="queued-cancel" :disabled="Boolean(retrying) || connecting" @click="retryQueued(b.pending)">
+                      <UIcon :name="retrying === b.pending.id ? 'i-lucide-loader-circle' : b.pending.repeatAt ? 'i-lucide-send' : 'i-lucide-rotate-cw'" :class="{ spin: retrying === b.pending.id }" />{{ b.pending.repeatAt ? tl('Send anyway') : t('Retry') }}
+                    </button>
+                    <button type="button" class="queued-cancel" @click="cancelQueued(b.pending)">
+                      <UIcon name="i-lucide-undo-2" />{{ t('Cancel') }}
+                    </button>
+                  </div>
+                  <div v-else-if="b.pending" key="tag" class="queued-tag" :class="{ sent: b.pending.phase === 'sent' }" :role="queuedSending(b.pending) ? 'status' : undefined">
+                    <UIcon :name="queuedSending(b.pending) ? 'i-lucide-loader-circle' : 'i-lucide-clock'" :class="{ spin: queuedSending(b.pending) }" /><span>{{ queuedLabel(b.pending) }}</span>
+                  </div>
+                  <MsgStamp v-else-if="b.ts" key="stamp" :ts="b.ts" />
+                </Transition>
               </div>
 
               <template v-else-if="b.k === 'assistant'">
@@ -2428,9 +2556,7 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
                   </template>
                 </UChatMessage>
                 <div v-if="!b.endsTurn && (b.ts || !noInput || readAloudEngine !== 'off')" class="msg-actions">
-                  <button v-if="!noInput" type="button" class="msg-reply" @click="replyTo(b.key)">
-                    <UIcon name="i-lucide-reply" /><span>{{ t('Reply') }}</span>
-                  </button>
+                  <MsgCopyReply :reply="!noInput" @reply="replyTo(b.key)" />
                   <ReadAloudButton :id="`${paneId}:${b.key}`" :text="b.text" />
                   <MsgStamp v-if="b.ts" :ts="b.ts" />
                 </div>
@@ -2487,9 +2613,34 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
                   <span>{{ isOpen(b.key) ? t('Collapse') : t('Show all') }}</span>
                 </button>
               </div>
-              <div v-else-if="b.k === 'notice'" class="msg-notice" :class="{ long: b.long, open: isOpen(b.key), scheduled: b.scheduled }">
-                <div class="msg-notice-head"><UIcon :name="b.icon" /><span>{{ b.label }}</span></div>
-                <ChatMarkdown class="msg-notice-body md" :html="b.html" :typing="null" />
+              <div v-else-if="b.k === 'notice' && b.folds && conversationNotices === 'compact'" class="msg-notice folds" :class="{ open: noticeShown(b) }" :data-hit-key="b.from ? b.key : undefined">
+                <div class="msg-notice-line" @click="onNoticeLine($event, b)">
+                  <UIcon :name="b.icon" class="msg-notice-icon" />
+                  <span class="msg-notice-label">{{ b.label }}</span>
+                  <span v-if="b.from" class="msg-notice-from" :title="b.from">{{ b.from }}<template v-if="!noticeShown(b)">:</template></span>
+                  <template v-if="!noticeShown(b)">
+                    <a v-if="noticeLine(b).pr" class="msg-notice-pr" :href="noticeLine(b).pr!.url" target="_blank" rel="noopener noreferrer"><span class="msg-notice-repo"><span class="msg-notice-owner">{{ noticeLine(b).pr!.owner }}</span>{{ noticeLine(b).pr!.repo }}</span><span>{{ noticeLine(b).pr!.number }}</span></a>
+                    <!-- eslint-disable vue/no-v-html -- HTML sanitized by DOMPurify (utils/markdown.ts) -->
+                    <span class="msg-notice-first"><span v-if="noticeLine(b).pr" class="msg-notice-dash">— </span><span v-html="noticeLine(b).html" /></span>
+                    <!-- eslint-enable vue/no-v-html -->
+                    <span v-if="noticeLine(b).state" class="msg-notice-state"><span class="msg-notice-dash">— </span>{{ noticeLine(b).state }}</span>
+                  </template>
+                  <MsgStamp v-if="b.ts" :ts="b.ts" />
+                  <button type="button" class="msg-notice-toggle" :aria-expanded="noticeShown(b)" :aria-label="`${b.label}: ${noticeShown(b) ? t('Show less') : t('Show all')}`" @click.stop="toggleNotice(b)">
+                    <UIcon :name="noticeShown(b) ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" />
+                  </button>
+                </div>
+                <template v-if="noticeShown(b)">
+                  <ChatMarkdown v-if="b.text" class="msg-notice-body md" :html="b.html" :typing="null" />
+                  <MsgAttachments v-if="b.from" :srcs="b.srcs!" :files="b.files!" text="" :offline="readOnly" @file="openPathMenu" />
+                  <div v-if="b.from" class="msg-actions"><MsgCopyReply :copy-label="t('Copy message')" :reply="!readOnly" @reply="replyTo(b.key)" @copy="copyText(b.text)" /></div>
+                </template>
+              </div>
+              <div v-else-if="b.k === 'notice'" class="msg-notice" :class="{ long: b.long, open: isOpen(b.key), scheduled: b.scheduled }" :data-hit-key="b.from ? b.key : undefined">
+                <div class="msg-notice-head"><UIcon :name="b.icon" /><span>{{ b.label }}</span><span v-if="b.from" class="msg-notice-from" :title="b.from">{{ b.from }}</span><MsgStamp v-if="b.ts" :ts="b.ts" /></div>
+                <ChatMarkdown v-if="b.text || !b.from" class="msg-notice-body md" :html="b.html" :typing="null" />
+                <MsgAttachments v-if="b.from" :srcs="b.srcs!" :files="b.files!" text="" :offline="readOnly" @file="openPathMenu" />
+                <div v-if="b.from" class="msg-actions"><MsgCopyReply :copy-label="t('Copy message')" :reply="!readOnly" @reply="replyTo(b.key)" @copy="copyText(b.text)" /></div>
                 <button v-if="b.long" type="button" class="msg-shell-more" :aria-expanded="isOpen(b.key)" @click="setOpen(b.key, !isOpen(b.key))">
                   <UIcon :name="isOpen(b.key) ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" />
                   <span>{{ isOpen(b.key) ? t('Collapse') : t('Show all') }}</span>
@@ -2497,12 +2648,7 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
               </div>
               <DevinCommandCard v-else-if="b.k === 'devinCard'" :card="b.card" :time="b.time" :ts="b.ts" />
               <div v-else-if="b.k === 'turn'" class="turn-end">
-                <UTooltip v-if="b.copy" :text="t('Copy reply')" :disabled="!desk">
-                  <UButton icon="i-lucide-copy" color="neutral" variant="ghost" size="xs" class="turn-copy" :aria-label="t('Copy reply')" @click="copyText(b.copy)" />
-                </UTooltip>
-                <button v-if="b.reply && !noInput" type="button" class="msg-reply" @click="replyTo(b.reply)">
-                  <UIcon name="i-lucide-reply" /><span>{{ t('Reply') }}</span>
-                </button>
+                <MsgCopyReply :copy-label="b.copy ? t('Copy reply') : undefined" :reply="Boolean(b.reply) && !noInput" @copy="copyText(b.copy!)" @reply="replyTo(b.reply!)" />
                 <ReadAloudButton v-if="b.copy && b.reply" :id="`${paneId}:${b.reply}`" :text="b.copy" />
                 <span>{{ b.text }}</span>
                 <MsgStamp v-if="b.ts" :ts="b.ts" />
@@ -2557,11 +2703,8 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
                 </UChatTool>
                 <MsgThumbs v-for="(srcs, j) in hiddenToolImages(b)" :key="`h${j}`" class="tool-thumbs" :srcs="srcs" :max="TOOL_THUMB_MAX" :offline="readOnly" :dupes="dupeSrcs" />
               </div>
-            </template>
-            <div v-if="rendered && !steadyList.length && !loadError" class="chat-empty">
-              <UIcon name="i-lucide-message-square-dashed" class="chat-empty-icon" />
-              <p>{{ t('No messages yet.') }}</p>
-            </div>
+          </template>
+          <template v-if="!shownUnavailable">
             <template v-if="coord"><template v-for="p in proposalCards.get('')" :key="p.key"><AutomationProposalCard v-if="p.auto" :p="p.auto" /><ProposalCard v-else :c="coord" :answer="p.answer" :can-goto="!p.answer && !!proposalSaidKey" @goto="gotoOrigin(proposalSaidKey)" /></template></template>
             <div v-if="loadError" class="chat-empty"><p>{{ loadError }}</p></div>
           </template>
@@ -2577,55 +2720,9 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
             </button>
           </div>
         </Teleport>
-        <div v-if="queuedList.length || liveRun || (!noInput && hasDraft)" class="queued-list">
+        <div v-if="queuedNotes.length || (liveRun && liveRunAt === null && !firstBubble) || (!noInput && unsentHere) || (!noInput && restartCard)" class="queued-list">
           <!-- "!" command running: live output read from the screen. Messages sent meanwhile go under it. -->
-          <ChatShellRun v-if="liveRun && liveRunAt === null" :tool="liveRun" :agent="agent" live />
-          <!-- Already sent (visible as sent on screen), not yet in the transcript. -->
-          <div v-for="q in queuedBubbles.filter(x => x.phase === 'sent')" :key="q.id" class="msg-user-wrap">
-            <button v-if="q.reply" type="button" class="msg-quote" :aria-label="t('Show original message')" @click="gotoOrigin(q.origin)">
-              <UIcon name="i-lucide-corner-left-up" class="msg-quote-time" /><span class="msg-quote-time">{{ q.reply.time }}</span><span class="msg-quote-text">{{ q.reply.excerpt }}</span>
-            </button>
-            <MsgAttachments :srcs="q.srcs" :files="q.files" :text="q.body" :pasted="q.pasted" :missing="q.missing" @file="openPathMenu" />
-            <UChatMessage
-              :id="`q:${q.id}`" role="user" side="right" variant="soft"
-              :parts="pendingParts(q)"
-              :ui="pendingUi(`msg msg-user msg-pending sent${sentSplit(q.body, q.pasted).text ? '' : ' msg-no-text'}`)"
-            >
-              <template #content>
-                <UserText :text="q.body" :pasted="q.pasted" />
-              </template>
-            </UChatMessage>
-            <div class="queued-tag sent" :role="queuedSending(q) ? 'status' : undefined">
-              <UIcon :name="queuedSending(q) ? 'i-lucide-loader-circle' : 'i-lucide-clock'" :class="{ spin: queuedSending(q) }" /><span>{{ queuedLabel(q) }}</span>
-            </div>
-          </div>
-          <div v-for="q in queuedBubbles.filter(x => x.phase === 'queued')" :key="q.id" class="msg-user-wrap">
-            <button v-if="q.reply" type="button" class="msg-quote" :aria-label="t('Show original message')" @click="gotoOrigin(q.origin)">
-              <UIcon name="i-lucide-corner-left-up" class="msg-quote-time" /><span class="msg-quote-time">{{ q.reply.time }}</span><span class="msg-quote-text">{{ q.reply.excerpt }}</span>
-            </button>
-            <MsgAttachments :srcs="q.srcs" :files="q.files" :text="q.body" :pasted="q.pasted" :missing="q.missing" @file="openPathMenu" />
-            <UChatMessage
-              :id="`q:${q.id}`" role="user" side="right" variant="soft"
-              :parts="pendingParts(q)"
-              :ui="pendingUi(`msg msg-user msg-pending queued${sentSplit(q.body, q.pasted).text ? '' : ' msg-no-text'}`)"
-            >
-              <template #content>
-                <UserText :text="q.body" :pasted="q.pasted" />
-              </template>
-            </UChatMessage>
-            <div v-if="q.state === 'failed' && !q.inInput" class="queued-tag failed" role="alert">
-              <UIcon name="i-lucide-circle-alert" /><span>{{ failedLabel(q) }}</span>
-              <button type="button" class="queued-cancel" :disabled="Boolean(retrying)" @click="retryQueued(q)">
-                <UIcon :name="retrying === q.id ? 'i-lucide-loader-circle' : q.repeatAt ? 'i-lucide-send' : 'i-lucide-rotate-cw'" :class="{ spin: retrying === q.id }" />{{ q.repeatAt ? tl('Send anyway') : t('Retry') }}
-              </button>
-              <button type="button" class="queued-cancel" @click="cancelQueued(q)">
-                <UIcon name="i-lucide-undo-2" />{{ t('Cancel') }}
-              </button>
-            </div>
-            <div v-else class="queued-tag" :role="queuedSending(q) ? 'status' : undefined">
-              <UIcon :name="queuedSending(q) ? 'i-lucide-loader-circle' : 'i-lucide-clock'" :class="{ spin: queuedSending(q) }" /><span>{{ queuedLabel(q) }}</span>
-            </div>
-          </div>
+          <ChatShellRun v-if="liveRun && liveRunAt === null && !firstBubble" :tool="liveRun" :agent="agent" live />
           <div v-for="q in queuedNotes" :key="q.id" class="wake card-note queued-note" data-testid="queued-note">
             <div class="wake-row">
               <span class="msg-wake" :data-kind="q.note!.kind">{{ q.note!.kind === 'card' ? t('From the card') : t(WAKE_LABEL[q.note!.kind]) }}</span>
@@ -2634,14 +2731,14 @@ defineExpose({ scrollToEnd, reload: () => setTimeout(loadChat, 400), focusSearch
             </div>
           </div>
           <!-- herdr-core: text left unsent in Claude's own input box, Claude's queue. -->
-          <UnsentInput v-if="!noInput && hasDraft" :pane="unsentPane" :shown="inputShown(queuedList, pane.draft?.text)" />
-          <CodexRestartCard v-if="!noInput && pane.stopped" :pane-id="pane.id" />
+          <UnsentInput v-if="!noInput && unsentHere" :pane="unsentPane" :shown="inputShown(queuedList, pane.draft?.text)" :refused="rolledBack(items, pane.draft?.text)?.text" @edit="editUnsent" />
+          <CodexRestartCard v-if="!noInput && restartCard" :pane-id="pane.id" />
         </div>
 
         <ChatStatusLine :get="readStatus" :pane-id="paneId" @jobs="jobsOpen = true" />
       </UChatMessages>
     </div>
-    <UDropdownMenu v-if="!sheetMenus" v-model:open="codeMenu.open" :items="codeMenuDropdown" :content="{ align: 'start', side: 'bottom', sideOffset: 4 }" :ui="{ content: 'hw-dropdown' }">
+    <UDropdownMenu v-if="!sheetMenus" v-model:open="codeMenu.open" :items="codeMenuDropdown" :content="{ align: 'start', side: 'bottom', sideOffset: 4 }" :ui="{ content: 'hw-dropdown code-menu' }">
       <span class="path-anchor" :style="{ left: `${codeMenu.x}px`, top: `${codeMenu.y}px`, width: `${codeMenu.w}px`, height: `${codeMenu.h}px` }" aria-hidden="true" />
     </UDropdownMenu>
     <BackgroundJobsSheet v-if="pane.agent === 'claude'" v-model:open="jobsOpen" :pane-id="pane.id" />

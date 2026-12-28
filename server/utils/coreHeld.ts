@@ -39,7 +39,11 @@ export const readyForHeld = (p: Pane) => {
 }
 
 // Timed out, or the connection lost during the send (failure() in coreInput.ts): it may have been typed.
-const mayHaveReached = (e: unknown) => (e as { code?: string })?.code === 'timeout' || (e as { unconfirmed?: boolean })?.unconfirmed === true
+// Core's own error, or as failure() words it.
+export const mayHaveReached = (e: unknown) => {
+  const { code, kind, unconfirmed } = (e ?? {}) as { code?: string, kind?: string, unconfirmed?: boolean }
+  return code === 'timeout' || unconfirmed === true || kind === 'timeout' || kind === 'disconnected'
+}
 export class HeldCancelledError extends Error {
   readonly code = 'held_cancelled'
   constructor() { super('Held message was cancelled before typing') }

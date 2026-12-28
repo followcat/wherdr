@@ -97,7 +97,7 @@ function onFreeKey(e: KeyboardEvent, i: number, label: string) {
 // go to the terminal (the card follows the re-read screen), 1-9 picks the
 // option (or opens the free-answer field), ←/→ change tabs. Field open: the
 // keyboard is its own.
-const disabled = computed(() => busy.value || props.prompt?.unavailable || !linkShown.value || offlineView.value)
+const disabled = computed(() => busy.value || props.prompt?.unavailable || !liveNow.value)
 // A box whose options carry their own key (`[y] Approve`, `[n] Deny`): the keys
 // are sent as they are, so ↑/↓/Enter say nothing there.
 const literalKeys = computed(() => Boolean(props.prompt?.options.length && props.prompt.options.every(o => o.key)))

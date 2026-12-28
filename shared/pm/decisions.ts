@@ -1,6 +1,7 @@
 // What waits for the user's choice, for the grouped push (one per new batch,
 // it opens Tasks to review), the recommended answer first. Pure: the server
 // (server/utils/pmDecisions.ts) gathers the cards, tasks, coordinators and wakes.
+import type { NotificationEvent } from '../notificationRules'
 import type { Card } from './board'
 import type { Task, WaitKind } from './run'
 import type { Wake } from './wakes'
@@ -29,8 +30,12 @@ export interface Decision {
   options?: Choice[] // arbitrate: recommended first
   recommend?: Choice
   label?: string // step, or an overdue step that waits for the user: its button
+  failed?: true // step: an action that failed
   at: number
 }
+// The notification type of each (shared/notificationRules.ts).
+export const decisionEvent = (d: Pick<Decision, 'group' | 'failed'>): NotificationEvent =>
+  d.group === 'agent' || d.group === 'proposal' ? 'ask' : d.group === 'arbitrate' || (d.group === 'step' && !d.failed) ? 'review' : 'stuck'
 
 export interface DecisionsInput {
   cards: Card[]
@@ -49,6 +54,12 @@ export interface DecisionsInput {
 export const HOLD = { permission: 20_000, question: 3 * 60_000 } as const
 const heldBack = (t: Pick<Task, 'waitKind' | 'waitAt'>, woken: boolean, now: number) =>
   t.waitKind === 'permission' || (t.waitKind === 'question' && woken) ? now - (t.waitAt ?? 0) < HOLD[t.waitKind] : false
+
+// The tasks whose agent's wait is held back now: it is told later, or goes by itself.
+export const heldWaits = ({ cards, tasks, asks = [], now = Date.now() }: DecisionsInput): Card[] => cards.filter((c) => {
+  const t = tasks.find(x => x.id === c.id)
+  return t?.state === 'waiting' && !t.stopped && !!t.waitKind && heldBack(t, asks.includes(c.project), now)
+})
 
 // The choices offered on an advice, recommended first: the coordinator's
 // options when it has some, else any choice (the user may choose any).
@@ -78,7 +89,7 @@ export function decisionsOf({ cards, tasks, coordinators, wakes, asks = [], now 
     } else if (y.reason === 'timeout') out.push({ ...base, id, group: 'overdue', text: y.badge, ...(c.userLabel ? { label: c.userLabel } : {}) })
     else {
       const text = turnText({ ...c, yourTurn: y.badge }) // none while the agent fixes a refused merge
-      if (text) out.push({ ...base, id, group: 'step', text, label: c.userLabel || 'Try again' })
+      if (text) out.push({ ...base, id, group: 'step', text, label: c.userLabel || 'Try again', ...(y.reason === 'action' ? { failed: true as const } : {}) })
     }
   }
   for (const c of coordinators)

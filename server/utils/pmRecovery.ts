@@ -2,22 +2,27 @@
 // waits for the engine; every minute, once its cause is gone and its machine
 // has room (placement, the account's pace), the engine resumes it through
 // startTask (one agent per task), the tasks before it first, one per machine
-// and tick. Claude takes its conversation up again (--resume); else a new
-// agent reads its instructions with a handover note.
+// and tick. Claude and omp take their conversation up again (--resume); else a
+// new agent reads its instructions with a handover note.
 import { randomUUID } from 'node:crypto'
 import { MAIN } from '../../shared/pm/coordinator'
 import { enqueue } from '../../shared/pm/wakes'
 import { incidentReasons, toTell } from '../../shared/pm/incidentWake'
 import { showIds } from '../../shared/pm/projectKey'
+import { coordinatorKey } from '../../shared/pm/workspace'
 import { isOpen, type Incident } from '../../shared/pm/incident'
 import { causeGone, interrupted, interruptedWhy, loginRestartText, resumeOrder, resumeText } from '../../shared/pm/recovery'
 import { handoverText } from '../../shared/pm/stop'
+import { takesUp } from '../../shared/pm/park'
 import type { Run, Task } from '../../shared/pm/run'
+import { taskWorker } from '../../shared/pm/attempts'
 import { machineOn } from './coreCreate'
 import { HerdrError } from './herdr'
+import { hearsWakes } from './pmCoordinatorRest'
 import { limitOf, readAccounts, type IncidentDeps } from './pmIncidents'
-import { exec, sessionNow, startTask, type PmLaunchDeps } from './pmLaunch'
+import { exec, startTask, type PmLaunchDeps } from './pmLaunch'
 import { killTerminal } from './pmProcs'
+import { keptSession, lostNote } from './pmSession'
 import { paceOf, placeFor } from './pmPlace'
 import { forgetMemory } from './pmMemory'
 import { keptHolds, resumedByCore, type KeptTerminal } from '../../shared/pm/programResume'
@@ -69,22 +74,37 @@ async function renewedAt(deps: PmLaunchDeps, i: Incident): Promise<number | unde
 }
 
 // One Incident wake per incident, once no resume of it is under way (busy):
-// to the coordinator of each project it hit, and to the main one with them all; running ones only.
+// to the coordinator of each project it hit (a member's: its workspace's, once, with its members hit),
+// and to the main one with them all; running ones only,
+// or one a wake may start (hearsWakes: the setting On).
 export async function wakeIncidents(deps: PmLaunchDeps, busy: Set<string>, now = Date.now()) {
   const { store } = deps
   const told = toTell(await store.incidents(), busy, now)
   if (!told.length) return []
   const tasks = await store.tasks(), projects = await store.projects()
+  const projectOf = (id: string) => tasks.find(t => t.id === id)?.project
   for (const i of told) {
-    const keys = [...new Set(i.tasks.map(id => tasks.find(t => t.id === id)?.project).filter((k): k is string => !!k)), MAIN]
-    for (const key of keys) {
-      if (!(await store.coordinator(key))?.terminal) continue
-      const reasons = showIds(projects, incidentReasons(i, tasks, key === MAIN ? undefined : key))
-      await store.saveWakes([enqueue(await store.wakes(), key, reasons, now, randomUUID().replace(/-/g, '').slice(0, 8), false, { kind: 'incident', about: i.id })])
+    // Each coordinator with the projects it handles that the incident hit (a member's: its workspace's).
+    const hit = new Map<string, string[]>()
+    for (const k of new Set(i.tasks.map(projectOf).filter((k): k is string => !!k))) {
+      const key = coordinatorKey(k, projects)
+      hit.set(key, [...hit.get(key) ?? [], k])
+    }
+    for (const [key, keys] of [...hit, [MAIN, undefined] as const]) {
+      if (!(await someAsync(keys ?? [key], k => hearsWakes(store, key, k)))) continue
+      const mine = keys ? { ...i, tasks: i.tasks.filter(id => keys.includes(projectOf(id)!)) } : i
+      const reasons = showIds(projects, incidentReasons(mine, tasks))
+      const about = keys && (keys.length > 1 || keys[0] !== key) ? { projects: keys } : {}
+      await store.saveWakes([enqueue(await store.wakes(), key, reasons, now, randomUUID().replace(/-/g, '').slice(0, 8), false, { kind: 'incident', about: i.id, ...about })])
     }
   }
   await store.toldIncidents(told.map(i => i.id), now)
   return told.map(i => i.id)
+}
+
+async function someAsync<T>(xs: readonly T[], f: (x: T) => Promise<boolean>) {
+  for (const x of xs) if (await f(x)) return true
+  return false
 }
 
 // This install's terminals on every machine; none when herdr-core does not answer.
@@ -107,7 +127,7 @@ export async function resumeInterrupted(deps: IncidentDeps, now = Date.now()) {
   let live: KeptTerminal[] | undefined, install: string | undefined
   for (const t of resumeOrder(await store.tasks())) {
     const r = t.recovery!
-    const worker = runs.filter(x => x.task === t.id && x.role === 'worker').sort((a, b) => b.startedAt - a.startedAt)[0]
+    const worker = taskWorker(runs, t)
     const p = projects.find(x => x.key === t.project)
     // Never started (its first start found the machine out of reach): it starts there once it is back.
     const machine = r.run ? worker?.machine : r.machine
@@ -170,10 +190,10 @@ export async function resumeInterrupted(deps: IncidentDeps, now = Date.now()) {
       continue
     }
     const { plan } = await load(deps, t.id)
-    // After a login incident, one message sets it going again: Claude's resumed conversation's first, else its handover's next step (as tell --fix).
+    // After a login incident, one message sets it going again: the resumed conversation's first, else its handover's next step (as tell --fix).
     const said = r.cause === 'login' ? loginRestartText('worker') : undefined
-    const id = worker.program === 'claude' ? await sessionNow(deps, worker) : undefined
-    const session = id ? { session: id, text: said ?? resumeText(r, worker.instructions) } : undefined
+    const kin = takesUp(worker.program) ? await keptSession(deps, worker) : {}
+    const session = kin.session ? { session: kin.session, text: said ?? resumeText(r, worker.instructions), program: worker.program, agent: worker.agent, model: worker.model } : undefined
     const handover = handoverText({ ...fresh, stopped: { by: 'the engine', why: interruptedWhy(r), at: now } }, plan, worker.branch)
       + (said && !session ? `\nWhat to do now:\n\n${said}\n` : '')
     const res = await startTask(deps, t.id, { handover, ...(session ? { resume: session } : {}) }).catch(async (e: Error) => {
@@ -184,8 +204,10 @@ export async function resumeInterrupted(deps: IncidentDeps, now = Date.now()) {
       return store.saveTask({ ...(await store.task(t.id))!, state: 'waiting', waiting: e.message })
     })
     if (!res) continue
+    // Not taken up when another agent started, or omp refused it: the start's own line says why.
+    const took = !!session && (await store.runs()).find(x => x.id === res.run)?.session === session.session
     await store.logTask((await store.task(t.id))!, 'engine', res.state === 'working'
-      ? `resumed after incident ${r.incident} (${r.cause})${session ? ', the worker\'s conversation taken up again' : ''}${said ? `; told it: ${said}` : ''}`
+      ? `resumed after incident ${r.incident} (${r.cause})${took ? ', the worker\'s conversation taken up again' : ''}${lostNote(kin.lost)}${said ? `; told it: ${said}` : ''}`
       : `could not resume after incident ${r.incident}: ${res.waiting ?? ''}`)
     resumed.push(t.id)
   }

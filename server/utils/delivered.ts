@@ -12,22 +12,27 @@
 //   "Not sent" records, also for a conversation never opened again.
 // - A new message with the same text as a delivered one (Cancel then Send, a
 //   second device) is refused with its time, unless sent anyway (`repeatChecked`).
+// - A text that reads as an agent's message (`hc`) is kept past that, the last
+//   OWN_MAX of them: the conversation shows it as the user's (agentMessages.ts).
 // - A message taken back by a Stop (back in the app's field) is forgotten.
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { sentWrapperHash } from './agentMessages'
 import { uploadNames } from '../../shared/queuedMatch'
 import { writeJsonAtomicSync } from './atomicWrite'
 import { DATA_DIR } from './env'
 import { HerdrError } from './herdr'
 import type { PastedSpan, QueuedMessage } from '../../shared/types'
 
-export interface DeliveredRecord { id: string, terminal: string, hash: string, textHash?: string, at: number, state?: 'sending', endedAt?: number, pastedAt?: number }
+// hc: the text reads as an agent's message (agentMessages.ts): the user's all the same.
+export interface DeliveredRecord { id: string, terminal: string, hash: string, textHash?: string, hc?: string, at: number, state?: 'sending', endedAt?: number, pastedAt?: number }
 // `required`: a failed write throws (the note before a paste), else it is only lost after a restart.
 export interface DeliveredStore { load: () => unknown, save: (list: DeliveredRecord[], required?: boolean) => void }
 
 export const DELIVERED_TTL_MS = 3 * 24 * 3600_000
 export const DELIVERED_MAX = 500
+const OWN_MAX = 500
 export const CLIENT_ID = /^w-[a-z0-9]{1,32}$/
 // Short repeats ("yes", "continue") are legitimate: only a message with
 // uploads or a long text is checked.
@@ -54,21 +59,30 @@ export function deliveredFile(file: string): DeliveredStore {
 export function createDelivered(store?: DeliveredStore, now = Date.now) {
   const raw = store?.load()
   let list: DeliveredRecord[] = Array.isArray(raw) ? raw.filter(valid) : []
+  // Those out of `list` whose text reads as an agent's message: still the user's
+  // in the conversation (ownSends), long after a Retry or a repeat is checked.
+  let own: DeliveredRecord[] = []
+  const sift = (all: DeliveredRecord[]) => {
+    const t = now(), cut = all.length - DELIVERED_MAX
+    const recent = (r: DeliveredRecord, i: number) => i >= cut && t - r.at < DELIVERED_TTL_MS
+    return { list: all.filter(recent), own: [...own, ...all.filter((r, i) => r.hc && !recent(r, i))].slice(-OWN_MAX) }
+  }
+  const save = (l = list, o = own, required?: boolean) => store?.save([...o, ...l], required)
   const fresh = () => {
-    const t = now()
-    list = list.filter(r => t - r.at < DELIVERED_TTL_MS).slice(-DELIVERED_MAX)
+    ({ list, own } = sift(list))
     return list
   }
   const put = (terminal: string, id: string, text: string, sending: boolean) => {
     // A receipt keeps when its paste started (the `sending` record's time).
     const was = list.findLast(x => x.id === id && x.state === 'sending')
-    const r: DeliveredRecord = { id, terminal, hash: hashOf(text.trim()), textHash: exactHashOf(text), at: now(), ...(sending ? { state: 'sending' as const } : was ? { pastedAt: was.at } : {}) }
-    const next = [...fresh().filter(x => x.id !== id), r].slice(-DELIVERED_MAX)
+    const hc = sentWrapperHash(text)
+    const r: DeliveredRecord = { id, terminal, hash: hashOf(text.trim()), textHash: exactHashOf(text), ...(hc ? { hc } : {}), at: now(), ...(sending ? { state: 'sending' as const } : was ? { pastedAt: was.at } : {}) }
+    const next = sift([...fresh().filter(x => x.id !== id), r])
     // Not on disk, a restart would forget it was pasted: nothing is typed.
     if (sending) {
-      try { store?.save(next, true) } catch { throw new HerdrError('io', 'wherdr could not note the send on disk: nothing was typed, check its data folder') }
-    } else store?.save(next)
-    list = next
+      try { save(next.list, next.own, true) } catch { throw new HerdrError('io', 'wherdr could not note the send on disk: nothing was typed, check its data folder') }
+    } else save(next.list, next.own)
+    ;({ list, own } = next)
   }
   const sent = () => fresh().filter(r => r.state !== 'sending')
   return {
@@ -80,7 +94,7 @@ export function createDelivered(store?: DeliveredStore, now = Date.now) {
     drop(id: string) {
       const before = fresh().length
       list = list.filter(r => !(r.id === id && r.state === 'sending'))
-      if (list.length !== before) store?.save(list)
+      if (list.length !== before) save()
     },
     // Taken back by a Stop (coreInterrupt): no longer typed into the agent,
     // so sending that text again is no repeat. Only the newest receipt of that
@@ -89,7 +103,7 @@ export function createDelivered(store?: DeliveredStore, now = Date.now) {
       const i = fresh().findLastIndex(r => r.state !== 'sending' && r.terminal === terminal && matchesDeliveryText(r, text))
       if (i < 0) return
       list = list.filter((_, j) => j !== i)
-      store?.save(list)
+      save()
     },
     // All of them: a device back after many sends still drops its records.
     ids: (terminal: string) => sent().filter(r => r.terminal === terminal).map(r => r.id),
@@ -115,8 +129,15 @@ export function createDelivered(store?: DeliveredStore, now = Date.now) {
       const r = list.findLast(x => x.id === id)
       if (!r || r.state !== 'sending' || r.endedAt !== undefined) return
       list = list.map(x => (x === r ? { ...x, endedAt: now() } : x))
-      store?.save(list)
+      save()
     },
+    // One from before `hc`, found to be an agent's message as typed (ownSends).
+    keep(r: DeliveredRecord, hc: string) {
+      list = list.map(x => (x === r ? { ...x, hc } : x))
+      save()
+    },
+    // Those the agent has, or may have: its conversation's terminals (agentSenders.ts conversationTerminals).
+    to: (terminals: string[]) => [fresh(), own].reverse().flat().filter(r => terminals.includes(r.terminal)),
     // When the same text last went to this terminal, if it did.
     sentAt: (terminal: string, text: string) => {
       const h = hashOf(text.trim())

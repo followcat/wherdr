@@ -1,0 +1,23 @@
+  > clean it
+  ? Shell rm -rf build && ls (Clean the build folder) ←
+
+     rm -rf build && ls
+
+   Allow execution of: 'rm'?
+
+   › 1. Yes, allow once
+     2. Always allow run 'rm *' commands in this project
+     3. Always allow run 'rm *' commands for this user
+     4. No, suggest changes (esc)
+
+
+
+
+
+
+
+
+
+
+
+  ⠏ Waiting for user confirmation...

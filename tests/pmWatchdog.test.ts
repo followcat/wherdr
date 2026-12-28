@@ -10,6 +10,7 @@ import { userDecide } from '../server/utils/pmBoard'
 import { MACHINE_OFFLINE, MACHINE_PAUSED, RELEASE_IDLE_MS } from '../shared/pm/release'
 import { restartReview, watchAgents } from '../server/utils/pmWatchdog'
 import { AGENTLESS_MS, reviewRestarted } from '../shared/pm/watchdog'
+import { taskWorker } from '../shared/pm/attempts'
 import { loginRestartText } from '../shared/pm/recovery'
 import { LABEL, STARTING_MS, type Task } from '../shared/pm/run'
 import { CoreError } from '../server/utils/core'
@@ -116,6 +117,24 @@ describe('released agents start again', () => {
     env.live.add('m1/x'); env.labels['m1/x'] = { [LABEL.install]: await store.install(), [LABEL.run]: 'rv2' }
     await watchAgents(deps, wake, STARTING_MS + 1)
     expect((await store.runs()).find(r => r.id === 'rv2')).toMatchObject({ state: 'running', terminal: 'm1/x' })
+  })
+
+  it('two starts lost in one pass: the one the task records stays its worker, whatever the store order', async () => {
+    const { store, deps, env } = await setup()
+    const task = (await store.task('WH-1'))!, first = (await store.runs()).find(r => r.role === 'worker')!
+    await store.saveRun({ ...first, state: 'ended', endedBy: 'exit' })
+    const start = { ...first, state: 'starting' as const, terminal: undefined, spare: undefined }
+    await store.saveRun({ ...start, id: 'a-recorded', startedAt: first.startedAt + 1 })
+    await store.saveRun({ ...start, id: 'b-other', startedAt: first.startedAt + 2 })
+    await store.saveTask({ ...task, run: 'a-recorded' })
+    await watchAgents(deps, async () => [], first.startedAt + 2 + STARTING_MS + 1)
+    const runs = await store.runs()
+    expect(runs.filter(r => r.id !== first.id).map(r => [r.id, r.state, !!r.spare])).toEqual([['a-recorded', 'ended', false], ['b-other', 'ended', true]])
+    expect(taskWorker(runs, (await store.task('WH-1'))!)?.id).toBe('a-recorded')
+    // Its agent back: the watch on WH-1 (module state) does not reach the next test.
+    env.live.add('m1/back')
+    await store.saveRun({ ...first, id: 'back', terminal: 'm1/back', state: 'running', startedAt: first.startedAt + 3 })
+    await watchAgents(deps, async () => [], first.startedAt + 3)
   })
 
   it('a reviewer start refused outright: its run ends, the task waits with why', async () => {

@@ -9,8 +9,10 @@ import { branchNameError, commitMessageError } from './branchName'
 import { cleanOnState, type OnStateChange } from './onState'
 import { ARCHIVE_DAYS } from './archive'
 import { MAX_RELEASE_IDLE_MIN, isReleaseIdle, type ReleaseIdle } from './releaseIdle'
-import { cleanReach, type Reach } from './reach'
+import { cleanReach, cleanReachChange, type Reach, type ReachLevel } from './reach'
 import type { SharedField, WorkspaceShared } from './workspace'
+
+import type { SharedInstall } from './sharedInstall'
 
 export interface Project {
   key: string // the fixed id (see projectKey.ts): task ids are <key>-<n>: WHR-344
@@ -44,6 +46,7 @@ export interface Project {
   deleteBranch?: false // keep each task's remote branch after its merge; missing: deleted when safe (pmActions.ts)
   releaseIdleMinutes?: ReleaseIdle // minutes its tasks' idle agents are kept while the task waits for the user or in the merge queue before they are released, or 'never'; missing: 10 (release.ts). Its own, never a workspace's shared value
   reach?: Reach[] // other projects its coordinator may read or act on (reach.ts); missing: none
+  stopWoken?: boolean // a member's own choice: its wakes start its workspace's stopped coordinator (stopsWoken); missing: its workspace's
   // A workspace (workspace.ts): git false, path its root folder, in tab group
   // `group`, its members take `shared`. A member names its workspace's key and
   // the shared fields it sets itself; read it through effectiveProject.
@@ -55,11 +58,12 @@ export interface Project {
   prefs?: Prefs // a member's own agents, set in its General tab without a workflow of its own (overrides: prefs)
   worktree?: WorktreeSetup // the same for its worktree setup
   instructionsFiles?: string[] // a member's own workspace instructions files, when it overrides them ([]: none)
+  installs?: Record<string, SharedInstall> // machine key → its shared install, from its last worktree setup there (sharedInstall.ts); set by the engine
   addedAt: number
 }
 
 // template: a library template id or example:<id>, copied into the project's workflow.
-export type ProjectInput = Omit<Project, 'addedAt' | 'from' | 'label' | 'aliases' | 'kind' | 'group' | 'shared' | 'workspace' | 'overrides'> & { template?: string }
+export type ProjectInput = Omit<Project, 'addedAt' | 'from' | 'label' | 'aliases' | 'kind' | 'group' | 'shared' | 'workspace' | 'overrides' | 'stopWoken'> & { template?: string }
 export interface TemplateInfo { id: string, version?: number }
 // GET /api/pm/overview: the switch, projects and templates, never the tasks (the board reads those).
 export interface PmOverview { enabled: boolean, projects: Project[], templates: TemplateInfo[] }
@@ -77,7 +81,7 @@ export const isGitBranch = (b: string) => b !== '' && b !== '@' && !/[\x00-\x20\
 export const isTemplateId = (id: unknown): id is string => typeof id === 'string' && ID_RE.test(id)
 
 const KEY_HINT = '2 to 10 letters or digits, starting with a letter'
-export interface ProjectUpdate { name?: string, coordinatorName?: string, base?: string, key?: string, color?: ProjectColor, machines?: string[], clones?: Record<string, string>, paused?: string[], placement?: Strategy, branchName?: string, commitMessage?: string, onStateChange?: OnStateChange | '', archiveAfter?: number, deleteBranch?: boolean, releaseIdleMinutes?: ReleaseIdle, reach?: Reach[], instructionsFiles?: string[] | null, rootSkills?: boolean }
+export interface ProjectUpdate { name?: string, coordinatorName?: string, base?: string, key?: string, color?: ProjectColor, machines?: string[], clones?: Record<string, string>, paused?: string[], placement?: Strategy, branchName?: string, commitMessage?: string, onStateChange?: OnStateChange | '', archiveAfter?: number, deleteBranch?: boolean, releaseIdleMinutes?: ReleaseIdle, reach?: Reach[], reachChange?: Record<string, ReachLevel | ''>, instructionsFiles?: string[] | null, rootSkills?: boolean, stopWoken?: boolean | null }
 
 // A project's coordinator is named after the project unless the user named it.
 export const projectCoordinatorName = (p: { name: string, coordinatorName?: string }) => p.coordinatorName || p.name
@@ -101,13 +105,13 @@ export function cloneOn(p: Pick<Project, 'machine' | 'machines' | 'path' | 'clon
 }
 
 // The machine a task starts on (a key; the reason when refused). A task stays
-// where it first started (its worktree, branch and reports are there): resume,
-// retry and reviewer go back; a task started before machines were saved is on
+// where it started (its worktree is there) unless the user moves it (move.ts):
+// resume, retry and reviewer go back; a task started before machines were saved is on
 // its project's, paused or not. A new one goes to the machine asked for, else
 // home, else the first one not paused; never to a paused one.
 export function taskMachine(task: Pick<Task, 'machine' | 'run'>, p: Pick<Project, 'machine' | 'machines' | 'paused'>, asked?: string): { machine: string } | { refused: string } {
   const sticky = task.machine ?? (task.run ? p.machine : undefined)
-  if (sticky !== undefined) return asked === undefined || asked === sticky ? { machine: sticky } : { refused: 'This task already started on another machine: it stays there' }
+  if (sticky !== undefined) return asked === undefined || asked === sticky ? { machine: sticky } : { refused: 'This task already started on another machine: it stays there unless the user moves it with “Move to…” in its sheet' }
   if (asked === undefined) {
     const free = allowedMachines(p).find(m => !isPaused(p, m))
     return free !== undefined ? { machine: free } : { refused: `Every machine of the project is ${PAUSED}: switch one on in the project's settings` }
@@ -203,6 +207,10 @@ export function cleanProjectUpdate(raw: unknown): { update?: ProjectUpdate, erro
     if (!isReleaseIdle(o.releaseIdleMinutes)) errors.push({ path: 'releaseIdleMinutes', message: `a whole number of minutes from 1 to ${MAX_RELEASE_IDLE_MIN}, or never` })
     else update.releaseIdleMinutes = o.releaseIdleMinutes
   }
+  if (o.stopWoken !== undefined) {
+    if (o.stopWoken !== null && typeof o.stopWoken !== 'boolean') errors.push({ path: 'stopWoken', message: 'true, false or null' })
+    else update.stopWoken = o.stopWoken
+  }
   if (o.deleteBranch !== undefined) {
     if (typeof o.deleteBranch !== 'boolean') errors.push({ path: 'deleteBranch', message: 'true or false' })
     else update.deleteBranch = o.deleteBranch
@@ -218,7 +226,12 @@ export function cleanProjectUpdate(raw: unknown): { update?: ProjectUpdate, erro
     if (typeof o.rootSkills !== 'boolean') errors.push({ path: 'rootSkills', message: 'true or false' })
     else update.rootSkills = o.rootSkills
   }
-  if (o.reach !== undefined) {
+  if (o.reach && typeof o.reach === 'object' && !Array.isArray(o.reach)) {
+    const r = cleanReachChange(o.reach)
+    if (r.error) errors.push({ path: 'reach', message: r.error })
+    else update.reachChange = r.change
+  }
+  else if (o.reach !== undefined) {
     const r = cleanReach(o.reach)
     if (r.error) errors.push({ path: 'reach', message: r.error })
     else update.reach = r.reach

@@ -2,12 +2,23 @@ import { chatDelta } from '../utils/chatDelta'
 import { trimChatItems, trimToolUpdates } from '../utils/chatTrim'
 import { chatPolled } from '../utils/pmTalk'
 import { coreForPane } from '../utils/state'
+import { deliveredMemory } from '../utils/delivered'
+import { ownQueue, ownSends } from '../utils/agentMessages'
+import { conversationTerminals, nameSenders } from '../utils/agentSenders'
+import { pmStore } from '../utils/pmStore'
 
 export default defineApi(async (event) => {
   const q = getQuery(event)
   const p = findPane(String(q.pane || ''))
   if (!p) throw new HerdrError('bad_pane', 'Pane not found')
-  if (coreForPane(p.id)?.primary) chatPolled(p.coreAddress) // its conversation is open: its agent is not released (pmTalk.ts)
+  // Which conversation is there right now, nothing else: asked before a message that waited is sent (Composer.vue).
+  if (q.identity !== undefined) {
+    const r = await transcripts.chat(p, { exact: true })
+    if (!r.available || r.stale || r.guessed || !r.file) return { available: false }
+    return { available: true, file: r.file }
+  }
+  // Its conversation is open: its agent is not released (pmTalk.ts). A read ahead of a tap (useChatIntent.ts) opens nothing.
+  if (q.ahead === undefined && coreForPane(p.id)?.primary) chatPolled(p.coreAddress)
   const num = (k: string) => (q[k] !== undefined ? Math.max(0, Number(q[k]) || 0) : null)
   // Messages taken back after a Stop (see interruptRestore.ts): hidden, and
   // part of the token so that the view reloads when one is added.
@@ -36,8 +47,12 @@ export default defineApi(async (event) => {
     })
     if (r.token) r.token += mark
     if (r.unchanged) r.token = sent
+    // Only a text that reads as an agent's message needs them (ownSends).
+    const typed = r.items?.some(i => i.raw !== undefined) || r.queue?.some(q => q.raw !== undefined)
+    const sends = typed ? deliveredMemory().to(await conversationTerminals(p, pmStore())) : []
+    if (r.queue) r.queue = ownQueue(r.queue, sends)
     if (r.items) {
-      r.items = chatPasted(withoutTakenBack(r.items, hidden))
+      r.items = await nameSenders(chatPasted(withoutTakenBack(ownSends(r.items, sends, deliveredMemory().keep), hidden)), p, pmStore())
       // The bottom only: an older page never holds a card, so none is shown twice.
       if (!r.older) r.items = devinCards.place(p.id, r.items, r.start === 0)
       await addUploadHashes(r.items)

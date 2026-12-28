@@ -9,6 +9,7 @@ import { boxHolds, takeBackInterrupted, unansweredLast, withoutTakenBack } from 
 import { inputBox } from '../server/utils/unqueue'
 import { parseClaude } from '../server/utils/transcripts'
 import { restoreDraft } from '../app/utils/queuedCancel'
+import { rolledBack, withoutRolledBack } from '../app/utils/pendingQueue'
 import type { DraftAtt } from '../app/composables/useDraft'
 
 const fixture = (f: string) => fs.readFileSync(path.join(__dirname, 'fixtures', f), 'utf8')
@@ -199,5 +200,40 @@ describe('parseClaude: queued message run after an interrupt', () => {
   })
   it('a cancelled tool result alone does not drop a typed prompt', () => {
     expect(texts([...asked, user('x', 't1', 'typed prompt', '2026-01-01T00:00:05.000Z'), cancelled, answer])).toContain('user:typed prompt')
+  })
+})
+
+// A usage-policy refusal (WHR-880), shape of Claude Code 2.1.332 (fictional
+// text): its API error row (`isApiErrorMessage`, stop_reason "refusal", model
+// "<synthetic>") under the prompt, which Claude puts back into its field.
+describe('a prompt Claude refused and rolled back', () => {
+  const refusal = (uuid: string, parent: string) => line({
+    type: 'assistant', uuid, parentUuid: parent, isApiErrorMessage: true, timestamp: '2026-01-01T00:00:03.000Z',
+    message: { role: 'assistant', model: '<synthetic>', stop_reason: 'refusal', content: [{ type: 'text', text: 'API Error: fictional refusal notice' }] },
+  })
+  const refused = [...base.slice(0, 3), refusal('e', 'x')]
+  it('shows once, in Claude’s field to edit, with no sent bubble; back as a bubble once the field is cleared', () => {
+    const items = parseClaude(refused)
+    const field = 'cancelled fictional prompt'
+    expect(rolledBack(items, field)?.text).toBe(field)
+    expect(withoutRolledBack(items, field).filter(i => i.role === 'user').map(i => i.text)).toEqual(['first fictional question'])
+    expect(withoutRolledBack(items, '')).toBe(items)
+    expect(withoutRolledBack(items, 'something else typed')).toBe(items)
+  })
+  it('the resend, written as its sibling, drops the refused prompt and its error row', () => {
+    expect(texts([...refused, user('y', 'a1', 'fictional resend', '2026-01-01T00:00:09.000Z')]))
+      .toEqual(['user:first fictional question', 'assistant:first answer', 'user:fictional resend'])
+  })
+  it('also for a conversation\'s first prompt (no parent), and its resend drops it', () => {
+    const first = [user('x', null, 'fictional first prompt', '2026-01-01T00:00:02.000Z'), refusal('e', 'x')]
+    const items = parseClaude(first)
+    expect(rolledBack(items, 'fictional first prompt')?.text).toBe('fictional first prompt')
+    expect(withoutRolledBack(items, 'fictional first prompt').some(i => i.role === 'user')).toBe(false)
+    expect(texts([...first, user('y', null, 'fictional resend', '2026-01-01T00:00:09.000Z')])).toEqual(['user:fictional resend'])
+  })
+  it('an ordinary API error is no refusal: the prompt stays', () => {
+    const failed = refusal('e', 'x').replace('"refusal"', '"stop_sequence"')
+    const items = parseClaude([...base.slice(0, 3), failed])
+    expect(withoutRolledBack(items, 'cancelled fictional prompt')).toBe(items)
   })
 })

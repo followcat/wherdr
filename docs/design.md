@@ -50,6 +50,20 @@ are 9 px (10 px when blocked) under `.card.compact.home-lead`. The shape remains
 square. The color names above describe the default Titanium palette, not fixed
 colors to impose on other themes.
 
+### Home list rows
+
+On Home, each agent line starts with that agent's own state square, then its logo: a loose
+agent's row, and on a task's row each agent's line (worker, reviewer), the square carrying the
+state as its tooltip and `aria-label`. An offline agent's square is `--muted`. A status heading
+of the Agents section has its state's square too; Ready's is the hollow Ready square, never the
+filled Done one. The Ready group has no *Unread* / *Read* sub-labels: unread rows come first,
+and their filled square and bold title set them apart from the read ones' hollow square.
+
+The accent left bar (2 px, `::before`) marks the open row only, with a light accent tint
+(`color-mix(in srgb, var(--accent) 9%, var(--bg-2))`), the same on Alfred, the coordinators and
+the agent rows (`.card.sel`). No state gets a bar: Your turn and Unread are told by their
+heading, square, tint and bold title.
+
 ## Loading states
 
 Never show a default as if it were the value: while a section's data loads, an
@@ -149,10 +163,12 @@ sheet keeps the layout it opened with until it closes: rotating a large phone to
 a wide landscape does not swap the drawer for a window or lose what is typed. On open, focus goes
 to the sheet itself (no outline), not to its handle or first button; Tab reaches
 the buttons, which keep their keyboard focus ring; the focus stays inside while
-it is open and returns where it was on close. A sheet with a title shows
-AppSheet's square close cross (`.hw-sheet-close`, `i-lucide-x`, ghost) at the
-header's right, beside the title's first line, on the phone and on a computer;
-do not draw another. A sheet's own header controls (a project's ⋯ menu) go in
+it is open and returns where it was on close. Every sheet, with a title or not,
+shows AppSheet's square close cross (`.hw-sheet-close`, `i-lucide-x`, ghost): a
+44 px square at the header's right, centred on the title's first line
+(`--head-line`), the drawn cross on the content's right edge, on the phone and
+on a computer; a sheet without a title keeps a header row with the cross only.
+Do not draw another. A sheet's own header controls (a project's ⋯ menu) go in
 AppSheet's `actions` slot, just before the cross. The handle is AppSheet's own `.hw-sheet-handle` (36 × 4 px bar in a
 44 px target), not the drawer's. Full-screen
 `screen` views disable sheet dragging, so retain an explicit navigation action
@@ -183,7 +199,13 @@ the project and task sheets are 920 px wide. The check is
 [core-sheets.spec.ts](../tests/e2e/core-sheets.spec.ts).
 
 Reuse [MenuSheet.vue](../app/components/MenuSheet.vue), `.menu`, `.menu-group`,
-`.menu-sep` and `.menu-note` for action lists and grouped menus. Use
+`.menu-sep` and `.menu-note` for action lists and grouped menus. MenuSheet draws its
+items as `.menu.rows`: square full-width rows (52 px, `--surface`, a 1 px `--line`
+between rows and around each block, `--surface-2` when pressed or focused), a
+`separator` starting a new block 12 px below, a `group` as the block's mono label,
+`nav` items ending with a chevron, and no Cancel row (the header's cross closes it;
+Cancel stays only beside another button, as in a confirmation or a form); `openMenu`'s third
+argument puts a project's key badge before the title. Use
 [SpaceMenu.vue](../app/components/SpaceMenu.vue) as the example of a menu that
 adapts between phone sheets and desktop dropdowns. Avoid parallel sheet or menu
 implementations.

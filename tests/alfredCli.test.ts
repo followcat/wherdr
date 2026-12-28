@@ -5,6 +5,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { CoreError } from '../server/utils/core'
 import { ALFRED_COMMANDS, alfredCommandList, dryRun, parseAlfredCommand } from '../shared/pm/alfredCli'
 import { NOTES_COMMANDS, NOTES_RULE } from '../shared/notes'
 import { applyProposedChange, runAlfredCommand } from '../server/utils/alfredCli'
@@ -71,7 +72,7 @@ describe('parseAlfredCommand', () => {
     expect(parseAlfredCommand(['project', 'add', 'WEB', '--path', '/x'])).toEqual({ error: 'usage: wherdr alfred project add <KEY> --machine <key> --path <folder> [--name <name>] [--template example:<id>] [--apply]' })
     expect(parseAlfredCommand(['project', 'add', 'WEB', '--machine', '', '--path', '/x', '--force', 'y'])).toEqual({ error: 'unknown option --force' })
     expect(parseAlfredCommand(['coordinator', 'start', 'WEB', '--program', 'omp'])).toMatchObject({ name: 'coordinator start', key: 'WEB', program: 'omp' })
-    expect(parseAlfredCommand(['coordinator', 'start', 'WEB', '--program', 'pi'])).toEqual({ error: '--program is claude, codex, omp or opencode' })
+    expect(parseAlfredCommand(['coordinator', 'start', 'WEB', '--program', 'pi'])).toEqual({ error: '--program is claude, codex, omp, opencode or kilo' })
     expect(parseAlfredCommand(['setting', 'set', 'password', 'x'])).toMatchObject({ error: /^password is not a setting Alfred changes/ })
     // Only a value the app reads: no theme "light", no list setting.
     expect(parseAlfredCommand(['setting', 'set', 'theme', 'light'])).toMatchObject({ error: /^light is not a value of theme: one of wherdr-titanium, wherdr-neon/ })
@@ -468,8 +469,9 @@ describe('Alfred and a project\'s workflow and coordinator', () => {
   const deps = () => ({
     store, machines: () => [{ key: '', label: 'this', local: true, status: 'online' }], panes: () => panes, urls: { local: 'http://127.0.0.1:7690' },
     settingsFile: path.join(dir, 'settings.json'), check: async (_m: string, f: string) => f, chat: async () => [{ role: 'assistant', text: 'Proposed: see the review', ts: null }],
-    call: async (m: string, p: unknown) => { sent.push([m, p]); return {} },
+    call: async (m: string, p: unknown) => { if (lost && m === 'terminal.send') throw lost; sent.push([m, p]); return {} },
   }) as unknown as Parameters<typeof runAlfredCommand>[0]
+  let lost: Error | undefined
   const run = (argv: string[], input?: string) => runAlfredCommand(deps(), token, { argv, input })
   const turn = async (kind: 'user' | 'wake', said?: string) => store.saveCoordinator({ ...(await store.coordinator(MAIN))!, turn: { kind, at: Date.now(), ...(said ? { said } : {}) } })
 
@@ -526,6 +528,14 @@ describe('Alfred and a project\'s workflow and coordinator', () => {
     // WHR-512: a relay turn (the user's words kept for the log), never the user's own turn.
     expect((await store.coordinator('WEB'))!.turn).toMatchObject({ kind: 'relay', said: 'ask WEB for a workflow' })
     expect((await store.projectLog('WEB')).at(-1)).toMatchObject({ by: 'Alfred', text: 'told the coordinator: propose a workflow' })
+    // A refused relay answers none of its open questions; one that may have arrived does (pmFinish.ts).
+    const { relayedAt } = (await store.coordinator('WEB'))!
+    for (const kind of ['blocked', 'timeout']) {
+      lost = new CoreError(kind, kind)
+      await expect(run(['tell', 'WEB', 'again'])).rejects.toMatchObject({ kind })
+      expect((await store.coordinator('WEB'))!.relayedAt === relayedAt).toBe(kind === 'blocked')
+    }
+    lost = undefined
     // In Alfred's wake, the coordinator's turn is a wake too.
     await turn('wake')
     await run(['tell', 'WEB', 'anything blocked?'])

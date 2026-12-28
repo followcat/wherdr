@@ -34,7 +34,7 @@ const layout = computed(() => {
   const paneOf = new Map(e.panes.map(p => [p.coreAddress, p.id]))
   return treeLayout(e.tab, setRatio(e.tree, preview.value.path, preview.value.ratio), leaf => paneOf.get(leaf)!)
 })
-const handles = computed(() => (!offlineView.value && typeof entry.value?.tree === 'object' ? entry.value.tree : null))
+const handles = computed(() => (liveNow.value && typeof entry.value?.tree === 'object' ? entry.value.tree : null))
 const onPreview = (path: string, ratio: number | null) => { preview.value = ratio == null ? null : { path, ratio } }
 const boxes = computed(() => (layout.value ? paneBoxes(layout.value).filter(b => byId.value.has(b.pane)) : []))
 const machine = computed(() => (multiMachine.value && entry.value ? machineInfo(entry.value.tab.machine) : undefined))
@@ -137,7 +137,7 @@ function open(paneId: string) {
         </div>
         <UButton
           v-if="headerAdd && entry" icon="i-lucide-plus" color="neutral" variant="ghost" size="lg" class="icon-btn"
-          :aria-label="t('New tab')" :title="t('New tab')" :disabled="offlineView" @click="newTab(entry.tab.workspace)"
+          :aria-label="t('New tab')" :title="t('New tab')" :disabled="!liveNow" @click="newTab(entry.tab.workspace)"
         />
         <SpaceMenu v-if="entry" :items="tabMenu" size="lg" :title="tabMenuTitle" :label="t('Tab options')" />
       </header>
@@ -161,6 +161,7 @@ function open(paneId: string) {
     </div>
     <div v-else-if="entry" class="plan-wrap">
       <div class="plan">
+        <ConnectingTag />
         <div
           v-for="b in boxes" :key="b.pane" class="plan-box"
           :style="{ left: `${b.left}%`, top: `${b.top}%`, width: `${b.width}%`, height: `${b.height}%` }"

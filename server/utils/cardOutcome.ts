@@ -5,6 +5,7 @@ import { programRuns, type CoreTerminal } from '../../shared/coreInventory'
 import { cardNote } from '../../shared/uiActions'
 import type { CoreAdminDeps } from './coreCreate'
 import { noteTurn } from './coordinatorTurn'
+import { userWroteTo } from './pmFinish'
 import type { CoordinatorRecord, PmStore } from './pmStore'
 
 export const CARD_NOTES_KEPT = 20
@@ -20,6 +21,8 @@ export async function tellCardOutcome(deps: Pick<CoreAdminDeps, 'call'> & { stor
       // Its turn now follows the user's click: it may propose the next card, never
       // act on the user's yes (a Cancel is no yes; Apply already made the change).
       await noteTurn(deps.store, key, 'card', text)
+      // The user's click: its answer is told as one to their message (pmFinish.ts).
+      await userWroteTo(deps.store, c.terminal)
       return
     }
     catch {}

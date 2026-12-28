@@ -1,0 +1,16 @@
+ ● MCP Servers reloaded: 0 servers connected
+
+
+
+
+
+
+
+
+
+
+ /home/user/src/.../project [⎇ main]        Run on: This computer ctrl+e change environment
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ← open sidebar · Interactive · Manual Approval · / commands · ? help · tab next tab        gpt-4.1

@@ -1,0 +1,18 @@
+ ❯ ask more                                                                                  16:40 ┃
+                                                                                                   ┃
+ ○ Asking user A few choices for the setup.                                                    10s ┃
+                                                                                                   ┃
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Copilot needs information.
+ A few choices for the setup.
+
+  Database  [Features]  Project name
+
+ Features:
+   • Auth
+ ❯ ✓ Search
+   • Export
+   • Other (type your answer)
+
+ ↑/↓ select · space toggle · enter accept · tab next · shift+tab prev · ctrl+d decline · esc cancel
+────────────────────────────────────────────────────────────────────────────────────────────────────

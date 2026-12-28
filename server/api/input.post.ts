@@ -3,6 +3,8 @@
 // that question has left the screen (see coreNav).
 // Keys from the key bar: the agent's screen is read again at the next polls, so a
 // "Not sent" draft follows the key at once (and its Clear matches Claude's field).
+import { userWroteTo } from '../utils/pmFinish'
+import { pmStore } from '../utils/pmStore'
 import { userWrote } from '../utils/pmTalk'
 import { coreForPane } from '../utils/state'
 import { resumeAtReset } from '../utils/resumeAtReset'
@@ -21,5 +23,5 @@ export default defineApi(async (_event, b) => {
       if (address) resumeAtReset().cancel(address, 'wrote')
     }
   }
-  return coreInput({ ...base, refresh: () => { if (id) coreScreens(id).keyed(id); base.refresh() } }, b)
+  return coreInput({ ...base, refresh: () => { if (id) coreScreens(id).keyed(id); base.refresh() } }, b, { typed: () => userWroteTo(pmStore(), findPane(id)?.coreAddress) })
 })

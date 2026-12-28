@@ -1,7 +1,7 @@
 // "Open in my terminal": what the server accepts, the script the terminal runs
 // (really run with sh here) and how each system opens its terminal.
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
@@ -15,10 +15,25 @@ vi.mock('../server/utils/herdr', () => ({
   },
 }))
 
-const { openTerminal, openFileManager, terminalScript, terminalLaunchers, desktopEnv } = await import('../server/utils/openTerminal')
+const { allowedFolder, openTerminal, openFileManager, terminalScript, terminalLaunchers, desktopEnv } = await import('../server/utils/openTerminal')
 
 const root = mkdtempSync(path.join(tmpdir(), 'open-terminal-'))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
+
+describe('the folder a path names', () => {
+  it('stays inside the allowed folders once links are followed', async () => {
+    const home = path.join(root, 'home')
+    mkdirSync(path.join(home, 'src'), { recursive: true })
+    mkdirSync(path.join(root, 'outside'))
+    symlinkSync(path.join(root, 'outside'), path.join(home, 'out'))
+    symlinkSync(path.join(home, 'src'), path.join(home, 'src-link'))
+    expect(await allowedFolder('src', home, home, [home])).toBe(realpathSync(path.join(home, 'src')))
+    expect(await allowedFolder('src-link', home, home, [home])).toBe(realpathSync(path.join(home, 'src')))
+    expect(await allowedFolder('out', home, home, [home])).toBeNull()
+    expect(await allowedFolder('../outside', home, home, [home])).toBeNull()
+    expect(await allowedFolder('nope', home, home, [home])).toBeNull()
+  })
+})
 
 describe('terminalScript with a command', () => {
   it('runs it in the folder through the shell, then stays in a shell there', () => {

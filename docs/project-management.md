@@ -41,7 +41,7 @@ another project's workflow, ask Alfred: it reads that one and proposes it.
    repository is public; correct it if the check is wrong (until it is
    checked, it says *not checked* and nothing more). Then name its coordinator
    (prefilled with the project's name), pick its
-   coordinator's agent and, for Claude, Codex, omp or OpenCode (`provider/model`), its model (empty: the agent's
+   coordinator's agent and, for Claude, Codex, omp, OpenCode (`provider/model`) or Gemini CLI, its model (empty: the agent's
    default; you can also change it later in its conversation). Both are kept as
    the project's coordinator default, so a restart uses them again. With several projects, pick the one to set up,
    or add another.
@@ -201,6 +201,13 @@ while it saves. An invalid value (a time limit over 10m) says why under the
 field and nothing is saved until it is fixed; a save the server refuses shows
 its message under the field and keeps what you typed.
 
+Each save sends only the fields you changed: an agent's model, one worktree
+setup field, one project's level in Other projects this coordinator may act
+on. Another device's change to another field stays, and the form shows it
+once nothing waits to be sent. Until the project's settings are read, the
+tab shows grey blocks; if that read fails, it says why with *Retry*, and
+nothing can be changed (a blank form saved would wipe every field).
+
 - **Name**, **Key** and **Color**. Task ids start with the key. Change it and every task,
   old ones too, shows the new key: on the board, and in what wherdr writes for you
   and its agents (wakes, notifications, task logs, PR titles, `wherdr pm` outputs,
@@ -304,8 +311,8 @@ its message under the field and keeps what you typed.
   the task's log (*deleted the remote branch task/WHR-12*). Off: branches stay,
   for teams that keep them. See [Workflow](#workflow) for when a branch stays.
 - **Agents**: the worker and the reviewer its tasks start with, each with an
-  optional model (empty: the agent's default), and the reviewer's optional
-  **Fallback** (see [Reviewer fallback](#reviewer-fallback)).
+  optional model (empty: the agent's default), and an optional **Fallback**
+  for each (see [Fallback agents](#fallback-agents)).
 - **Worktree setup**: what wherdr prepares in a new task's worktree before its
   worker first starts, so the worker does not rebuild it. Short help lines sit
   above its fields, laid out in two columns on a computer and one on the phone.
@@ -318,8 +325,25 @@ its message under the field and keeps what you typed.
     `node_modules` or a cache, copied from the clone (copy-on-write where the
     disk allows it, so the task's own changes never reach the clone) only when
     the *Lockfile* (default `package-lock.json`) is the same in the worktree
-    and the clone, and the clone's install is up to date with it. Empty:
-    `node_modules`. *Share no folder* shares none (`"share": []`): the setup
+    and the clone, and the clone's install is up to date with it (checked by
+    content: the lockfile's hash recorded in the folder when wherdr's setup
+    command installed it, else npm's `node_modules/.package-lock.json` against
+    the lockfile, else by date). Empty:
+    `node_modules`. Before the clone, wherdr looks in its own *install cache*
+    on that machine (`~/.wherdr/pm/deps/<project>/<lockfile hash>/`): when it
+    holds an install for the worktree's very lockfile, the folders are copied
+    from there (the log says *shared node_modules from the install cache*),
+    whatever branch the clone is on; the clone is never touched. The last 3
+    entries used are kept, older ones removed. When neither the cache nor the
+    clone has it and a *Setup command* is set, wherdr builds the cache's entry
+    once: from the base branch's lockfile and manifests only (every
+    `package.json`, for workspaces; not its sources), with the setup command,
+    while tasks started at the same time wait for that one install, then all
+    share it (*built the install cache with … (N s)*). A build that fails
+    or runs past the *Time limit* (then ended with all it started)
+    leaves no entry, is not tried again for that lockfile for a day, and the
+    task runs the command in its own worktree instead (*install cache not
+    built*); so does a task whose branch changed the lockfile. *Share no folder* shares none (`"share": []`): the setup
     command then runs for every new task.
   - *Setup command*: run in the worktree, such as `npm ci --prefer-offline`,
     when a folder could not be shared (the task's branch changed the lockfile,
@@ -330,6 +354,17 @@ its message under the field and keeps what you typed.
   command with its time; the worker's instructions say what is ready. A
   command that fails or runs past its limit puts the task under *Your turn*
   with its last output lines; *Try again* runs it again.
+
+  wherdr keeps each machine's *shared install* state from the last task set up
+  there. When the clone's folders could not be shared (the clone is on another
+  branch or behind the base and its lockfile differs, or its install is not
+  the one of its lockfile), Worktree setup and that machine's row under Machines say
+  so: *Shared install out of date on Laptop: clone on preview, 12 behind main,
+  its package-lock.json differs from the base's (last 3 setups). New tasks
+  install their own.* The next task that shares the folders again clears it,
+  and *Share no folder* hides it. That task's card shows an *Own install* badge
+  until it is done (its tooltip says why), and its worker is told the cause is
+  the clone, not its own work. wherdr never changes the clone to fix it.
   ```json
   "worktree": { "copy": [".env"], "share": ["node_modules"], "command": "npm ci --prefer-offline", "timeout": "5m" }
   ```
@@ -343,7 +378,8 @@ its message under the field and keeps what you typed.
   machines and takes the path of the repository's clone there (`~/project`); once
   saved, wherdr runs that machine's readiness check (see *Start on…* under
   [Board](#board)) and shows *Ready* or what is missing. Each machine shows its
-  last check (*Not checked yet* before the first); ↻ runs it again. Each machine also
+  last check (*Not checked yet* before the first); ↻ runs it again at once,
+  the browsers check included when the workflow takes screenshots. Each machine also
   shows its memory as placement reads it: *5.2 GB free of 16.0 GB*, on macOS
   *pressure normal, ≈8.3 GB available of 18.0 GB*. ✕ removes a machine:
   new tasks no longer start there, tasks already there stay. **Make Home**
@@ -470,7 +506,19 @@ by itself, so no agent is woken only to read *still running*. It checks every
 Green: the step ends, and the coordinator is not woken. Failed (which run and
 job, and the tail of the output) or past its timeout: the task's log and the
 coordinator get it once, and the step comes to you, or goes back to the worker
-with `"onFail": "worker"` (a timeout always comes to you). A step that had the
+with `"onFail": "worker"` (a timeout always comes to you). A machine that
+does not answer a poll (asleep, its connection dropped) fails nothing: the
+watch polls again later, until its timeout. A timeout says so:
+*The pipeline did not finish within its time limit (3h)*, the last output of
+the command under Details. Its first button is **Mark done** (the task ends
+without this step, after the usual confirmation); **Watch again, up to 3h**
+starts the whole wait over. While a watch only polls (between two looks,
+or during one), **Mark done** on the task's sheet ends it: the log says
+*deploy: watch ended, closed as done by the user* and the task is done, with
+no `task stop` first. When you ask the coordinator to end it, it runs
+`step done <task> --user-said "<your words>"`, which does the same. A merge, a
+push or a PR being made is never cut off: Mark done then says to wait for its
+result on the card. A step that had the
 coordinator watch the deploy with a recheck becomes, in the JSON:
 
 ```json
@@ -484,7 +532,8 @@ A merge waits, up to 15 minutes, for its checks to finish and, after it
 pushes the task's last commits, for GitHub to show them on the PR. The engine
 looks again every half minute or so, without holding up its other tasks: a
 merge never delays another task's start, in its project or another. Past the
-15 minutes, the step comes to you with what it still waited for.
+15 minutes, the step comes to you with what it still waited for (*The merge
+waited 15 min for GitHub to show the PR's latest commits*).
 
 After a merge (`github.merge`, `bitbucket.merge`, or `git.verify-merged` once
 you merged on the Git host), wherdr deletes the task's remote branch, unless
@@ -505,6 +554,45 @@ In JSON, a task type may set `weight` (`light`, `standard` or `heavy`, see
 In a workspace's member project, a task type may also set `context` (`"all"` or
 a list of member keys): the task's agents get read-only snapshots of those other
 members ([Context folders](workspaces.md#context-folders)).
+
+<a id="nothing-to-change"></a>**Nothing to change.** A worker sometimes finds
+that its task is already done or no longer needed, for example an issue an
+automation picked up. Set `"allowNoChange": true` on a task type, or on one
+worker step that ends with a report (a step's own `true` or `false` wins over
+its type's), and the worker may end the task there with its reason instead of
+*done*:
+`hc label "$HC_TERMINAL_ID" "wherdr.report=no-change: <one sentence: why nothing needs to change>"`
+(its instructions say how, only when it is allowed). It is off by default.
+
+```json
+"issue": { "allowNoChange": true, "steps": [
+  { "id": "todo", "column": "To do" },
+  { "id": "work", "column": "Working", "holder": "worker", "ends": "report" },
+  { "id": "review", "column": "Review", "holder": "reviewer", "ends": "verdict", "sendBack": "work" },
+  { "id": "pr", "column": "Review", "ends": "action", "action": { "kind": "github.pr" } },
+  { "id": "merge", "column": "Review", "ends": "user", "action": { "kind": "github.merge" } },
+  { "id": "done", "column": "Done" } ] }
+```
+
+- **Only the branch steps are skipped**: those whose action works on the
+  branch or its PR (`git.push`, `github.pr`, `github.merge`, `bitbucket.merge`,
+  `git.land`, `git.verify-merged`, `pipeline.watch`). Every other later step
+  still runs as usual: a review, a step of yours that is not a merge (a manual
+  QA, an approval), a coordinator or another worker step. The task never
+  reaches Tasks to review for a merge.
+- **A reviewer still checks the claim**: it is told the reason and that there is
+  no diff. A send-back returns the task to the worker, which then ends its step
+  as usual, or says again that nothing needs to change.
+- **The proofs its step asks for** (a link, screenshots) are not needed.
+- **The task goes to Done** once its other steps are through. Its card and its log say *nothing to change: <the
+  reason>*, and the log names the steps skipped. It does not count as merged:
+  a feature shows it as *Closed*, and its plan lines are not ticked. Tasks that
+  wait for it start.
+- **Refused**, and the worker told why, when the step does not allow it, when it
+  gives no reason, when tracked files have uncommitted changes, or when its
+  branch has commits ahead of its base, here or on origin (or cannot be
+  compared with it, for example when origin does not answer). The base is
+  origin's working branch, or its default branch when none is set.
 
 <a id="promotion-branches"></a>**Promotion branches.** A task type may set
 `start` to a branch (`"start": "develop"`): its tasks start from that branch's
@@ -604,12 +692,23 @@ answered says *Replaced*.
 
 #### Worker and reviewer agents
 
-`agent` and `reviewAgent` (and `reviewFallbackAgent`) are `claude`, `codex`,
-`omp` or `opencode`: the programs the engine starts with a pinned model and a first message
+`agent` and `reviewAgent` (and `fallbackAgent`, `reviewFallbackAgent`) are `claude`, `codex`,
+`omp`, `opencode`, `kilo`, `gemini`, `qwen` or `copilot`: the programs the engine starts with a pinned model and a first message
 (`exec omp --model <model> '<message>'`; an omp model may be a fuzzy name or
-`provider/model`). An omp task's conversation is not taken up again after a
-restart (it starts a new agent with a handover note, as
-[below](#the-engine-resumes-the-work)), and it cannot be paused for room. omp has
+`provider/model`). wherdr records an omp worker's session file once omp has
+written it (with its first reply), and takes the same conversation up again
+(`omp --resume=<file>`, with the same model and named agent) wherever it does a
+Claude worker's: after a pause for room, a park, a release or
+[an incident](#the-engine-resumes-the-work). It also does when its agent ended
+in the middle of a step, when a released one gets a step or a message, and when
+you or the coordinator continue a stopped omp task. Only an agent restarted
+because it [stalled](#a-stalled-task) starts anew, also when the watchdog starts it later.
+The file is the one omp names for its own terminal, never a guess between two
+sessions of the folder, and only one in omp's folder for the worktree, reached through no
+symbolic link (checked again on its machine right before the resume). With none recorded,
+the file gone, reached through a link or not checked (its machine did not answer), or the task's agent or
+model changed since, a new agent starts
+with a handover note and the task's Log says why. omp has
 no quota reading, so its account is never *out* and the [pace](quotas.md#pace)
 never holds it: only the autopilot's task-count limits apply, and a reviewer
 fallback is never started because of an omp reviewer's quota. An omp agent on a
@@ -631,6 +730,70 @@ gets a new agent with a handover note, like omp. Its questions and permission re
 read and answered through that API (*Allow once*, *Allow always*, *Reject*), and so is the
 task's one-tap allow or deny; no key reaches its terminal ([Conversations](core.md#conversations)).
 Like omp, it has no quota reading and opens no login incident.
+
+`kilo` (Kilo Code, an OpenCode fork) works as `opencode` does, on a `provider/model` id
+(`kilo/auto`, `anthropic/claude-sonnet-4-5`), with the same local API, conversation finding
+and resume (`exec kilo --auto --port <port> --model <provider/model> --prompt '<message>'`).
+It adds `--auto` (Kilo asks before any shell command off its allowlist, OpenCode does not)
+and its variables are named `KILO_` (`KILO_PERMISSION`, `KILO_SERVER_PASSWORD`,
+`KILO_DISABLE_AUTOUPDATE`), with `KILO_NO_DAEMON=1` so that a running `kilo daemon` does
+not serve it in place of its own API. Read from Kilo 7.11.3's source, not yet run end to end.
+
+`gemini` (Gemini CLI) works too, on a `gemini-*` model, one of its aliases (`pro`,
+`flash`, `flash-lite`) or a router (`auto`, `auto-gemini-3`, `auto-gemini-2.5`):
+any other name is refused. It starts in yolo mode, like Codex and omp, with its
+conversation id pinned as Claude's (`exec gemini --approval-mode yolo
+--include-directories <task folder> --model <model> --session-id <id>
+--prompt-interactive '<message>'`); it takes it up again (`--resume <id>`) wherever a
+Claude worker's is: after a pause for room, a park, a release or an incident. The task's folder and its context folders are in its workspace
+(`--include-directories`: its file tools refuse any other path), and they and the
+worktree are trusted for that process only (`GEMINI_CLI_TRUSTED_FOLDERS_PATH`, a
+file in the worktree's `.wherdr-tmp`; your own trusted folders are left as they
+are), so no trust dialog shows. Gemini has no option to stop it from updating
+itself, nor to read `AGENTS.md`: wherdr sets them in a system settings file of
+its own, for that process only (`GEMINI_CLI_SYSTEM_SETTINGS_PATH`, in the
+worktree's `.wherdr-tmp`): auto-update and its notice off, `AGENTS.md` and
+`GEMINI.md` added to the context files. It starts from the machine's own system
+settings and keeps the context files Gemini would use (the system's, else the
+repository's `.gemini/settings.json`, else yours; comments allowed); the system
+defaults file is copied beside it. The repository's `.gemini/settings.json`,
+`~/.gemini` and git's ignore lists are never changed, so a worker commits, merges
+and rebases that file as any other. Gemini has no effort option (the task shows *effort not supported*),
+no quota reading, and opens no login incident; the
+ready check (*Start on…* below) says when no Gemini login is found (an API
+key, its sign-in file or macOS keychain item: only their presence is checked),
+and warns while Gemini updates itself, with the setting to change (`"general": {
+"enableAutoUpdate": false }` in `~/.gemini/settings.json`): wherdr never changes
+your Gemini settings.
+
+`qwen` (Qwen Code) starts as Gemini does, on any model its provider knows (no
+family is refused): `exec qwen --approval-mode yolo --include-directories <task
+folder> --model <model> --session-id <id> --prompt-interactive '<message>'`, taken up
+again with `--resume <id>` wherever a Claude worker's is. Qwen reads `AGENTS.md` itself.
+Its startup update check, the only way it updates itself in a terminal, is skipped for
+that process (`QWEN_CODE_SKIP_UPDATE_CHECK_ONCE=true`): your settings are never changed.
+No effort option, no quota reading, no login incident; the ready check says when no Qwen
+sign-in is found (an auth type chosen in `~/.qwen/settings.json`, its sign-in file, or an
+API key in the environment or `~/.qwen/.env`: only their presence is checked). Checked on
+Qwen 0.32.0 against a local test model. Its folder trust is off unless you turned it on;
+then its first start in a worktree asks in the terminal.
+
+`copilot` (GitHub Copilot CLI) takes any model your Copilot account or provider
+serves (Claude, GPT and Gemini models alike: no family is refused):
+`exec copilot --yolo --add-dir <task folder> --model <model> --session-id <id> -i
+'<message>'`, taken up again with the same `--session-id <id>` wherever a Claude
+worker's is. Its environment allows every tool and trusts the worktree with no dialog
+(`COPILOT_ALLOW_ALL=true`), turns its CLI and plugin updates off
+(`COPILOT_AUTO_UPDATE=false`) and its client telemetry (`COPILOT_TELEMETRY_DISABLED=true`),
+for that process only: `~/.copilot` is never changed. Copilot reads `AGENTS.md` itself.
+Its effort goes as `--reasoning-effort`. No quota reading, no login incident; the ready
+check says when no Copilot sign-in is found (`COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or
+`GITHUB_TOKEN`, a provider in `COPILOT_PROVIDER_BASE_URL`, a signed-in account in
+`~/.copilot/config.json`, or the GitHub CLI's token: only their presence is checked).
+Checked on Copilot 1.0.129 against a local test model (start, task folder written,
+resume); the sign-in check was not run against a real account. Alfred and a project's
+coordinator run on Copilot too: a project's coordinator has its file writes in the
+repository denied ([Conversations](core.md#conversations)).
 
 They may also name a [named agent](home.md#named-agents) of Settings › Agents
 (`"agent": "omp-sub"`): the engine starts its command and options, then the
@@ -654,7 +817,8 @@ and at the start (*model sonnet is a Claude model; codex needs a Codex model:
 set --model or prefs.models.codex*): Claude's are `claude-*`, `sonnet`, `opus`,
 `haiku`, Codex's `gpt-*` and `o3`-style names. omp takes any provider's model,
 and a name of no known family is allowed. OpenCode needs a `provider/model` id
-(`anthropic/claude-sonnet-4-5`), whatever the name. The reviewer follows the same rule:
+(`anthropic/claude-sonnet-4-5`), whatever the name; Gemini a `gemini-*` name, `pro`,
+`flash`, `flash-lite` or a router (`auto`, `auto-gemini-*`), and those (but `auto`) are refused for Claude and Codex. The reviewer follows the same rule:
 a Codex reviewer needs a Codex `reviewModel`.
 
 One task may use another agent than its workflow says: its coordinator adds it
@@ -675,6 +839,11 @@ the line where it starts (*started the task · Worker omp-api*, *review: started
 the reviewer · Reviewer codex*). `autopilot show` gives each machine's agents at
 work by name (*agents omp-api, 2 claude*).
 
+A task's worker or reviewer that hits its account's usage limit can be handed to another agent
+from its limit card, its Home row's menu or the task sheet's ⋯: **Continue with…** stops it,
+changes the task's `agent` (or `reviewAgent`) as `task edit --agent` does, and continues the task,
+said in its History ([Continue with another agent](quotas.md#continue-with-another-agent)).
+
 #### Reasoning effort
 
 `prefs.effort` and `prefs.reviewEffort` (template, task type or task, the
@@ -692,6 +861,7 @@ text fixes. Each program gets it its own way, in its launch line:
 | Claude Code | `--effort <level>` | low, medium, high, xhigh, max |
 | Codex | `-c model_reasoning_effort="<level>"` | low, medium, high, xhigh, max |
 | omp | `--thinking <level>` | off, minimal, low, medium, high, xhigh, max, auto |
+| Copilot | `--reasoning-effort <level>` | none, minimal, low, medium, high, xhigh, max (the model may support fewer) |
 
 All four levels exist in each, so none is mapped to another. `wherdr pm show`
 gives the effort of each agent (*effort: { worker: "high" }*), and the
@@ -699,7 +869,7 @@ workflow chart shows it after the model (*Claude · opus · effort high*); an
 agent whose program takes no effort setting is started without one, and both
 say *effort not supported by <program>*.
 
-#### Reviewer fallback
+#### Fallback agents
 
 The workflow's `prefs` (template, task type or task, the nearest wins) say
 which agents a task uses: `agent` and `model` for the worker, `reviewAgent`
@@ -740,6 +910,45 @@ and on the review step of the task sheet's Plan. The next review uses the
 review agent again once its quota is back. Leave both out (as in the example
 templates) for no fallback: nothing changes, the review waits for the review
 agent.
+
+`fallbackAgent` and `fallbackModel`, always set together, do the same for the
+worker, under the same rules (another model than the worker's) and the same
+checks at save, plus two: never on the worker's own account (the same program
+as the worker is refused, unless one of them is a named agent, which may wrap
+another account), and, when the reviewer is another model than the worker,
+another model than the reviewer's (its work is what the reviewer reviews). A
+named agent as fallback is one the task's machine must have, as the worker's
+and the reviewer's are. Set them under the project sheet's Agents (the
+**Fallback** next to the worker) or for one task with
+`task add`/`task edit --fallback-agent <agent> --fallback-model <model>`:
+
+- **At its start**: when the worker's account is out of quota on the task's
+  machine, the fallback starts instead (*Claude out of quota until 14:52: the
+  fallback worker starts instead (codex gpt-6.1-sol)*). The pace of automatic
+  starts then reads the fallback's account.
+- **Mid-step**: when a running worker hits its usage limit (its card shows
+  *Usage limit reached*, or it ended on an *account limit* incident), the
+  engine ends it and starts the fallback in the same worktree, with a handover
+  note saying the earlier agent's work is there, as a stopped task's agent
+  change does (*work: Claude hit its usage limit (claude claude-opus-5-5): the
+  fallback worker takes the step over in the same worktree*). At most once per
+  step: a fallback that hits its own limit waits for the reset. The limited
+  worker keeps the step until its terminal is confirmed ended: when it cannot
+  be ended, the fallback waits and the log says why (*work: Claude hit its usage
+  limit: the fallback worker waits, the limited worker's terminal could not be
+  ended (…)*), tried again on the next pass. A fallback that cannot start
+  (its machine out of reach) leaves the task waiting like any failed start;
+  its next start picks the worker again (or the fallback, while the worker's
+  account is out).
+- **The user's pick wins**: once you pick the worker's agent at a step
+  ([Continue with…](quotas.md#continue-with-another-agent) or
+  `task edit --agent`/`--model`), no fallback replaces it for the rest of that
+  step. A Continue with… while the engine is starting the fallback is refused
+  with *try again in a moment*, never lost.
+
+With no worker fallback set, nothing changes: the worker waits for its reset
+(and *Resume at reset*). omp has no quota reading, so no fallback ever starts
+because of omp's quota.
 
 #### Review queue and re-reviews
 
@@ -789,7 +998,7 @@ In the **Guards** tab:
   wherdr asks GitHub where the PR stands.
   Merged, the task goes on (its log says *merged before the restart*); closed
   without a merge, it waits for you with that reason; still open, the merge
-  runs again, at most twice, then waits for you. A restart waits up to 20 s
+  runs again, as often as it is cut, reading the PR first. A restart waits up to 20 s
   for a merge that runs.
 - **Effect**: what each task type adds and, for each step that merges, whether
   it is left to you.
@@ -1087,6 +1296,43 @@ gives the machine a started task runs on. Its instructions say the engine
 places tasks, `task start --on` picks a machine and `task add --weight` sets a
 weight that differs from the task type's.
 
+### Wake a stopped coordinator
+
+A wake never starts a coordinator you stopped: it waits, and is dropped after
+an hour. *Wake stopped coordinators* (Settings › Projects, off by default)
+changes that for every project: any wake (scheduled, a routine, a step check,
+an event, a webhook, an incident, *Wake now*) that comes while it is stopped
+starts the coordinator with
+its last conversation, whether its autopilot is on or not, then stops it again
+once there is nothing to coordinate. A wake that was already waiting when you
+stopped it does not start it again. One never started is started too, with its
+own agent, once you have chosen that agent or turned its autopilot on. Each
+start uses tokens to read the
+conversation again: wakes start it 12 times a day at most. Past that, its wakes
+wait for it as with the setting off (dropped after an hour), and the project's
+log says so once that day. Your own *Wake now* still starts it, and does not
+count toward the 12. *When it is stopped, wake it*, in the project's Autopilot
+settings, is that project's own choice: *Default*, *On* or *Off*. A workspace's
+choice covers its members; a member's own choice, in its Autopilot tab, decides
+for the wakes about its tasks.
+
+It stops, as with *Stop the coordinator*, after about 2 minutes at rest: its
+wakes acked, no turn, background job or wait of its own (a pull request it
+watches with omp's `pr_monitor` counts, and so does a later check Claude Code
+scheduled with `ScheduleWakeup`, `CronCreate` or `/loop`, until it fires or is
+deleted), no question, card or
+proposal waiting for you. Only Claude Code and omp write their background work
+where wherdr reads it: a coordinator on any other program (Codex, whose command
+may run on after its call answered) stays up once a wake started it, and so does
+one whose conversation cannot be read to the end (a line still being written). A question anywhere in its messages since the wake
+counts, as those the conversation gives a Reply button. The project's log says *started the stopped
+coordinator for wake* and *stopped again after wake … : nothing to coordinate*.
+It stays up once you open its conversation or write to it (through Alfred
+too), and one you started is never stopped, by your report or
+*Ask the coordinator* included. A start that fails is logged and not tried
+again until something new wakes it. Not covered: Alfred, and a coordinator
+whose program cannot resume a conversation.
+
 ### Who sends a wake
 
 A wake is a message wherdr sends the coordinator; its first line names who
@@ -1300,12 +1546,18 @@ click, long press, or ••• when it has more than *Open*) offers:
   workflow uses GitHub, node and npm, read inside the clone so a version
   manager's pinned version counts (against `.nvmrc` or `engines`), the
   clone's dependencies (a warning only: tasks cannot share them, see *Worktree setup* under [General](#general)), the
-  worker's and reviewer's agent CLI and login, the `~/.wherdr/pm` folders, 5 GB
+  worker's and reviewer's agent CLI and login (Gemini's only a warning: a
+  sign-in kept in a Linux keyring cannot be seen), the `~/.wherdr/pm` folders, 5 GB
   free disk, and for a task with screenshots, reaching wherdr (set `APP_URL`
-  behind a proxy) and Playwright's Chromium. A machine found ready is not
-  checked again for 10 minutes; the menu shows the last check's result. A task
-  stays on the machine it first started on. The coordinator does the same with
-  `task start <task> --on <machine>`;
+  behind a proxy) and, for a project that uses Playwright (a `playwright` or
+  `@playwright/test` dependency, or a `playwright.config.*` file), Playwright
+  (the clone's `node_modules`, a global install or the npx cache) and its
+  Chromium; a project without it (a JVM screenshot tool, say) skips that
+  check. A result is trusted for 10 minutes (placement does not check a machine
+  not ready again before then); the menu shows the last check's result, and ↻
+  under the machine in the project sheet checks it again at once. A started task
+  stays on its machine unless you [move it](#move-a-task-to-another-machine).
+  The coordinator does the same with `task start <task> --on <machine>`;
 - **Stop…**, on a running task: its agent ends, the worktree, branch and work
   stay, and nothing is merged;
 - **Continue**, **Take it as it is** or **Archive**, on a stopped task;
@@ -1382,7 +1634,7 @@ with no title, question or log line:
 | `needs-you` | the task waits for you | `stopped`, `question`, `permission`, `auth` (its agent waits), `review` (a step ends with you), `timeout`, `rounds`, `action`, `waiting` |
 | `failed` | it waits because an action failed, or for no reason it knows (also sent as a `needs-you`) | `action`, `waiting` |
 | `resumed` | it goes on after a wait | none |
-| `done` | it ended | `end`: `landed` (what it was for), `marked` (done where it stood), `abandoned` |
+| `done` | it ended | `end`: `landed` (what it was for), `marked` (done where it stood), `no-change` (its worker found [nothing to change](#nothing-to-change)), `abandoned` |
 
 Waits are classified by the code of the automations' events (*needs-you*,
 *failed*), with one difference: a stop is a `needs-you` here, where automations
@@ -1531,7 +1783,7 @@ green), a failure (filled red), your own action (accent), a routine line (a
 small grey square). **Comments** uses the same timeline.
 
 <a id="tldr"></a>**TL;DR.** On a task waiting for you, **To do** starts with at
-most five lines in plain words, with no code names: **What changes for you**
+most five lines in plain words, shown in full (never cut mid-sentence), with no code names: **What changes for you**
 (what you will see or what now behaves differently), **What to look at** on
 the screenshots when there are some, and **Anything wrong** only when there is
 a reason to hesitate (a finding left open, a check that failed, something the
@@ -1550,7 +1802,7 @@ machine's Claude account holds automatic work it waits, and **To do** shows
 the worker's and the reviewer's notes with *TL;DR waits for the pace*. A task
 whose last report is more than a day old keeps its TL;DR as it is, unless it
 was written with an older prompt and the task is still open: it is written
-again once in the new style.
+again once in the new style (a done task never is).
 
 An agent's question gets its own summary in [Tasks to review](#tasks-to-review):
 two or three plain lines on what the agent asks, why it cannot go on and what
@@ -1568,6 +1820,107 @@ only you may merge into), with a link to the PR; a merge wherdr may do is tried
 again within a minute. Closed without a merge: said, with **Archive…**. The
 coordinator and Alfred run the same check with `wherdr pm task check <task>`
 when you ask them to unblock a task.
+
+### Move a task to another machine
+
+A started task stays on its machine unless you move it with **Move to…** in its
+sheet, or a coordinator moves it (below): resume, retry and reviewers go back to
+it. The engine itself never moves a task, even when its machine is full.
+
+**Move to…** is on a started task, not done, of a project that allows two
+machines or more; it lists the others, noting one that is offline or not ready
+as **Start on…** does. A task moves only at its worker's step, with its agent
+working or the task stopped; else the sheet says why not (it waits for you, for
+another task or for room, or wherdr does not know its omp session yet). A
+project without a remote (`origin`) cannot move tasks.
+
+1. wherdr checks the target is ready (the check of **Start on…**), and that the
+   task's worktree is on its branch, with no rebase or merge under way and no
+   change inside a submodule, that the branch may be pushed, that no earlier
+   start of its agent is still unconfirmed, and that the
+   conversation can be copied (looked at again right before the agent is stopped:
+   one that changed meanwhile and cannot go leaves the agent as it is). Else the move is refused, up to about 90 seconds
+   later, and nothing is touched: the agent goes on. When the sheet said that the
+   conversation goes across and it cannot, wherdr says why; **Move** again
+   accepts a new agent.
+2. The rest goes on in the background, the card held on *Moving to
+   machine-b*. The agent is stopped; uncommitted changes, untracked files
+   included, become one WIP commit on the task's branch (the repository's hooks
+   run), and the branch is pushed. A push is never forced, and never goes to a
+   protected branch or the remote's default branch. For a public repository, the
+   messages and changes of every commit the push would publish are first checked
+   for tokens, home paths and e-mail addresses (what is published already is asked
+   of the remote itself, at that moment); a finding, or more than 60 MB to
+   check, fails the move. The WIP commit carries the machine's git identity, as
+   any push does: GitHub's account setting **Block command line pushes that
+   expose my email** (Settings › Emails) refuses a push with a personal address,
+   wherdr's included.
+3. The task's worktree is made on the target from the pushed branch, and the
+   agent's conversation is copied there (Claude and omp workers). Only the
+   folders it records as its own are changed to the ones there; what was said
+   and done stays as it was.
+4. The agent goes on there in that conversation, told of the move and of its new
+   folder; when it cannot take it up there, the move fails. Another program, a
+   conversation that is gone or not known for certain (Claude itself says which
+   one it is in, `/clear` and `/resume` included), or an agent you changed since:
+   a new agent starts with a handover note, and the log says why. A conversation larger than 400 MB
+   is not moved: the move is refused. A task that was stopped starts there too.
+5. The task is now on that machine: later restarts go there, and its log says
+   who asked. The old worktree and the old copy of the conversation stay, the
+   worktree until the task is done. Moved back there later, that worktree is
+   moved forward to the branch; when it is still at the commit the move pushed
+   and the branch was rewritten since (an amend, a rebase), it is reset to the
+   branch instead. One with commits of its own refuses the move.
+
+What does not travel:
+
+- the files git ignores (`.env`…): their paths are listed in the task's log;
+- new files named after a key or a login (`id_rsa`, `credentials.json`, `.env`,
+  `.npmrc`, `.netrc`, `.pgpass`, `.git-credentials`…), in any folder: they
+  stay out of the WIP commit, in the old worktree, and the log names them;
+- credentials and settings: the agent uses the target's own logins and
+  configuration;
+- files an agent put itself beside its conversation: only what Claude and omp
+  write there goes across (sub-agents, long tool results, images) and omp's notes
+  (`local/*.md`);
+- any of those files named after a key, a login, an account or settings, of a
+  key file's type, or with a private key, a token or a password in it. The log
+  names every file that stayed. The conversation itself is carried as it is,
+  with whatever was said in it;
+- programs the agent left running, and Claude's file history (its `/rewind`).
+
+If a step fails, the task goes on at the source, in its own conversation (a
+stopped task stays stopped), and its log and sheet say which step failed and
+why. A WIP commit not yet pushed is undone, the changes back as they were; once
+pushed, the branch keeps it. On the target, what the copy of the conversation
+wrote is removed and what was there before (the copy an earlier move left, files
+beside it) is put back as it was.
+
+Never two agents: nothing starts on one machine before wherdr knows that the
+agent on the other has ended, and a move or a way back is over only once its
+agent is seen at work. While it cannot tell (a machine went offline, an
+answer was lost, herdr-core restarted there), the task stays *Moving to…* or *Going back to…*, its card
+and log say what it waits for, and wherdr looks again every 30 seconds.
+When the machine it waits for may never come back, **Go back to** *the source*
+in the task's ⋯ menu ends it: you confirm that the agent on the target is gone
+(its run ends as gone), and the task goes back to the source as after a failed
+step, still never beside an agent wherdr sees there.
+
+The workflow waits during a move: a "done" the worker reports meanwhile moves no
+step; the agent that goes on, on the target or back at the source, carries it,
+and the engine reads it then. A step that changed during the move is told by
+the engine afterwards, as usual.
+
+A coordinator makes the same move, with the same checks and refusals, with
+`wherdr pm task move <task> --to <machine> --reason "<one sentence>"`: in your
+turn, any task that **Move to…** could move; in a wake only with its autopilot
+on, only a task at work that waits for nobody (never one that waits for your
+answer, a permission or an approval, nor a stopped one), only with its
+conversation, only to a machine that has room for it, and at most twice per
+task and step.
+The task's log names the coordinator and gives its reason. In your turn, once
+you say the target's agent is gone, `wherdr pm task move <task> --back --reason
+"<one sentence>"` is the sheet's **Go back to**.
 
 ### A task waiting for you
 
@@ -1610,7 +1963,7 @@ side by side), its PR and the review's verdict in one line, then:
 - **Approve**: the *Accept* of To do; it leaves the list, the next one shows,
   and the engine merges it in its own order.
 - **Reject**: say what to change, tap the screenshots that are wrong, and add
-  your own (pick a file, or paste one); *Send back* returns it to its worker
+  your own (pick a file, or paste one), 10 at most (more says so before sending); *Send back* returns it to its worker
   with your note, and each picked screenshot as a download with the task's key.
   It leaves the list too. The screenshots stay: the worker redoes the ones you
   picked (and any screen its new commits change) in place, so the next look
@@ -1618,6 +1971,18 @@ side by side), its PR and the review's verdict in one line, then:
   last look** quotes your note and shows each screenshot taken since, beside
   the version it redoes (*Before* / *Redone*; a screen added since is *New
   screen*); a tap opens the pair full size. The To do tab shows the same.
+
+A task merged on GitHub before you looked shows its screenshots with only
+**Approve** ([Merged outside wherdr](#merged-before-you-looked)).
+
+Every task also has a **⋯** menu after these buttons, with the other actions of its
+[sheet](#task-sheet), when that sheet shows them: *Mark done* (for a merge done
+elsewhere, or nothing left to do), *Resume now* and *Stop*, plus *Open the task*,
+always there. *Mark done* and *Stop* ask first, as on the sheet, and the list goes
+on from there. A pipeline watch past its time limit has its own *Mark done*: it
+asks the same, then the task is done and leaves the list. On a phone each button takes a full row (*Approve* and *Reject*
+share one), and the **⋯** is a framed square at the right of the last row, beside
+*Open the agent*, which alone gives it room.
 
 An agent's question shows its [summary](#tldr), the options of the agent's
 `choices` line as buttons and *Another answer* with *Send*: either goes to the
@@ -1629,6 +1994,24 @@ when it is long (open when there is no summary). *Open the task* stays. A questi
 coordinator's `tell`) leaves *Tasks to review* and *Tasks to handle* at once,
 without waiting for the engine's next pass; so does a question or permission
 prompt that goes from the agent's terminal by itself, within seconds.
+
+Every other card is solved in place too:
+
+- **A permission request** (and a folder trust prompt) has **Allow** and
+  **Deny**: the agent's own Yes or No is picked for you, and the task leaves the
+  list. A request that changed or went in the meantime says so (*open the agent*)
+  and stays, and so does an Allow whose agent's screen asks for another command
+  or another file than the card names. A file prompt (an edit, a new file) is
+  allowed when it names the card's file, or any file when the card names none.
+- **Work handed to a worker that ended** (*Waits for its agent: it ended*), at
+  any step, has **Start the worker**: started again in its worktree with that
+  work. A wait for its machine (offline, paused) or for room shows without a
+  button: the engine goes on by itself once it can.
+- **A task that needs a person** (a login, a passkey, a payment…) has **Done, go
+  on** instead of *Ask the agent to fix it*: the ask ends, and its agent is told
+  *I did it: <kind>. Go on.*
+- **A reviewer that never started** says so, with the engine's reason under
+  *Details*, and **Restart the review**.
 
 An agent's wait shows here (and in its notification) only once it needs you. A
 permission prompt shows after about 20 seconds, so one that goes by itself never
@@ -1642,11 +2025,11 @@ snoozed item comes back when its time ends, if it still waits for you, or sooner
 something new happens on the task. A dismissed one stays away until something new
 happens on the task: a new step, a new block or question, a new timeout. A pause that
 only moves the step's deadline is nothing new. They are kept on the server, so every device and every count
-(Home's card, the board's *To review*, the coordinators' *n waiting for you*) follows. *N hidden* under the filter
+(Home's card, the board's *To review*, the coordinators' *n need you*) follows. *N hidden* under the filter
 has **Show**, which brings them all back.
 
 One rule counts what waits for you, everywhere: *Tasks to review*, Home's card, the board's *To review*
-and the coordinators' *n waiting for you* list the same tasks. A task whose step waits
+and the coordinators' *n need you* list the same tasks. A task whose step waits
 for you while its agent is seen working (you replied to it, or it redoes something) shows as *working*
 with its agent, not *waiting for you*, and leaves those counts and *Tasks to review* until the agent is
 idle again; then it comes back as waiting, read again with the agent's new words. Only the reading
@@ -1675,8 +2058,8 @@ takes the board's order.
 Anything else that waits (a failure, a decision, another
 step of yours such as *Create these tasks*) shows the answers of its To do tab
 (its choices), and *Open the task*. A block (a failed action, a model refusal)
-shows a **Blocked** label, then one plain sentence saying what happened and
-what to do (*GitHub did not answer properly: try again in a minute.*), the raw
+shows, in an orange tinted band shaped like the TL;DR, a **Blocked** label,
+then one plain sentence saying what happened and what to do (*GitHub did not answer properly: try again in a minute.*), the raw
 text under a small *Details*, and only the buttons that can end it, the
 recommended one first: a GitHub or engine hiccup has **Try again** and *Open the
 PR*; a block its worker could fix (red checks, a conflict) has **Ask the agent
@@ -1692,7 +2075,13 @@ something (Approve, Send back, an answer's choice or *Send*, *Ask the
 coordinator*, *Try again*…) shows a loader from the tap until the server
 answered, on that button and that task only, the others disabled meanwhile, so
 a second tap sends nothing; the task sheet's To do tab does the same, a check on
-the button once it went through. A step's action that runs long (*Try again* on a
+the button once it went through. Every press also carries what it was made on: the
+step (and when it began), the permission request, the question. Once something else
+waits (answered on another device, or the next step already there), the press is
+refused with why (*The task moved on since you looked: check it again*), the card is
+read again, and nothing runs on what you did not see. A second Approve of a merge
+already approved says *Already approved: it merges in its turn*: it never skips the
+merge queue. A step's action that runs long (*Try again* on a
 merge, which waits for the PR's checks) went through as soon as the task leaves that
 wait: *Started* on the button, then the next task; the merge goes on as the task's
 step (*Merging*), and a later failure brings it back to the list. Approve and Send back
@@ -1744,7 +2133,9 @@ it follows you across devices like the Board's picker.
   and its button, with *Open the PR* when the task has one.
 - **The PR** is any link a step gave as its proof (`evidence: ["link"]`, such as
   a PR the worker opened with its own Bitbucket or GitLab tool) or the one the
-  engine's `github.pr` opened. A pull request address from GitHub, Bitbucket,
+  engine's `github.pr` opened. At a `github.merge` step the engine follows it
+  either way: merged on GitHub, whoever merged it (you, a merge queue), the step
+  ends as merged. A pull request address from GitHub, Bitbucket,
   GitLab or Azure DevOps is added to the card's links as *PR #12*, and opens
   from *Open the PR* at the merge step, or after a refused merge.
 - **A PR to merge on your Git host** (a step you end that checks the merge,
@@ -1773,8 +2164,8 @@ it follows you across devices like the Board's picker.
   recording a verdict): one sentence says so, and **Restart the review** ends
   the reviewer if it is still there and starts a new one on the PR's latest
   commit, from the start. The step's time limit starts again.
-- **A refused merge or a blocked task**: a *Blocked* label, the reason in one
-  plain sentence (the raw text under *Details*), and only the buttons that can
+- **A refused merge or a blocked task**: an orange tinted band with a *Blocked*
+  label, the reason in one plain sentence (the raw text under *Details*), and only the buttons that can
   end it, the recommended one first (start it, open its agent). A failed action
   step (a merge GitHub refused) has *Try again*, which runs it again and
   writes its result in the task's History each time, even when it fails the
@@ -1846,7 +2237,10 @@ once the PR is clean, or when the update needs you (its worker waits, the
 conflict is not solved in time). An agent's conflict resolution gets a short
 re-review first. One update runs at a time per task. The update never takes
 **Accept** away: the task sheet's To do tab keeps it, with the neutral line
-under it, so you can accept the work while the update runs.
+under it, so you can accept the work while the update runs. Once you accepted,
+the card says *bringing the PR up to date, then merging: no need to press
+again*, and wherdr merges by itself when the PR carries the update and its
+checks are green.
 
 When an approved merge waits on something wherdr cannot do by itself (a
 conflict or red checks no agent is on, its worker ended, its machine offline or
@@ -1894,6 +2288,20 @@ answers, the banner says what wherdr saw (the files and commits).
 It also comes back when wherdr truly cannot go on: a conflict its worker could
 not solve, a merge refused by a guard or by GitHub.
 
+<a id="merged-before-you-looked"></a>**Merged outside wherdr.** A PR merged on
+GitHub by anyone (you on GitHub, a teammate, a merge queue, GitHub's
+auto-merge) ends its merge step as merged, approved or not: nothing is left to
+merge, and the task goes on to *Done*. When the step was waiting for your look
+(a step with screenshots, or with its own button text or badge, such as *Look at
+the screenshots, then merge*) and you had not approved it yet, the task stays in
+Tasks to review until you saw it: a **Merged on GitHub before you looked**
+banner, its screenshots and report as usual, and one button, **Approve**, which
+takes it off the list and is written to the task's log (until then it is not
+archived, whatever the archive delay). It merges nothing, and there is no
+*Reject*: the work is merged, so a fix is a new task. A merge step with
+nothing to look at just ends. A task's worker is told never to merge a PR whose
+merge step is yours (`gh pr merge`, or a merge on the Git host).
+
 Until the merge ends, *Merging* stays loading, on the card and in
 the task sheet, with what it waits for under it: its place in the merge queue,
 its checks running, an update with its base, or its machine coming back
@@ -1904,7 +2312,20 @@ by itself*: *Checks failed (smoke): fixing: the worker is on it*, or what the
 fix waits for, such as *Checks failed (smoke): waits for its worker, no room on
 machine-a (needs ≈3.4 GB: …)* or *…, its machine is offline*. If the
 merge is refused, *Try again* comes back in *Your turn* with the reason in plain
-words.
+words. A refusal that only a mechanical update ends keeps your approval
+instead: checks still running or red, GitHub not showing the latest push yet,
+the PR not at the task's latest commit, a conflict or an update with its base.
+The log says *no need to press again, it merges by itself on the user's
+approval once the PR is ready*, the task stays in the merge queue, and wherdr
+merges once the PR is ready, logging *merged by itself, as the user approved*.
+After three such refusals in a row it is yours again (*Try again*). Red checks already handed to
+you after the agent's fixes (*Checks failed (…)*) come back in *Your turn* at once when your *Try again*
+is refused on them, never left waiting in silence; red CI is handed to you at the merge step only. A refusal
+by the branch rules (a required review, or a required check the step does not
+list) is never read as a conflict: no update with the base runs, the card says
+*GitHub's branch rules refuse the merge*, and your approval waits for you to
+press again once the rules allow it. That refusal, a failed update with the base, a guard, or a change to
+the interface you approved (*Look again, then merge*) still needs you.
 
 #### The merge queue
 
@@ -1951,7 +2372,9 @@ the mechanical blocks itself and wakes it only when that fails:
 - **red CI**: when the failed job's log shows an infrastructure error (an HTTP
   5xx, a download that timed out, a lost runner), wherdr runs the failed jobs
   again, once; otherwise, or red again after that, the failure goes to the
-  worker;
+  worker, twice per step at most. Red again after those two fixes, the task
+  comes to Tasks to review (*Checks failed (unit)*, with *Ask the agent to fix
+  it* and *Try again*) and the coordinator is woken at once;
 - **a push refused because the branch is behind its remote**: wherdr brings the
   remote's commits into the task's worktree (a fast-forward, else a merge; a
   conflict goes to the worker), then pushes again;
@@ -2053,7 +2476,7 @@ shows the reason, and wherdr:
   (*Task stuck*, with the reason and what was tried);
 - 30 minutes after the stall began, if it is still there: puts the task under
   *Your turn* and in the **Tasks to review**, with the reason, and
-  sends a notification (it needs the *Needs you* level).
+  sends a notification (its type is *A task is stuck*).
 
 The task's **History** lists each of these: the stall, the nudge, the restart, the
 hand-over to you and the notification.
@@ -2088,7 +2511,7 @@ admin's approval) says so: `hc label "$HC_TERMINAL_ID" "wherdr.report=needs-huma
 the task is not parked: its worker stays where it is.
 
 - You get a push straight away, whatever conversation is on screen, with a link
-  to the task (subject to the *Needs you* notification rule), and again 5 and 15
+  to the task (its type is *An agent asks you something*), and again 5 and 15
   minutes later if it is still open;
 - the task shows in **Needs you now**, its own card on Home above *Tasks to
   review*, and first in Tasks to review, with the kind and the link;
@@ -2110,7 +2533,7 @@ repository says so: `hc label "$HC_TERMINAL_ID" "wherdr.report=blocked:on WHR-12
   `wherdr pm task edit <task> --after <new task>` (allowed on a parked task).
 
 Once every task it waits for is done, the worker's conversation is taken up
-again (the same Claude session, not a fresh start), told what changed: each
+again (the same Claude, Gemini or omp session, not a fresh start), told what changed: each
 task's title, PR and report. A task that would close a cycle (WHR-12 already
 waits for this one, directly or not) is refused: this task is not parked, its
 worker is told, and the coordinator gets one wake with a decision: pull the
@@ -2130,8 +2553,9 @@ in a wake, one you stopped yourself.
 A coordinator that only needs to free a crowded machine pauses a started task
 instead of stopping it: `wherdr pm task stop <task> --for-room --reason "machine over its cap"`,
 in your turn or in a wake, for a task at its worker's step that does not wait
-for you, and whose worker's conversation can be taken up again (a Claude worker;
-another is refused: stop it instead). The task is **parked** the same way:
+for you, and whose worker's conversation can be taken up again (a Claude or Gemini worker,
+or an omp worker that has replied once; another is refused: stop it instead).
+The task is **parked** the same way:
 
 - its agents end, so its machine slot is free; it is never nudged, restarted
   or counted as stalled;
@@ -2169,10 +2593,16 @@ When a task's agents are gone (after a restart, or while wherdr runs), the
 engine decides the cause from facts it reads, never a guess:
 
 - **machine offline or unreachable**: its herdr-core does not answer;
-- **herdr-core or wherdr restarted** (or the machine rebooted): every agent's
-  terminal of a machine gone at once (none still running there), herdr-core
-  started after the agents, or
-  herdr-core ended them itself (a stop, a restart, the host shutting down);
+- **machine out of reach for a while**: herdr-core could not read the
+  machine's terminals for a time (its link dropped or stalled, or the machine
+  slept), with that time's start, end and length; *slept* only when the
+  machine's own power log shows it (macOS `pmset -g log`, read through
+  herdr-core), else *nothing read shows the machine slept*;
+- **herdr-core or wherdr restarted** (or the machine rebooted): only with the
+  restart's own fact: herdr-core started after the agents (the host's, or a
+  remote's own `hc server status`), or herdr-core ended them itself (a stop, a
+  restart, the host shutting down). Every terminal of a machine missing at
+  once is not a restart: it is what a machine out of reach looks like;
 - **agent killed or crashed**: its terminal ended with an exit code or a
   signal; **out of memory** when its last output says so;
 - **account limit reached**: only when the account's reading at that time
@@ -2186,6 +2616,17 @@ engine decides the cause from facts it reads, never a guess:
   once) and *I logged in*;
 - **unknown**, said as such, when the facts do not decide (an agent that
   exited with 0, a terminal missing on a core older than it).
+
+No incident for an agent that is still there. A terminal herdr-core does not
+list is read again twice, a few seconds apart; an agent in its first 30
+seconds, one whose conversation was written in the last minute, and one whose
+machine is out of reach (for up to 30 minutes) keep their run with no incident
+and no wake. A machine out of reach counts as back only after it answered a
+minute in a row; on a Mac whose power log wherdr reads, a *DarkWake*
+(maintenance, Power Nap) never counts, only a full *Wake*. Until then it shows
+*Connecting…* and nothing starts or resumes there. Every drop of one machine
+joins its one open incident, so the coordinator gets one wake: once the
+machine is back, or once if it stays away.
 
 Each one is recorded as an **incident**, per machine: when, the cause, the
 facts used, the tasks and agents hit. The task waits with the cause (*The
@@ -2213,8 +2654,9 @@ Once the cause is gone, the engine resumes it by itself, every minute:
   its card meanwhile *Waiting for login*;
 - **how**: its worker starts again in its worktree. A Claude worker takes its
   conversation up again (`--resume`, the conversation it was last in: after a
-  `/clear` or `/resume`, the one it moved to, else the one it started with) with
-  *You were interrupted (…): check git status and continue*; Codex, omp, or a
+  `/clear` or `/resume`, the one it moved to, else the one it started with), and an
+  omp worker its recorded session, with
+  *You were interrupted (…): check git status and continue*; Codex, or a
   conversation that cannot be resumed, gets a new agent that reads its
   instructions with a handover note saying the same. A task stopped at the
   review gets its reviewer again. After a login incident, the restarted agent
@@ -2236,7 +2678,13 @@ Once the cause is gone, the engine resumes it by itself, every minute:
   minute, never a second worker on the task;
 - **once in a row**: stopped again for the same cause within an hour of the
   engine's resume, it is not resumed again: the incident's wake says so, and
-  the task waits in Your turn until it is started again.
+  the task waits in Your turn until it is started again. A task stopped again
+  on its **login** says so in Tasks to review (*Stopped: its login expired on
+  host-b again, right after wherdr restarted it*) with **Start again** (the
+  task's Continue: its stuck agent ends, a new one goes on where it stopped);
+  *I logged in* on Home's login notice restarts it too, with every task of
+  that account and machine stopped on its login, never one stopped for another
+  cause. The notice goes once they all run again.
 
 Its Log says *resumed after incident …*, and a stall or a step past its time
 limit from the outage leaves Tasks to review once the task works again.
@@ -2259,8 +2707,9 @@ engine's facts:
 - **Needs the user**: a permission, a question, a sign-in, a merge or another
   Your turn.
 
-Each project's coordinator gets its own tasks; the main coordinator (Alfred)
-gets every project's, so he can say what happened for all of them. Both
+Each project's coordinator gets its own tasks (a workspace's coordinator: those
+of its members too, in one wake that names the members hit); the main
+coordinator (Alfred) gets every project's, so he can say what happened for all of them. Both
 follow one rule: **never state a cause they did not read**. Before explaining
 a stop they run `wherdr pm incidents`, `wherdr pm autopilot show` and
 `wherdr pm read <task>`; when those facts do not decide, they say the cause is
@@ -2272,7 +2721,15 @@ A task's worker and reviewer keep their temporary files in the task's
 worktree, in `.wherdr-tmp` (`~/.wherdr/pm/worktrees/<task>/.wherdr-tmp`), not
 in the machine's `/tmp`, which is often small and shared by every agent:
 wherdr sets `TMPDIR`, `CLAUDE_CODE_TMPDIR` and `NODE_COMPILE_CACHE` to it for
-Claude Code and Codex alike. git ignores the folder (through the repository's
+every agent program. `TMPDIR` names it by a short link, `~/.wherdr/t/<id>` (in
+`/tmp/wherdr-<id>/` when the home folder's path is long): programs make sockets
+under it, and a socket's path is limited to about 100 bytes (Chrome stops at
+its start beyond that). When something else already sits at `<id>`, the link is
+`<id>-2`, then `<id>-3`; a task started again or resumed keeps the one it had.
+When none can be made, the agent still starts, with the folder's own path as
+`TMPDIR`, and the task's log says why (headless Chrome may then not start). The
+link goes with the worktree. Claude, OpenCode and Gemini are given the link as an
+allowed folder, so writing there asks nothing more than in the worktree. git ignores the folder (through the repository's
 `.git/info/exclude`), so it is never committed and never keeps a worktree from
 being removed. It goes with the worktree when the task ends (done, archived);
 it stays when wherdr ends idle agents, for the ones started again later.
@@ -2366,10 +2823,10 @@ first asks, in a small dialog, saying the agent was closed at 12:43 to free
 memory on its machine and that its conversation comes back as it was.
 *Reopen* starts the worker again in its worktree with its conversation taken
 up again and no message sent to it, so it costs no model turn until you write
-to it as before; *Cancel* leaves it closed. Claude and Codex workers get their
-conversation back (Codex's is found in its machine's Codex sessions); omp
-workers have no conversation wherdr can take up again, so a new one starts and
-reads the handover, as does a Codex worker whose conversation is not found.
+to it as before; *Cancel* leaves it closed. Claude, omp and Codex workers get
+their conversation back (omp's from its recorded session, Codex's found in its
+machine's Codex sessions); when it is not found, a new one starts and reads the
+handover.
 
 The same goes when you answer and the task moves on: a review decision (*pass*,
 say), *Send back*, *Try again* or a merge you confirm hands the next step to
@@ -2379,7 +2836,7 @@ wherdr also watches every task under way: when the agent that holds its
 current step has not been running for 3 minutes (released, ended on its own,
 gone in a wherdr restart, or a start herdr-core never confirmed: found by its
 labels after a minute, else counted gone), wherdr starts it again in its worktree, with a
-note on where the work stands, and the log says so. When it cannot, the card's
+note on where the work stands (an omp worker in its same conversation), and the log says so. When it cannot, the card's
 status says why (*Waits for its machine (offline)*, *Waits for its machine
 (paused)*, no room on the machine), wherdr tries again every 3 minutes, and at
 the second failure the project's coordinator is woken once (its autopilot on).

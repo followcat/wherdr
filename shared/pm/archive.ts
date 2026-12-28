@@ -17,9 +17,9 @@ export function doneAt(t: Task): number {
   return Math.max(mark, t.unarchived ?? 0)
 }
 
-// Done, not archived yet, done for longer than the project's delay.
+// Done, not archived yet, done for longer than the project's delay; never while it waits for the user's Seen (unseen).
 export const archiveDue = (t: Task, days: number, now: number) =>
-  !!t.step?.done && !t.archived && days > 0 && now - doneAt(t) >= days * DAY
+  !!t.step?.done && !t.step.unseen && !t.archived && days > 0 && now - doneAt(t) >= days * DAY
 
 export const archivedText = (days: number) => `archived after ${days} day${days > 1 ? 's' : ''} done`
 

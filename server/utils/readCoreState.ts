@@ -7,6 +7,7 @@ import type { CoreInventory, CoreTerminal } from '../../shared/coreInventory'
 import { liveTerminals } from '../../shared/coreEvents'
 import type { HerdrState } from '../../shared/types'
 import { localMachineLabel } from './machines'
+import { noteReach, notBack, sleptRecently } from './pmIncidents'
 
 // Terminals come from the events session once it holds a snapshot (else one terminal.list).
 // Core does not push machine or document changes except `doc`: those are read again
@@ -38,8 +39,16 @@ export async function readCoreState(previous: HerdrState): Promise<HerdrState> {
       const docs = await readCoreDocs((method, params) => coreCall(endpoint, method, params), machines)
       if (gen !== generation) return readCoreState(previous)
       cache = { at: Date.now(), machines, docs }
+      noteReach({ machines }, cache.at)
     }
-    return coreState(terminals, cache.machines, cache.docs, localMachineLabel())
+    const state = coreState(terminals, cache.machines, cache.docs, localMachineLabel())
+    // Back from a time away only after a minute in a row (a DarkWake never): connecting till then, so
+    // nothing starts or resumes there (WHR-863). Slept while agents worked: the machine sheet's hint.
+    return { ...state, machines: state.machines?.map((m) => {
+      if (m.local) return m
+      const slept = sleptRecently(m.label), wait = m.status === 'online' && notBack(m.label)
+      return { ...m, ...(wait ? { status: 'connecting' as const, error: 'Answering again: counted back after a minute in a row' } : {}), ...(slept ? { slept } : {}) }
+    }) }
   } catch {
     return { ...previous, ok: false, ready: true, error: 'Cannot read herdr-core inventory', errorKind: undefined,
       machines: previous.machines?.map(m => ({ ...m, status: 'offline' })) }

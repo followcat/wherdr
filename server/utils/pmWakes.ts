@@ -3,7 +3,8 @@
 // interval and fixed times with the health lines, skipped when there is nothing
 // to report and nothing to do, nothing it could act on changed, or the worker's account is ahead of its pace) into
 // the persisted queue, then each coordinator's queue ticks (shared/pm/wakes.ts): delivery once it is idle, off a usage limit, and the user is quiet, the
-// end of an open wake, a missed ack tried again, then a push to the user.
+// end of an open wake, a missed ack tried again, then a push to the user. A stopped
+// coordinator is started for its wake, and stopped again after it, when the user chose so (pmCoordinatorRest.ts).
 import { randomUUID } from 'node:crypto'
 import { MAIN, coordinatorBy, coordinatorWake } from '../../shared/pm/coordinator'
 import { LOOK_REASON, SKIP_WHY, quietEvents, autopilotEvents, bump, inHours, routinesDue, scheduledWake, sentence, skippedWake, today } from '../../shared/pm/autopilot'
@@ -11,7 +12,8 @@ import { projectPace } from './pmPace'
 import { currentStep, durationMs, pauseClock, recheckNews } from '../../shared/pm/steps'
 import { clockStops } from '../../shared/pm/blocked'
 import { taskPlan } from '../../shared/pm/run'
-import { addSkip, enqueue, tickWakes, wakesFor, wakeText, type CoordStatus, type Wake, type WakeSkip } from '../../shared/pm/wakes'
+import { taskRun } from '../../shared/pm/attempts'
+import { addSkip, enqueue, tickWakes, wakesFor, wakeText, type CoordStatus, type WakeFrom, type WakeSkip } from '../../shared/pm/wakes'
 import { healthRepeats, healthSummary, oneSchedule } from '../../shared/pm/health'
 import { adoptedSince } from '../../shared/pm/workspaceAdopt'
 import { allowedMachines, type Project } from '../../shared/pm/project'
@@ -20,6 +22,7 @@ import type { Template } from '../../shared/pm/workflow'
 import type { CoreAdminDeps } from './coreCreate'
 import type { PmStore } from './pmStore'
 import { noteTurn } from './coordinatorTurn'
+import { hearsWakes, isGone, noteStopped, restCoordinators, startForWake } from './pmCoordinatorRest'
 import { pushSend } from './push'
 import { projectNotificationAllowed } from './notificationRules'
 import { HerdrError } from './herdr'
@@ -37,7 +40,7 @@ export const holdWakesOnLimit = (fn: typeof limitHeld) => { limitHeld = fn }
 const newId = () => randomUUID().replace(/-/g, '').slice(0, 8)
 
 const pushNotify = async (title: string, body: string, project: string) =>
-  await projectNotificationAllowed(project) ? pushSend({ title, body, tag: `pm-wake-${project}`, url: '/#/board' }) : 0
+  await projectNotificationAllowed(project, 'stuck') ? pushSend({ title, body, tag: `pm-wake-${project}`, url: '/#/board' }) : 0
 
 // What herdr-core says of the coordinator's terminal; null: unknown this tick.
 async function statusOf(deps: WakeDeps, terminal: string | undefined): Promise<CoordStatus | null> {
@@ -47,7 +50,7 @@ async function statusOf(deps: WakeDeps, terminal: string | undefined): Promise<C
     if (st?.state === 'finished') return 'gone'
     const s = typeof st?.status === 'string' ? st.status : st?.status?.state
     return s === 'idle' || s === 'done' ? 'idle' : 'working'
-  } catch (e) { return /not.?found|unknown terminal/i.test(`${(e as { kind?: string }).kind} ${(e as Error).message}`) ? 'gone' : null }
+  } catch (e) { return isGone(e) ? 'gone' : null }
 }
 
 // The project's machines online with no agent at work, by name: the health lines'.
@@ -62,12 +65,12 @@ const idleMachines = (deps: WakeDeps, p: Project, runs: Run[]) => {
 // Reasons of this tick, per project.
 async function gather(deps: WakeDeps, now: number) {
   const { store } = deps
-  // One entry per project and source: a step check is its own wake, per task and step.
-  const reasons: { key: string, reasons: string[], from: Pick<Wake, 'kind' | 'about' | 'scheduled'> }[] = []
-  const add = (key: string, r: string[], from: Pick<Wake, 'kind' | 'about' | 'scheduled'> = { kind: 'autopilot' }) => {
+  // One entry per coordinator, source and project they are about: a step check is its own wake, per task and step.
+  const reasons: { key: string, about: string, reasons: string[], from: WakeFrom }[] = []
+  const add = (key: string, r: string[], from: Omit<WakeFrom, 'projects'>, about = key) => {
     if (!r.length) return
-    const e = reasons.find(x => x.key === key && x.from.kind === from.kind && x.from.about === from.about)
-    if (!e) return void reasons.push({ key, reasons: [...r], from })
+    const e = reasons.find(x => x.key === key && x.about === about && x.from.kind === from.kind && x.from.about === from.about)
+    if (!e) return void reasons.push({ key, about, reasons: [...r], from: { ...from, projects: [about] } })
     e.from = { ...e.from, ...from }
     e.reasons.push(...r)
   }
@@ -79,7 +82,7 @@ async function gather(deps: WakeDeps, now: number) {
     if (!task.step?.started || task.step.done || !t) continue
     const plan = taskPlan(t, task, projects.find(p => p.key === task.project))
     // Its holder cannot work (machine offline, an incident, no room): the step's clock stops.
-    const run = runs.filter(r => r.task === task.id && r.state !== 'ended').sort((a, b) => b.startedAt - a.startedAt)[0]
+    const run = taskRun(runs.filter(r => r.state !== 'ended'), task)
     const m = run && deps.machines().find(x => x.key === run.machine)
     // News on the task (its log, its CI, the user's message to the coordinator) resets the recheck's backoff.
     // A member's task: its workspace's coordinator.
@@ -89,15 +92,15 @@ async function gather(deps: WakeDeps, now: number) {
     const stepped = recheckNews(plan, pauseClock(task.step, clockStops(task, !!m && !m.local && m.status !== 'online'), now), news, now)
     const w = coordinatorWake(plan, stepped, now)
     if (JSON.stringify(w.state) === JSON.stringify(task.step)) continue
-    // No coordinator: the tick still counts (timeouts), the step start stays to announce.
-    const has = !!coord?.terminal
+    // No coordinator to hear it: the tick still counts (timeouts), the step start stays to announce.
+    const has = await hearsWakes(store, ck, task.project)
     // Saved on the task as it is now: a step the user moved since this tick's
     // read (approved, done) is kept, and this tick's news for it dropped.
     const step0 = JSON.stringify(task.step)
     const saved = await store.updateTask(task.id, cur => JSON.stringify(cur.step) === step0 ? { ...cur, step: has ? w.state : { ...w.state, told: task.step!.told } } : null)
     if (!saved) continue
     const step = currentStep(plan, task.step)
-    if (has) add(ck, w.texts.map(x => `${task.id} (${task.title}): ${x}`), { kind: 'step', about: `${task.id} (${step?.id ?? 'step'})` })
+    if (has) add(ck, w.texts.map(x => `${task.id} (${task.title}): ${x}`), { kind: 'step', about: `${task.id} (${step?.id ?? 'step'})` }, task.project)
   }
   // The main coordinator (Alfred) has no autopilot: one saved before is turned off.
   const main = await store.coordinator(MAIN)
@@ -107,24 +110,25 @@ async function gather(deps: WakeDeps, now: number) {
     let c = await store.coordinator(p.key)
     if (!c) continue
     // Routine events off by default: an autopilot saved with the old default events drops them, once.
-    if (!c.quiet) await store.saveCoordinator(c = { ...c, quiet: true, ...(c.autopilot ? { autopilot: quietEvents(c.autopilot) } : {}) })
+    if (!c.quiet) c = await store.updateCoordinator(p.key, f => f && { ...f, quiet: true, ...(f.autopilot ? { autopilot: quietEvents(f.autopilot) } : {}) }) ?? c
     // The health check's own interval joins Every, once (oneSchedule).
     // Its first interval counts from the last health check.
-    if (!c.oneWake) await store.saveCoordinator(c = { ...c, oneWake: true, ranAt: c.ranAt ?? c.health?.at ?? now, ...(c.autopilot ? { autopilot: oneSchedule(c.autopilot) } : {}) })
+    if (!c.oneWake) c = await store.updateCoordinator(p.key, f => f && { ...f, oneWake: true, ranAt: f.ranAt ?? f.health?.at ?? now, ...(f.autopilot ? { autopilot: oneSchedule(f.autopilot) } : {}) }) ?? c
     // A workspace's: its members' tasks too (their events, health lines and limits).
     const held = handledBy(p.key, projects), ap = c.autopilot, mine = tasks.filter(x => held.some(y => y.key === x.project))
     const ev = autopilotEvents(ap ?? { on: false, goal: '', events: [], perDay: 0, atOnce: 0 }, mine, c.seen ?? {}, { key: p.key, by: coordinatorBy(p.key) })
-    const on = !!ap?.on && !!c.terminal && inHours(ap.hours, new Date(now))
+    // Its schedule is its own; an event, its task's project's (a member may have its own choice).
+    const hears = await hearsWakes(store, p.key), awake = !!ap?.on && inHours(ap.hours, new Date(now)), on = awake && hears
     // The first look only notes where tasks stand. Each wake not sent is noted (autopilot show).
     const skips: WakeSkip[] = []
-    if (on && c.seen) {
-      add(p.key, ev.reasons)
-      skips.push(...ev.skipped.map(why => ({ at: now, what: 'question' as const, why })))
+    if (awake && c.seen) {
+      for (const [i, r] of ev.reasons.entries()) if (hears || await hearsWakes(store, p.key, ev.projects[i])) add(p.key, [r], { kind: 'autopilot' }, ev.projects[i])
+      if (hears) skips.push(...ev.skipped.map(why => ({ at: now, what: 'question' as const, why })))
     }
     const due = on && ap!.every && now - (c.ranAt ?? 0) >= durationMs(ap!.every)
     // Routines: a slot missed while the coordinator was not running wakes it once.
     const ran = { ...(c.atRan ? { at: c.atRan } : {}), ...c.routineRan }
-    const routines = c.terminal ? routinesDue(ap, ran, now) : { wake: [], ran }
+    const routines = hears ? routinesDue(ap, ran, now) : { wake: [], ran }
     const ranChanged = JSON.stringify(routines.ran) !== JSON.stringify(c.routineRan ?? {})
     const goal = `Your goal: ${sentence(ap?.goal || '(none set)')} Run \`wherdr pm autopilot show\` for what is left of today's limits.`
     // The health lines since the last slot: the first look only notes where
@@ -148,13 +152,14 @@ async function gather(deps: WakeDeps, now: number) {
     const sent = ((kind && !skip) || routineSent) && lines.length ? { lines, at: now } : c.health?.sent
     const health = on && (!c.health || slot) ? { health: { at: now, seen: ev.seen, ...(sent ? { sent } : {}) } } : !on && c.health ? { health: undefined } : null
     const woke = reasons.some(x => x.key === p.key)
-    const noted = skips.reduce<WakeSkip[] | undefined>((list, x) => addSkip(list, x) ?? list, c.skips)
-    if (due || ranChanged || woke || health || noted !== c.skips || JSON.stringify(ev.seen) !== JSON.stringify(c.seen ?? null)) {
-      await store.saveCoordinator({
-        ...c, seen: ev.seen, ...(due ? { ranAt: now } : {}), ...(ranChanged ? { routineRan: routines.ran, atRan: undefined } : {}), ...health,
+    const noted = (old: WakeSkip[] | undefined) => skips.reduce((list, x) => addSkip(list, x) ?? list, old)
+    if (due || ranChanged || woke || health || noted(c.skips) !== c.skips || JSON.stringify(ev.seen) !== JSON.stringify(c.seen ?? null)) {
+      // On the record as it is now: the user may have stopped it or written to it since this read.
+      await store.updateCoordinator(p.key, f => f && {
+        ...f, seen: ev.seen, ...(due ? { ranAt: now } : {}), ...(ranChanged ? { routineRan: routines.ran, atRan: undefined } : {}), ...health,
         ...(woke ? { woke: { at: now, seen: ev.seen } } : {}),
-        ...(skip ? { skipped: bump(c.skipped, now) } : {}),
-        ...(noted !== c.skips ? { skips: noted } : {}),
+        ...(skip ? { skipped: bump(f.skipped, now) } : {}),
+        ...(skips.length ? { skips: noted(f.skips) } : {}),
       })
     }
   }
@@ -166,7 +171,7 @@ async function gather(deps: WakeDeps, now: number) {
 // whatever wake is still open.
 export async function runNow(deps: WakeDeps, key: string, now = Date.now()) {
   const c = await deps.store.coordinator(key)
-  if (!c?.terminal) throw new HerdrError('not_found', 'The coordinator is not running: start it first')
+  if (!c || !(await hearsWakes(deps.store, key))) throw new HerdrError('not_found', 'The coordinator is not running: start it first')
   const goal = c.autopilot?.goal ? ` Your goal: ${sentence(c.autopilot.goal)}` : ''
   const w = enqueue(await deps.store.wakes(), key, [`The user asked you to run now.${goal}`], now, newId(), true)
   await deps.store.saveWakes([w])
@@ -176,18 +181,27 @@ export async function runNow(deps: WakeDeps, key: string, now = Date.now()) {
 export async function wakeTick(deps: WakeDeps, now = Date.now()) {
   const { store } = deps
   if (!(await store.enabled())) return []
+  await noteStopped(deps, now)
   const reasons = await gather(deps, now)
-  let queue = await store.wakes()
-  const fresh = reasons.map(r => enqueue(queue, r.key, r.reasons, now, newId(), false, r.from))
-  if (fresh.length) { await store.saveWakes(fresh); queue = await store.wakes() }
+  // Those of several projects join one wake: each reads the queue the one before left.
+  const queue = new Map((await store.wakes()).map(w => [w.id, w])), fresh = new Set<string>()
+  for (const r of reasons) {
+    const w = enqueue([...queue.values()], r.key, r.reasons, now, newId(), false, r.from)
+    queue.set(w.id, w)
+    fresh.add(w.id)
+  }
+  if (fresh.size) await store.saveWakes([...fresh].map(id => queue.get(id)!))
   const sent: string[] = [], projects = await store.projects()
   const shown = (k: string) => { const p = projectOf(projects, k); return p ? shownKey(p) : k }
-  for (const key of new Set(queue.filter(w => !w.ackedAt && w.ended !== 'unanswered' && w.ended !== 'merged').map(w => w.coordinator))) {
+  for (const key of new Set((await store.wakes()).filter(w => !w.ackedAt && w.ended !== 'unanswered' && w.ended !== 'merged').map(w => w.coordinator))) {
     const c = await store.coordinator(key)
     // A message being typed into it now (the user's, see terminalTurns.ts): not
     // idle, so the wake is not queued behind it and taken by Claude in the same turn.
     const status = c?.terminal && typingInto(c.terminal) ? 'working' : await statusOf(deps, c?.terminal)
     if (!status) continue
+    if (status === 'gone' && c && await startForWake(deps, c, now)) continue
+    // Read now: a start (another coordinator's, or its own that failed) takes a while, and reasons join meanwhile.
+    const queue = await store.wakes()
     // Webhook wakes follow the pace: read only when one waits.
     const hooked = queue.some(w => w.coordinator === key && w.kind === 'webhook' && w.deliveredAt === undefined && !w.ended)
     const paced = hooked && (await projectPace(store, key, undefined, now).catch(() => undefined))?.verdict.go === false
@@ -213,6 +227,7 @@ export async function wakeTick(deps: WakeDeps, now = Date.now()) {
     if (r.deliver && r.changed.some(w => w.id === r.deliver!.id && w.deliveredAt)) sent.push(key)
     if (r.notify) await (deps.notify ?? pushNotify)(`${shown(key)}: the coordinator is not answering`, showIds(projects, `Wake ${r.notify.id} got no ack after two tries: ${r.notify.reasons[0]?.slice(0, 120) ?? ''}`), key).catch(() => {})
   }
+  await restCoordinators(deps, now)
   return sent
 }
 
@@ -223,7 +238,8 @@ export async function wakeCoordinators(deps: { store: PmStore }, task: Pick<Task
   const own = coordinatorKey(task.project, projects), member = own !== task.project
   const shownId = showIds(projects, task.id), text = member && !showIds(projects, why).startsWith(shownId) ? `${task.id}: ${why}` : why
   const coords = new Map([[own, await store.coordinator(own)], [MAIN, await store.coordinator(MAIN)]])
-  const keys = wakesFor([own, MAIN], k => coords.get(k) ?? undefined, now)
-  for (const key of keys) await store.saveWakes([enqueue(await store.wakes(), key, [text], now, randomUUID().replace(/-/g, '').slice(0, 8), false, { kind: 'engine' })])
+  const hears = await hearsWakes(store, own, task.project)
+  const keys = wakesFor([own, MAIN], (k) => { const c = coords.get(k); return c ? { ...c, hears: k === own && hears } : undefined }, now)
+  for (const key of keys) await store.saveWakes([enqueue(await store.wakes(), key, [text], now, newId(), false, { kind: 'engine', ...(key === own ? { projects: [task.project] } : {}) })])
   return keys.map(k => (k === MAIN ? 'the main coordinator' : member ? 'the workspace\'s coordinator' : 'the project\'s coordinator'))
 }

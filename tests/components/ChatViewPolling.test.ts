@@ -96,6 +96,26 @@ describe('conversation polling', () => {
     } finally { w.unmount() }
   })
 
+  // WHR-867: the reply often lands in the transcript just after the read the
+  // turn's end starts; it showed only at the next idle read, 6 s later.
+  it('reads once more a second after a turn ends', async () => {
+    const { w, push } = await mountIdle()
+    vi.useFakeTimers()
+    try {
+      await push({ ...idle, status: 'working' })
+      await settle()
+      reads = 0
+      await push({ ...idle })
+      await settle()
+      expect(reads).toBe(1)
+      await vi.advanceTimersByTimeAsync(1000)
+      await settle()
+      expect(reads).toBe(2)
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(reads).toBe(2)
+    } finally { w.unmount() }
+  })
+
   it('does not re-read on a push that leaves status and preview as they were', async () => {
     const { w, push } = await mountIdle()
     vi.useFakeTimers()

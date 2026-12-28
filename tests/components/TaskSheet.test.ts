@@ -1,10 +1,11 @@
 import { expect, it, vi } from 'vitest'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
+import TaskMove from '~/components/TaskMove.vue'
 import TaskSheet from '~/components/TaskSheet.vue'
 import { menuState } from '~/composables/useUi'
 import { initialState, planSteps, type StepState } from '#shared/pm/steps'
 import { company, wherdr } from '#shared/pm/examples'
-import { readBody } from 'h3'
+import { readBody, setResponseStatus } from 'h3'
 import { cardOf, linkLabel, mainLink, type Card } from '#shared/pm/board'
 import type { Task } from '#shared/pm/run'
 import { AGENT_ENDED } from '#shared/pm/release'
@@ -108,7 +109,7 @@ it('a step the user ends is sent back with a note too', async () => {
   const w = await mountSuspended(TaskSheet, { props: { card: cases.find(c => c[2] === 'step')![1] }, global: { stubs } })
   await w.get('textarea[data-testid="todo-back-note"]').setValue('Deploy to staging first')
   await w.get('[data-testid="todo-back"]').trigger('submit')
-  await vi.waitFor(() => expect(sentBack).toEqual({ id: 'WHR-1', note: 'Deploy to staging first' }))
+  await vi.waitFor(() => expect(sentBack).toEqual({ id: 'WHR-1', note: 'Deploy to staging first', seen: expect.any(String) }))
   backGo()
   await vi.waitFor(() => expect(w.get('[data-testid="todo-back-send"]').text()).toBe('Sent back'))
   w.unmount()
@@ -137,7 +138,7 @@ it('a visual merge is sent back with a note: Send back alone loads until the ser
   // At once, before the server answered: loading and disabled; the step's button disabled, not loading.
   expect([send().html().includes('animate-spin'), send().attributes('disabled')]).toEqual([true, ''])
   expect([w.get('[data-testid="step-user"]').html().includes('animate-spin'), w.get('[data-testid="step-user"]').attributes('disabled')]).toEqual([false, ''])
-  await vi.waitFor(() => expect(sentBack).toEqual({ id: 'WHR-1', note: 'The button is cut on the phone' }))
+  await vi.waitFor(() => expect(sentBack).toEqual({ id: 'WHR-1', note: 'The button is cut on the phone', seen: expect.any(String) }))
   backGo()
   await vi.waitFor(() => expect(send().text()).toBe('Sent back'))
   expect([send().classes().includes('confirmed'), send().html().includes('animate-spin')]).toEqual([true, false])
@@ -396,6 +397,71 @@ it('the header: the step\'s button first, Stop only while the step\'s agent runs
   expect(w.find('[data-testid="task-stop"]').exists()).toBe(false)
   await w.setProps({ card: { ...merge, terminal: 'core-1' } })
   expect(w.find('[data-testid="task-stop"]').exists()).toBe(true)
+  w.unmount()
+})
+
+let moveBody: unknown, moveAnswer = { error: 'machine-b is not ready: no clone', code: 'refused' }
+registerEndpoint('/api/pm/task-move', { method: 'POST', handler: async (e) => {
+  moveBody = await readBody(e)
+  setResponseStatus(e, 409)
+  return moveAnswer
+} })
+
+it('Move to…: only with card.move, disabled with its reason, says what becomes of the conversation before it posts, shows the refusal', async () => {
+  const w = await mountSuspended(TaskSheet, { props: { card: { ...card, yourTurn: undefined, userLabel: undefined } }, global: { stubs } })
+  expect(w.find('[data-testid="task-more"]').exists()).toBe(false)
+  const move = { from: 'host-a', to: [{ key: 'b', label: 'machine-b', online: true }, { key: 'c', label: 'machine-c', online: false }] }
+  const openMenu = async () => {
+    await w.get('[data-testid="task-more"] button').trigger('click')
+    return menuState.items.find(i => i.label === 'Move to…')!
+  }
+  await w.setProps({ card: { ...w.props('card'), move: { ...move, refused: 'WHR-1 waits for you', failed: 'push: rejected' } } })
+  expect(await openMenu()).toMatchObject({ disabled: true, desc: 'WHR-1 waits for you' })
+  expect(w.get('[data-testid="task-move-failed"]').text()).toBe('The last move failed: push: rejected')
+  await w.setProps({ card: { ...w.props('card'), move } })
+  expect(w.find('[data-testid="task-move-failed"]').exists()).toBe(false)
+  ;(await openMenu()).run!()
+  await vi.waitFor(() => expect(w.find('[data-testid="task-move-talk"]').exists()).toBe(true))
+  expect(w.find('[data-testid="task-move-warning"]').exists()).toBe(false)
+  await w.setProps({ card: { ...w.props('card'), move: { ...move, fresh: true } } })
+  expect(w.get('[data-testid="task-move-warning"]').text()).toContain('The conversation does not go across')
+  expect(w.get('[data-machine="c"]').attributes('disabled')).toBeDefined()
+  expect(w.get('[data-machine="b"]').attributes('aria-pressed')).toBe('true')
+  expect(moveBody).toBeUndefined()
+  await w.get('[data-testid="task-move-confirm"]').trigger('submit')
+  await vi.waitFor(() => expect(w.get('[data-testid="task-move-error"]').text()).toContain('machine-b is not ready: no clone'))
+  expect(moveBody).toEqual({ id: 'WHR-1', machine: 'b', talk: false })
+  // The board now knows it too: the reason is said once.
+  await w.setProps({ card: { ...w.props('card'), move: { ...move, to: [{ ...move.to[0]!, unready: 'no clone' }] } } })
+  expect(w.get('[data-machine="b"]').text()).toBe('machine-bNot ready')
+  w.unmount()
+})
+
+it('Move to…: the machine picked is never swapped for another; a conversation that cannot go across is asked about', async () => {
+  const to = (b: boolean, c: boolean) => ({ from: 'host-a', to: [{ key: 'b', label: 'machine-b', online: b }, { key: 'c', label: 'machine-c', online: c }] })
+  const w = await mountSuspended(TaskMove, { props: { card: { ...card, move: to(true, true) } } })
+  await w.get('[data-machine="b"]').trigger('click')
+  await w.setProps({ card: { ...card, move: to(false, true) } })
+  expect(w.get('[data-testid="task-move-yes"]').attributes('disabled')).toBeDefined()
+  moveBody = undefined
+  await w.get('[data-testid="task-move-confirm"]').trigger('submit')
+  expect(moveBody).toBeUndefined()
+  await w.setProps({ card: { ...card, move: to(true, true) } })
+  moveAnswer = { error: 'Its conversation cannot go across: gone', code: 'conversation_stays' }
+  await w.get('[data-testid="task-move-confirm"]').trigger('submit')
+  await vi.waitFor(() => expect(w.find('[data-testid="task-move-warning"]').exists()).toBe(true))
+  expect(moveBody).toEqual({ id: 'WHR-1', machine: 'b', talk: true })
+  await w.get('[data-testid="task-move-confirm"]').trigger('submit')
+  await vi.waitFor(() => expect(moveBody).toEqual({ id: 'WHR-1', machine: 'b', talk: false }))
+  w.unmount()
+})
+
+it('Move to…: only a stopped task says that the move starts it again', async () => {
+  const move = { from: 'host-a', to: [{ key: 'b', label: 'machine-b', online: true }] }
+  const w = await mountSuspended(TaskMove, { props: { card: { ...card, move } } })
+  expect(w.text()).not.toContain('starts it again')
+  await w.setProps({ card: { ...card, move, stopped: { by: 'user', why: 'later', at: 1 } } })
+  expect(w.text()).toContain('This task is stopped: moving it starts it again on the new machine.')
   w.unmount()
 })
 

@@ -138,4 +138,21 @@ it('resolves the database path as OpenCode does', () => {
   expect(opencodeDbPath({ XDG_DATA_HOME: '/data' }, '/home/user')).toBe('/data/opencode/opencode.db')
   expect(opencodeDbPath({ OPENCODE_DB: '/db/x.db' }, '/home/user')).toBe('/db/x.db')
   expect(opencodeDbPath({ OPENCODE_DB: 'x.db' }, '/home/user')).toBe('/home/user/.local/share/opencode/x.db')
+  // Kilo 7.11.3 (packages/core/src/database/database.ts): its own folder, file and variable.
+  expect(opencodeDbPath({ OPENCODE_DB: '/db/x.db' }, '/home/user', 'kilo')).toBe('/home/user/.local/share/kilo/kilo.db')
+  expect(opencodeDbPath({ KILO_DB: 'x.db' }, '/home/user', 'kilo')).toBe('/home/user/.local/share/kilo/x.db')
+})
+
+// Kilo's terminal title (terminal-title.ts): `Kilo CLI | <title>`, cut to 37 plus "...", maybe after a status icon.
+it('reads a Kilo terminal title as OpenCode\'s', async () => {
+  const long = 'Explain the build pipeline of this repository in detail'
+  const select = fixture([...NOISE,
+    { id: 'ses_a', title: long, created: START + 4000 },
+    { id: 'ses_b', title: 'New session - 2027-01-15T08:00:05.000Z', created: START + 5000 },
+  ])
+  const kilo = (title: string) => term({ argv: ['.kilo'], title })
+  expect(await opencodeSession(kilo(`Kilo CLI | ${long.slice(0, 37)}...`), select)).toBe('ses_a')
+  expect(await opencodeSession(kilo(`◔ Kilo CLI | ${long.slice(0, 37)}...`), select)).toBe('ses_a')
+  expect(await opencodeSession(kilo('✅ Kilo CLI'), select)).toBe('ses_b')
+  expect(await opencodeSession(kilo('Kilo CLI | Something else'), select)).toBeNull()
 })

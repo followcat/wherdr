@@ -92,7 +92,7 @@ describe('webhook endpoint', () => {
     const sent: string[] = [], now = Date.now()
     const call = async (m: string, p: { text: string }) => { if (m === 'terminal.send') sent.push(p.text); return m === 'terminal.get' ? { status: 'idle' } : {} }
     await store.saveWakes([{ id: 'w1', coordinator: 'AA', kind: 'webhook', about: 'H', reasons: ['a\x1b[201~b\rc\x03'], createdAt: now, tries: 0 }])
-    await wakeTick({ store, call, machines: () => [] } as never, now + 120_000)
+    await wakeTick({ store, call, machines: () => [], panes: () => [] } as never, now + 120_000)
     expect(sent).toHaveLength(1)
     expect(sent[0]).toContain('a[201~bc')
     expect(sent[0]).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/)

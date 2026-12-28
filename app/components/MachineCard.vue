@@ -4,7 +4,7 @@
 // slot); under it the keep-awake line, then the memory line and its settings.
 import type { MachineInfo } from '#shared/types'
 
-const props = defineProps<{ machine: Pick<MachineInfo, 'key' | 'label' | 'local' | 'status' | 'error' | 'needsLogin' | 'lingerOff'>, memory?: MemoryRow, busy?: boolean, editing?: boolean }>()
+const props = defineProps<{ machine: Pick<MachineInfo, 'key' | 'label' | 'local' | 'status' | 'error' | 'needsLogin' | 'lingerOff' | 'slept'>, memory?: MemoryRow, busy?: boolean, editing?: boolean }>()
 const emit = defineEmits<{ edit: [], cancel: [], save: [name: string], forget: [], reconnect: [] }>()
 const STATE: Record<string, string> = { online: 'Connected', connecting: 'Connecting…', offline: 'Offline' }
 // Linger off: `loginctl enable-linger` keeps the user's programs (herdr-core and its
@@ -55,6 +55,7 @@ const time = (r: MemoryRow, field: 'from' | 'to', e: Event) => saveHours(r, { [f
         <span>{{ t('Agents stop when you log out of this machine, task workers included. Run this once on it:') }}</span>
         <span class="linger-cmd"><code class="mono">{{ lingerCmd }}</code><UButton color="neutral" variant="ghost" size="sm" icon="i-lucide-copy" :aria-label="t('Copy command')" data-testid="machine-linger-copy" @click="copyLinger" /></span>
       </div>
+      <small v-if="machine.slept" class="muted" data-testid="machine-slept">{{ t('This Mac slept while agents worked: keep it on power, or run caffeinate -i.') }}</small>
       <MachineAwake :machine-key="machine.key" :online="online" />
     </div>
     <div v-if="memory" class="machine-memory">

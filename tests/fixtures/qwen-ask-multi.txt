@@ -1,0 +1,23 @@
+  > ask me
+  ? AskUserQuestion Ask user 2 questions ←
+
+     Database ✓ ▸ Features ✓  Submit
+
+   Which features do you want?
+
+     [ ] 1. Auth
+            Sign in
+   ❯ [✓] 2. Search
+            Full text
+     [ ] 3. Type something...
+
+
+   ↑/↓: Navigate | ←/→: Switch tabs | Space: Toggle | Enter: Confirm | Esc: Cancel
+
+
+
+
+
+
+
+  ⠏ Waiting for user confirmation...

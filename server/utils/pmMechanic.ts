@@ -4,8 +4,9 @@
 // noted on the task before it runs, so it is never made twice. A move that
 // tries to fix a block counts (shared/pm/selfFix.ts): past its tries, or with
 // nothing left to try, the coordinator is woken once, with what was tried.
+import { opencodeLike } from '../../shared/agentKind'
 import { CODE, PR_BATCH, SCRIPT, errorText, guardAction, limitNote, limitUntil, prBatchQuery, readPrBatch, readPrInfo, taskGuards, type PrInfo, type ShellResult } from '../../shared/pm/actions'
-import { CATCH_UP_TRIES, catchUpGaveUp, ciOf, infraLog, nextMove, prPace, redCiText, type MechFacts, type Move } from '../../shared/pm/mechanic'
+import { CATCH_UP_TRIES, catchUpGaveUp, ciOf, infraLog, nextMove, prPace, redCiText, redOutTurn, type MechFacts, type Move } from '../../shared/pm/mechanic'
 import { FIX_MOVE, blockOf, escalation, fixOf, mayTry, noteFix } from '../../shared/pm/selfFix'
 import { addSkip, wakesFor } from '../../shared/pm/wakes'
 import { MAIN } from '../../shared/pm/coordinator'
@@ -13,7 +14,8 @@ import { inMergeQueue, mergeAfterWake, mergeOrder, ordinal, queueOut } from '../
 import { awaitsHolder } from '../../shared/pm/blocked'
 import { MODEL_REFUSED, modelRefusal } from '../../shared/pm/refusal'
 import { caughtUpSettled, onEvent, reviewedCommit, waitsToMerge, type PlannedStep, type StepEvent } from '../../shared/pm/steps'
-import { LABEL, hookGuards, isLoginPrompt, refusedModelOf, linkedPr, prLink, taskPlan, trustKeys, waitOf, type LabelledTerminal, type Run, type Task } from '../../shared/pm/run'
+import { LABEL, followsPr, hookGuards, isLoginPrompt, refusedModelOf, linkedMerge, linkedPr, prLink, taskPlan, trustKeys, waitOf, type LabelledTerminal, type Run, type Task } from '../../shared/pm/run'
+import { taskRun, taskWorker } from '../../shared/pm/attempts'
 import { PATH_SETUP } from './coreCreate'
 import { HerdrError } from './herdr'
 import { CoreError } from './core'
@@ -35,6 +37,7 @@ import { forgetMemory } from './pmMemory'
 import { samplePeaks } from './pmPeaks'
 import { releaseIdle, reviveWorker } from './pmRelease'
 import { resumeParked } from './pmPark'
+import { noteSessions } from './pmSession'
 import { watchAgents } from './pmWatchdog'
 import { startFileWaits, syncFiles } from './pmFiles'
 import { agentBack, agentWaits, fixWatch, handToAgent, handedWatch, MACHINE_OFFLINE, MACHINE_PAUSED, retriesAction, roomWakeDue, type WorkerNow } from '../../shared/pm/release'
@@ -103,7 +106,7 @@ export async function syncWaits(deps: PmLaunchDeps) {
     if (task.state === 'waiting' && task.waitKind === 'question' && kind === 'question' && asked && !task.question) { await set({ question: asked.full, replied: undefined }); continue }
     // An OpenCode wherdr started: the id of the permission request shown, for the one-tap answer
     // (pmPermission); another one asked since then, the wait shows that one.
-    const api = kind === 'permission' && run!.program === 'opencode' ? opencodeAt(run!.terminal) : undefined
+    const api = kind === 'permission' && opencodeLike(run!.program) ? opencodeAt(run!.terminal) : undefined
     const shown = api ? (await opencodePending(api))?.identity?.slice(OPENCODE_ASK.length) : undefined
     if (task.state === 'working' && kind) await set({ state: 'waiting', waiting: (kind === 'permission' && msg) || (asked ? `${WAITS.question}: ${asked.line}` : WAITS[kind]), waitKind: kind, waitAsk: shown, question: asked?.full, waitAt: Date.now(), ...(asked ? { replied: undefined } : {}) })
     else if (task.state === 'waiting' && task.waitKind === 'permission' && shown && shown !== task.waitAsk) await set({ waiting: msg || WAITS.permission, waitAsk: shown })
@@ -321,14 +324,15 @@ async function noteHandedWork(deps: PmLaunchDeps, task: Task, plan: PlannedStep[
   return deps.store.saveTask({ ...fresh, step: { ...step, agent: { ...step.agent!, revived: now } } })
 }
 
-// The user's Start the worker on a merge that waits on it (board.ts mergeStuck):
+// The user's Start the worker on a merge that waits on it (board.ts mergeStuck), or
+// on work handed to it at any step whose worker ended (board.ts workerEnded):
 // the worker, started again in its worktree when it ended, gets the work the
-// engine handed it, else the conflict or the red checks. The merge goes on once it is in.
+// engine handed it, else the conflict or the red checks. The step goes on once it is in.
 export async function startWorkerFor(deps: PmLaunchDeps, id: string, by = 'user'): Promise<Task> {
   const { store } = deps
   const task = await store.task(id), s = task?.step
-  const run = (await store.runs()).filter(r => r.task === id && r.role === 'worker').sort((a, b) => b.startedAt - a.startedAt)[0]
-  if (!s?.started || s.done || !run) throw new HerdrError('not_found', 'The task has no merge waiting on its worker')
+  const run = task && taskWorker(await store.runs(), task)
+  if (!s?.started || s.done || !run) throw new HerdrError('not_found', 'The task has no work waiting on its worker')
   const base = s.catchUp?.base
   const text = s.agent?.text ?? (base
     ? `The PR conflicts with ${base}. Merge origin/${base} into your branch, resolve the conflicts, commit, then stop: the engine pushes it.`
@@ -429,7 +433,7 @@ export async function startNext(deps: PmLaunchDeps, now = Date.now()) {
 export async function noteIdle(deps: PmLaunchDeps, task: Task, plan: PlannedStep[], runs: Run[], now: number): Promise<Task> {
   const open = task.step?.yourTurn?.reason === 'timeout' ? { ...task, step: { ...task.step, yourTurn: undefined } } : task
   const step = awaitsHolder(open, plan) ? plan[task.step!.at] : undefined
-  const holder = step && runs.filter(r => r.task === task.id && r.role === step.holder && r.state !== 'ended' && r.terminal).sort((a, b) => b.startedAt - a.startedAt)[0]
+  const holder = (step?.holder === 'worker' || step?.holder === 'reviewer') && taskRun(runs.filter(r => r.state !== 'ended' && r.terminal), task, step.holder)
   let idle: number | undefined
   if (holder) {
     const st = await deps.call<{ status?: string | { state?: string } }>('terminal.get', { terminal: holder.terminal }, 3000).catch(() => null)
@@ -460,6 +464,7 @@ export async function mechanicTick(deps: PmLaunchDeps, now = Date.now(), doing: 
   const stage = <T>(what: string, fn: () => Promise<T>) => { doing(what); return fn().catch(() => null) }
   await stage('clearFeatures', () => clearFeatures(deps))
   await stage('syncWaits', () => syncWaits(deps))
+  await stage('noteSessions', () => noteSessions(deps))
   await stage('advanceTick', () => advanceTick(deps, now))
   // Before the chain: a resumed task's followers then see it working.
   const resumes = await stage('resumeInterrupted', () => resumeInterrupted(deps, now))
@@ -509,7 +514,7 @@ async function followTask(deps: PmLaunchDeps, task: Task, projects: Project[], r
   const p = projects.find(x => x.key === task.project)
   const t = p ? await store.workflow(p.key) : null
   if (!p || !t) { await noteCannotFollow(store, task, 'its project or workflow is missing'); return }
-  const run = workerOf(runs, task.id)
+  const run = taskWorker(runs, task)
   if (!run) { await noteCannotFollow(store, task, 'it has no worker run'); return }
   const plan = taskPlan(t, task, p)
   // Before the machine is reached: work handed to a worker on a machine gone offline says so.
@@ -522,8 +527,12 @@ async function followTask(deps: PmLaunchDeps, task: Task, projects: Project[], r
   const facts: MechFacts = { task, plan, guards: taskGuards(t, task.type, hookGuards(task)), branch: run.branch, agentBusy: false, now }
   if (task.state === 'waiting' && task.waitKind === 'auth') {
     facts.loggedIn = (await exec(deps, on, `${PATH_SETUP}\n${LOGIN_SCRIPT}`, [run.program]).catch(() => null))?.code === 0
+  } else if (task.step?.noChange) {
+    // Its worker found nothing to change: no PR is its own, none is read.
+    prSeen.delete(task.id)
+    facts.task = task = await noteLimit(store, task, undefined)
   } else if (readsPr(task, plan)) {
-    const r = await readPr(task, run, sh, now)
+    const r = await readPr(task, run, sh, now, linkedMerge(plan, task.step!))
     const info = r.code === 0 ? readPrInfo(r.out) : undefined
     // Its action ran or started while the PR was read: this copy is old, the next tick follows it.
     if (await changed(deps, task)) return
@@ -563,8 +572,8 @@ async function followTask(deps: PmLaunchDeps, task: Task, projects: Project[], r
     if (ci?.red && !facts.agentBusy && !task.mech?.[`rerun:${ci.head}`] && !task.mech?.[`red:${ci.head}`])
       facts.infra = infraLog((await sh(SCRIPT.failedLog, [run.worktree, ci.head]).catch(() => null))?.out ?? '')
   } else if (prLink(task)) {
-    // A PR its worker opened (no PR step): read for its base only, the branch
-    // line's; the one linked, not another PR of the branch. Not found: left as it was.
+    // A PR its worker opened, before its merge step (or with none): read for its base only,
+    // the branch line's; the one linked, not another PR of the branch. Not found: left as it was.
     const link = prLink(task), r = await readPr(task, run, sh, now).catch(() => null)
     // Unreadable: read again next tick.
     const pr = linkedPr(r?.code === 0 ? readPrInfo(r.out)?.prs ?? [] : [], link)
@@ -577,9 +586,8 @@ async function followTask(deps: PmLaunchDeps, task: Task, projects: Project[], r
   return { facts, run, sh }
 }
 
-const workerOf = (runs: Run[], id: string) => runs.filter(r => r.task === id && r.role === 'worker').sort((a, b) => b.startedAt - a.startedAt)[0]
-// A task whose PR the engine follows: an earlier step of its workflow opens one.
-const readsPr = (task: Task, plan: PlannedStep[]) => !!task.step && plan.slice(0, task.step.at).some(s => s.action?.kind === 'github.pr')
+// No PR is read once its worker found nothing to change.
+const readsPr = (task: Task, plan: PlannedStep[]) => !!task.step && !task.step.noChange && followsPr(plan, task.step)
 
 // The step's limited for a GitHub rate limit on the PR read (limitNote): saved
 // on the task as it is now, logged only when the wait starts or ends.
@@ -610,10 +618,11 @@ function keepRead(task: Task, run: Run, r: ShellResult, now: number, group?: str
   const pace = prPace(pr, info.head, Math.random(), { queue: task.queue, queueOut: task.queueOut, same })
   prReads.set(task.id, { at: now, until: now + pace, mark: markOf(task, run), r, print, same, group: group ?? last?.group, base: pr?.baseRefName })
 }
-async function readPr(task: Task, run: Run, sh: Seen['sh'], now: number) {
+// link: the PR its worker linked, which its merge step merges (linkedMerge).
+async function readPr(task: Task, run: Run, sh: Seen['sh'], now: number, link?: string) {
   const last = prReads.get(task.id)
   if (fresh(last, task, run, now)) return last!.r
-  const r = await sh(SCRIPT.prInfo, [run.worktree, run.branch])
+  const r = await sh(SCRIPT.prInfo, [run.worktree, run.branch, ...(link ? [link] : [])])
   keepRead(task, run, r, now)
   return r
 }
@@ -624,17 +633,18 @@ async function readPr(task: Task, run: Run, sh: Seen['sh'], now: number) {
 // is read by readPr as before (prInfo: a merged PR, the commit it holds). A
 // base whose tip moved (a merge of the queue) has its other PRs read too, in a
 // second batch of the same tick: they never fall back to one read each.
-type Due = { task: Task, run: Run }
+type Due = { task: Task, run: Run, link?: string }
 async function prefetchPrs(deps: PmLaunchDeps, tasks: Task[], projects: Project[], runs: Run[], now: number) {
   const groups = new Map<string, { sh: Seen['sh'], all: Due[] }>()
   for (const task of tasks) {
     if (task.state === 'todo' || !task.step?.started || task.step.done || task.parked || task.waitKind === 'auth' || actionRunning(task.id)) continue
-    const p = projects.find(x => x.key === task.project), t = p ? await deps.store.workflow(p.key) : null, run = workerOf(runs, task.id)
-    if (!p || !t || !run || !readsPr(task, taskPlan(t, task, p))) continue
+    const p = projects.find(x => x.key === task.project), t = p ? await deps.store.workflow(p.key) : null, run = taskWorker(runs, task)
+    const plan = p && t && taskPlan(t, task, p)
+    if (!plan || !run || !readsPr(task, plan)) continue
     let on: string | undefined
     try { on = runOn(deps, run) } catch { continue }
     const key = `${on ?? ''}|${task.project}`, g = groups.get(key) ?? { sh: actionShell(deps, on), all: [] }
-    g.all.push({ task, run })
+    g.all.push({ task, run, link: linkedMerge(plan, task.step) })
     groups.set(key, g)
   }
   for (const [key, g] of groups) {
@@ -650,9 +660,10 @@ async function prefetchPrs(deps: PmLaunchDeps, tasks: Task[], projects: Project[
 async function batchPrs(sh: Seen['sh'], key: string, part: Due[], now: number) {
   const r = await sh(SCRIPT.prBatch, [part[0]!.run.worktree, prBatchQuery(part.length), ...part.map(x => x.run.branch)]).catch(() => null)
   const prs = r?.code === 0 ? readPrBatch(r.out, part.length) : undefined
-  for (const [j, { task, run }] of part.entries()) {
+  for (const [j, { task, run, link }] of part.entries()) {
     const found = prs?.[j]
-    if (!found) continue
+    // Not the PR its worker linked: readPr looks for that one.
+    if (!found || (link && !linkedPr([found], link))) continue
     const h = await sh(SCRIPT.head, [run.worktree]).catch(() => null)
     if (h?.code !== 0) continue
     const { baseTip, ...pr } = found, tip = `${key}|${pr.baseRefName}`
@@ -807,6 +818,12 @@ async function perform(deps: PmLaunchDeps, task: Task, run: Run, move: Move, f: 
       return r.code === 0 ? `ran ${move.checks.join(', ')} again` : lastLine(errorText(r))
     }
     case 'ci-to-agent': return hand(redCiText(move.checks, f.head!))
+    case 'ci-to-user': {
+      const yourTurn = redOutTurn(move.checks)
+      // On the task as it is now: a press or another step meanwhile is not overwritten.
+      const t = await deps.store.updateTask(task.id, x => (x.step && x.step.since === task.step?.since && !x.step.acting ? { ...x, step: { ...x.step, yourTurn } } : null))
+      return t ? `${yourTurn.error}: the user's turn` : 'the step moved on: not handed to the user'
+    }
   }
 }
 

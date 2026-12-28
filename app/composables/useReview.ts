@@ -2,7 +2,7 @@
 // its filter, kept on the server like the Board's project picker: Follow tab,
 // All, a project (`p:KEY`) or a machine group (its id); null until the user
 // picks (then Follow tab).
-import { waitsOnYou, type Card } from '#shared/pm/board'
+import { unseenMerge, waitsOnYou, type Card } from '#shared/pm/board'
 import type { SummaryCard } from '#shared/pm/boardSummary'
 import { syncedRef } from './useSyncedSettings'
 
@@ -19,7 +19,7 @@ export const showReview = (v = true, focused = false) => { reviewOpen.value = v;
 // a task whose agent works.
 export const reviewWaits = (c: Card) => waitsOnYou(c, taskAgentWorking)
 // The same rule on the board's summary card, which says needsPerson itself.
-export const reviewWaitsSummary = (c: SummaryCard) => !!c.yourTurn && !c.state?.done && !c.hidden && (!taskAgentWorking(c.id) || !!c.needsPerson)
+export const reviewWaitsSummary = (c: SummaryCard) => ((!!c.yourTurn && !c.state?.done) || unseenMerge(c)) && !c.hidden && (!taskAgentWorking(c.id) || !!c.needsPerson)
 export const reviewFilter = syncedRef<string | null>('reviewFilter', raw => raw || null, v => v || null)
 
 // The filter as it applies: a group or project removed since it was picked falls back to the default.
@@ -45,6 +45,7 @@ export function reviewShows(pick: string, project: string) {
 // *Handled elsewhere* line that keeps it on screen.
 export function handledElsewhere(was: Card, now: Card | undefined) {
   if (!now) return 'removed from the board'
+  if (unseenMerge(was) && !unseenMerge(now)) return 'seen'
   if (now.state?.done) return 'done'
   if (now.stopped) return 'stopped'
   if (now.yourTurn) return 'no longer under this filter'

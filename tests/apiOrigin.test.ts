@@ -16,7 +16,9 @@ let calls = 0
 beforeAll(async () => {
   const { defineApi } = await import('../server/utils/http')
   const app = createApp()
+  const { MESSAGE_BODY_MAX } = await import('../server/utils/coreInput')
   app.use('/key', defineApi(() => { calls++; return { ok: true } }))
+  app.use('/message', defineApi((_e, b) => ({ length: String(b.text).length }), { max: MESSAGE_BODY_MAX }))
   server = http.createServer(toNodeListener(app))
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
   base = `127.0.0.1:${(server.address() as AddressInfo).port}`
@@ -41,5 +43,18 @@ describe('Origin check on API writes', () => {
   it('lets reads through without an Origin', async () => {
     expect(await send('GET')).toBe(200)
     expect(await send('HEAD')).toBe(200)
+  })
+})
+
+describe('JSON body size', () => {
+  it('takes a message of the longest text allowed, whatever its escaping, and caps other routes', async () => {
+    const { MAX_TEXT } = await import('../server/utils/coreInput')
+    const post = (route: string, text: string) => fetch(`http://${base}/${route}`, {
+      method: 'POST', headers: { 'origin': `http://${base}`, 'content-type': 'application/json' }, body: JSON.stringify({ pane_id: 'w1:p1', text }),
+    })
+    const r = await post('message', '\u0001'.repeat(MAX_TEXT))
+    expect(r.status).toBe(200)
+    expect(await r.json()).toEqual({ length: MAX_TEXT })
+    expect((await post('key', 'x'.repeat(300 * 1024))).status).not.toBe(200)
   })
 })

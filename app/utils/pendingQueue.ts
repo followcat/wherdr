@@ -180,6 +180,8 @@ export function pendingQueue(o: {
   // (never once idle), and not once in the conversation (a scheduled prompt
   // shows there as a note).
   for (const q of o.idle ? [] : o.claude) {
+    // Another agent's message: shown once the agent takes it, as a notice.
+    if (q.agent) continue
     const images = q.images || 0
     if (!q.text) {
       if (!images) continue
@@ -239,6 +241,38 @@ export function pendingQueue(o: {
       ...(note ? { note } : {}),
     }
   })
+}
+
+// One bubble from the tap on (WHR-867): a waiting bubble that leaves the
+// list as its message lands in the transcript hands its id to that new user
+// block, which keeps it as its element key (no remount, no blink) and keeps
+// the bubble's photos while they count the same (no reload under another URL).
+// `gone`: the bubbles shown last time and no longer waiting; `fresh`: the
+// user blocks not shown last time, oldest first (an older message with the
+// same text is never taken). `carried`: block key → bubble, updated in place.
+export interface CarriedBubble { id: string, srcs: string[] }
+export function carryBubbles(gone: { id: string, text: string, srcs: string[] }[], fresh: { key: string, text: string, srcs: string[] }[], carried: Map<string, CarriedBubble>) {
+  const bare = (s: string) => normText(withoutImageTags(s))
+  for (const q of gone) {
+    const b = fresh.findLast(u => !carried.has(u.key) && (bare(q.text)
+      ? holds(withoutImageTags(u.text), withoutImageTags(q.text))
+      : !bare(u.text) && u.srcs.length === q.srcs.length))
+    if (b) carried.set(b.key, { id: q.id, srcs: q.srcs })
+  }
+}
+
+// A message Claude refused and rolled back (WHR-880): its transcript keeps
+// it (`refused`, see claudeParser) while Claude put it back into its input
+// field to be edited. Shown once: the field's own card (UnsentInput), not the
+// sent bubble too. Hidden only while the field holds it, so a refused message
+// never vanishes (WHR-801): cleared from the field, its bubble comes back.
+export function rolledBack(items: ChatItem[], input: string | null | undefined): ChatItem | null {
+  const last = input ? items.findLast(i => i.role === 'user') : undefined
+  return last?.refused && fieldHolds(input, last.text, true, true) ? last : null
+}
+export function withoutRolledBack(items: ChatItem[], input: string | null | undefined): ChatItem[] {
+  const back = rolledBack(items, input)
+  return back ? items.filter(i => i !== back) : items
 }
 
 // Claude's field holds exactly messages already shown as waiting there: its

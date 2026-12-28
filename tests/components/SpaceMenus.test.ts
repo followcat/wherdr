@@ -4,9 +4,9 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { mockNuxtImport, registerEndpoint } from '@nuxt/test-utils/runtime'
 import { readBody } from 'h3'
-import { herdrState } from '~/composables/useHerdr'
+import { connecting, eventsOpen, herdrState } from '~/composables/useHerdr'
 import { answerConfirm, confirmState, renameAs, renameTarget, type MenuItem } from '~/composables/useUi'
-import { paneWorkspaceItems, tabItems, workspaceItems } from '~/composables/useSpaces'
+import { newTab, newTabItem, paneWorkspaceItems, splitItems, splitPane, tabItems, workspaceItems } from '~/composables/useSpaces'
 import type { Pane } from '#shared/types'
 
 const { navigate, toast } = vi.hoisted(() => ({ navigate: vi.fn(), toast: vi.fn() }))
@@ -21,6 +21,9 @@ registerEndpoint('/api/close', { method: 'POST', handler: async (e) => {
   closed.push(pane_id)
   return { ok: true }
 } })
+
+const created: unknown[] = []
+registerEndpoint('/api/agents', { method: 'POST', handler: async (e) => { created.push(await readBody(e)); return { pane_id: 'p9', tab_id: 't9' } } })
 
 const pane = (id: string, tab: string, extra: Partial<Pane> = {}): Pane => ({ id, coreAddress: `host/${id}`, workspace: 's1', tab, tabLabel: null, agent: null, name: null, label: null, status: null, title: '', cwd: '/project', agentSession: null, ...extra })
 const setState = (panes: Pane[]) => {
@@ -92,4 +95,22 @@ it('close tab: closes only its terminals, after the same confirmation', async ()
   expect(confirmState.message).toContain('1 agent will be interrupted')
   answerConfirm(true)
   await vi.waitFor(() => expect(closed).toEqual(['p1']))
+})
+
+it('while connecting, the cached screen starts no terminal: new tab and split entries wait for the live state', async () => {
+  const p = pane('p1', 't1', { agent: 'claude' })
+  setState([p])
+  eventsOpen.value = true
+  connecting.value = true
+  try {
+    const entries = () => [...tabItems('t1').filter(i => i.label?.startsWith('New tab')), newTabItem('s1'), ...splitItems(p)]
+    expect(entries().map(i => i.disabled)).toEqual([true, true, true, true, true, true])
+    pick(tabItems('t1'), 'New tab like this one')
+    newTab('s1')
+    expect(splitPane(p, 'right')).toBe(false)
+    await new Promise(r => setTimeout(r, 50))
+    expect(created).toEqual([])
+    connecting.value = false
+    expect(entries().map(i => Boolean(i.disabled))).toEqual([false, false, false, false, false, false])
+  } finally { connecting.value = false; eventsOpen.value = false; created.length = 0 }
 })

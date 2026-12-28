@@ -1,0 +1,16 @@
+ ❯ ask me                                                                                    16:40 ┃
+                                                                                                   ┃
+ ○ Asking user Which database should we use for the new reporting service?                      8s ┃
+                                                                                                   ┃
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Copilot needs information.
+ Which database should we use for the new reporting service?
+
+ Database:
+ Pick one
+ ❯ Postgres
+   SQLite
+   Other (type your answer)
+
+ ↑/↓ select · enter accept · ctrl+d decline · esc cancel
+────────────────────────────────────────────────────────────────────────────────────────────────────

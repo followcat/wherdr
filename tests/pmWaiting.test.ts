@@ -1,4 +1,4 @@
-// Waiting for you, one rule everywhere: Tasks to review, Home's card, the board's To review and the coordinators' "n waiting for you" count the same tasks; a task whose agent
+// Waiting for you, one rule everywhere: Tasks to review, Home's card, the board's To review and the coordinators' "n need you" count the same tasks; a task whose agent
 // works is working, not waiting, and its step is never touched.
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -10,7 +10,8 @@ const dir = vi.hoisted(() => {
   return d
 })
 const { createPmStore } = await import('../server/utils/pmStore')
-const { board, countedCards, prSeen, reviewHide } = await import('../server/utils/pmBoard')
+const { archiveDone, board, countedCards, liveCards, prSeen, reviewHide } = await import('../server/utils/pmBoard')
+const { coordinatorsView } = await import('../server/utils/pmCoordinator')
 import { company } from '../shared/pm/examples'
 import { taskRow, toHandle, waitsOnYou, type Card } from '../shared/pm/board'
 import { liveCounts, workspaceView } from '../shared/pm/coordinator'
@@ -34,7 +35,7 @@ async function setup() {
   }
   return store
 }
-const rowOf = async (store: Awaited<ReturnType<typeof setup>>) => workspaceView({ key: 'WS' }, await store.projects() as Project[], await store.tasks(), await countedCards(store, await store.projects(), await store.tasks()))
+const rowOf = async (store: Awaited<ReturnType<typeof setup>>) => workspaceView({ key: 'WS' }, await store.projects() as Project[], await store.tasks(), await countedCards(store, await store.tasks()))
 
 it('the coordinator row, Home and the board count the same tasks, a dismissed or snoozed one in none', async () => {
   const store = await setup()
@@ -51,6 +52,19 @@ it('the coordinator row, Home and the board count the same tasks, a dismissed or
   // The board's own count (the client's reviewWaits) is the same rule over the same cards.
   expect((await board(store)).cards.filter(c => waitsOnYou(c)).map(c => c.id)).toEqual(['CO-1'])
   for (const id of ['CO-2', 'CO-3']) await reviewHide(store, { id, show: true }) // the setting is shared by the file's tests
+})
+
+it('a task merged on GitHub before the user looked stays on Home\'s list and is never archived before Seen', async () => {
+  const store = await setup()
+  const t = (await store.task('CO-1'))!
+  await store.saveTask({ ...t, step: { ...turn, yourTurn: undefined, done: true, unseen: { at: 1 } } })
+  expect(toHandle(await liveCards(store)).map(x => x.id)).toEqual(['CO-1', 'CO-2', 'CO-3'])
+  await archiveDone(store, Date.now() + 400 * 86_400_000)
+  expect((await store.task('CO-1'))!.archived).toBeUndefined()
+  await store.saveTask({ ...(await store.task('CO-1'))!, step: { ...turn, yourTurn: undefined, done: true } })
+  expect(toHandle(await liveCards(store)).map(x => x.id)).toEqual(['CO-2', 'CO-3'])
+  await archiveDone(store, Date.now() + 400 * 86_400_000)
+  expect((await store.task('CO-1'))!.archived).toBeDefined()
 })
 
 it('a waiting task whose agent works is working until its agent is idle; its step is untouched', async () => {
@@ -96,12 +110,17 @@ it('the coordinators\' counts keep what needs a person waiting while its agent w
   expect(liveCounts(row, () => true)).toEqual({ working: 2, waiting: ['CO-2'] })
 })
 
-it('builds the counted cards for live tasks only, and none without a workspace', async () => {
+it('builds the counted cards for live tasks only', async () => {
   const store = await setup()
   const done = await store.task('CO-2'), archived = await store.task('CO-3')
   await store.saveTask({ ...done!, step: { ...turn, done: true } } as never)
   await store.saveTask({ ...archived!, archived: 5 } as never)
-  const tasks = await store.tasks(), projects = await store.projects()
-  expect((await countedCards(store, projects, tasks)).map(c => c.id)).toEqual(['CO-1'])
-  expect(await countedCards(store, projects.filter(p => p.kind !== 'workspace'), tasks)).toEqual([])
+  expect((await countedCards(store, await store.tasks())).map(c => c.id)).toEqual(['CO-1'])
+})
+
+it("a project's coordinator counts what waits for the user with no workspace at all", async () => {
+  const store = await setup()
+  await fs.writeFile(store.files.projects, JSON.stringify({ v: 1, projects: [{ key: 'CO', name: 'Company', machine: '', path: '/src/co', template: 'company', addedAt: 1 }] }))
+  const co = (await coordinatorsView(store)).find(c => c.project === 'CO')!
+  expect(co.work?.waiting).toEqual(['CO-1', 'CO-2', 'CO-3'])
 })

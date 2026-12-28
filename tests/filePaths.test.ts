@@ -21,6 +21,7 @@ describe('pathCandidate', () => {
       '../shared/ids.ts',
       'src/app.ts',
       'app/components/',
+      'src/',
       'server/utils/reveal',
       'README.md',
       'package.json',

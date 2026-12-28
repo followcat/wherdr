@@ -4,6 +4,7 @@
 // agents and saves the task.
 import type { Task } from './run'
 import { afterIds, dueText, mergeAfterIds } from './advance'
+import { movingRefusal } from './move'
 import type { PlannedStep, StepState } from './steps'
 
 export interface Stopped { by: string, why: string, at: number }
@@ -24,6 +25,8 @@ const autopilots = (t: Task) => !!t.autopilot
 // coordinator stops only its autopilot's own tasks.
 export function stopRefusal(task: Task, by: Stopper): string | undefined {
   if (task.step?.done) return `${task.id} is done`
+  const moving = movingRefusal(task)
+  if (moving) return moving
   if (task.stopped) return `${task.id} is already stopped`
   if (task.state === 'todo' || !task.step?.started) return `${task.id} has not started`
   if (by.who === 'coordinator' && by.wake && !autopilots(task)) return `In a wake, you stop only the tasks your autopilot started: ${task.id} is the user's`
@@ -37,7 +40,7 @@ export const stoppedTask = (task: Task, s: Stopped): Task =>
 
 // The step of an archived task: done, no longer acting nor waiting for the user.
 export const archivedStep = (s: StepState): StepState =>
-  ({ ...s, done: true, abandoned: true, acting: undefined, yourTurn: undefined })
+  ({ ...s, done: true, abandoned: true, noChange: undefined, acting: undefined, yourTurn: undefined })
 
 // A done task still marked as the user's turn (archived before archivedStep):
 // the same task without it, or undefined when there is nothing to repair.
@@ -56,6 +59,8 @@ export const stepShapeRepair = (task: Task): Task | undefined =>
 // Why the task may not be taken up that way, or undefined. The coordinator
 // only continues (its `task start`), and in a wake only its autopilot's tasks.
 export function resumeRefusal(task: Task, how: Resume, by: Stopper, step: PlannedStep | undefined): string | undefined {
+  const moving = movingRefusal(task)
+  if (moving) return moving
   // Paused for room (park.ts): continued now, past its machine's cap.
   if (!task.stopped) return task.parked?.room && how === 'continue' ? undefined : `${task.id} is not stopped`
   if (!RESUMES.includes(how)) return `How to go on: ${RESUMES.join(', ')}`
@@ -68,6 +73,8 @@ export function resumeRefusal(task: Task, how: Resume, by: Stopper, step: Planne
 // step (its next start runs the new agent, in a new conversation), never while it works.
 export function agentChangeRefusal(task: Task, holder: string | undefined): string | undefined {
   if (task.step?.done) return `${task.id} is done`
+  const moving = movingRefusal(task)
+  if (moving) return moving
   if (task.state === 'working' || !task.stopped) return `${task.id} has started and is not stopped: stop it first, then change its agents`
   if (holder !== 'worker') return `${task.id} is stopped at a step its worker does not hold: its agents change only at the worker's step`
 }
@@ -89,6 +96,16 @@ export function handoverText(task: Task, plan: PlannedStep[], branch: string, ea
     ...(due?.holder === 'worker' ? [`Your step now (${plan[s.at]!.id}):`, '', due.text.replace(/\n\nWhen done: .*$/s, ''), ''] : []),
   ].join('\n')
 }
+
+// The first message of a stopped worker's conversation, taken up again: its instructions
+// file was written again, with its step now and any spec change since.
+export const continueText = (task: Pick<Task, 'stopped'>, instructions: string) =>
+  `This task was stopped by ${task.stopped!.by}: ${task.stopped!.why}\nIt goes on now. Read ${instructions} again (what your step asks now, and any change since), check git status, then go on where you left it.`
+
+// The first message of an ended worker's conversation, taken up again for a step or a message:
+// the handover note is in its instructions file, with its step now.
+export const revivedText = (why: string, instructions: string) =>
+  `Your agent had ended, and the engine started it again: ${why}. Read the Handover section at the end of ${instructions} (where the work stands, and what your step asks now when it is yours) and check git status.`
 
 // Not started: no step, no agent ever ran, and no worktree yet (its machine is
 // recorded once its worktree is made), so no branch either. Only such a task can
@@ -123,6 +140,8 @@ export function waitersRefusal(id: string, tasks: Task[]): string | undefined {
 // yet, none waiting for it, in a turn that comes from the user only.
 export function archiveRefusal(task: Task, tasks: Task[], userTurn: boolean): string | undefined {
   if (!userTurn) return 'task archive is only for a turn that comes from the user, not a wake'
+  const moving = movingRefusal(task)
+  if (moving) return moving
   if (task.step?.done) return `${task.id} is done`
   if (task.state === 'todo' || !task.step?.started) return `${task.id} has not started: remove it (task remove)`
   return waitersRefusal(task.id, tasks)

@@ -1,8 +1,10 @@
 // The skeleton shared by the per-agent conversation readers (Hermes, OpenCode,
 // Gemini, pi): a small LRU cache, a chat page that survives a failed read, the
 // backwards search and a model label.
-import type { ChatResponse, ModelInfo } from '../../shared/types'
+import type { ChatItem, ChatResponse, ModelInfo } from '../../shared/types'
+import { isAgentMessage } from '../../shared/agentMessage'
 import { excerpt, matchAt } from '../../shared/searchText'
+import { rawOf } from './agentMessages'
 import { HerdrError } from './herdr'
 import { ompModelLabel } from './models'
 import { type PageOptions, type PageStep, pageSteps } from './stepPages'
@@ -59,7 +61,7 @@ export function createChatReplies(what: string) {
   }
 }
 
-export interface StepHit { role: 'user' | 'assistant', text: string, excerpt: string, ts: string | null, offset: number }
+export interface StepHit { role: ChatItem['role'], text: string, excerpt: string, ts: string | null, offset: number, raw?: string }
 
 // The newest user and assistant lines that match, at most 8, newest first;
 // `limited` when the deadline or the cap stopped the search before the start.
@@ -68,10 +70,10 @@ export function searchSteps(steps: PageStep[], text: string, deadline: number, k
   for (let i = steps.length - 1; i >= 0; i--) {
     if (Date.now() >= deadline) return { hits, limited: true, kind }
     for (const item of steps[i]!.items) {
-      if (item.role !== 'user' && item.role !== 'assistant') continue
+      if (item.role !== 'user' && item.role !== 'assistant' && !isAgentMessage(item)) continue
       const at = matchAt(item.text || '', text)
       if (at < 0) continue
-      hits.push({ role: item.role, text: item.text!.slice(0, 180), excerpt: excerpt(item.text!, at, 120, text), ts: item.ts ?? null, offset: steps[i]!.idx })
+      hits.push({ raw: rawOf(item), role: item.role, text: item.text!.slice(0, 180), excerpt: excerpt(item.text!, at, 120, text), ts: item.ts ?? null, offset: steps[i]!.idx })
       if (hits.length === 8) return { hits, limited: i > 0, kind }
     }
   }

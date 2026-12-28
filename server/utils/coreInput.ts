@@ -12,7 +12,7 @@ import { inTurn, typingInto } from './terminalTurns'
 import { devinCards } from './devinCards'
 import { getPoolRuntime } from './corePool'
 import { CLIENT_ID, checkRepeat, deliveredMemory, matchesDeliveryText, type DeliveredMemory } from './delivered'
-import type { createHeld } from './coreHeld'
+import { mayHaveReached, type createHeld } from './coreHeld'
 import type { Pane, QueuedMessage } from '../../shared/types'
 
 type Call = <T>(method: string, params: object, timeout: number) => Promise<T>
@@ -29,6 +29,8 @@ export interface CoreInputDeps {
   screen?: (p: Pane) => Promise<string | undefined>
   /** Notes a message to Claude being submitted, for a restart to resume it (submitting.ts); returns what forgets it. */
   submitting?: (terminal: string, text: string, machine?: string, pane?: string) => () => void
+  /** Around a terminal's end by Close (a coordinator's Stop). */
+  stop?: (terminal: string, kill: () => Promise<unknown>) => Promise<unknown>
   settleMs?: number
   /** Longest wait for a message's photos to show, from its paste (PHOTO_WAIT_MS). */
   photoWaitMs?: number
@@ -44,7 +46,10 @@ export interface CoreInputDeps {
 }
 
 const KEY_RE = /^[a-z0-9+\-]{1,24}$/i
-const MAX_TEXT = 256 * 1024
+export const MAX_TEXT = 256 * 1024
+// Body of a message's request: its longest text once JSON-escaped (6 bytes a
+// character at worst, "\u0001"), and room for the other fields.
+export const MESSAGE_BODY_MAX = MAX_TEXT * 6 + 64 * 1024
 
 export function coreInputDeps(paneIdOrHeld?: unknown, heldArg?: CoreInputDeps['held']): CoreInputDeps {
   const id = typeof paneIdOrHeld === 'string' && paneIdOrHeld ? paneIdOrHeld : undefined
@@ -174,6 +179,8 @@ export function suppliedClientId(raw: unknown): string | null {
 
 interface SendOptions {
   beforeSend?: () => Promise<void>
+  /** The message reached the terminal, or may have: never for one refused with nothing typed. */
+  typed?: () => Promise<unknown>
   holdWhileInstalling?: boolean
   holdWhileWorking?: boolean
   /** Only the held worker can advance its queue entry to a send. */
@@ -230,11 +237,11 @@ export async function coreSend(deps: CoreInputDeps, b: { pane_id?: unknown, text
     deps.refresh()
     return { ok: true, queued }
   }
-  if (!id || !mem) return sendOnce(deps, p, text, b.pastes, options.beforeSend, options.beforeType || options.onPaste ? { check: () => { options.beforeType?.() }, paste: () => { options.onPaste?.() }, none: () => {}, done: () => {} } : undefined)
+  if (!id || !mem) return sendOnce(deps, p, text, b.pastes, options, options.beforeType || options.onPaste ? { check: () => { options.beforeType?.() }, paste: () => { options.onPaste?.() }, none: () => {}, done: () => {} } : undefined)
   const check = () => { options.beforeType?.(); checkRepeat(mem, terminal, text, b.force) }
   check()
   const at = Date.now()
-  const run = sendOnce(deps, p, text, b.pastes, options.beforeSend, {
+  const run = sendOnce(deps, p, text, b.pastes, options, {
     check,
     paste: () => { options.onPaste?.(); mem.begin(terminal, id, text) },
     none: () => mem.drop(id),
@@ -272,7 +279,7 @@ export function deliveryOutcome(deps: Pick<CoreInputDeps, 'pane' | 'delivered' |
 // `turn`: run in the terminal's turn, before typing (`check`), just before
 // the paste (`paste`), when that paste typed nothing (`none`) and once typed (`done`).
 type Turn = { check: () => void, paste: () => void, none: () => void, done: () => void }
-async function sendOnce(deps: CoreInputDeps, p: Pane, text: string, pastes: unknown, beforeSend?: () => Promise<void>, turn?: Turn) {
+async function sendOnce(deps: CoreInputDeps, p: Pane, text: string, pastes: unknown, { beforeSend, typed }: SendOptions, turn?: Turn) {
   if (beforeSend) await beforeSend()
   const waited = typingInto(p.coreAddress!)
   const send = () => {
@@ -292,7 +299,13 @@ async function sendOnce(deps: CoreInputDeps, p: Pane, text: string, pastes: unkn
       clearTimeout(timer)
       if (expired || Date.now() >= startBy) throw late()
       turn?.check()
-      return typeIn(deps, p, text, pastes, waited, startBy, queuedAt + SEND_BUDGET_MS, turn).then((r) => { turn?.done(); return r })
+      // Lost or timed out before the paste (a look at the field): nothing was typed.
+      let pasted = false
+      const noted = { paste: () => { pasted = true; turn?.paste() }, none: () => { pasted = false; turn?.none() } }
+      return typeIn(deps, p, text, pastes, waited, startBy, queuedAt + SEND_BUDGET_MS, noted).then(
+        async (r) => { turn?.done(); await typed?.().catch(() => {}); return r },
+        async (e) => { if (pasted && mayHaveReached(e)) await typed?.().catch(() => {}); throw e },
+      )
     }, deps.turnSettleMs)
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => { expired = true; reject(late()) }, Math.max(0, startBy - Date.now()))
@@ -618,11 +631,11 @@ async function submitLeftInput(deps: CoreInputDeps, p: Pane, field: (p: Pane) =>
 }
 
 // Raw route: text + Enter is a message, named keys go through terminal.keys.
-export async function coreInput(deps: CoreInputDeps, b: { pane_id?: unknown, text?: unknown, keys?: unknown, client_id?: unknown }) {
+export async function coreInput(deps: CoreInputDeps, b: { pane_id?: unknown, text?: unknown, keys?: unknown, client_id?: unknown }, options: SendOptions = {}) {
   const keys = Array.isArray(b.keys) ? b.keys : []
   if (typeof b.text === 'string' && b.text) {
     if (keys.length !== 1 || keys[0] !== 'enter') throw new HerdrError('unsupported', 'Type this text in the terminal')
-    return coreSend(deps, b)
+    return coreSend(deps, b, options)
   }
   const p = target(deps, b.pane_id)
   if (!keys.length || keys.length > 32 || !keys.every(k => typeof k === 'string' && KEY_RE.test(k))) throw new HerdrError('bad_keys', 'Invalid keys')
@@ -673,8 +686,11 @@ export async function coreKill(deps: CoreInputDeps, b: { pane_id?: unknown, clos
   const list = b.close_group === true ? deps.panes().filter(x => x.workspace === p.workspace && x.coreAddress) : [p]
   try {
     for (const x of list) {
-      await deps.call('terminal.kill', { terminal: x.coreAddress }, 15000)
-      await deps.call('terminal.rm', { terminal: x.coreAddress }, 5000).catch(() => {})
+      const kill = async () => {
+        await deps.call('terminal.kill', { terminal: x.coreAddress }, 15000)
+        await deps.call('terminal.rm', { terminal: x.coreAddress }, 5000).catch(() => {})
+      }
+      await (deps.stop ? deps.stop(x.coreAddress!, kill) : kill())
     }
     return { ok: true }
   } catch (e) { failure(e) } finally { deps.refresh() }

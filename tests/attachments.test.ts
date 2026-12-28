@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
-  ATTACH_LIMITS, agentReads, closeTrailingMention, attachmentDisplayName, attachmentIcon, attachmentRef, checkAttachment,
-  classifyAttachment, isStoredAttachmentName, looksLikeText, parseAttachmentLine, safeAttachmentName, storedAttachmentName,
+  ATTACH_LIMITS, ATTACH_MAX, agentReads, formatSize, closeTrailingMention, attachmentDisplayName, attachmentIcon, attachmentRef, checkAttachment,
+  classifyAttachment, isStoredAttachmentName, looksLikeText, parseAttachmentLine, pathDisplayName, safeAttachmentName, storedAttachmentName,
 } from '../shared/attachments'
+import { uploadNames } from '../shared/queuedMatch'
 
 const enc = (s: string) => new TextEncoder().encode(s)
 const PDF = enc('%PDF-1.7\n%âãÏÓ\n')
@@ -62,6 +63,8 @@ describe('accepted per agent kind', () => {
     expect(checkAttachment('claude', { ...pdf, size: ATTACH_LIMITS.pdf }, PDF).ok).toBe(true)
     const txt = { name: 'log.txt', type: 'text/plain', size: ATTACH_LIMITS.text + 1 }
     expect(checkAttachment('codex', txt, enc('x'))).toEqual({ ok: false, reason: 'too_large', kind: 'text' })
+    // The limit the refusal names is the one herdr-core's terminal.put applies.
+    expect([ATTACH_LIMITS.text, ATTACH_LIMITS.pdf, ATTACH_LIMITS.notebook, ATTACH_MAX].map(formatSize)).toEqual(['8.0 MB', '8.0 MB', '8.0 MB', '8.0 MB'])
     expect(checkAttachment('codex', { ...txt, size: 0 }, enc(''))).toEqual({ ok: false, reason: 'empty' })
     expect(checkAttachment('codex', { name: 'a.zip', type: '', size: 10 }, enc('PK'))).toEqual({ ok: false, reason: 'archive' })
   })
@@ -80,6 +83,9 @@ describe('stored names', () => {
     expect(safeAttachmentName('...')).toBe('file')
     expect(safeAttachmentName('日本語.txt')).toBe('file.txt')
     expect(safeAttachmentName('archive.tar.gz')).toBe('archive.tar.gz')
+    // ".." is refused in a stored name (isStoredAttachmentName): never written.
+    expect(safeAttachmentName('notes..v2.txt')).toBe('notes.v2.txt')
+    expect(isStoredAttachmentName(storedAttachmentName('notes..v2.txt', new Date(0), 'abc123'))).toBe(true)
     const long = safeAttachmentName(`${'a'.repeat(200)}.json`)
     expect(long.length).toBe(80)
     expect(long.endsWith('.json')).toBe(true)
@@ -90,6 +96,9 @@ describe('stored names', () => {
     expect(n).toBe('2026-10-02T10-20-30-456Z-a1b2c3-my_notes.md')
     expect(isStoredAttachmentName(n)).toBe(true)
     expect(attachmentDisplayName(n)).toBe('my_notes.md')
+    // A sent file's menu title and download name (WHR-913); any other path keeps its own.
+    expect(pathDisplayName(`/state/files/t1/${n}`)).toBe('my_notes.md')
+    expect(pathDisplayName('~/project/src/')).toBe('src')
     expect(isStoredAttachmentName('../x')).toBe(false)
     expect(isStoredAttachmentName('2026-10-02T10-20-30-456Z-a1b2c3-..')).toBe(false)
     expect(isStoredAttachmentName('2026-10-02T10-20-30-456Z-a1b2c3-a/b')).toBe(false)
@@ -113,6 +122,10 @@ describe('paths and references', () => {
     expect(parseAttachmentLine(` @${p} `)).toEqual({ path: p, name: 'spec.pdf' })
     expect(parseAttachmentLine(`see ${p}`)).toBeNull()
     expect(parseAttachmentLine('/home/dev/.cache/herdr-web/uploads/a.jpg')).toBeNull()
+    // Under a home folder with a space, a file and a photo are still recognized.
+    const spaced = `/Users/my name/.local/state/herdr-core/default/files/t1/${storedAttachmentName('spec.pdf', new Date(0), 'abc123')}`
+    expect(parseAttachmentLine(spaced)).toEqual({ path: spaced, name: 'spec.pdf' })
+    expect(uploadNames('Look\n/Users/my name/.local/state/herdr-core/default/files/t1/2026-11-15T15-00-18-537Z-deeecd.jpg')).toEqual(['2026-11-15T15-00-18-537Z-deeecd.jpg'])
   })
 
   it('recognizes a file attached on herdr-core (v3), on macOS and Linux', () => {

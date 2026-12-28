@@ -5,6 +5,7 @@ import type { TranscriptPane } from './transcripts'
 import type { CodexRpc } from './codexDaemonRpc'
 import { codexModelLabel } from './models'
 import { clip, isNoise } from './transcriptText'
+import { saidItems } from './agentMessages'
 
 interface Thread {
   id: string
@@ -21,7 +22,8 @@ interface Entry {
   item: {
     id: string, type: string, text?: string, command?: string, exitCode?: number | null,
     content?: { type: string, text?: string }[], arguments?: unknown,
-    tool?: string, error?: unknown, success?: boolean, status?: string,
+    tool?: string, error?: unknown, success?: boolean | null, status?: string,
+    source?: string, durationMs?: number | null, completedAtMs?: number | null, result?: unknown, contentItems?: unknown[] | null,
     changes?: { path: string }[],
   }
 }
@@ -40,25 +42,39 @@ export function codexPaneName(pane: TranscriptPane) {
   const name = title.endsWith(suffix) ? title.slice(0, -suffix.length).trim() : title
   return name && !['codex', 'Codex', 'GPT', path.basename(pane.cwd || '')].includes(name) ? name : null
 }
+
+function agentToolPending(status: string | undefined, completed: boolean): boolean | undefined {
+  if (status === 'inProgress') return true
+  return status === 'completed' || status === 'failed' || status === 'declined' || completed ? false : undefined
+}
+
 export function codexHistoryItems(entries: Entry[]): ChatItem[] {
   const result: ChatItem[] = []
   for (const entry of entries) {
     const item = entry.item
     const time = entry.startedAtMs ?? entry.completedAtMs
     const ts = time != null && Number.isFinite(time) ? new Date(time).toISOString() : null
+    const completedAt = entry.completedAtMs ?? item.completedAtMs
+    const completed = completedAt != null && Number.isFinite(completedAt) && completedAt > 0
     if (item.type === 'userMessage') {
       const text = (item.content || []).filter(p => p.type === 'text').map(p => p.text || '').join('\n').trim()
-      if (text && !isNoise(text)) result.push({ role: 'user', text: clip(text), ts })
+      if (text && !isNoise(text)) result.push(...saidItems({ role: 'user', text: clip(text), ts }, text))
     } else if (item.type === 'agentMessage' && item.text?.trim()) {
       const reply: ChatItem = { role: 'assistant', text: clip(item.text), ts }
       replyKeys.set(reply, `codex-daemon:${item.id}`)
       result.push(reply)
     } else if (item.type === 'commandExecution') {
-      result.push({ role: 'tool', name: 'shell', text: clip(item.command || '', 300), ts, error: item.exitCode != null && item.exitCode !== 0 })
+      // The user's own "!command" is not an agent call.
+      const toolPending = item.source === 'userShell' ? undefined : agentToolPending(item.status, completed || item.exitCode != null || item.durationMs != null)
+      result.push({ role: 'tool', name: 'shell', text: clip(item.command || '', 300), ts, error: item.exitCode != null && item.exitCode !== 0, toolPending })
     } else if (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') {
-      result.push({ role: 'tool', name: item.tool || 'tool', text: clip(JSON.stringify(item.arguments ?? {}), 300), ts, error: Boolean(item.error) || item.success === false })
+      const hasResult = item.type === 'mcpToolCall' ? item.result != null || Boolean(item.error)
+        : typeof item.success === 'boolean' || Array.isArray(item.contentItems)
+      const toolPending = agentToolPending(item.status, completed || hasResult)
+      result.push({ role: 'tool', name: item.tool || 'tool', text: clip(JSON.stringify(item.arguments ?? {}), 300), ts, error: Boolean(item.error) || item.success === false, toolPending })
     } else if (item.type === 'fileChange') {
-      result.push({ role: 'tool', name: 'apply_patch', text: clip((item.changes || []).map(c => c.path).join(', '), 300), ts, error: item.status === 'failed' })
+      const toolPending = agentToolPending(item.status, completed)
+      result.push({ role: 'tool', name: 'apply_patch', text: clip((item.changes || []).map(c => c.path).join(', '), 300), ts, error: item.status === 'failed', toolPending })
     }
   }
   return result

@@ -1,12 +1,13 @@
 // A stalled task, on each engine pass (pm/blocked.ts): its stall saved on the
 // task, the agent nudged once per cause, restarted once if that did not do,
-// then handed to the user once (Tasks to handle, a 'needs-you' notification).
+// then handed to the user once (Tasks to handle, a 'stuck' notification).
 // The nudge and the restart are the engine's tries (selfFix.ts): the
 // coordinator is woken only once both failed. Each step goes to the task's log.
 import { SCRIPT } from '../../shared/pm/actions'
 import { backToWork, failingTests, nudgeText, stallMoves, stallOf, type Stall } from '../../shared/pm/blocked'
 import type { PlannedStep } from '../../shared/pm/steps'
 import type { Run, Task } from '../../shared/pm/run'
+import { taskRun } from '../../shared/pm/attempts'
 import type { actionShell } from './pmActions'
 import type { PmLaunchDeps } from './pmLaunch'
 import type { PmStore } from './pmStore'
@@ -21,14 +22,14 @@ import { killTerminal } from './pmProcs'
 export type StallNotify = (task: Task, s: Stall, shown: string) => Promise<number>
 
 const pushNotify: StallNotify = async (task, s, shown) =>
-  await notificationAllowed('needs-you', { workspaces: [] }, undefined, { machine: task.machine ?? '', project: task.project, board: true })
+  await notificationAllowed('stuck', { workspaces: [] }, undefined, { machine: task.machine ?? '', project: task.project, board: true })
     ? pushSend({ title: `${shown} needs you`, body: `${task.title}: stalled, ${s.reason}`, tag: `pm-stall-${task.id}`, url: `/#/board?task=${encodeURIComponent(task.id)}` })
     : 0
 
 // The agent the stall waits on: the step's holder (idle), else the worker (red CI).
 const agentOf = (task: Task, plan: PlannedStep[], runs: Run[], s: Stall) => {
   const role = s.cause.startsWith('idle:') ? plan[task.step!.at]?.holder : 'worker'
-  return runs.filter(r => r.task === task.id && r.role === role && r.state !== 'ended' && r.terminal).sort((a, b) => b.startedAt - a.startedAt)[0]
+  return role === 'worker' || role === 'reviewer' ? taskRun(runs.filter(r => r.state !== 'ended' && r.terminal), task, role) : undefined
 }
 
 export async function noteStall(deps: PmLaunchDeps, task: Task, plan: PlannedStep[], runs: Run[], worktree: string,
@@ -73,7 +74,7 @@ async function restart(deps: PmLaunchDeps, task: Task, plan: PlannedStep[], agen
   const { store } = deps
   if (agent) {
     if (agent.terminal) await killTerminal(deps, agent.terminal).catch(() => {})
-    await store.saveRun({ ...agent, state: 'ended', endedBy: 'released' })
+    await store.saveRun({ ...agent, state: 'ended', endedBy: 'released', stalled: true })
   }
   const role = agent?.role ?? (s.cause.startsWith('red:') ? 'worker' : plan[task.step!.at]?.holder)
   if (s.cause.startsWith('red:')) {

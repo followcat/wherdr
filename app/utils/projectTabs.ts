@@ -1,6 +1,7 @@
 // The project sheet's tabs (shared/pm/places.ts), and the one a URL asks for (`?tab=`): General by default.
 import { PROJECT_TABS, type ProjectTab } from '../../shared/pm/places'
 import { BAR_ALL, barMachineSelection, type MachineGroup } from './machineBar'
+import { groupTaskAgents } from './taskAgentRow'
 
 export { PROJECT_TABS, PROJECT_TAB_LABEL, type ProjectTab } from '../../shared/pm/places'
 export const projectTab = (q: unknown): ProjectTab => (PROJECT_TABS as readonly unknown[]).includes(q) ? q as ProjectTab : 'general'
@@ -25,13 +26,17 @@ export const projectOnTab = (tabMachines: readonly string[] | null, selection: r
 
 // What a home tab counts, for its counters and its badge alike: the agent rows
 // it lists (by their machine's base key) and the coordinators it shows.
-// Alfred shows on every tab (tabMachines null); a coordinator waiting for the
-// user (a proposal to answer) counts in Your turn.
+// Like the list, a task's agents on the tab are one row, in the group of the
+// most urgent (lowest urgency); an offline machine's row counts only when it is
+// a task's agent (it keeps its card). Alfred shows on every tab (tabMachines
+// null); a coordinator waiting for the user (a proposal to answer) counts in Your turn.
 export type CountGroup = 'blocked' | 'working' | 'ready'
 export interface TabCounted { group: CountGroup }
-export function tabCounts(rows: readonly (TabCounted & { base: string })[], coordinators: readonly (TabCounted & { tabMachines: readonly string[] | null })[], selection: readonly string[] | null) {
+export interface TabRow extends TabCounted { base: string, task?: string, urgency?: number, offline?: boolean }
+export function tabCounts(rows: readonly TabRow[], coordinators: readonly (TabCounted & { tabMachines: readonly string[] | null })[], selection: readonly string[] | null) {
   const counts: Record<CountGroup, number> = { blocked: 0, working: 0, ready: 0 }
-  for (const r of rows) if (!selection || selection.includes(r.base)) counts[r.group]++
+  const listed = rows.filter(r => (!selection || selection.includes(r.base)) && (!r.offline || r.task !== undefined))
+  for (const { lead } of groupTaskAgents(listed, r => r.task, r => r.urgency ?? 0)) counts[lead.group]++
   for (const c of coordinators) if (projectOnTab(c.tabMachines, selection)) counts[c.group]++
   return counts
 }

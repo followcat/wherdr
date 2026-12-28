@@ -21,7 +21,7 @@ describe('alfredName', () => {
 describe('alfredFiles', () => {
   it('ships AGENTS.md (for every agent kind) with its home, own files, the installed docs and the rules', () => {
     const f = alfredFiles(ctx, ['## Coordinating'])
-    expect(Object.keys(f)).toEqual(['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'QWEN.md'])
+    expect(Object.keys(f)).toEqual(['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'QWEN.md', '.gemini/settings.json', '.qwen/settings.json'])
     expect(f['CLAUDE.md']).toBe('@AGENTS.md\n')
     expect(f['GEMINI.md']).toBe('@AGENTS.md\n')
     const a = f['AGENTS.md']!

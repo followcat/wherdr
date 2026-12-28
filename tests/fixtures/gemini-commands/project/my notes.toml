@@ -1,0 +1,4 @@
+prompt = "Take notes"
+
+[extra]
+description = "a table's key, not the command's"

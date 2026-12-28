@@ -14,6 +14,13 @@
 //   its end:         <task-notification><task-id>b1x</task-id>…<status>completed|failed|killed|stopped</status>
 //                    a teammate's: a message carrying {"type":"teammate_terminated","message":"name has shut down."}
 //                    or {"type":"shutdown_approved","from":"name"}; any job: Claude's own TaskStop / KillShell on it.
+// Session schedules (what /loop uses too), counted by openClaudeJobs only:
+//   ScheduleWakeup { delaySeconds, prompt } → toolUseResult.scheduledFor (ms; else "… (in 915s)"), one at a time,
+//                    a later one replaces it, { stop: true } cancels it; pending until that time.
+//   CronCreate { cron, prompt, recurring? } → its id (toolUseResult.id, else "job <id>" in the result); pending until
+//                    CronDelete { id }, a one-shot's (recurring: false) until a scheduled_task_fire line with its prompt.
+//                    A fire names no schedule: it ends one one-shot with that prompt (the oldest), none while a
+//                    recurring one has it too (that one may be what fired).
 // A shell's or a monitor's output file is its plain output; an agent's is its own transcript
 // A teammate's: in-process, the spawn result's own toolUseResult.outputFile (else <dir>/tasks/<id>.output,
 // <session>/subagents/agent-<id>.jsonl); in its own pane (toolUseResult.is_splitpane), another Claude
@@ -36,9 +43,11 @@ const MONITOR = /^Monitor started \(task ([\w-]+)/
 const ENDED = /^<task-notification>[\s\S]*?<task-id>([\w-]+)<\/task-id>[\s\S]*?<status>([a-z_]+)<\/status>/
 const TEAM_END = /"type":\s*"teammate_terminated"[\s\S]*?"message":\s*"([^"\s]+) has shut down|"type":\s*"shutdown_approved"[\s\S]*?"from":\s*"([^"]+)"/
 const BASH_INPUT = /^<bash-input>([\s\S]*)<\/bash-input>$/
-const MARKS = ['tool_use', 'with ID:', 'agentId:', 'agent_id:', 'Monitor started', '<task-notification>', '<bash-input>', 'teammate_terminated', 'shutdown_approved']
-// The calls whose result may start or stop a job: the others are forgotten at once.
-const JOB_TOOLS = new Set(['Bash', 'Agent', 'Task', 'Monitor', 'TaskStop', 'KillShell'])
+const MARKS = ['tool_use', 'with ID:', 'agentId:', 'agent_id:', 'Monitor started', '<task-notification>', '<bash-input>', 'teammate_terminated', 'shutdown_approved', 'scheduled_task_fire']
+// The calls whose result may start or stop a job or a schedule: the others are forgotten at once.
+const JOB_TOOLS = new Set(['Bash', 'Agent', 'Task', 'Monitor', 'TaskStop', 'KillShell', 'ScheduleWakeup', 'CronCreate', 'CronDelete'])
+const WAKEUP_IN = /\(in (\d+)s\)/
+const CRON_ID = /\bjob ([\w-]+)/i
 
 const textOf = (c: Json): string => typeof c === 'string' ? c : Array.isArray(c) ? c.map(p => typeof p === 'string' ? p : p?.text ?? textOf(p?.content)).join('\n') : ''
 const tsOf = (d: Json) => { const t = Date.parse(d?.timestamp); return Number.isFinite(t) ? t : null }
@@ -51,6 +60,9 @@ export class JobScan {
   private calls = new Map<string, { name: string, input: Json }>()
   private jobs = new Map<string, ParsedJob>()
   private bashInput = ''
+  // Pending schedules. due: when the wakeup fires (Infinity: not known); a cron whose id is not known keeps its call's.
+  private wakeup: { at: number | null, due: number } | null = null
+  private crons = new Map<string, { at: number | null, prompt: string, once: boolean }>()
   constructor(private transcript = '') {}
 
   private add(id: string, kind: BackgroundJob['kind'], command: string, file: string | null, at: number | null, names: string[] = [], title = '') {
@@ -79,6 +91,11 @@ export class JobScan {
       const team = TEAM_END.exec(said)
       if (team) for (const [id, j] of this.jobs) if (j.kind === 'teammate' && j.names.includes(`@${team[1] || team[2]}`)) this.jobs.delete(id)
     }
+    if (d.type === 'system' && d.subtype === 'scheduled_task_fire') {
+      const prompt = String(d.prompt ?? '').trim(), same = [...this.crons].filter(([, c]) => c.prompt === prompt)
+      if (same.every(([, c]) => c.once) && same.length) this.crons.delete(same[0]![0])
+      return
+    }
     if (d.type === 'assistant' && Array.isArray(content)) {
       for (const p of content) if (p?.type === 'tool_use' && p.id && JOB_TOOLS.has(p.name)) this.calls.set(p.id, { name: String(p.name), input: p.input || {} })
       return
@@ -106,7 +123,24 @@ export class JobScan {
       else if ((m = MONITOR.exec(text))) this.add(m[1]!, 'monitor', String(input.description || input.command || ''), null, tsOf(d))
       // Stopped by Claude itself (TaskStop, KillShell): gone once the call answered.
       else if (call.name === 'TaskStop' || call.name === 'KillShell') this.jobs.delete(String(input.task_id || input.shell_id || ''))
+      else if (call.name.startsWith('Cron') || call.name === 'ScheduleWakeup') this.schedule(call.name, input, d.toolUseResult || {}, text, p.tool_use_id, tsOf(d))
     }
+  }
+
+  private schedule(name: string, input: Json, result: Json, text: string, callId: string, at: number | null) {
+    if (name === 'ScheduleWakeup') {
+      const inS = WAKEUP_IN.exec(text)
+      this.wakeup = input.stop || result.stopped ? null
+        : { at, due: result.scheduledFor > 0 ? Number(result.scheduledFor) : inS && at ? at + Number(inS[1]) * 1000 : Infinity }
+    } else if (name === 'CronCreate') {
+      this.crons.set(String(result.id || CRON_ID.exec(text)?.[1] || `call:${callId}`), { at, prompt: String(input.prompt ?? '').trim(), once: input.recurring === false })
+    } else if (name === 'CronDelete') this.crons.delete(String(input.id ?? ''))
+  }
+
+  /** How many schedules made since `since` are still pending at `now`. */
+  schedules(since: number, now: number): number {
+    const mine = (at: number | null) => !at || at >= since
+    return (this.wakeup && mine(this.wakeup.at) && this.wakeup.due > now ? 1 : 0) + [...this.crons.values()].filter(c => mine(c.at)).length
   }
 
   private teammate(id: string, name: string, input: Json, result: Json, at: number | null) {
@@ -248,7 +282,7 @@ function fill(fs: MachineFs, file: string, e: Entry) {
   })().catch(() => {}).finally(() => { e.filling = null })
 }
 
-async function scanOf(fs: MachineFs, file: string): Promise<JobScan | null> {
+async function scanOf(fs: MachineFs, file: string): Promise<{ entry: Entry, size: number } | null> {
   const st = await fs.stat(file).catch(() => null)
   if (!st?.isFile) return null
   let files = scanned.get(fs)
@@ -265,7 +299,7 @@ async function scanOf(fs: MachineFs, file: string): Promise<JobScan | null> {
   const entry = e
   await serial(entry, () => advance(fs, file, entry.s, st.size))
   fill(fs, file, entry)
-  return entry.s.scan
+  return { entry, size: st.size }
 }
 
 // A teammate in its own pane writes its own session in the lead's project folder: the newest
@@ -304,7 +338,7 @@ export const publicJob = (j: ParsedJob & { lines: string[] }): BackgroundJob =>
   ({ id: j.id, kind: j.kind, command: j.command, ...(j.title ? { title: j.title } : {}), lines: j.lines, startedAt: j.startedAt })
 /** The running jobs of a Claude Code conversation file, with their latest output (all of them, newest first). */
 export async function readParsedJobs(fs: MachineFs, transcript: string): Promise<(ParsedJob & { lines: string[] })[]> {
-  const jobs = (await scanOf(fs, transcript))?.running() ?? []
+  const jobs = (await scanOf(fs, transcript))?.entry.s.scan.running() ?? []
   const out: (ParsedJob & { lines: string[] })[] = []
   // Four output files at a time.
   for (let i = 0; i < jobs.length; i += 4) {
@@ -320,6 +354,18 @@ export async function readParsedJobs(fs: MachineFs, transcript: string): Promise
     })))
   }
   return out
+}
+
+/**
+ * How many jobs and schedules started since `since` still run or wait (their output is not read). null: not known,
+ * the file cannot be read, the scan stopped short of its end (its last line is still being
+ * written), or the history before the tail's window is still being read (a later call has it).
+ */
+export async function openClaudeJobs(fs: MachineFs, transcript: string, since: number, now = Date.now()): Promise<number | null> {
+  const r = await scanOf(fs, transcript).catch(() => null)
+  if (!r || r.entry.from > 0 || r.entry.s.size < r.size || r.entry.s.rest.length) return null
+  const scan = r.entry.s.scan
+  return scan.running().filter(j => !j.startedAt || j.startedAt >= since).length + scan.schedules(since, now)
 }
 
 // ---------------------------------------------------------------- Stop

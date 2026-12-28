@@ -172,7 +172,7 @@ describe('reviewer plan', () => {
   })
   it('omp works and reviews; a reviewer of an unknown engine is refused', () => {
     expect(reviewerPlan(company, task({ reviewAgent: 'omp', reviewModel: 'openai/gpt-5.5' }))).toEqual({ program: 'omp', model: 'openai/gpt-5.5' })
-    expect(reviewerPlan(company, task({ reviewAgent: 'pi', reviewModel: 'x' }))).toEqual({ reason: 'The engine cannot start "pi": claude, codex, omp, opencode or a named agent of Settings › Agents' })
+    expect(reviewerPlan(company, task({ reviewAgent: 'pi', reviewModel: 'x' }))).toEqual({ reason: 'The engine cannot start "pi": claude, codex, omp, opencode, kilo, gemini, qwen, copilot or a named agent of Settings › Agents' })
     const omp = { ...company, prefs: { agent: 'omp', model: 'sonnet', reviewModel: 'same' } }
     expect(reviewerPlan(omp, task())).toEqual({ program: 'omp', model: 'sonnet' })
     // omp has no quota reading: the fallback is not asked for it, and its name reads plainly if it ever is.
@@ -212,6 +212,6 @@ describe('reviewer plan', () => {
     expect(errors({ reviewFallbackAgent: 'codex', reviewFallbackModel: 'gpt-6.1-sol' })).toEqual([])
     expect(errors({ reviewFallbackModel: 'opus' })).toContainEqual({ path: 'prefs.reviewFallbackModel', message: 'reviewFallbackAgent and reviewFallbackModel go together' })
     expect(errors({ reviewFallbackAgent: 'codex', reviewFallbackModel: 'same' })).toContainEqual({ path: 'prefs.reviewFallbackModel', message: 'reviewFallbackModel "same" needs the worker\'s agent (claude) (task type feature)' })
-    expect(errors({ reviewFallbackAgent: 'gemini', reviewFallbackModel: 'pro' })).toContainEqual(expect.objectContaining({ path: 'prefs.reviewFallbackAgent' }))
+    expect(errors({ reviewFallbackAgent: 'pi', reviewFallbackModel: 'pro' })).toContainEqual(expect.objectContaining({ path: 'prefs.reviewFallbackAgent' }))
   })
 })

@@ -103,7 +103,7 @@ export function workflowChanges(old: Template | null, next: Template): WorkflowC
   const types: TypeChange[] = []
   for (const type of new Set([...Object.keys(o.taskTypes), ...Object.keys(next.taskTypes)])) {
     const a = o.taskTypes[type], b = next.taskTypes[type]
-    const fields = compare(ownFields(a), ownFields(b))
+    const fields = compare({ ...ownFields(a), allowNoChange: text(a?.allowNoChange) }, { ...ownFields(b), allowNoChange: text(b?.allowNoChange) })
     const steps = stepChanges(a ? stepsOf(o, a) : [], b ? stepsOf(next, b) : [])
     const kind = !a ? 'added' : !b ? 'removed' : 'changed'
     if (kind !== 'changed' || fields.length || steps.some(s => s.kind !== 'same')) types.push({ type, kind, fields, steps, ...(kind === 'added' ? { about: typeAbout(next, b!) } : {}) })
@@ -161,9 +161,9 @@ export function changeHeadline(c: WorkflowChanges): string {
 export interface StepMark { kind: ChangeKind, holder: string, ends?: string, fields: FieldChange[], step?: Step }
 // Plain words for the fields named in taskImpact.
 const words = (field: string) => { const prog = modelsProgram(field); return prog ? `model if the task runs ${programName(prog)}` : WORDS[field] ?? field }
-const WORDS: Record<string, string> = { agent: 'agent', model: 'model', reviewAgent: 'agent', reviewModel: 'model', reviewFallbackAgent: 'fallback agent', reviewFallbackModel: 'fallback model', effort: 'effort', reviewEffort: 'effort', ends: 'ending', sendBack: 'send-back step', evidence: 'proofs' }
+const WORDS: Record<string, string> = { agent: 'agent', model: 'model', reviewAgent: 'agent', reviewModel: 'model', fallbackAgent: 'fallback agent', fallbackModel: 'fallback model', reviewFallbackAgent: 'fallback agent', reviewFallbackModel: 'fallback model', effort: 'effort', reviewEffort: 'effort', ends: 'ending', sendBack: 'send-back step', evidence: 'proofs' }
 // The per-program models are the worker's (the reviewer's model is reviewModel).
-const HOLDER_PREFS: Record<string, string> = { agent: 'worker', model: 'worker', reviewAgent: 'reviewer', reviewModel: 'reviewer', reviewFallbackAgent: 'reviewer', reviewFallbackModel: 'reviewer', effort: 'worker', reviewEffort: 'reviewer' }
+const HOLDER_PREFS: Record<string, string> = { agent: 'worker', model: 'worker', reviewAgent: 'reviewer', reviewModel: 'reviewer', fallbackAgent: 'worker', fallbackModel: 'worker', reviewFallbackAgent: 'reviewer', reviewFallbackModel: 'reviewer', effort: 'worker', reviewEffort: 'reviewer' }
 const holderOf = (field: string) => HOLDER_PREFS[field] ?? (modelsProgram(field) ? 'worker' : undefined)
 export function stepMarks(c: WorkflowChanges, type: string, next?: Template): Map<string, StepMark> {
   const t = c.types.find(x => x.type === type)

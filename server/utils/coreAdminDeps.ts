@@ -5,6 +5,7 @@ import { coreForMachine, coreForPane, corePool, corePrimary, getState, heldMessa
 import { recentDirs, rememberDir } from './actions'
 import { proxyEnvFor, readProxies, rememberProxyChoice } from './proxies'
 import type { CoreAdminDeps } from './coreCreate'
+import { chatSince } from './chatSince'
 
 // Real dependencies of the creation and machine routes in core mode.
 export function coreAdminDeps(targetKeyOrPane?: unknown): CoreAdminDeps {
@@ -29,7 +30,9 @@ export function coreAdminDeps(targetKeyOrPane?: unknown): CoreAdminDeps {
     remember: (dir, m) => rememberDir(dir, { local: m.local, key: m.key, profileId: null }),
     proxyEnv: async (key, choice) => proxyEnvFor(await readProxies(), key, choice),
     rememberProxy: (key, choice) => rememberProxyChoice(key, choice),
-    chat: async pane => (await transcripts.chat(pane)).items ?? null,
+    chat: async (pane, since) => since === undefined ? (await transcripts.chat(pane)).items ?? null : chatSince(o => transcripts.chat(pane, o), since),
+    openJobs: (pane, since) => transcripts.openJobs(pane, since),
+    ompSession: pane => transcripts.ompSession(pane),
     hold: (pane, text, byHolder) => heldMessages.hold(pane, text, undefined, byHolder),
     handOver: (address, id, typed) => heldMessages.handOver(address, id, typed),
   }

@@ -41,10 +41,15 @@ const SCRIPT_EXTS = new Set(['sh', 'bash', 'zsh', 'fish', 'py', 'rb', 'js', 'mjs
 // `./script --flag`, `/opt/bin/tool -v`): a command, not a path. A space inside
 // a folder name (`/Users/me/My Files/a.txt`) is not an argument: after the
 // path, only an option or a script's arguments say it is a command.
+// A script also when it is relative (`scripts/deploy.sh prod`) or its folders
+// hold spaces (`~/My Tools/update.sh 3.2.2`): its name ends at its extension.
+const SCRIPT_HEAD = new RegExp(`^([^\\s/]+/\\S*?|(?:/|~/|\\.{1,2}/).*?)\\.(?:${[...SCRIPT_EXTS].join('|')})(?=\\s+\\S)`, 'i')
 export function pathCommand(code: string): boolean {
   const raw = String(code || '').trim()
   const m = /^(\S+)\s+(\S[\s\S]*)$/.exec(raw)
   if (!m || raw.length > 1024 || /[\0\n\r]/.test(raw)) return false
+  const script = SCRIPT_HEAD.exec(raw)?.[0]
+  if (script && pathCandidate(script)) return true
   const [, head, rest] = m as unknown as [string, string, string]
   if (!/^(?:\/|~\/|\.{1,2}\/)/.test(head) || !pathCandidate(head)) return false
   if (head.startsWith('.')) return true
@@ -77,7 +82,8 @@ export function pathCandidate(code: string): string | null {
   const last = segs[segs.length - 1]!
   const ext = /\.([A-Za-z0-9]{1,10})$/.exec(last)?.[1]?.toLowerCase()
   const known = KNOWN_NAMES.has(last) || Boolean(ext && FILE_EXTS.has(ext))
-  if (segs.length === 1) return known && !/^\d/.test(last) ? p : null
+  // One segment: a known file name or extension (`README.md`), or a folder (`src/`).
+  if (segs.length === 1) return (known && !/^\d/.test(last)) || (p.endsWith('/') && /[A-Za-z_]/.test(last)) ? p : null
   // `dir/file.ext`, `dir/` or at least three segments (`a/b/c`); `and/or` is not one.
   if (known || p.endsWith('/') || segs.length >= 3) return segs.every(s => /[A-Za-z_]/.test(s)) ? p : null
   return null

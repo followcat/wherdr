@@ -4,15 +4,26 @@
 import { MAIN, sameAgent, type CoordinatorAgent, type CoordinatorView } from '#shared/pm/coordinator'
 import type { AlfredProgram } from '#shared/pm/alfred'
 import { projectCoordinatorName } from '#shared/pm/project'
+import type { CoordinatorShow } from '#shared/pm/coordinatorActivity'
 import type { Pane } from '#shared/types'
 import { readKeys } from '#shared/pm/coordinatorOrder'
-import { syncedRef } from './useSyncedSettings'
+import { safeStorage } from '~/utils/safeStorage'
+import { flag, syncedRef } from './useSyncedSettings'
 
 export const coordinators = ref<CoordinatorView[]>([])
 // The projects' own coordinators: Alfred (the main one) has its own row.
 export const projectCoordinators = computed(() => coordinators.value.filter(c => !c.main))
 // The Coordinators section's order, on every device.
 export const coordinatorOrder = syncedRef<string[]>('coordinatorOrder', readKeys, v => (v.length ? JSON.stringify(v) : null), { deep: true })
+// The section's Show choice, on this device.
+export function readCoordinatorsShow(): CoordinatorShow {
+  const v = safeStorage.get('coordinatorsShow')
+  return v === 'active' || v === 'working' ? v : 'all'
+}
+export const coordinatorsShow = ref<CoordinatorShow>(import.meta.client ? readCoordinatorsShow() : 'all')
+watch(coordinatorsShow, (v) => { if (v === 'all') safeStorage.remove('coordinatorsShow'); else safeStorage.set('coordinatorsShow', v) })
+// A wake starts a stopped coordinator, which stops again after it (Settings › Projects); a project may choose otherwise (stopsWoken).
+export const stopWokenCoordinators = syncedRef('stopWokenCoordinators', flag.read(false), flag.write)
 // The removed ACT · IDL · HID toggles kept their state here: forgotten.
 if (import.meta.client) { try { localStorage.removeItem('coordinatorGroups') } catch { /* storage unavailable */ } }
 let loading: Promise<void> | null = null
@@ -31,14 +42,21 @@ export function resumeCoordinator(terminal: string) {
 
 // Read once at least: until then a coordinator's pane shows its session title.
 export const coordinatorsLoaded = ref(false)
-export function loadCoordinators() {
+let sent = 0
+// fresh: the server changed since a read in flight was sent (a task left or joined Tasks to review):
+// a new read, and only the newest one sent lands; an older answer arriving late is dropped.
+export function loadCoordinators(fresh = false) {
   // A deadline: a read lost while the phone slept would otherwise hold
   // `loading`, and every later call would wait on it forever.
   // Each caller marks the home load with its own epoch (a retry joining a read in flight).
-  loading ??= api<CoordinatorView[]>('/api/pm/coordinators', undefined, homeReadSignal())
-    .then((v) => { coordinators.value = Array.isArray(v) ? v : []; coordinatorsLoaded.value = true })
-    .finally(() => { loading = null })
-  return homeTrack('coordinators', loading)
+  if (!loading || fresh) {
+    const n = ++sent
+    const read: Promise<void> = api<CoordinatorView[]>('/api/pm/coordinators', undefined, homeReadSignal())
+      .then((v) => { if (n !== sent) return; coordinators.value = Array.isArray(v) ? v : []; coordinatorsLoaded.value = true })
+      .finally(() => { if (loading === read) loading = null })
+    loading = read
+  }
+  return homeTrack('coordinators', loading!)
 }
 
 // Alfred, wherdr's assistant (GET /api/alfred, with projects on or off): its
@@ -117,9 +135,9 @@ const coordinatorSettingsPath = (project: string, tab: string) => `/settings?sec
 export function coordinatorPlaceItems(c: CoordinatorView): MenuItem[] {
   const pilot = !!c.autopilot?.on
   return [
-    { label: t('Open the board'), icon: 'i-lucide-kanban', run: () => navigateTo(coordinatorBoardPath(c.project)) },
-    { label: c.workspace ? t('Workspace settings') : t('Project settings'), icon: 'i-lucide-settings-2', run: () => navigateTo(coordinatorSettingsPath(c.project, 'general')) },
-    { label: t('Autopilot'), icon: pilot ? 'i-lucide-check' : 'i-lucide-plane', desc: pilot ? t('On') : t('Off'), run: () => navigateTo(coordinatorSettingsPath(c.project, 'autopilot')) },
+    { label: t('Open the board'), icon: 'i-lucide-kanban', nav: true, run: () => navigateTo(coordinatorBoardPath(c.project)) },
+    { label: c.workspace ? t('Workspace settings') : t('Project settings'), icon: 'i-lucide-settings-2', nav: true, run: () => navigateTo(coordinatorSettingsPath(c.project, 'general')) },
+    { label: t('Autopilot'), icon: pilot ? 'i-lucide-check' : 'i-lucide-plane', desc: pilot ? t('On') : t('Off'), nav: true, run: () => navigateTo(coordinatorSettingsPath(c.project, 'autopilot')) },
   ]
 }
 // The same items for a pane that is a project's or workspace's coordinator, then a
@@ -134,10 +152,10 @@ export const coordinatorPane = (c: CoordinatorView) => (c.terminal ? herdrState.
 // Its conversation stopped (its terminal ended, or herdr-core restarted and kept only a shell):
 // it can be resumed. Unknown until herdr-core's panes are read live (ok), and
 // while the offline copy shows: a running one would look stopped.
-export const coordinatorStopped = (c: CoordinatorView) => !!c.terminal && !!c.ran && herdrState.value.ok && !offlineView.value && !coordinatorPane(c)
+export const coordinatorStopped = (c: CoordinatorView) => !!c.terminal && !!c.ran && herdrState.value.ok && cachedAt.value === null && !coordinatorPane(c)
 
 // Never started (or its record has no conversation to resume): the row offers Start.
-export const coordinatorNotStarted = (c: CoordinatorView) => herdrState.value.ok && !offlineView.value && !coordinatorPane(c) && !coordinatorStopped(c)
+export const coordinatorNotStarted = (c: CoordinatorView) => herdrState.value.ok && cachedAt.value === null && !coordinatorPane(c) && !coordinatorStopped(c)
 // Why its last start from this browser failed, until the next one.
 export const coordinatorStartErrors = ref<Record<string, string>>({})
 

@@ -14,7 +14,7 @@ import { pmStore } from '../../utils/pmStore'
 import { pushSend } from '../../utils/push'
 
 const notify = async (title: string, body: string, project: string) =>
-  await projectNotificationAllowed(project) ? pushSend({ title, body, tag: `pm-hook-${project}`, url: '/#/board' }) : 0
+  await projectNotificationAllowed(project, 'review') ? pushSend({ title, body, tag: `pm-hook-${project}`, url: '/#/board' }) : 0
 
 export default defineEventHandler(async (event) => {
   setResponseHeader(event, 'cache-control', 'no-store')

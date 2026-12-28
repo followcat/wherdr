@@ -4,6 +4,7 @@
 // the worktree (agentEnv). Nothing is ever
 // started twice blindly: the run is saved before the terminal, and a restart
 // finds it again by its labels (reconcileRuns).
+import { opencodeLike } from '../../shared/agentKind'
 import { Holds } from './pmHold'
 import { projectPlace } from '../../shared/pm/places'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
@@ -14,6 +15,7 @@ import { CLAUDE_HOOK, ID, SESSION_VAR, idArg, resumable, withResume } from '../.
 import { CLAUDE_GATED, GATE_SCRIPT, gateArgs, gateEnv, prePush } from '../../shared/pm/mergeGate'
 import { taskGuards } from '../../shared/pm/actions'
 import { resumeText } from '../../shared/pm/recovery'
+import { movingRefusal } from '../../shared/pm/move'
 import type { PmStore } from './pmStore'
 import { noteBack } from './pmStall'
 import { actAgain, initialState, onEvent } from '../../shared/pm/steps'
@@ -21,7 +23,8 @@ import { doneSection, runFiles } from '../../shared/pm/advance'
 import { isPublic } from '../../shared/pm/visibility'
 import { cloneOn, taskMachine } from '../../shared/pm/project'
 import { ensureVisibility, readLeakCheck } from './pmVisibility'
-import { prepareWorktree } from './pmDeps'
+import { installCache, prepareWorktree } from './pmDeps'
+import { installReason, nextInstall, type SharedInstall } from '../../shared/pm/sharedInstall'
 import { ensureReady } from './pmReady'
 import { refreshGit } from './pmFolder'
 import { fileConflict, filesSection, pastAgents } from '../../shared/pm/files'
@@ -29,12 +32,14 @@ import { branchFor } from '../../shared/pm/branchName'
 import { showIds, shownKey, shownTaskId } from '../../shared/pm/projectKey'
 import { namedAgents } from './settings'
 import { agentsMissing } from '../../shared/pm/namedAgents'
-import { LABEL, TMP_DIR, WS_FILES_SCRIPT, parseWsFiles, wsFilesSection, agentEnv, agentLine, hookGuards, opencodeAllow, isAuthFailure, instructionsText, shotStep, startBase, taskPlan, workflowBaseNote, missingBaseNote, startMissing, reconcile, runLabels, taskPaths, tmpRefusal, taskAgents, workerPlan, type Run, type Task } from '../../shared/pm/run'
+import { LABEL, TMP_DIR, WS_FILES_SCRIPT, parseWsFiles, wsFilesSection, agentEnv, agentLine, hookGuards, outsideDirs, geminiTrust, geminiTrustFile, geminiSettingsFile, isAuthFailure, instructionsText, shotStep, startBase, taskPlan, workflowBaseNote, missingBaseNote, startMissing, reconcile, runLabels, sameAgent, taskPaths, tmpDirs, tmpRefusal, taskAgents, userPicked, workerFallback, workerPlan, programName, type Run, type Task } from '../../shared/pm/run'
+import { ownLast } from '../../shared/pm/attempts'
 import { isOpen, type Incident, type Recovery } from '../../shared/pm/incident'
-import { recordGone, type CoreList } from './pmIncidents'
+import { heldRuns, noteReach, recordGone, type CoreList } from './pmIncidents'
 import { interruptTask } from './pmRecovery'
-import { pmDir } from './pmHome'
+import { pmDir, shortTmps } from './pmHome'
 import { bindOpencodeTerminal, newOpencodeAccess, trackOpencodeSession } from './opencodeApi'
+import { accountOut } from '../../shared/pm/pace'
 import { INSTRUCTIONS_CAP, repoPath, workspaceInstructions, workspaceOf, workspaceSkills } from '../../shared/pm/workspace'
 import { contextArgs, contextLine, contextMembers, contextRoot, contextSection, taskContext, type ContextFolder } from '../../shared/pm/context'
 import type { Template } from '../../shared/pm/workflow'
@@ -79,9 +84,26 @@ if [ -n "$5" ] && [ -n "$tgt" ]; then base=$tgt
 k="branch.$branch.wherdrstart"
 [ -z "$base" ] || git -C "$repo" config "$k" >/dev/null || git -C "$repo" config "$k" "$(git -C "$dir" merge-base HEAD "$base")"`
 // The agents' temp folder in the worktree ($2 under $1), ignored through the
-// repository's info/exclude (shared by its worktrees); prints the KB free in /tmp.
-export const TMP_SCRIPT = `dir=$1 name=$2
+// repository's info/exclude (shared by its worktrees), and its short link: the
+// first of the names after $2 (shortTmps) already linked to it, else the first
+// one that can be made, in a folder only this user can enter. Prints `tmp <link>`
+// or `tmp-none <why>` (the agent then gets the folder's own path), then the KB
+// free in /tmp. A start again or a resume finds the same link.
+export const TMP_SCRIPT = `dir=$1 name=$2; shift 2
 mkdir -p "$dir/$name" || exit 1
+tgt=$dir/$name use= why=
+for link in "$@"; do
+  own=$(dirname "$link")
+  [ -L "$link" ] && [ "$(readlink "$link")" = "$tgt" ] && [ ! -L "$own" ] && [ -O "$own" ] && chmod 700 "$own" 2>/dev/null && { use=$link; break; }
+done
+[ -n "$use" ] || for link in "$@"; do
+  own=$(dirname "$link")
+  { mkdir -p "$own" && [ ! -L "$own" ] && [ -O "$own" ] && chmod 700 "$own"; } 2>/dev/null || { why="$own is not a folder of this user's own"; continue; }
+  [ -e "$link" ] && [ ! -L "$link" ] && { why="$link is taken by something else"; continue; }
+  rm -f "$link" 2>/dev/null && ln -s "$tgt" "$link" 2>/dev/null && { use=$link; break; }
+  why="$link could not be made"
+done
+if [ -n "$use" ]; then echo "tmp $use"; else echo "tmp-none $why"; fi
 x=$(git -C "$dir" rev-parse --git-path info/exclude) || exit 1
 case $x in /*) ;; *) x=$dir/$x;; esac
 if ! grep -qxF "/$name/" "$x" 2>/dev/null; then
@@ -235,12 +257,50 @@ export const WRITE_SCRIPT = 'mkdir -p "$(dirname "$1")" && cat > "$1"'
 // The same, only when the file is missing: an agent's own file is never overwritten.
 // An existing file still reads its input, so the writer never hits a closed pipe.
 export const CREATE_SCRIPT = `if [ -e "$1" ]; then cat > /dev/null; else ${WRITE_SCRIPT}; fi`
-// Makes the temp folder: why the agent may not start, or undefined.
+// Makes the temp folder. why: the agent may not start. tmp: its TMPDIR, the
+// short link (also in link), else the folder's own path, with a note for the
+// task's log saying why.
 export async function prepareTmp(deps: Pick<CoreAdminDeps, 'call'>, on: string | undefined, worktree: string) {
-  const r = await exec(deps, on, TMP_SCRIPT, [worktree, TMP_DIR])
+  const names = shortTmps(worktree)
+  const r = await exec(deps, on, TMP_SCRIPT, [worktree, TMP_DIR, ...names])
   const why = r.code !== 0 ? `Could not make the agents' temp folder ${TMP_DIR} in the worktree` : tmpRefusal(r.out)
   if (why) console.warn(`[pm] ${worktree}: ${why}`)
-  return why
+  const link = /^tmp (\/.+)$/m.exec(r.out)?.[1]
+  const none = /^tmp-none (.*)$/m.exec(r.out)?.[1]
+  const note = link ? undefined : `TMPDIR is the temp folder's own path: its short link could not be made (${none || 'no reason given'}); headless Chrome may not start`
+  return { why, link, tmp: link ?? `${worktree}/${TMP_DIR}`, note }
+}
+// Gemini CLI (0.74) has no option nor environment variable that keeps it from
+// updating itself (an npm install does, in the background) or makes it read
+// AGENTS.md, only settings. wherdr's go in a system settings file of its own
+// ($3, GEMINI_CLI_SYSTEM_SETTINGS_PATH for that process only, agentEnv): the
+// repository's .gemini/settings.json, the user's and git are never touched.
+// System settings win over the others and context.fileName is not merged, so
+// that file starts from the real system file and takes the list Gemini would
+// use (system, else workspace, else user), AGENTS.md and GEMINI.md added. Files
+// are read as Gemini reads them (comments allowed); one that does not parse
+// counts as empty. The system defaults are looked for next to the system file,
+// so the real ones are copied there. Its trusted folders (geminiTrust, the input) go to $2.
+const GEMINI_MERGE = String.raw`const fs = require("fs"), [out, sys, ws, user] = process.argv.slice(1), obj = v => v && typeof v === "object" && !Array.isArray(v)
+const read = f => { try { const s = JSON.parse(fs.readFileSync(f, "utf8").replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m, q) => q ?? "")); return obj(s) ? s : {} } catch { return {} } }
+const names = f => obj(f.context) ? f.context.fileName : undefined, s = read(sys)
+const g = s.general = obj(s.general) ? s.general : {}, c = s.context = obj(s.context) ? s.context : {}
+g.enableAutoUpdate = false; g.enableAutoUpdateNotification = false
+c.fileName = [...new Set([...[].concat(names(s) ?? names(read(ws)) ?? names(read(user)) ?? []), "AGENTS.md", "GEMINI.md"])]
+fs.writeFileSync(out, JSON.stringify(s, null, 2) + "\n")`
+export const GEMINI_SCRIPT = `dir=$1 g=$(dirname "$3") sys=$GEMINI_CLI_SYSTEM_SETTINGS_PATH
+mkdir -p "$(dirname "$2")" && cat > "$2" || exit 1
+[ -n "$sys" ] || case $(uname) in Darwin) sys="/Library/Application Support/GeminiCli/settings.json";; *) sys=/etc/gemini-cli/settings.json;; esac
+def=\${GEMINI_CLI_SYSTEM_DEFAULTS_PATH:-$(dirname "$sys")/system-defaults.json}
+mkdir -p "$g" || exit 1
+if [ -f "$def" ]; then cp "$def" "$g/system-defaults.json" || exit 1; else rm -f "$g/system-defaults.json"; fi
+node -e '${GEMINI_MERGE}' "$3" "$sys" "$dir/.gemini/settings.json" "\${GEMINI_CLI_HOME:-$HOME}/.gemini/settings.json"`
+// Before a Gemini worker or reviewer starts (node found as the agent's line finds it).
+// why: it may not start.
+export async function prepareGemini(deps: Pick<CoreAdminDeps, 'call'>, on: string | undefined, worktree: string, outside: string[]): Promise<{ why?: string }> {
+  const r = await exec(deps, on, `${PATH_SETUP}; ${GEMINI_SCRIPT}`, [worktree, geminiTrustFile(worktree), geminiSettingsFile(worktree)], geminiTrust(worktree, outside))
+  if (r.code !== 0) return { why: `Could not write Gemini's trusted folders and no-update settings in the worktree: ${(r.err || r.out).split('\n').slice(-3).join(' ') || `exit code ${r.code}`}` }
+  return {}
 }
 const NOT_FOUND = '127' // the shell found no such program: starting again cannot help
 
@@ -326,19 +386,23 @@ export function wherdrBase(machine: string, origin = '', appUrl = process.env.AP
 // The herdr-core target of the machine a run is on (undefined: the wherdr
 // host). Everything done for a started task goes there, never to the project's
 // machine. Throws when that machine is unknown or unreachable.
-export const runOn = (deps: CoreAdminDeps, run: Pick<Run, 'machine'>) => machineOn(deps, run.machine).on
+export const runOn = (deps: Pick<CoreAdminDeps, 'machines'>, run: Pick<Run, 'machine'>) => machineOn(deps, run.machine).on
 
 // Where a Claude worker's SessionStart hook (CLAUDE_HOOK) writes the conversation it is in.
 export const sessionFile = (run: Pick<Run, 'worktree' | 'id'>) => `${run.worktree}/${TMP_DIR}/session-${run.id}`
+// The conversation a Claude worker says it is in; undefined: it said none. Throws when its machine cannot be reached.
+export async function sessionSaid(deps: CoreAdminDeps, run: Run): Promise<string | undefined> {
+  const r = await exec(deps, runOn(deps, run), 'cat "$1" 2>/dev/null', [sessionFile(run)])
+  const id = r.code === 0 ? r.out.trim() : ''
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) ? id : undefined
+}
 // The conversation a resume takes up: a Claude worker's current one, read on its
 // machine (after /clear or /resume it is no longer the one pinned at launch);
 // the pinned one when there is none to read, or for another program.
 export async function sessionNow(deps: CoreAdminDeps, run: Run): Promise<string | undefined> {
   if (run.program !== 'claude') return run.session
   // An unknown or unreachable machine (runOn throws): the pinned one.
-  const r = await Promise.resolve().then(() => exec(deps, runOn(deps, run), 'cat "$1" 2>/dev/null', [sessionFile(run)])).catch(() => undefined)
-  const id = r?.code === 0 ? r.out.trim() : ''
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) ? id : run.session
+  return await sessionSaid(deps, run).catch(() => undefined) ?? run.session
 }
 
 // The task and role of each agent being started now: a second start of the
@@ -351,6 +415,10 @@ export async function oneStart<T>(task: string, role: Run['role'], fn: () => Pro
   if (!release) throw new HerdrError('busy', `The ${role} of ${task} is already starting`)
   try { return await fn() } finally { release() }
 }
+
+// The hold of a task's agent start, taken by another holder (the user's switch,
+// pmSwitch.ts) so that no start runs meanwhile, or undefined while one runs.
+export const holdStart = (task: string, role: Run['role'], what: string) => starting.take(`${task} ${role}`, what)
 
 // A worker run of the task whose terminal still runs: a new one would share its worktree.
 async function liveWorker(deps: PmLaunchDeps, id: string) {
@@ -382,7 +450,7 @@ const wait = (store: PmStore, task: Task, reason: string, waitKind?: Task['waitK
 // Its machine out of reach: herdr-core's inventory, or an answer of herdr-core midway.
 // A terminal.run whose answer never came: the agent may have started all the same.
 export const unconfirmed = (e: unknown) => e instanceof CoreError && ['timeout', 'disconnected', 'protocol'].includes(e.kind)
-const outOfReach = (e: unknown) => (e instanceof HerdrError && (e.code === 'unreachable' || e.code === 'offline')) || (e instanceof CoreError && (e as { kind?: string }).kind === 'unreachable')
+export const outOfReach = (e: unknown) => (e instanceof HerdrError && (e.code === 'unreachable' || e.code === 'offline')) || (e instanceof CoreError && (e as { kind?: string }).kind === 'unreachable')
 
 // The engine's first start of a task, its machine out of reach (found offline,
 // or gone midway): never a failure for the user. An open offline incident on
@@ -413,9 +481,13 @@ async function machineHold(deps: PmLaunchDeps, task: Task, machine: string, now 
 // by: who starts it (the log's 'back to work' line, when that clears a timeout or a stall).
 // resume: a Claude worker's conversation taken up again (crash recovery), with
 // that first message, or none (no text: the user opens a released worker);
-// a Codex worker's too, when its session was found (program: the session's,
-// never handed to another program); failing at once, a new conversation reads the instructions.
-type StartOpts = { handover?: string, revive?: true, on?: string, by?: string, anyway?: true, resume?: { session: string, text?: string, program?: string } }
+// another program's too, when its session is known (program: the session's,
+// never handed to another program; agent, model: an omp session's, never handed to
+// another of those either); failing at once, a new conversation reads the instructions.
+// only: that conversation or nothing: when it cannot be taken up, the task waits, no new one starts.
+// moving: the move's own start (pmMove.ts); any other is refused while a task moves.
+type StartOpts = { handover?: string, revive?: true, moving?: true, on?: string, by?: string, anyway?: true, resume?: { session: string, text?: string, program?: string, agent?: string, model?: string, only?: true } }
+export const AGENT_CHANGED = 'the task\'s agent or model was changed'
 export async function startTask(deps: PmLaunchDeps, id: unknown, opts: StartOpts = {}): Promise<Task> {
   return oneStart(String(id), 'worker', async () => {
     const before = await deps.store.task(id)
@@ -431,10 +503,12 @@ export async function startTask(deps: PmLaunchDeps, id: unknown, opts: StartOpts
   })
 }
 
-async function startOnce(deps: PmLaunchDeps, id: unknown, { handover, revive, on: asked, by = 'engine', anyway, resume }: StartOpts): Promise<Task> {
+async function startOnce(deps: PmLaunchDeps, id: unknown, { handover, revive, moving, on: asked, by = 'engine', anyway, resume }: StartOpts): Promise<Task> {
   const { store } = deps
   const asRead = await store.task(id)
   if (!asRead) throw new HerdrError('not_found', 'Unknown task')
+  const busy = moving ? undefined : movingRefusal(asRead)
+  if (busy) throw new HerdrError('busy', busy)
   if (asRead.kind === 'feature') throw new HerdrError('refused', `${asRead.id} is a feature: it runs no agent, start its sub-tasks`)
   let task = asRead
   if (task.state === 'working' && !revive) throw new HerdrError('busy', 'This task is already working')
@@ -457,7 +531,7 @@ async function startOnce(deps: PmLaunchDeps, id: unknown, { handover, revive, on
   const t = p ? await store.workflow(p.key) : null
   if (!t) return wait(store, task, `The project has no workflow: ask its coordinator to propose one in ${projectPlace(task.project, 'workflow')}`)
   const named = await namedAgents()
-  const plan = workerPlan(t, task, named)
+  let plan = workerPlan(t, task, named)
   if ('reason' in plan) return wait(store, task, plan.reason)
   // Stopped at a step the worker does not hold (the review): no new worker. That
   // step's holder is told again (the reviewer started again) by the next advance
@@ -478,6 +552,16 @@ async function startOnce(deps: PmLaunchDeps, id: unknown, { handover, revive, on
   try { ({ on, m: { label } } = machineOn(deps, machine)) } catch (e) {
     if (by === 'engine' && !revive && !asRead.step?.started && outOfReach(e)) throw e // startTask holds it
     return wait(store, task, (e as Error).message)
+  }
+  // The worker's account out on this machine, or its agent hit its usage limit at this step (pmAdvance.ts): its fallback starts instead.
+  // Never once the user picked the worker's agent at this step (Continue with…, task edit --agent).
+  const fallback = userPicked(task) ? undefined : workerFallback(t, task, named)
+  const out = !fallback ? undefined : task.fellBack !== undefined && task.fellBack === task.step?.since ? `${programName(plan.program)} hit its usage limit`
+    : accountOut(await (await import('./pmIncidents')).readAccounts(deps), plan.program, machine, Date.now())
+  if (out && fallback) {
+    if ('reason' in fallback) return wait(store, task, `${out}: ${fallback.reason}`)
+    plan = fallback
+    task = await store.logTask(task, 'engine', `${out}: the fallback worker starts instead (${plan.program} ${plan.model})`)
   }
   if (!(await kindsOf(deps, on)).includes(plan.program)) return wait(store, task, `${plan.program} is not installed on ${label}`)
   const lacking = agentsMissing(taskAgents(t, task, named), named, machine)
@@ -518,13 +602,20 @@ async function startOnce(deps: PmLaunchDeps, id: unknown, { handover, revive, on
   }
   // Its worktree is there now: the task stays on this machine.
   if (task.machine !== machine) task = await store.saveTask({ ...task, machine })
-  const tmpWhy = await prepareTmp(deps, on, paths.worktree)
-  if (tmpWhy) return wait(store, task, tmpWhy)
+  const tmp = await prepareTmp(deps, on, paths.worktree)
+  if (tmp.why) return wait(store, task, tmp.why)
+  if (tmp.note) task = await store.logTask(task, 'engine', tmp.note)
   const skills = await linkSkills(deps, store, on, p, machine, paths.worktree, home)
   if (skills) task = await store.logTask(task, 'engine', skills)
   // The project's worktree setup (files copied, folders shared, its command); a failed command: the user's turn.
-  const setup = await prepareWorktree(deps, on, repo, paths.worktree, t)
+  const setup = await prepareWorktree(deps, on, repo, paths.worktree, t, installCache(home, pmDir(), p.key), startRef ?? base)
   if (setup.log) task = await store.logTask(task, 'engine', setup.log)
+  // The project's shared install on this machine, and the card's badge when this task installs its own.
+  if (setup.install) {
+    const at = Date.now(), change = (prev?: SharedInstall) => nextInstall(prev, setup.install!, base, at)
+    const s = (await store.setInstall(p.key, machine, change).catch(() => undefined))?.installs?.[machine] ?? change()
+    task = { ...task, ownInstall: s.ok ? undefined : installReason(s, t.worktree?.lockfile || undefined) }
+  }
   if (setup.failed) return wait(store, task, setup.failed)
   const depsLine = setup.note
   // A visual task: the worker's key to upload its screenshots, kept with the task.
@@ -536,8 +627,9 @@ async function startOnce(deps: PmLaunchDeps, id: unknown, { handover, revive, on
   const planFile = task.refs?.length && task.feature ? (await store.task(task.feature))?.plan?.file : undefined
   const ctx = await contextFolders(deps, task, p, t, machine, (await store.runs()).find(r => r.id === task.run)?.context)
   task = ctx.task
+  const planned = taskPlan(t, task, p), noChange = !!planned[task.step?.started ? task.step.at : planned.findIndex(s => s.ends)]?.allowNoChange
   const text = showIds([p], instructionsText(p, t, task, paths, shotToken ? { base: wherdrBase(machine, deps.origin), token: shotToken } : undefined, leakCheck, [...ws.lines, ...ctx.lines], planFile)
-    + ['', ...filesSection(runFiles(paths.instructions).files, task.files), ...(depsLine ? [depsLine, ''] : []), ...(contLine ? [contLine, ''] : []), ...(handover ? [handover] : []), ...doneSection(runFiles(paths.instructions).note)].join('\n'))
+    + ['', ...filesSection(runFiles(paths.instructions).files, task.files), ...(depsLine ? [depsLine, ''] : []), ...(contLine ? [contLine, ''] : []), ...(handover ? [handover] : []), ...doneSection(runFiles(paths.instructions).note, noChange)].join('\n'))
   if ((await exec(deps, on, WRITE_SCRIPT, [paths.instructions], text)).code !== 0) return wait(store, task, 'Could not write the instructions file')
   // A webhook's task: its worker's git hooks refuse a push to a protected branch (shared/pm/mergeGate.ts).
   const gate = task.origin === 'webhook' ? `${paths.instructions.slice(0, paths.instructions.lastIndexOf('/'))}/git-hooks` : undefined
@@ -550,27 +642,33 @@ async function startOnce(deps: PmLaunchDeps, id: unknown, { handover, revive, on
   const first = onEvent(taskPlan(t, task, p), initialState(), { kind: 'start' }, Date.now()).state
   const step = task.step?.started ? task.step : { ...first, told: first.since }
   const install = await store.install()
-  // Claude's conversation id, pinned: a later resume takes it up again. Codex, OpenCode: only one found.
-  const taken = (resume?.program ?? 'claude') === plan.program && ['claude', 'codex', 'opencode'].includes(plan.program) ? resume : undefined
-  const session = () => (plan.program === 'claude' ? { session: randomUUID() } : {})
+  // Claude's, Gemini's, Qwen's and Copilot's conversation id, pinned: a later resume takes it up again. Codex, OpenCode: only one found.
+  // omp's: checked on the plan started here, which may have changed since the caller read the task.
+  const changed = resume?.program === 'omp' && !sameAgent(resume, plan)
+  if (resume?.only && (changed || resume.program !== plan.program)) return wait(store, task, `its conversation could not be taken up again (${AGENT_CHANGED})`)
+  if (changed) task = await store.logTask(task, 'engine', `its conversation could not be taken up again (${AGENT_CHANGED}): a new agent reads a handover note`)
+  const taken = !changed && (!out || (!!resume && sameAgent(resume, plan))) && (resume?.program ?? 'claude') === plan.program && ['claude', 'codex', 'opencode', 'kilo', 'omp', 'gemini', 'qwen', 'copilot'].includes(plan.program) ? resume : undefined
+  const session = () => (plan.program === 'claude' || plan.program === 'gemini' || plan.program === 'qwen' || plan.program === 'copilot' ? { session: randomUUID() } : {})
   const { command: _command, ...who } = plan
   let run: Run = { id: randomUUID().replace(/-/g, '').slice(0, 12), task: task.id, role: 'worker', ...who, machine, ...paths, attempt: 1, state: 'starting', startedAt: Date.now(), ...(taken ? { session: taken.session } : session()), ...(ctx.folders.length ? { context: ctx.folders } : {}) }
   // herdr-core resumes the worker's conversation itself after a reboot or a crash (OSC 7577, programResume.ts):
   // only a core that says so; older ones get the line as before, and the engine resumes the task.
   const program = plan.program
   const coreResumes = resumable(program) && (await coreCaps(deps))?.programResume === true
-  const dirs = ctx.folders.map(f => f.dir)
+  const dirs = [...ctx.folders.map(f => f.dir), ...tmpDirs(program, tmp.link)]
   // Claude's SessionStart hook writes down the conversation it is in (/clear, /resume): the reporter
   // reports it, and wherdr's own resumes take it up (sessionNow).
   // A webhook's task: `gh pr merge` denied too.
   const extra = program === 'claude' ? ['--settings', gate ? CLAUDE_GATED : CLAUDE_HOOK] : []
+  const gem = program === 'gemini' ? await prepareGemini(deps, on, paths.worktree, outsideDirs(paths.instructions, dirs)) : {}
+  if (gem.why) return wait(store, task, gem.why)
   for (;;) {
     await store.saveRun(run) // the receipt, before the terminal exists
     await store.saveTask({ ...task, state: 'working', waiting: undefined, waitKind: undefined, stopped: undefined, held: undefined, sameFiles: undefined, machineWait: undefined, run: run.id, step, base, branch: paths.branch, branchStart: task.branchStart ?? paths.branch, ...(shotToken ? { shotToken } : {}) })
     // OpenCode: its local API on a port of its own, with a password of its own (opencodeApi.ts).
-    const oc = program === 'opencode' ? newOpencodeAccess(run.id) : undefined
+    const oc = opencodeLike(program) ? newOpencodeAccess(run.id) : undefined
     const own = oc ? [...extra, '--port', String(oc.port)] : extra
-    const start = agentLine(plan, plan.model, paths.instructions, run.session ? { id: run.session, ...(taken && run.attempt === 1 ? { resume: taken.text ?? true } : {}) } : undefined, undefined, dirs, own)
+    const start = agentLine(plan, plan.model, paths.instructions, run.session ? { id: run.session, ...(taken && run.session === taken.session ? { resume: taken.text ?? true } : {}) } : undefined, undefined, dirs, own)
     // A fresh Codex's id is found by the reporter once Codex opens its conversation.
     const kept = coreResumes
       ? withResume({ program, setup: PATH_SETUP, start, cwd: paths.worktree, sessionFile: sessionFile(run), ...(run.session ? { id: run.session } : {}),
@@ -580,13 +678,13 @@ async function startOnce(deps: PmLaunchDeps, id: unknown, { handover, revive, on
     try {
       address = await runTerminal(deps.call, {
         cwd: paths.worktree, ...(on ? { on } : {}), no_parent: true, wait: false,
-        env: { ...agentEnv(paths.worktree, oc && { password: oc.password, allow: opencodeAllow(paths.instructions, dirs) }), ...(program === 'claude' ? { [SESSION_VAR]: sessionFile(run) } : {}), ...(gate ? gateEnv(gate) : {}), ...await deps.proxyEnv?.(p.machine), ...kept?.env }, labels: runLabels(install, run),
+        env: { ...agentEnv(paths.worktree, tmp.tmp, oc && { password: oc.password, kilo: program === 'kilo', allow: outsideDirs(paths.instructions, dirs) }, program), ...(program === 'claude' ? { [SESSION_VAR]: sessionFile(run) } : {}), ...(gate ? gateEnv(gate) : {}), ...await deps.proxyEnv?.(p.machine), ...kept?.env }, labels: runLabels(install, run),
         line: kept?.line ?? `${PATH_SETUP}; ${start}`,
       })
     } catch (e) {
       // Unconfirmed: it may run anyway. The watchdog finds it by its labels, or ends the run (staleStarts).
       if (unconfirmed(e)) return (await store.task(task.id))!
-      await store.saveRun({ ...run, state: 'ended', endedBy: 'exit' })
+      await store.saveRun({ ...run, state: 'ended', endedBy: 'exit', gone: true })
       if (by === 'engine' && !revive && !asRead.step?.started && outOfReach(e)) throw e // startTask holds it
       return wait(store, task, `herdr-core refused to start ${plan.program}: ${(e as Error).message}`)
     }
@@ -601,9 +699,17 @@ async function startOnce(deps: PmLaunchDeps, id: unknown, { handover, revive, on
     }
     await store.saveRun({ ...run, state: 'ended', endedBy: 'exit' })
     // An agent that exits at once gets one more attempt, never a loop.
-    if (run.attempt > 1 || failed.code === NOT_FOUND)
+    if (run.attempt > 1 || failed.code === NOT_FOUND || (resume?.only && !(plan.program === 'omp' && failed.killed)))
       return wait(store, task, `${plan.program} stopped right after starting (exit code ${failed.code}). Last output:\n${failed.lines || '(none)'}`, isAuthFailure(failed.lines) ? 'auth' : undefined)
-    run = { ...run, id: randomUUID().replace(/-/g, '').slice(0, 12), terminal: undefined, attempt: 2, state: 'starting', startedAt: Date.now(), session: undefined, ...session() }
+    // Killed (a signal), it refused nothing: the one more attempt takes the same conversation up again.
+    const again = taken && plan.program === 'omp' && failed.killed ? { session: taken.session } : undefined
+    if (taken && plan.program === 'omp') {
+      const said = await store.logTask((await store.task(task.id))!, 'engine', again
+        ? `omp was killed as it took its conversation up again (${failed.code}): tried once more`
+        : `omp could not take its conversation up again (exit code ${failed.code}): a new agent reads a handover note`)
+      task = { ...task, log: said.log }
+    }
+    run = { ...run, id: randomUUID().replace(/-/g, '').slice(0, 12), terminal: undefined, attempt: 2, state: 'starting', startedAt: Date.now(), session: undefined, ...(again ?? session()) }
   }
 }
 
@@ -621,10 +727,15 @@ export async function reconcileRuns(deps: PmLaunchDeps) {
   if (!(await store.enabled())) return []
   const install = await store.install()
   const list = await deps.call<CoreList>('terminal.list', { all: true, labels: { [LABEL.install]: install } }, 8000)
-  const found = reconcile(await store.runs(), list.terminals, install)
+  const live = (await store.runs()).filter(r => r.state !== 'ended')
+  const found = reconcile(ownLast(live, await store.tasks()), list.terminals, install)
+  noteReach(list, Date.now())
+  // Not listed but still there (WHR-863): left as it is, the next ticks read it again.
+  const held = await heldRuns(deps, found.filter(f => f.state === 'lost').map(f => f.run), list).catch(() => new Set<string>())
   // Why each agent is gone, from facts: recorded as incidents, the task waits with it.
-  const why = await recordGone(deps, found.filter(f => f.state !== 'running').map(f => f.run), list).catch(() => new Map<string, Incident>())
+  const why = await recordGone(deps, found.filter(f => f.state !== 'running' && !held.has(f.run.id)).map(f => f.run), list).catch(() => new Map<string, Incident>())
   for (const f of found) {
+    if (held.has(f.run.id)) continue
     const task = await store.task(f.run.task)
     if (f.state === 'running') {
       await store.saveRun({ ...f.run, terminal: f.terminal, state: 'running' })

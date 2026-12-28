@@ -24,7 +24,9 @@ export const DOCS_COORD_AT = 'mac-mini/coord-docs'
 export const DOCS_AT = 'mac-mini/docs'
 
 export const projects = (): Project[] => [
-  { key: 'API', name: 'acme-api', coordinatorName: 'Ada', color: 'blue', machine: '', path: `${HOME}/code/acme-api`, base: 'main', from: { template: 'standard', version: 1 }, addedAt: 0 },
+  { key: 'API', name: 'acme-api', coordinatorName: 'Ada', color: 'blue', machine: '', path: `${HOME}/code/acme-api`, base: 'main', from: { template: 'standard', version: 1 }, addedAt: 0,
+    // Its clone on another branch: the shared install is out of date (sharedInstall.ts).
+    installs: { '': { ok: false, at: 0, why: 'differs', branch: 'preview', behind: 12, base: 'main', fallbacks: 3 } } },
   { key: 'WEB', name: 'acme-web', coordinatorName: 'Grace', color: 'violet', machine: '', path: `${HOME}/code/acme-web`, base: 'main', from: { template: 'standard', version: 1 }, addedAt: 0 },
   { key: 'DOCS', name: 'acme-docs', coordinatorName: 'Hedy', color: 'teal', machine: 'mac-mini', path: `${HOME}/code/acme-docs`, base: 'main', from: { template: 'standard', version: 1 }, addedAt: 0 },
 ]
@@ -92,7 +94,7 @@ export function tasks(now: number): Task[] {
       step: at(1, min(30)), branch: 'task/API-12', log: [{ at: min(31), by: 'Ada', text: 'Created for the 2.3 release' }],
     }),
     task('API-13', 'simple', 'Fix the flaky CSV export test', 'export.spec.ts fails about one run in ten in CI. Find out why and make it deterministic.', {
-      step: at(1, min(25)), branch: 'task/API-13', tags: ['ci'], log: [{ at: min(25), by: 'user', text: 'started the task' }],
+      step: at(1, min(25)), branch: 'task/API-13', tags: ['ci'], ownInstall: 'clone on preview, 12 behind main, its package-lock.json differs from the base\'s', log: [{ at: min(25), by: 'user', text: 'started the task' }],
     }),
     task('API-10', 'simple', 'Webhook retries with backoff', 'Retry failed webhook deliveries 5 times, doubling the wait, then mark them failed.', {
       step: at(3, min(6)), branch: 'task/API-10',

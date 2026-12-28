@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest'
 import { cleanupOf, cleanupRefusal, factsRefusal, mergedByStep, mergedCommit, parseFacts, underRoot } from '../shared/pm/cleanup'
 import type { PlannedStep } from '../shared/pm/steps'
 import { TMP_DIR, agentEnv, tmpRefusal, type Run, type Task } from '../shared/pm/run'
+import { TMP_MAX, TMP_NAMES, shortTmps } from '../server/utils/pmHome'
 import { TMP_SCRIPT } from '../server/utils/pmLaunch'
 import { REMOVING, WORKTREE_PROBE_SCRIPT, WORKTREE_REMOVE_SCRIPT } from '../server/utils/pmCleanup'
 
@@ -98,6 +99,61 @@ describe('removing a squash-merged worktree, in a temporary folder', () => {
   })
 })
 
+describe('a worktree reached through a link (a linked home)', () => {
+  it('is known to git: its changes keep it, then it is removed with its branch, one left halfway too', () => {
+    const real = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pm-linked-')))
+    const sh = (script: string, ...args: string[]) => execFileSync('sh', ['-c', script, 'sh', ...args], { encoding: 'utf8' })
+    try {
+      const home = path.join(real, 'home'), repo = path.join(home, 'repo')
+      fs.mkdirSync(path.join(real, 'disk'))
+      fs.symlinkSync(path.join(real, 'disk'), home)
+      sh('git init -q "$1" && echo a > "$1/a.txt" && git -C "$1" add . && git -C "$1" -c user.name=t -c user.email=t@example.com commit -q -m init', repo)
+      for (const id of ['WH-1', 'WH-2']) sh('git -C "$1" worktree add -q -b task/$3 "$2/$3"', repo, home, id)
+      const wt = path.join(home, 'WH-1'), half = path.join(home, 'WH-2')
+      fs.writeFileSync(path.join(wt, 'notes.txt'), 'wip')
+      expect(parseFacts(sh(WORKTREE_PROBE_SCRIPT, repo, wt, 'task/WH-1'))).toMatchObject({ exists: true, listed: true, dirty: 1 })
+      expect(() => sh(WORKTREE_REMOVE_SCRIPT, repo, wt, 'task/WH-1', '1')).toThrow()
+      fs.rmSync(path.join(wt, 'notes.txt'))
+      sh('git -C "$1" worktree lock --reason "$3" "$2" && rm "$2/a.txt" "$2/.git"', repo, half, REMOVING)
+      for (const [dir, branch] of [[wt, 'task/WH-1'], [half, 'task/WH-2']] as const) {
+        expect(parseFacts(sh(WORKTREE_PROBE_SCRIPT, repo, dir, branch))).toMatchObject({ exists: true, listed: true, dirty: 0 })
+        sh(WORKTREE_REMOVE_SCRIPT, repo, dir, branch, '1')
+        expect(fs.existsSync(dir)).toBe(false)
+        expect(sh('git -C "$1" branch --list "$2"', repo, branch)).toBe('')
+      }
+    } finally { fs.rmSync(real, { recursive: true, force: true }) }
+  }, 30_000)
+})
+
+describe('a task\'s folder replaced by a link', () => {
+  it('to another worktree of the project: kept, that checkout, its processes and the branch untouched; a dead link too', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-redirected-'))
+    const sh = (script: string, ...args: string[]) => execFileSync('sh', ['-c', script, 'sh', ...args], { encoding: 'utf8', stdio: 'pipe' })
+    let loop = 0
+    try {
+      const repo = path.join(root, 'repo'), managed = path.join(root, 'managed'), other = path.join(root, 'other')
+      sh('git init -q "$1" && echo local.txt > "$1/.gitignore" && git -C "$1" add . && git -C "$1" -c user.name=t -c user.email=t@example.com commit -q -m init && git -C "$1" branch task/WH-1 && git -C "$1" worktree add -q -b other "$2"', repo, other)
+      fs.writeFileSync(path.join(other, 'local.txt'), 'only here')
+      fs.mkdirSync(managed)
+      const wt = path.join(managed, 'WH-1')
+      loop = Number(sh('cd "$1" || exit 1; sleep 60 >/dev/null 2>&1 & echo $!', other))
+      for (const target of [other, path.join(root, 'gone')]) {
+        fs.symlinkSync(target, wt)
+        expect(factsRefusal(parseFacts(sh(WORKTREE_PROBE_SCRIPT, repo, wt, 'task/WH-1'))!)).toMatch(/not a worktree/)
+        expect(spawnSync('sh', ['-c', WORKTREE_REMOVE_SCRIPT, 'sh', repo, wt, 'task/WH-1', '1']).status).toBe(3)
+        expect(fs.readlinkSync(wt)).toBe(target)
+        fs.unlinkSync(wt)
+      }
+      expect(fs.readFileSync(path.join(other, 'local.txt'), 'utf8')).toBe('only here')
+      expect(() => process.kill(loop, 0)).not.toThrow()
+      expect(sh('git -C "$1" branch --list task/WH-1', repo)).toMatch(/task\/WH-1/)
+    } finally {
+      if (loop) try { process.kill(loop) } catch { /* already gone */ }
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+})
+
 describe('a worktree an earlier removal left halfway, in a temporary folder', () => {
   it('only tracked files deleted (its .git file too): finished; a file changed besides: kept', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-half-'))
@@ -140,27 +196,87 @@ describe('a worktree an earlier removal left halfway, in a temporary folder', ()
 })
 
 describe('the agents\' temp folder', () => {
-  it('points every temp variable into the worktree, and refuses a nearly full /tmp', () => {
+  it('points the temp variables into the worktree, TMPDIR by its short link, and refuses a nearly full /tmp', () => {
     const tmp = `/home/user/.wherdr/pm/worktrees/WH-1/${TMP_DIR}`
-    expect(agentEnv('/home/user/.wherdr/pm/worktrees/WH-1')).toEqual({ DISABLE_AUTOUPDATER: '1', TMPDIR: tmp, CLAUDE_CODE_TMPDIR: tmp, NODE_COMPILE_CACHE: tmp })
+    expect(agentEnv('/home/user/.wherdr/pm/worktrees/WH-1', '/home/user/.wherdr/t/1')).toEqual({ DISABLE_AUTOUPDATER: '1', TMPDIR: '/home/user/.wherdr/t/1', CLAUDE_CODE_TMPDIR: tmp, NODE_COMPILE_CACHE: tmp })
     expect(tmpRefusal(`${300 * 1024}\n`)).toMatch(/only 300 MB free/)
     for (const out of [`${600 * 1024}`, '', 'df: no such file']) expect(tmpRefusal(out)).toBeUndefined()
+  })
+
+  it('a TMPDIR short enough for a Chromium socket, whatever the task, install and home, never shared', () => {
+    const homes = ['/root', '/home/user', '/Users/alice', `/home/${'u'.repeat(32)}`, `/srv/${'é'.repeat(40)}`, `/${'long/'.repeat(40)}home`]
+    const seen = new Set<string>()
+    for (const home of homes) for (const pm of ['.wherdr/pm', `.wherdr/${'pm-second-'.repeat(20)}`]) for (const id of ['A-1', `${'LONGKEY'.repeat(30)}-123456789`]) {
+      const names = shortTmps(`${home}/${pm}/worktrees/${id}`, pm)
+      expect(names).toHaveLength(TMP_NAMES)
+      for (const link of names) {
+        expect(Buffer.byteLength(link)).toBeLessThanOrEqual(TMP_MAX)
+        expect(Buffer.byteLength(`${link}/org.chromium.Chromium.XXXXXX/SingletonSocket`)).toBeLessThanOrEqual(103)
+      }
+      seen.add(names[0]!)
+    }
+    expect(seen.size).toBe(homes.length * 4)
+    expect(shortTmps('/home/user/.wherdr/pm/worktrees/WH-1', '.wherdr/pm')).toEqual([expect.stringMatching(/^\/home\/user\/\.wherdr\/t\/[0-9a-f]{12}$/), expect.stringMatching(/-2$/), expect.stringMatching(/-3$/)])
+    expect(shortTmps(`/${'long/'.repeat(40)}home/.wherdr/pm/worktrees/WH-1`, '.wherdr/pm')).toEqual([expect.stringMatching(/^\/tmp\/wherdr-[0-9a-f]{12}\/t$/), expect.stringMatching(/-2\/t$/), expect.stringMatching(/-3\/t$/)])
+  })
+
+  it('its link: a private folder, repaired when it points elsewhere, never made in a folder reached through a link', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-link-'))
+    const sh = (link: string) => execFileSync('sh', ['-c', TMP_SCRIPT, 'sh', root, TMP_DIR, link], { stdio: 'pipe' })
+    try {
+      execFileSync('git', ['init', '-q', root])
+      const own = path.join(root, 't'), link = path.join(own, 'x')
+      fs.mkdirSync(own, { mode: 0o755 })
+      fs.symlinkSync('/nowhere', link)
+      sh(link)
+      expect(fs.statSync(own).mode & 0o777).toBe(0o700)
+      expect(fs.readlinkSync(link)).toBe(path.join(root, TMP_DIR))
+      fs.symlinkSync(own, path.join(root, 'planted'))
+      expect(sh(path.join(root, 'planted/y')).toString()).toMatch(/^tmp-none .*planted is not a folder of this user's own$/m)
+      expect(fs.existsSync(path.join(own, 'y'))).toBe(false)
+    } finally { fs.rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('takes <id>-2 when something sits at <id>, keeps it on a start again, and falls back to the folder itself', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-alt-'))
+    const sh = (...links: string[]) => execFileSync('sh', ['-c', TMP_SCRIPT, 'sh', root, TMP_DIR, ...links], { encoding: 'utf8' })
+    try {
+      execFileSync('git', ['init', '-q', root])
+      const own = path.join(root, 't'), names = ['x', 'x-2', 'x-3'].map(n => path.join(own, n))
+      fs.mkdirSync(names[0]!, { recursive: true })
+      expect(sh(...names)).toMatch(new RegExp(`^tmp ${names[1]}$`, 'm'))
+      expect(fs.readlinkSync(names[1]!)).toBe(path.join(root, TMP_DIR))
+      // The folder in the way gone, a resumed task still gets the name it had.
+      fs.rmdirSync(names[0]!)
+      fs.chmodSync(own, 0o777)
+      expect(sh(...names)).toMatch(new RegExp(`^tmp ${names[1]}$`, 'm'))
+      expect(fs.statSync(own).mode & 0o777).toBe(0o700)
+      expect(fs.existsSync(names[0]!)).toBe(false)
+      // No name usable (each one's folder a file): the agent gets the folder's own path, and why.
+      const files = ['a', 'b', 'c'].map(n => path.join(root, n))
+      for (const f of files) fs.writeFileSync(f, '')
+      const out = sh(...files.map(f => `${f}/t`))
+      expect(out).toMatch(/^tmp-none .*c is not a folder of this user's own$/m)
+      expect(Number(out.trim().split('\n').pop())).toBeGreaterThan(0)
+    } finally { fs.rmSync(root, { recursive: true, force: true }) }
   })
 
   it('is ignored by git, does not keep the worktree, and goes with it', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-tmp-'))
     const sh = (script: string, ...args: string[]) => execFileSync('sh', ['-c', script, 'sh', ...args], { encoding: 'utf8' })
     try {
-      const repo = path.join(root, 'repo'), wt = path.join(root, 'WH-1')
+      const repo = path.join(root, 'repo'), wt = path.join(root, 'WH-1'), link = path.join(root, 't/x')
       sh('git init -q "$1" && git -C "$1" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init && git -C "$1" worktree add -q -b task/WH-1 "$2"', repo, wt)
-      expect(Number(sh(TMP_SCRIPT, wt, TMP_DIR))).toBeGreaterThan(0)
-      sh(TMP_SCRIPT, wt, TMP_DIR)
-      fs.writeFileSync(path.join(wt, TMP_DIR, 'cache.bin'), 'x')
+      expect(sh(TMP_SCRIPT, wt, TMP_DIR, link)).toMatch(new RegExp(`^tmp ${link}\n\\d+\n$`))
+      sh(TMP_SCRIPT, wt, TMP_DIR, link)
+      fs.writeFileSync(path.join(link, 'cache.bin'), 'x')
+      expect(fs.existsSync(path.join(wt, TMP_DIR, 'cache.bin'))).toBe(true)
       expect(fs.readFileSync(path.join(repo, '.git/info/exclude'), 'utf8').split('\n').filter(l => l === `/${TMP_DIR}/`)).toHaveLength(1)
       expect(parseFacts(sh(WORKTREE_PROBE_SCRIPT, repo, wt, 'task/WH-1'))).toMatchObject({ exists: true, listed: true, dirty: 0 })
       // A shell left looping in it, re-parented to init, is killed first.
       const loop = Number(sh('cd "$1" || exit 1; sh -c "while :; do sleep 1; done" >/dev/null 2>&1 & echo $!', path.join(wt, TMP_DIR)))
-      expect(sh(WORKTREE_REMOVE_SCRIPT, repo, wt, 'task/WH-1', '0')).toMatch(/^killed [12]$/m)
+      expect(sh(WORKTREE_REMOVE_SCRIPT, repo, wt, 'task/WH-1', '0', link)).toMatch(/^killed [12]$/m)
+      expect(fs.lstatSync(link, { throwIfNoEntry: false })).toBeUndefined()
       expect(fs.existsSync(wt)).toBe(false)
       expect(() => process.kill(loop, 0)).toThrow()
     } finally { fs.rmSync(root, { recursive: true, force: true }) }

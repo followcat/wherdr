@@ -333,6 +333,7 @@ body.short-bottom { --safe-bottom: 0px; }
    the buttons never overflow (secondary ones fold into "…", see utils/headerFold.ts). */
 .home-title-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
 .home-title-row .eyebrow { flex: 1; }
+.home-title-row .eyebrow > span:last-child { margin-right: -.16em; } /* overflow-safe: only the spacing after the last letter, inside the row's 12px gap; "Connecting…" fits the list's default width */
 /* Logo = connection light: text color if connected, pink if Herdr is unreachable. */
 .home-logo { width: 32px; height: 14px; color: var(--dim); flex: none; margin-right: 2px; }
 .home-logo.ok { color: var(--text); }
@@ -508,15 +509,16 @@ body.short-bottom { --safe-bottom: 0px; }
 .quota-who .avatar.codex .iconify { width: 17px; height: 17px; }
 /* One compact line per window: label, percentage and a thin bar, the reset
    time under them. On a very narrow sidebar the bar wraps to its own line. */
-.quota { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; padding: 4px 8px 4px; min-width: 0; }
+.quota { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; padding: 4px 6px 4px; min-width: 0; }
 .quota + .quota { border-left: 1px solid var(--line); }
 /* Only one window (Claude Ultra, Codex Plus: no 5 h): one bar across the row. */
 .quota.quota-wide { grid-column: span 2; }
-.quota-top { flex: none; display: flex; align-items: baseline; gap: 6px; }
+.quota-top { flex: none; display: flex; align-items: baseline; gap: 4px; }
 .quota-label { flex: none; font: 500 9.5px/1.2 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
 .quota-top b { flex: none; font: 850 13px/1 var(--display); letter-spacing: -.02em; color: var(--text); }
-.quota-top b small { font-size: 9.5px; color: var(--muted); margin-left: 1px; }
-.quota-bar { flex: 1 1 16px; min-width: 16px; height: 2px; background: var(--line); }
+/* `% left`: at the number's weight Archivo draws a thin % and a bold word; at 500 they match. */
+.quota-top b small { font-size: 9.5px; font-weight: 500; color: var(--muted); margin-left: 1px; }
+.quota-bar { flex: 1 1 8px; min-width: 8px; height: 2px; background: var(--line); }
 .quota-bar i { display: block; height: 100%; background: var(--teal); }
 .quota.mid .quota-bar i { background: var(--ochre); }
 .quota.hi .quota-bar i { background: var(--rose); }
@@ -536,9 +538,28 @@ body.short-bottom { --safe-bottom: 0px; }
 }
 .group-title { color: var(--mauve); }
 .group-title::before { content: ''; width: 18px; height: 1px; background: var(--mauve); opacity: .6; flex: none; }
-.group-title .count { color: var(--dim); }
-.group-title .group-sort { margin: -8px -6px -8px auto; color: var(--dim); } /* overflow-safe: .scroll has 12-16px side padding */
-.group-title .group-sort:hover { color: var(--text); }
+.group-title .count, .subgroup-title .count { color: var(--dim); }
+.group-sort { margin: -8px -6px -8px auto; color: var(--dim); } /* overflow-safe: .scroll has 12-16px side padding */
+.group-sort:hover { color: var(--text); }
+/* How a heading's list is grouped, 'Group by: Status' and a chevron, opening a menu. */
+.group-title .group-pick { flex: none; margin: -8px -6px -8px auto; padding: 4px 6px; gap: 3px; color: var(--muted); font: inherit; letter-spacing: .04em; text-transform: inherit; } /* overflow-safe: .scroll has 12-16px side padding */
+.group-title .group-pick:hover { color: var(--text); }
+.group-title .group-pick [data-slot="trailingIcon"] { width: 12px; height: 12px; }
+.group-name { min-width: 0; line-height: 1.5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* By touch it is 44 px tall, in a heading as tall: over no row. */
+@media (pointer: coarse) {
+  .group-title:has(.group-pick) { margin-bottom: 0; }
+  .group-title .group-pick { min-width: 44px; min-height: 44px; margin-block: 0; justify-content: flex-end; }
+}
+/* The groups inside a section (Agents, by status or by project); a project's states have a section's heading.
+   A state's heading has its rows' color. */
+.subgroup-title { display: flex; align-items: center; gap: 8px; min-width: 0; margin: 0 0 8px; color: var(--text-2); font: 600 10px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; }
+.state-group + .state-group { margin-top: 18px; }
+.status-group + .status-group { margin-top: 14px; }
+.state-group.blocked > .subgroup-title, .status-group.blocked > .group-title { color: var(--blocked); }
+.state-group.working > .subgroup-title, .status-group.working > .group-title { color: var(--working); }
+.state-group.ready > .subgroup-title, .status-group.ready > .group-title { color: var(--done); }
+.status-group > .group-title::before { background: currentColor; }
 .agent-group.blocked .group-title { color: var(--rose); }
 .agent-group.blocked .group-title::before { background: var(--rose); }
 /* Home's attention cards (ReviewCard, NeedsYouCard): a full-width row with a blocked-colored left rule. */
@@ -601,16 +622,17 @@ body.short-bottom { --safe-bottom: 0px; }
   background: transparent; border: 0; border-right: 1px solid var(--line); border-radius: 0;
   box-shadow: inset 0 -2px 0 transparent; white-space: nowrap; cursor: pointer;
   -webkit-tap-highlight-color: transparent; touch-action: manipulation;
-  /* Long press opens its menu: no iOS callout nor text selection. */
-  -webkit-touch-callout: none; user-select: none; -webkit-user-select: none;
 }
-.machine-bar-item:last-child { border-right: 0; }
+.machine-bar-item:last-of-type { border-right: 0; } /* the swipe indicator comes after the tabs */
 .machine-bar-item:hover { color: var(--text); background: var(--surface); }
 .machine-bar-item:focus-visible { outline: 1px solid var(--accent); outline-offset: -3px; }
 .machine-bar-item.on { color: var(--accent); background: color-mix(in srgb, var(--accent) 9%, transparent); }
 .machine-bar-indicator { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--accent); pointer-events: none; transition: transform 260ms cubic-bezier(.22,.68,0,1), width 260ms cubic-bezier(.22,.68,0,1); }
 #home:has(.home-dragging) .machine-bar-indicator { transition: none; }
-.machine-bar-label { max-width: 16ch; overflow: hidden; text-overflow: ellipsis; }
+/* TAB_NAME_CHARS (utils/machineBar.ts) characters of the monospace font with its letter spacing: a longer machine name shows its initials. */
+.machine-bar-label { max-width: calc(13 * (1ch + .12em)); overflow: hidden; text-overflow: ellipsis; }
+/* Initials show whole: what tells two machines apart can be their last character. */
+.machine-bar-label.code { max-width: none; }
 .machine-bar-state { width: 6px; height: 6px; flex: none; background: var(--green); }
 .machine-bar-item.connecting .machine-bar-state { background: var(--ochre); animation: pulse 1.2s ease-in-out infinite; }
 .machine-bar-item.offline .machine-bar-state { background: var(--rose); }
@@ -709,7 +731,6 @@ body.short-bottom { --safe-bottom: 0px; }
 .card.stale .card-choices { display: none; }
 
 .card-list { display: flex; flex-direction: column; border: 1px solid var(--line); }
-.ready-subgroup-label { margin: 12px 0 6px; color: var(--dim); font: 600 10px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; }
 .card {
   position: relative; width: 100%; text-align: left; cursor: pointer;
   display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px;
@@ -718,7 +739,7 @@ body.short-bottom { --safe-bottom: 0px; }
   transition: background .12s ease;
 }
 /* Home list rows and cards (agent cards, Alfred, coordinators, Tasks to
-   review): a long press opens their menu, without iOS's text selection,
+   review) and the Home tabs (HomeTabRow.vue): a long press opens their menu, without iOS's text selection,
    callout or icon drag. */
 .card, .press-row, :is(.card, .press-row) :where(*) {
   -webkit-user-select: none;
@@ -729,11 +750,13 @@ body.short-bottom { --safe-bottom: 0px; }
 /* The inline rename field stays editable. */
 :is(.card, .press-row) :where(input, textarea) { -webkit-user-select: text; user-select: text; }
 .card + .card { border-top: 1px solid var(--line-soft); }
-.card::before { content: ''; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 2px; background: transparent; }
 .card:active { background: var(--surface-2); }
-.card.blocked::before { background: var(--rose); }
-/* Unread (finished, not looked at yet): line and title marked, like an email. */
-.card.done::before { background: var(--done); }
+/* The open row only, like Alfred and the coordinators: the accent left bar and a light accent tint.
+   Your turn and Unread get no bar: their heading, square, tint and bold title say it. */
+.card::before { content: ''; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 2px; background: transparent; }
+.card.sel { background: color-mix(in srgb, var(--accent) 9%, var(--bg-2)); }
+.card.sel::before { background: var(--accent); }
+/* Unread (finished, not looked at yet): bold title, like an email. */
 .card.done .card-title { font-weight: 700; }
 .card:focus-visible { outline: 1px solid var(--mauve); outline-offset: -1px; }
 
@@ -1528,6 +1551,46 @@ button.omp-tool-head:hover .omp-tool-chev { color: var(--text-strong); }
   mask-image: linear-gradient(to bottom, #000 70%, transparent);
   -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent);
 }
+/* Notices setting on Compacted: one line until opened. */
+.msg-notice-line { position: relative; overflow: clip; touch-action: manipulation; -webkit-tap-highlight-color: transparent; display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 32px; padding-left: 12px; font-size: 13px; line-height: 1.4; color: var(--text-2); cursor: pointer; }
+.msg-notice-line:hover { background: var(--surface); }
+.msg-notice-icon { flex: none; width: 13px; height: 13px; color: var(--muted); }
+.msg-notice-label { flex: none; font: 500 10.5px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+.msg-notice-first { min-width: 0; overflow: hidden; overflow: clip visible; text-overflow: ellipsis; white-space: nowrap; }
+.msg-notice-first a, .msg-notice-pr { position: relative; color: var(--accent); }
+/* A link's invisible 44 px hit area, clipped to its own line (overflow on .msg-notice-line):
+   a tap just above or below still opens the link, a tap beside it unfolds the notice. */
+.msg-notice-first a::after, .msg-notice-pr::after { content: ''; position: absolute; left: 0; right: 0; top: 50%; height: 44px; transform: translateY(-50%); }
+/* An agent message: its sender as written, its time at the end, its photos under the text. */
+.msg-notice-from { flex: none; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 500 13px/1.4 var(--sans, inherit); letter-spacing: normal; text-transform: none; color: var(--text); }
+.open > .msg-notice-line > .msg-notice-from, .msg-notice-head > .msg-notice-from { flex-shrink: 1; min-width: 0; }
+/* Open, a long sender wraps: when it has no name, its address and name are all that say who wrote. */
+.open > .msg-notice-line > .msg-notice-from, .msg-notice-head > .msg-notice-from { white-space: normal; overflow-wrap: anywhere; }
+.msg-notice .msg-stamp { flex: 0 1 auto; margin-left: auto; padding-left: 8px; white-space: normal; line-height: 1.3; }
+@media (pointer: coarse) {
+  .msg-notice .msg-stamp { flex-shrink: 0; min-width: 44px; max-width: 45%; min-height: 44px; }
+  .msg-notice-head:has(.msg-stamp) { padding-top: 0; padding-bottom: 0; }
+}
+.msg-notice > .msg-actions { margin: 0; padding: 0 6px 6px; }
+.msg-notice-head .msg-stamp { padding-right: 0; }
+.msg-stamp + .msg-notice-toggle { margin-left: 0; }
+.msg-notice > .msg-atts { justify-content: flex-start; max-width: none; padding: 4px 12px 10px; }
+.msg-notice-pr { flex: none; display: flex; max-width: 50%; white-space: nowrap; }
+.msg-notice-repo { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.msg-notice-state { flex: none; white-space: nowrap; }
+.msg-notice-toggle { flex: none; align-self: stretch; display: flex; align-items: center; justify-content: center; width: 32px; margin-left: auto; color: var(--dim); }
+@media (pointer: coarse) { .msg-notice-line { min-height: 44px; } .msg-notice-toggle { width: 44px; } }
+/* Phone width: an agent message keeps its sender and text (its time shows once opened); the repository gives way, so the PR's number and the start of its title show. */
+.msg-notice.folds { container-type: inline-size; }
+@container (max-width: 480px) {
+  .msg-notice-line { gap: 6px; padding-left: 8px; }
+  .msg-notice-label { letter-spacing: .02em; }
+  .msg-notice-label:has(+ .msg-notice-from) { display: none; }
+  .msg-notice.folds:not(.open) .msg-stamp { display: none; }
+  .msg-notice.folds:not(.open) .msg-notice-toggle { margin-left: auto; }
+  .msg-notice-owner, .msg-notice-dash { display: none; }
+  .msg-notice-repo { max-width: 3.2em; }
+}
 /* Scheduled task prompt: one line until opened. */
 .msg-notice.scheduled:not(.open) .msg-notice-body { max-height: 1.6em; mask-image: none; -webkit-mask-image: none; white-space: nowrap; text-overflow: ellipsis; }
 .msg-notice.scheduled:not(.open) .msg-notice-body > * { margin: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -1569,6 +1632,18 @@ button.omp-tool-head:hover .omp-tool-chev { color: var(--text-strong); }
 .queued-list { display: flex; flex-direction: column; gap: 12px; padding: 4px 16px 10px; }
 .msg-bubble.queued { background: transparent; border: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent); color: var(--text-2); }
 .msg-user-wrap:has(.msg-pending.queued) .msg-atts { opacity: .75; }
+/* One bubble from the tap to the transcript (WHR-867): its states ease into
+   each other, its tag and its time crossfade at the same height (no jump). */
+.msg-user-wrap { position: relative; }
+.msg-user .msg-bubble { transition: background-color .25s ease, border-color .25s ease, color .25s ease; }
+.msg-user-wrap .msg-atts { transition: opacity .25s ease; }
+.msg-user-wrap > .queued-tag:not(.failed), .msg-user-wrap > .msg-stamp { min-height: 15px; }
+.msg-tag-enter-active, .msg-tag-leave-active { transition: opacity .25s ease; }
+.msg-tag-leave-active { position: absolute; right: 0; bottom: 0; }
+.msg-tag-enter-from, .msg-tag-leave-to { opacity: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .msg-user .msg-bubble, .msg-user-wrap .msg-atts, .msg-tag-enter-active, .msg-tag-leave-active { transition: none; }
+}
 /* Photo counted by Claude's queue whose file wherdr does not know. */
 .thumb-missing { display: grid; place-items: center; width: 92px; height: 92px; border: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent); color: var(--muted); background: var(--surface-2); }
 .thumb-missing .iconify { width: 22px; height: 22px; }
@@ -2142,9 +2217,9 @@ body.kb .composer { padding-bottom: 8px; }
   /* A long title (a task's, AppSheet `clamp`): two lines in smaller type, cut
      with an ellipsis, a tap shows it whole; one line once the body is scrolled
      or a field is typed in (`compact`), so the keyboard leaves room to write. */
-  .hw-sheet-title.clamp { font-size: 18px; line-height: 1.15; }
+  .hw-sheet-title.clamp { font-size: 18px; }
   .hw-sheet-head.compact .hw-sheet-title.clamp { -webkit-line-clamp: 1; line-clamp: 1; }
-  .hw-sheet-lead:has(+ .hw-sheet-title.clamp) { margin-top: 0; }
+  .hw-sheet > .hw-sheet-head:has(> .hw-sheet-title.clamp) { --head-line: 20.7px; } /* 18px × 1.15 */
   .hw-sheet > .hw-sheet-head.compact { padding-bottom: 6px; }
   /* Typing (AppSheet `.typing`): a text area grows up to part of the visible
      area, then scrolls inside itself, the caret line always in sight. */
@@ -2152,7 +2227,10 @@ body.kb .composer { padding-bottom: 8px; }
 }
 .hw-sheet > * { border-top: 0 !important; border-bottom: 0 !important; }
 /* Keep wrapped titles above the scrolling body when the sheet reaches its height limit. */
-.hw-sheet > [data-slot="header"] { padding: 4px 0 10px; min-height: 0; flex: none; border: 0; order: 1; display: flex; align-items: center; justify-content: space-between; }
+/* Header items hang on the title's first line (--head-line, its line height): the
+   close cross and the ⋯ actions are centred on it, so a wrapped or clamped title
+   grows downwards and the cross stays at the top right. */
+.hw-sheet > [data-slot="header"] { --head-line: 24px; padding: 4px 0 10px; min-height: 0; flex: none; border: 0; order: 1; display: flex; align-items: flex-start; }
 .hw-sheet > [data-slot="body"] { padding: 0 0 var(--sheet-end); order: 2; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; flex: 1; min-height: 0; scroll-padding-bottom: 16px; }
 /* A body whose content fills the sheet's height (a task's), still its one scroll. */
 .hw-sheet > [data-slot="body"]:has(> .task-sheet) { display: flex; flex-direction: column; }
@@ -2167,19 +2245,27 @@ body.kb .composer { padding-bottom: 8px; }
 .hw-sheet-title { min-width: 0; font: 850 24px/1 var(--display); letter-spacing: -.035em; word-spacing: .06em; color: var(--text); overflow-wrap: anywhere; }
 /* A long title (a task's, AppSheet `clamp`): two lines at most, cut with an
    ellipsis, a tap shows it whole (the Description keeps it in full). */
-.hw-sheet-title.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; cursor: pointer; line-height: 1.1; }
+.hw-sheet-title.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; cursor: pointer; line-height: var(--head-line); }
 .hw-sheet .hw-sheet-title.clamp.open { display: block; overflow: visible; }
-.hw-sheet [data-slot="close"] { position: static; inset: auto; }
-/* A two-line title (a task's): the close cross stays at the top right, beside its first line.
-   Its block margins keep it from making the header taller than the badge (one-line, compact). */
-.hw-sheet-head:has(> .hw-sheet-title.clamp) > .hw-sheet-close { align-self: flex-start; flex: none; margin: -4px 0 -4px 6px; }
-/* The sheet's own controls (a project's ⋯ menu): at the header's right, just before the cross.
-   Their block margins keep the 44 px button from making the header taller. */
-.hw-sheet-actions { flex: none; display: flex; align-items: center; margin: -4px 4px -4px auto; }
-.hw-sheet-actions + .hw-sheet-close { flex: none; }
-/* Before the title (a task's id badge): the title follows it. */
-.hw-sheet-lead { flex: none; align-self: flex-start; margin: 3px 10px 0 0; }
-.hw-sheet-lead + .hw-sheet-title { flex: 1; }
+.hw-sheet-head > .hw-sheet-title { flex: 1; }
+/* A clamped title's line height is --head-line itself (24px × 1.1; 18px × 1.15 on
+   the phone), so the cross and the badge are centred on its first line. */
+.hw-sheet-head:has(> .hw-sheet-title.clamp) { --head-line: 26.4px; }
+/* The close cross, on every sheet (a title or not): a 44 px square at the header's
+   right, centred on the title's first line; its block margins keep it from making
+   the header taller than that line, its end margin puts the drawn cross on the
+   content's right edge. The same on the phone and on a computer. */
+.hw-sheet [data-slot="close"] {
+  position: static; inset: auto; flex: none; width: 44px; height: 44px; justify-content: center;
+  --head-m: calc((var(--head-line) - 44px) / 2); margin: var(--head-m) -12px var(--head-m) 4px; /* overflow-safe: into .hw-sheet's 16px (phone) / 22px (computer) side padding */
+}
+/* No title: a row with the cross only. */
+.hw-sheet-head.bare > [data-slot="close"] { margin-left: auto; }
+/* The sheet's own controls (a project's ⋯ menu): just before the cross, centred
+   on the same line (44 px buttons, the same block margins). */
+.hw-sheet-actions { flex: none; display: flex; align-items: center; --head-m: calc((var(--head-line) - 44px) / 2); margin: var(--head-m) 0 var(--head-m) 4px; }
+/* Before the title (a task's id badge): centred on its first line too. */
+.hw-sheet-lead { flex: none; display: flex; align-items: center; height: var(--head-line); margin: 0 10px 0 0; }
 /* Handle at the top of the sheet, on the phone: tap or swipe down to close.
    The bar is drawn small; the button around it is a 44 px touch target. */
 .hw-sheet-handle {
@@ -2212,7 +2298,7 @@ body.kb .composer { padding-bottom: 8px; }
   }
   body.kb .hw-sheet.screen { top: var(--vv-top, 0px); height: var(--vv-h, 100%); max-height: none; --sheet-safe: 0px; --sheet-end: 10px; }
   .hw-sheet.screen .hw-sheet-handle { display: none; }
-  .hw-sheet.screen > [data-slot="header"] { padding: 6px 0 12px; margin: 0 -16px; padding-left: 16px; padding-right: 8px; border-bottom: 1px solid var(--line-soft) !important; } /* overflow-safe: .hw-sheet has the same side padding */
+  .hw-sheet.screen > [data-slot="header"] { padding: 6px 0 12px; margin: 0 -16px; padding-left: 16px; padding-right: 16px; border-bottom: 1px solid var(--line-soft) !important; } /* overflow-safe: .hw-sheet has the same side padding */
   .hw-sheet.screen > [data-slot="body"] { padding-top: 4px; }
   .hw-sheet.screen > .hw-sheet-head:has(.files-located) { padding-top: 2px; padding-bottom: 4px; }
   .hw-sheet.screen .hw-sheet-head:has(.files-located) .hw-sheet-title { grid-column: 1 / 3; }
@@ -2263,6 +2349,30 @@ body.kb .composer { padding-bottom: 8px; }
    terminal; long lines wrap instead of hiding behind a horizontal scroll. */
 .menu pre.screen.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
 .menu pre.screen .spinner { display: block; margin: 16px auto; }
+
+/* MenuSheet (`.menu.rows`): one list of full-width rows, edge to edge of the
+   sheet's content, square, a line between rows and around each block. A
+   separator starts a new block, a group labels it; the header's cross closes it. */
+.menu.rows { gap: 12px; }
+.menu-block { display: flex; flex-direction: column; }
+.menu.rows .menu-group { padding: 0 0 8px; }
+.menu.rows .menu-group::after { content: none; }
+.menu.rows .menu-note { padding: 0 2px; }
+.menu-list { display: flex; flex-direction: column; border: 1px solid var(--line); background: var(--surface); }
+.menu-list > button { min-height: 52px; padding: 9px 14px; gap: 12px; background: var(--surface); }
+.menu-list > button + button { border-top: 1px solid var(--line); }
+.menu-list > button:active, .menu-list > button:focus-visible { background: var(--surface-2); }
+/* Disabled: its content dimmed, the row's own background and lines kept. */
+.menu-list > button:disabled { opacity: 1; }
+.menu-list > button:disabled > * { opacity: .45; }
+.menu.rows .menu-icon { width: 18px; height: 18px; flex: none; }
+.menu-list > button .menu-text { flex: 1; }
+.menu-list > button .desc { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.menu-chev { flex: none; width: 18px; height: 18px; color: var(--muted); }
+/* The sheet's full width, whatever its items' length: the title at the left,
+   the cross at the right edge, the rows edge to edge. */
+.hw-sheet:has(.menu.rows) > [data-slot] { align-self: stretch; }
+
 
 /* A long message scrolls with the sheet's body, its one scroll. */
 .confirm { display: flex; flex-direction: column; }
@@ -2803,6 +2913,13 @@ ol[data-slot="viewport"] { top: calc(var(--safe-top) + 12px) !important; bottom:
 /* Command result: settings panel tabs and usage gauges. */
 .meters { display: grid; gap: 16px; margin: 0 0 16px; padding: 14px; border: 1px solid var(--line); background: var(--bg); }
 .hw-dropdown { min-width: 250px; border: 1px solid var(--line); background: var(--bg-2); box-shadow: 0 16px 40px var(--shadow); }
+/* A few short options: as wide as the longest; an option's tooltip answers anywhere on its row. */
+.hw-dropdown.fit { min-width: 0; }
+.pick-option::after { content: ''; position: absolute; inset: 0; }
+@media (pointer: coarse) { .hw-dropdown.fit [data-slot="item"] { min-height: 44px; align-items: center; } }
+/* A long command or path: its menu stays readable, the text wraps (WHR-913). */
+.code-menu { max-width: min(480px, calc(100vw - 16px)); }
+.code-menu [data-slot="itemDescription"] { overflow-wrap: anywhere; }
 
 /* ---------- Home on a computer ---------- */
 .placeholder { display: grid; place-items: center; text-align: center; color: var(--muted); background-attachment: fixed; }
@@ -3124,10 +3241,7 @@ body.kb .interactive-terminal { top: var(--vv-top, 0px); bottom: auto; height: v
   .stat b { font-size: 26px; }
   .card { padding: 12px 12px 12px 14px; background: var(--bg-2); }
   .card-list { border-color: var(--line-soft); }
-  .card:hover { background: var(--surface); }
-  .card.sel { background: var(--surface-2); }
-  .card.sel::before { background: var(--mauve); }
-  .card.sel.blocked::before { background: var(--rose); }
+  .card:not(.sel):hover { background: var(--surface); }
   .card-title { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: 14.5px; }
   .card-preview { font-size: 13px; margin-left: 50px; }
   .empty { margin: 0 -12px; } /* overflow-safe: .scroll has the same side padding on the phone */
@@ -3561,7 +3675,7 @@ body.kb .interactive-terminal { top: var(--vv-top, 0px); bottom: auto; height: v
 .slash-row.active { color: var(--text); background: var(--surface-2); }
 .slash-row.active::before { background: var(--mauve); }
 .slash-name { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 500 13px/1.4 var(--mono); color: var(--text); }
-.slash-hint { flex: none; font: 11px/1.4 var(--mono); color: var(--dim); }
+.slash-hint { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 11px/1.4 var(--mono); color: var(--dim); }
 .slash-desc { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12.5px/1.4 var(--sans); color: var(--text-3); }
 .slash-kind { flex: none; margin-left: auto; font: 400 10.5px/1.2 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--dim); }
 .slash-state { display: flex; flex-direction: column; gap: 9px; padding: 12px 14px; }
@@ -3693,8 +3807,8 @@ button.msg-ref:is(:hover, :focus-visible) { border-color: color-mix(in srgb, var
 .card-state.inactive { color: var(--muted); }
 .card-state.inactive i { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
 .card-state.offline { color: var(--dim); }
-/* Waiting for an answer: the line stays loud (tint + rose title). */
-.card.compact.blocked { background: color-mix(in srgb, var(--rose) 8%, var(--bg-2)); }
+/* Waiting for an answer: the line stays loud (tint + rose title); open, it takes the accent tint like every open row. */
+.card.compact.blocked:not(.sel) { background: color-mix(in srgb, var(--rose) 8%, var(--bg-2)); }
 .card.compact.blocked .card-title { color: var(--rose); }
 /* Touch: keep a usable target. */
 @media (pointer: coarse) { .card.compact { min-height: 38px; } }
@@ -3841,6 +3955,7 @@ button.msg-ref:is(:hover, :focus-visible) { border-color: color-mix(in srgb, var
 .board-tags { display: flex; flex-wrap: wrap; gap: 4px; }
 .board-chip { font: 500 12px var(--font-mono); padding: 2px 6px; border: 1px solid var(--line); color: var(--text-2); }
 a.board-chip { color: var(--accent); text-decoration: none; }
+.board-chip-warn { display: inline-flex; align-items: center; gap: 4px; color: var(--ochre); border-color: currentColor; }
 
 /* Background jobs sheet (BackgroundJobsSheet.vue, WHR-625). */
 .bg-jobs { display: flex; flex-direction: column; min-width: 0; }

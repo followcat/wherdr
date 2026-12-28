@@ -14,7 +14,9 @@
 //   number of the row (or rows, "#1-4", "#1,4") for a decision table (for a
 //   message, the rank of the card answered, from the second one), then
 //   "~" and a short code (messageId): what tells apart two messages of the same
-//   minute, or two tables of one message. The app reads it, nobody else has to.
+//   minute, or two tables of one message; a point cut in its middle adds "."
+//   and a code of its whole text, so two points with the same start and end
+//   stay two. The app reads it, nobody else has to.
 // - Then, for a quote taken into another conversation (a new agent), "in
 //   <name>@<code>": the source pane's name, for the reader and the agent, and
 //   8 hex characters of its agent session, what the app follows (pane ids are
@@ -26,7 +28,7 @@
 //   <task> —", "↳ Décision : <task> —"): herdr-projects 0.2's task actions
 //   wrote them, and messages sent then still show them as references.
 // Any other line is the user's own text, a "↳" typed by hand included.
-import { OLD_MARKER_START, plainText, truncate, truncateMiddle } from './replyQuote'
+import { OLD_MARKER_START, plainText, sliceStart, truncate, truncateMiddle } from './replyQuote'
 
 export type RefKind = 'message' | 'point' | 'decision' | 'decisions' | 'task'
 export interface Reference {
@@ -63,7 +65,7 @@ const ID_CHARS = 3
 const SESSION_CHARS = 8
 // Groups: 1 = head up to the excerpt, 2 = kind, 3 = time, 4 = number, 5 = code,
 // 6 = source name, 7 = source session, 8 = excerpt, 9 = tail.
-const QUOTE_RE = new RegExp(`^(↳ Quote (message|point|decisions?)(?: (${TIME}))?(?: #(\\S+))?(?: ~([0-9a-z]{${ID_CHARS}}\\d*))?(?: in ([^@:\\s](?:[^@:]*?[^@:\\s])?)@([0-9a-f]{${SESSION_CHARS}}))? : )(\\S.*?)( —[ \\t]*)$`)
+const QUOTE_RE = new RegExp(`^(↳ Quote (message|point|decisions?)(?: (${TIME}))?(?: #(\\S+))?(?: ~([0-9a-z]{${ID_CHARS}}\\d*(?:\\.[0-9a-z]{${ID_CHARS}})?))?(?: in ([^@:\\s](?:[^@:]*?[^@:\\s])?)@([0-9a-f]{${SESSION_CHARS}}))? : )(\\S.*?)( —[ \\t]*)$`)
 export const TASK_LABELS = ['Decision:', 'Décision :', 'Problem:', 'Problème :', 'Question:', 'Question :', 'Detail on', 'Précision sur', 'Feedback on', 'Retour sur'] as const
 // Groups: 1 = head, 2 = label, 3 = task, 4 = tail.
 const TASK_RE = new RegExp(`^(↳ (${TASK_LABELS.join('|')}) )(\\S.*?)( —[ \\t]*)$`)
@@ -74,12 +76,12 @@ const clean = (time: string | null | undefined) => oneLine(time || '') || null
 // Code of an agent message: three characters from its time stamp and its
 // first words, so the same on every device, whatever the excerpt shows and
 // whatever the agent writes after them.
-export function messageId(m: { ts: string | null, text: string }): string {
-  const stamp = `${m.ts || ''}|${m.text.slice(0, 32)}`
+function code(stamp: string): string {
   let h = 0x811c9dc5
   for (let i = 0; i < stamp.length; i++) h = Math.imul(h ^ stamp.charCodeAt(i), 0x01000193)
   return ((h >>> 0) % 36 ** ID_CHARS).toString(36).padStart(ID_CHARS, '0')
 }
+export const messageId = (m: { ts: string | null, text: string }) => code(`${m.ts || ''}|${m.text.slice(0, 32)}`)
 // Code of the decision table of rank `table` (from 1) in its message: the
 // first one keeps the code of the message, a table added later changes nothing.
 export const tableId = (id: string | null | undefined, table = 1) => (id && table > 1 ? `${id}${table}` : id || null)
@@ -96,12 +98,16 @@ export function refSource(name: string | null | undefined, agentSession: string 
 }
 
 // Whole agent message: the start of its readable text.
+// Its cards (```wherdr blocks) are not words of it.
 export function messageRef(markdown: string, time?: string | null, id?: string | null): Reference {
-  return { kind: 'message', label: '', time: clean(time), n: null, id: id || null, excerpt: truncate(plainText(markdown), MESSAGE_MAX) || '…' }
+  const text = String(markdown || '').replace(/^```wherdr[ \t]*\n[\s\S]*?^```[ \t]*$/gm, '')
+  return { kind: 'message', label: '', time: clean(time), n: null, id: id || null, excerpt: truncate(plainText(text), MESSAGE_MAX) || '…' }
 }
 // A question, a point or a selected passage, as the reader sees it.
 export function pointRef(text: string, time?: string | null, id?: string | null): Reference {
-  return { kind: 'point', label: '', time: clean(time), n: null, id: id || null, excerpt: truncateMiddle(oneLine(text), POINT_MAX) }
+  const whole = oneLine(text)
+  const excerpt = truncateMiddle(whole, POINT_MAX)
+  return { kind: 'point', label: '', time: clean(time), n: null, id: id && excerpt !== whole ? `${id}.${code(whole)}` : id || null, excerpt }
 }
 // Row `n` of a decision table, or the whole table (`n`: "1-4", `text`: its questions).
 export function decisionRef(n: string, text: string, time?: string | null, all = false, id?: string | null): Reference {
@@ -129,7 +135,7 @@ export function quoteForNewAgent(ref: Reference, src: RefSource | null, passage:
   const line = refLine(src ? { ...ref, src } : ref)
   if (!line) return ''
   const body = String(passage || '').replace(/\r\n?/g, '\n').trim()
-  const capped = body.length > PASSAGE_MAX ? `${body.slice(0, PASSAGE_MAX - 1).trimEnd()}…` : body
+  const capped = body.length > PASSAGE_MAX ? `${sliceStart(body, PASSAGE_MAX - 1).trimEnd()}…` : body
   const quoted = capped ? capped.split('\n').map(l => (l.trim() ? `> ${l}` : '>')).join('\n') : ''
   return quoted ? `${line}\n${quoted}\n\n` : `${line}\n\n`
 }
@@ -159,10 +165,17 @@ export const isRefLine = (line: string) => refParts(line) !== null
 // and table; a reference written without one is told by its time, and one
 // written without a time (a message that has none) matches any. A quote of
 // another conversation is never the same as one of this conversation.
+// A point's code of its whole text counts only when both have one (a line
+// sent before it existed has none).
 const norm = (s: string | null) => oneLine(s || '').toLowerCase()
+function sameId(a: string, b: string): boolean {
+  const [x, px] = a.split('.')
+  const [y, py] = b.split('.')
+  return x === y && (!px || !py || px === py)
+}
 export function sameRef(a: Reference, b: Reference): boolean {
   return a.kind === b.kind && (a.src?.session ?? '') === (b.src?.session ?? '') && norm(a.label) === norm(b.label) && norm(a.n) === norm(b.n) && norm(a.excerpt) === norm(b.excerpt)
-    && (a.id && b.id ? a.id === b.id : !a.time || !b.time || a.time === b.time)
+    && (a.id && b.id ? sameId(a.id, b.id) : !a.time || !b.time || a.time === b.time)
 }
 
 // References of a text, with their place: `end` includes the line break.
@@ -185,7 +198,11 @@ export function refsIn(text: string): TextRef[] {
 // shows, not a space: sending and the agents' transcripts trim a message.
 export function unreference(text: string): string {
   if (!text.includes('↳')) return text
-  return text.split('\n').map(l => (l.startsWith('↳') && isRefLine(l.replace(/\r$/, '')) ? `\\${l}` : l)).join('\n')
+  // An indented line too: sending trims the message, its first line included.
+  return text.split('\n').map((l) => {
+    const line = l.trimStart()
+    return line.startsWith('↳') && isRefLine(line.replace(/\r$/, '')) ? `${l.slice(0, l.length - line.length)}\\${line}` : l
+  }).join('\n')
 }
 
 // Two texts already normalized (one line, lowercase) that are one message:

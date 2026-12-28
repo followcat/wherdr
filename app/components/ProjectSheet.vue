@@ -9,13 +9,15 @@
 // removes the project. Guards: ProjectGuards. Automations: ProjectAutomations,
 // this project's only. Webhooks: ProjectHooks, its inbound webhooks. Autopilot: CoordinatorAutopilot, the one in the
 // coordinator window (both read the shared coordinators, so a save in one
-// shows in the other), and a link to the pace of every account. A
+// shows in the other), and a link to the pace of every account. A workspace's
+// member has no coordinator: only whether its wakes start the workspace's. A
 // coordinator's proposed workflow change: a badge on Workflow, its first row
 // there with Accept / Refuse (as the chat's card) and See all changes, the
 // review (ProposalReview), opened at once when the URL asks (`review=1`).
 // Workflow and Autopilot start with their name, what each is and a link to the
 // other (PartHead).
-import type { Project } from '#shared/pm/project'
+import { allowedMachines, type Project } from '#shared/pm/project'
+import { installLine } from '#shared/pm/sharedInstall'
 import { PROJECT_COLORS, shownKey } from '#shared/pm/projectKey'
 import { ARCHIVE_DAYS, archiveDays } from '#shared/pm/archive'
 import { DEFAULT_RELEASE_IDLE_MIN, minutesText, isReleaseIdle } from '#shared/pm/releaseIdle'
@@ -55,11 +57,11 @@ const ready = ref<Record<string, string>>({}) // each other machine's last readi
 const loaded = ref(false)
 const error = ref('')
 const busy = ref('')
-const form = reactive({ name: '', coordinatorName: '', key: '', color: '', base: '', branchName: '', commitMessage: '', onStateCommand: '', onStateEvents: ['done'] as string[], onStateRepeat: false, archiveAfter: '', releaseIdle: String(DEFAULT_RELEASE_IDLE_MIN), deleteBranch: true, agent: '', model: '', reviewAgent: '', reviewModel: '', reviewFallbackAgent: '', reviewFallbackModel: '', reach: {} as Record<string, string> })
+const form = reactive({ name: '', coordinatorName: '', key: '', color: '', base: '', branchName: '', commitMessage: '', onStateCommand: '', onStateEvents: ['done'] as string[], onStateRepeat: false, archiveAfter: '', releaseIdle: String(DEFAULT_RELEASE_IDLE_MIN), deleteBranch: true, agent: '', model: '', reviewAgent: '', reviewModel: '', fallbackAgent: '', fallbackModel: '', reviewFallbackAgent: '', reviewFallbackModel: '', reach: {} as Record<string, string>, stopWoken: 'default' as 'default' | 'on' | 'off' })
 const others = computed(() => (props.projects ?? []).filter(x => x.key !== p.value.key))
 // The sheet's latest copy of the project (a save answers before the prop follows).
 const last = shallowRef(props.project)
-watch(() => props.project, (v) => { last.value = v })
+watch(() => props.project, (v) => { last.value = v; refresh() })
 // Only the latest read's answer counts: an older one, late, would bring back what a newer save changed.
 let reads = 0
 async function read() {
@@ -84,7 +86,7 @@ async function load(x = p.value) {
   loaded.value = true
 }
 // A workspace's base, branch name, archive delay and delete-branch are in its shared settings (liftShared).
-const fill = (raw: Project, prefs: Prefs, x = liftShared(raw)) => Object.assign(form, { name: x.name, coordinatorName: x.coordinatorName ?? '', key: shownKey(x), color: x.color ?? '', base: x.base ?? '', branchName: x.branchName ?? '', commitMessage: (x.kind === 'workspace' ? x.shared?.commitMessage : x.commitMessage) ?? '', ...onStateForm(x.kind === 'workspace' ? x.shared?.onStateChange : x.onStateChange), archiveAfter: String(archiveDays(x)), releaseIdle: String(x.releaseIdleMinutes ?? DEFAULT_RELEASE_IDLE_MIN), deleteBranch: x.deleteBranch !== false, agent: prefs.agent ?? '', model: prefs.model ?? '', reviewAgent: prefs.reviewAgent ?? '', reviewModel: prefs.reviewModel ?? '', reviewFallbackAgent: prefs.reviewFallbackAgent ?? '', reviewFallbackModel: prefs.reviewFallbackModel ?? '', reach: Object.fromEntries((x.reach ?? []).map(r => [r.project, r.level])) })
+const fill = (raw: Project, prefs: Prefs, x = liftShared(raw)) => Object.assign(form, { name: x.name, coordinatorName: x.coordinatorName ?? '', key: shownKey(x), color: x.color ?? '', base: x.base ?? '', branchName: x.branchName ?? '', commitMessage: (x.kind === 'workspace' ? x.shared?.commitMessage : x.commitMessage) ?? '', ...onStateForm(x.kind === 'workspace' ? x.shared?.onStateChange : x.onStateChange), archiveAfter: String(archiveDays(x)), releaseIdle: String(x.releaseIdleMinutes ?? DEFAULT_RELEASE_IDLE_MIN), stopWoken: x.stopWoken === undefined ? 'default' : x.stopWoken ? 'on' : 'off', deleteBranch: x.deleteBranch !== false, agent: prefs.agent ?? '', model: prefs.model ?? '', reviewAgent: prefs.reviewAgent ?? '', reviewModel: prefs.reviewModel ?? '', fallbackAgent: prefs.fallbackAgent ?? '', fallbackModel: prefs.fallbackModel ?? '', reviewFallbackAgent: prefs.reviewFallbackAgent ?? '', reviewFallbackModel: prefs.reviewFallbackModel ?? '', reach: Object.fromEntries((x.reach ?? []).map(r => [r.project, r.level])) })
 // The On state change command and its events (none set: done ticked, for a first command).
 const onStateForm = (o?: OnStateChange) => ({ onStateCommand: o?.command ?? '', onStateEvents: o ? [...o.events] : ['done'], onStateRepeat: o?.repeatWaits === true })
 const onStateBody = () => ({ command: form.onStateCommand, events: form.onStateEvents, ...(form.onStateRepeat && form.onStateEvents.includes('waits') ? { repeatWaits: true } : {}) })
@@ -93,9 +95,13 @@ const toggleEvent = (e: StateEvent, on: boolean) => { form.onStateEvents = STATE
 // The worktree setup: paths one per line (or comma separated). Folders to
 // share: empty is node_modules (no `share`), noShare is none (`share: []`).
 const setup = reactive({ copy: '', share: '', noShare: false, lockfile: '', command: '', timeout: '' })
+// Its shared install, out of date on a machine (sharedInstall.ts): one line each, none while it shares no folder.
+const installLines = computed(() => (setup.noShare ? [] : allowedMachines(p.value)
+  .map(k => installLine(p.value.installs?.[k], machines.value.find(m => m.key === k)?.label ?? (k || tl('this machine')), setup.lockfile || undefined))
+  .filter((x): x is string => !!x)))
 const fillSetup = (w: WorktreeSetup = {}) => Object.assign(setup, { copy: (w.copy ?? []).join('\n'), share: (w.share ?? []).join('\n'), noShare: !!w.share && !w.share.length, lockfile: w.lockfile ?? '', command: w.command ?? '', timeout: w.timeout ?? '' })
 const paths = (v: string) => v.split(/[\n,]/).map(x => x.trim()).filter(Boolean)
-const setupBody = () => ({ copy: paths(setup.copy), share: setup.noShare ? [] : paths(setup.share).length ? paths(setup.share) : undefined, lockfile: setup.lockfile.trim(), command: setup.command.trim(), timeout: setup.timeout.trim() })
+const setupBody = () => ({ copy: paths(setup.copy), share: setup.noShare ? [] : paths(setup.share).length ? paths(setup.share) : null, lockfile: setup.lockfile.trim(), command: setup.command.trim(), timeout: setup.timeout.trim() })
 // Workspace instructions files (workspace.ts), on a workspace or a member:
 // inherit (the workspace's, or on a workspace the default), off ([]), or these files.
 const wsKind = computed(() => (p.value.kind === 'workspace' ? 'workspace' : p.value.workspace ? 'member' : ''))
@@ -115,7 +121,7 @@ const instrItems = computed(() => [
 // The server's own rules on the setup (empty fields dropped), each error under its field's group (GROUP).
 const invalid = (): Record<string, string> => {
   const errs: WorkflowError[] = []
-  checkSetup(Object.fromEntries(Object.entries(setupBody()).filter(([, v]) => v !== '' && v !== undefined)), errs)
+  checkSetup(Object.fromEntries(Object.entries(setupBody()).filter(([, v]) => v !== '' && v != null)), errs)
   const out = Object.fromEntries(errs.map(e => [e.path.replace('worktree.', ''), tl(`${e.message[0]!.toUpperCase()}${e.message.slice(1)}.`)]))
   const files = instr.instrMode === 'files' ? paths(instr.instrFiles) : []
   if (files.length > 10 || !files.every(isRelPath)) out.instrMode = tl('Up to 10 paths under the workspace\'s root (no *, no .., not absolute).')
@@ -130,25 +136,39 @@ const follows = (f: SharedField) => !!p.value.workspace && !(last.value.override
 const followed = (x: Project) => {
   last.value = x
   emit('changed')
-  load(x).catch((e) => { error.value = (e as Error).message })
+  loadNow(x)
 }
 
-// Every field saves by itself (useAutosave): the whole form in one call, each
+// Every field saves by itself (useAutosave): one call, each
 // field's Saved mark on its group (agent and model together, key and color).
 // Only the fields the user changed are sent: a member's other fields keep
 // following its workspace (its working branch, agents, worktree setup...),
-// and an unchanged agent never writes a workflow.
+// an unchanged agent never writes a workflow, and another device's change to
+// another field stays (the server merges each agent pref, worktree field and
+// project's reach on its own: `prefs.model`, `reach.WEB` here, '' for off).
+const flat = (name: string, o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).map(([k, v]) => [`${name}.${k}`, v]))
+const nest = (o: Record<string, unknown>) => {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(o)) {
+    const [a, b] = k.split('.') as [string, string?]
+    if (b === undefined) out[a] = v
+    else ((out[a] ??= {}) as Record<string, unknown>)[b] = v
+  }
+  return out
+}
 const fields = () => {
-  const { name, coordinatorName, key: _k, color: _c, base, branchName, commitMessage, onStateCommand: _oc, onStateEvents: _oe, onStateRepeat: _or, archiveAfter, releaseIdle, deleteBranch, reach, ...prefs } = form
-  return { name, coordinatorName, base, branchName, commitMessage, onStateChange: onStateBody(), archiveAfter: Number(archiveAfter), releaseIdleMinutes: releaseIdle === 'never' ? 'never' : Number(releaseIdle), deleteBranch, reach: Object.entries(reach).map(([project, level]) => ({ project, level })), ...(workflow.value ? { prefs, worktree: setupBody() } : {}), ...(wsKind.value ? { instructionsFiles: instrBody() } : {}), ...(wsKind.value === 'workspace' ? { rootSkills: instr.rootSkills !== 'off' } : {}) } as Record<string, unknown>
+  const { name, coordinatorName, key: _k, color: _c, base, branchName, commitMessage, onStateCommand: _oc, onStateEvents: _oe, onStateRepeat: _or, archiveAfter, releaseIdle, deleteBranch, reach, stopWoken, ...prefs } = form
+  return { name, coordinatorName, base, branchName, commitMessage, onStateChange: onStateBody(), archiveAfter: Number(archiveAfter), releaseIdleMinutes: releaseIdle === 'never' ? 'never' : Number(releaseIdle), deleteBranch, ...flat('reach', Object.fromEntries([...Object.keys(sentWas).filter(k => k.startsWith('reach.')).map(k => k.slice(6)), ...Object.keys(reach)].map(k => [k, reach[k] ?? '']))), ...(workflow.value ? { ...flat('prefs', prefs), ...flat('worktree', setupBody()) } : {}), ...(wsKind.value ? { instructionsFiles: instrBody() } : {}), ...(wsKind.value === 'workspace' ? { rootSkills: instr.rootSkills !== 'off' } : {}), ...(wsKind.value === 'member' ? { stopWoken: stopWoken === 'default' ? null : stopWoken === 'on' } : {}) } as Record<string, unknown>
 }
 const snap = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, JSON.stringify(v)]))
 let sentWas: Record<string, string> = {}
+// Never before the first read: a blank form saved would wipe every field.
 const send = async () => {
+  if (!loaded.value) throw new Error(tl('The project\'s settings are not read yet: nothing was saved.'))
   const { key, color } = form
   const was = last.value
   const changed = Object.fromEntries(Object.entries(fields()).filter(([k, v]) => JSON.stringify(v) !== sentWas[k]))
-  const r = await api<{ project: Project }>('/api/pm/project-update', { key: was.key, ...changed, ...(color && color !== was.color ? { color } : {}), ...(key.toUpperCase() !== shownKey(was) ? { newKey: key } : {}) })
+  const r = await api<{ project: Project }>('/api/pm/project-update', { key: was.key, ...nest(changed), ...(color && color !== was.color ? { color } : {}), ...(key.toUpperCase() !== shownKey(was) ? { newKey: key } : {}) })
   sentWas = { ...sentWas, ...snap(changed) }
   // The form keeps what was typed; the shared lists that show its key, color and agents are read again.
   last.value = r.project
@@ -158,16 +178,36 @@ const send = async () => {
   loadTaskAgents()
 }
 const auto = useAutosave(send, invalid)
-const GROUP: Record<string, string> = { instrFiles: 'instrMode', color: 'key', agent: 'worker', model: 'worker', reviewAgent: 'reviewer', reviewModel: 'reviewer', reviewFallbackAgent: 'fallback', reviewFallbackModel: 'fallback', noShare: 'share', onStateCommand: 'onState', onStateEvents: 'onState', onStateRepeat: 'onState' }
+// The project or its workflow changed (another device, this sheet's own save read
+// again): the form shows it, unless a change waits to be sent (auto.dirty) or a key is being typed.
+function refresh() {
+  if (!loaded.value || auto.dirty.value || Object.entries(fields()).some(([k, v]) => JSON.stringify(v) !== sentWas[k])) return
+  const typing = keyInput.value !== form.key
+  filling = true
+  fill(last.value, workflow.value?.prefs ?? {})
+  fillSetup(workflow.value?.worktree)
+  fillInstr(last.value)
+  sentWas = snap(fields())
+  filling = false
+  if (!typing) keyInput.value = form.key
+}
+watch(() => auto.dirty.value, (d) => { if (!d) refresh() })
+const GROUP: Record<string, string> = { instrFiles: 'instrMode', color: 'key', agent: 'worker', model: 'worker', reviewAgent: 'reviewer', reviewModel: 'reviewer', fallbackAgent: 'workerFallback', fallbackModel: 'workerFallback', reviewFallbackAgent: 'fallback', reviewFallbackModel: 'fallback', noShare: 'share', onStateCommand: 'onState', onStateEvents: 'onState', onStateRepeat: 'onState' }
 // The key is typed in keyInput and saved only on blur or Enter (commitKey): a
 // pause mid-rename would make a partial key a real rename and a former key for good.
 const keyInput = ref('')
 const commitKey = () => { form.key = keyInput.value }
-const TYPED = ['name', 'coordinatorName', 'branchName', 'commitMessage', 'onStateCommand', 'model', 'reviewModel', 'reviewFallbackModel', 'copy', 'share', 'lockfile', 'command', 'timeout', 'instrFiles']
+const TYPED = ['name', 'coordinatorName', 'branchName', 'commitMessage', 'onStateCommand', 'model', 'reviewModel', 'fallbackModel', 'reviewFallbackModel', 'copy', 'share', 'lockfile', 'command', 'timeout', 'instrFiles']
 let filling = false
 for (const [o, keys] of [[form, Object.keys(form)], [setup, Object.keys(setup)], [instr, Object.keys(instr)]] as const)
   for (const k of keys) watch(() => JSON.stringify((o as Record<string, unknown>)[k]), () => { if (!filling) auto.change(GROUP[k] ?? k, !TYPED.includes(k)) }, { flush: 'sync' })
-onMounted(() => { load().catch((e) => { error.value = (e as Error).message }); loadCoordinators() })
+// A failed first read leaves the forms out (a blank one saved would wipe every field): its error and Retry instead.
+const loadError = ref('')
+const loadNow = (x?: Project) => {
+  loadError.value = ''
+  load(x).catch((e) => { if (loaded.value) error.value = (e as Error).message; else loadError.value = (e as Error).message })
+}
+onMounted(() => { loadNow(); loadCoordinators() })
 
 async function run(what: string, fn: () => Promise<unknown>) {
   if (busy.value) return
@@ -222,23 +262,35 @@ const visibilityItems = [
 // The agents its tasks start with: the offered programs, or the workflow's default.
 const agentItems = computed(() => [
   { label: tl('Default'), value: NONE },
-  ...[...new Set([...offerAgents().filter(k => k !== 'shell'), form.agent, form.reviewAgent, form.reviewFallbackAgent].filter(Boolean))].map(k => ({ label: kindLabel(k), value: k })),
+  ...[...new Set([...offerAgents().filter(k => k !== 'shell'), form.agent, form.reviewAgent, form.fallbackAgent, form.reviewFallbackAgent].filter(Boolean))].map(k => ({ label: kindLabel(k), value: k })),
 ])
 // The fallback has no default: none, or the agent the user picks.
 const fallbackItems = computed(() => [{ label: tl('None'), value: NONE }, ...agentItems.value.slice(1)])
-const agentModel = (k: 'agent' | 'reviewAgent' | 'reviewFallbackAgent') => computed({ get: () => orNone(form[k]), set: (v: string) => { form[k] = fromNone(v) } })
+const agentModel = (k: 'agent' | 'reviewAgent' | 'fallbackAgent' | 'reviewFallbackAgent') => computed({ get: () => orNone(form[k]), set: (v: string) => { form[k] = fromNone(v) } })
 const agent = agentModel('agent')
 const reviewAgent = agentModel('reviewAgent')
+const workerFallback = agentModel('fallbackAgent')
 const fallbackAgent = agentModel('reviewFallbackAgent')
 // No working branch set: the branch its workflow opens PRs to, where tasks then start.
 const fromWorkflow = computed(() => (form.base ? undefined : Object.keys(workflow.value?.taskTypes ?? {}).map(k => workflowBase(workflow.value, k)).find(Boolean)))
 const base = computed({ get: () => orNone(form.base), set: (v: string) => { form.base = fromNone(String(v)) } })
 
 // The workflow changed (saved, started over): reload it here and the list.
-const workflowChanged = () => { load().catch((e) => { error.value = (e as Error).message }); emit('changed') }
+const workflowChanged = () => { loadNow(); emit('changed') }
 const workflowTab = ref<InstanceType<typeof ProjectWorkflow>>()
 
 const coordinator = computed(() => projectCoordinators.value.find(c => c.project === p.value.key))
+// A member's wakes start its workspace's coordinator: Default follows that one's
+// choice, else wherdr's setting; no value until both are read.
+const stopWokenItems = computed(() => {
+  const own = projectCoordinators.value.find(c => c.project === p.value.workspace)?.autopilot?.stopWoken
+  const on = coordinatorsLoaded.value && (own !== undefined || settingsLoaded.value) ? own ?? stopWokenCoordinators.value : undefined
+  return [
+    { value: 'default' as const, label: tl(on === undefined ? 'Default' : `Default (${on ? 'On' : 'Off'})`), description: tl('As in its workspace.') },
+    { value: 'on' as const, label: tl('On'), description: tl('Wakes about this project\'s tasks start the workspace\'s stopped coordinator, then it stops again.') },
+    { value: 'off' as const, label: tl('Off'), description: tl('Wakes about this project\'s tasks do not start it.') },
+  ]
+})
 const reviewOpen = ref(!!props.review)
 // A project target (`&target=project.guards`, shared/uiTargets.ts): its tab's
 // part, highlighted once shown (utils/uiHalo.ts).
@@ -281,7 +333,12 @@ async function remove() {
       </div>
 
       <div class="project-panel" role="tabpanel" :aria-labelledby="`project-tab-${tab}`" data-testid="project-panel">
-        <form v-if="tab === 'general'" class="sheet-form" :aria-busy="busy !== '' || auto.busy.value" data-testid="pm-general" @submit.prevent="commitKey(); auto.flush()" @focusout="commitKey(); auto.flush()">
+        <div v-if="loadError && !loaded" class="pm-load-failed" role="alert" data-testid="pm-load-failed">
+          <p class="form-error">{{ tl('The project\'s settings could not be read, so they cannot be changed yet.') }} {{ t(loadError) }}</p>
+          <UButton color="neutral" variant="outline" size="lg" icon="i-lucide-refresh-cw" data-testid="pm-load-retry" @click="loadNow()">{{ tl('Retry') }}</UButton>
+        </div>
+        <div v-else-if="tab === 'general' && !loaded" class="sheet-form" aria-busy="true"><span v-for="n in 4" :key="n" class="skel h-11" aria-hidden="true" /></div>
+        <form v-if="tab === 'general' && loaded" class="sheet-form" :aria-busy="busy !== '' || auto.busy.value" data-testid="pm-general" @submit.prevent="commitKey(); auto.flush()" @focusout="commitKey(); auto.flush()">
           <p v-if="wsKind === 'member'" class="muted pm-follow-intro" data-testid="pm-follow-intro">{{ tl(`Settings come from ${wsName} unless you change one here.`) }}</p>
           <div class="pm-cols">
             <span class="pm-col">
@@ -419,6 +476,12 @@ async function remove() {
                 <small v-if="auto.errors.worker" class="form-error pm-field-error" role="alert">{{ t(auto.errors.worker) }}</small>
               </span>
               <span class="pm-col pm-agent">
+                <span class="field-label">{{ tl('Fallback') }}<SavedMark :s="auto.state.workerFallback" /></span>
+                <USelect v-model="workerFallback" :items="fallbackItems" size="lg" class="w-full" :aria-label="tl('Worker fallback agent')" data-testid="pm-worker-fallback-agent" />
+                <UInput v-model="form.fallbackModel" size="lg" class="w-full mono" :placeholder="tl('model, or same')" :aria-label="tl('Worker fallback model')" maxlength="80" />
+                <small v-if="auto.errors.workerFallback" class="form-error pm-field-error" role="alert">{{ t(auto.errors.workerFallback) }}</small>
+              </span>
+              <span class="pm-col pm-agent">
                 <span class="field-label">{{ tl('Reviewer') }}<SavedMark :s="auto.state.reviewer" /></span>
                 <USelect v-model="reviewAgent" :items="agentItems" size="lg" class="w-full" :aria-label="tl('Reviewer agent')" />
                 <UInput v-model="form.reviewModel" size="lg" class="w-full mono" :placeholder="tl('default model')" :aria-label="tl('Reviewer model')" maxlength="80" />
@@ -432,7 +495,7 @@ async function remove() {
               </span>
             </div>
           </template>
-          <small v-if="workflow" class="muted">{{ tl('Fallback: the reviewer started instead while the reviewer\'s account is out of quota. None: reviews wait for it.') }}</small>
+          <small v-if="workflow" class="muted">{{ tl('Fallback: the agent started instead while the worker\'s or the reviewer\'s account is out of quota (a worker on its usage limit mid-step hands over once per step). None: it waits for the reset.') }}</small>
           <template v-if="workflow">
             <span class="field-label pm-later">{{ tl('Worktree setup') }}</span>
             <ProjectFollow :project="last" field="worktree" :workspace="wsName" :own-workflow="!inherited" @followed="followed" />
@@ -443,6 +506,7 @@ async function remove() {
               <small>{{ tl('Files to copy: ignored files taken from the project\'s clone (a tracked or missing one is skipped).') }}</small>
               <small>{{ tl('Folders to share: taken from the clone while the lockfile is the same in both; otherwise the setup command runs, at most 10m. Empty: node_modules.') }}</small>
             </span>
+            <p v-for="line in installLines" :key="line" class="pm-install" role="status" data-testid="pm-setup-install"><UIcon name="i-lucide-triangle-alert" aria-hidden="true" />{{ tl(line) }}</p>
             <div class="pm-setup">
               <span class="pm-col pm-agent">
                 <label class="field-label" for="pmCopy">{{ tl('Files to copy') }}<SavedMark :s="auto.state.copy" /></label>
@@ -494,7 +558,7 @@ async function remove() {
         <template v-if="tab === 'general'">
           <span class="field-label pm-later">{{ tl('Machines') }}</span>
           <ProjectFollow :project="last" field="machines" :workspace="wsName" @followed="followed" />
-          <ProjectMachines :project="p" :ready="ready" :workspace="wsName" @changed="emit('changed')" />
+          <ProjectMachines :project="p" :ready="ready" :workspace="wsName" :no-share="setup.noShare" :lockfile="setup.lockfile" @changed="emit('changed')" />
           <span class="field-label pm-later">{{ tl('Shown in') }}</span>
           <ProjectShownIn :project="p" />
         </template>
@@ -524,7 +588,16 @@ async function remove() {
         <ProjectHooks v-else-if="tab === 'webhooks'" :project="p.key" :name="p.name" />
         <template v-else-if="tab === 'autopilot'">
           <PartHead part="autopilot" :project="p.key" class="pm-part" />
-          <CoordinatorAutopilot v-if="coordinator" ref="autopilot" data-ui-target="project.autopilot" :c="coordinator" />
+          <div v-if="wsKind === 'member' || coordinator" data-ui-target="project.autopilot">
+            <div v-if="wsKind === 'member'" class="pm-field pm-member-autopilot">
+              <p class="muted settings-hint">{{ tl(`${wsName}'s coordinator handles this project's tasks.`) }}</p>
+              <span class="field-label">{{ tl('When it is stopped, wake it') }}<SavedMark :s="auto.state.stopWoken" /></span>
+              <SettingsChoice v-if="loaded" v-model="form.stopWoken" :items="stopWokenItems" :label="tl('When it is stopped, wake it')" data-testid="member-stop-woken" />
+              <span v-else-if="!error" class="skel h-11" aria-hidden="true" />
+              <small v-if="auto.errors.stopWoken" class="form-error pm-field-error" role="alert">{{ t(auto.errors.stopWoken) }}</small>
+            </div>
+            <CoordinatorAutopilot v-else-if="coordinator" ref="autopilot" :c="coordinator" />
+          </div>
           <p v-else-if="coordinatorsLoaded" class="muted settings-hint">{{ tl('This project has no coordinator yet.') }}</p>
           <UButton to="/settings?section=pacing" color="neutral" variant="ghost" size="lg" icon="i-lucide-gauge">{{ tl('Pace of every account') }}</UButton>
         </template>
@@ -544,6 +617,7 @@ async function remove() {
 .pm-id { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .pm-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
 .pm-base-pick { width: min(100%, 320px); }
+.pm-member-autopilot { margin-bottom: 14px; }
 .pm-key { width: min(100%, 160px); }
 .pm-key-row { display: flex; align-items: center; gap: 10px; }
 /* The palette: small squares, each in a 44 px button; the picked one framed.
@@ -557,6 +631,7 @@ async function remove() {
 .pm-path { color: var(--muted); font-family: var(--font-mono, 'JetBrains Mono', monospace); font-size: 12px; overflow-wrap: anywhere; }
 .pm-later { margin-top: 18px; }
 .pm-follow-intro { margin: 0 2px 14px; }
+.pm-load-failed { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
 /* A field's save error, right under it. */
 .pm-field-error { display: block; margin: 4px 2px 0; font-size: 13px; }
 .pm-on-state-events { display: flex; flex-wrap: wrap; gap: 0 16px; }
@@ -567,6 +642,8 @@ async function remove() {
 .pm-help { display: grid; gap: 2px; margin-bottom: 10px; }
 .pm-setup { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, max(260px, calc(50% - 10px))), 1fr)); gap: 12px 20px; align-items: start; }
 .pm-wide { grid-column: 1 / -1; }
+.pm-install { display: flex; align-items: flex-start; gap: 6px; margin: 0 0 10px; color: var(--ochre); overflow-wrap: anywhere; }
+.pm-install > .iconify { flex: none; margin-top: 3px; }
 .pm-setup .toggle-row { margin-top: 0; }
 /* Two fields side by side where there is room (name and key, worker and
    reviewer), one under the other on the phone. */

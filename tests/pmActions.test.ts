@@ -45,7 +45,8 @@ describe('guards', () => {
     expect(prReady(pr([]), 'abc', ['smoke'])).toEqual({ ok: false, later: true, why: 'waiting for check smoke' })
     expect(prReady(pr([{ name: 'smoke', status: 'COMPLETED', conclusion: 'SUCCESS' }]), 'abc', ['smoke'])).toEqual({ ok: true })
     expect(isTransient(1, 'remote: fatal error in commit_refs')).toBe(true)
-    expect(isTransient(1, 'base branch policy prohibits the merge')).toBe(true)
+    // GitHub's branch rules refuse until a person acts: never tried again for 15 min.
+    expect(isTransient(1, 'base branch policy prohibits the merge')).toBe(false)
     expect(isTransient(1, 'HTTP 502: Bad Gateway')).toBe(true)
     expect(isTransient(null, '')).toBe(true)
     expect(isTransient(3, 'conflict in app.vue')).toBe(false)
@@ -173,6 +174,13 @@ describe('runAction', () => {
     // GitHub's conflict ends with the commands to fix it: the error keeps none of them.
     const x = fakeDeps([info('COMPLETED'), { code: 0, out: 'same' }, { code: 1, out: 'X Pull request #505 is not mergeable: the merge commit cannot be cleanly created.\nRun the following to resolve the merge conflicts locally:\n  gh pr checkout 505 && git fetch origin dev && git merge origin/dev' }])
     expect(await runAction(x.deps, job({ step: 'merge', action: { kind: 'github.merge' } }))).toMatchObject({ ok: false, error: 'merge: the PR conflicts with dev', catchUp: 'dev' })
+    // gh says "not mergeable" for every refusal: behind is a catch-up, the branch rules a plain refusal, at once.
+    const gh = (why: string) => fakeDeps([info('COMPLETED'), same, { code: 1, out: `X Pull request o/r#12 is not mergeable: ${why}.` }])
+    expect(await runAction(gh('the head branch is not up to date with the base branch').deps, job({ step: 'merge', attempt: 2, action: { kind: 'github.merge' } }))).toMatchObject({ error: 'merge: the PR is behind dev', catchUp: 'dev' })
+    const rules = gh('the base branch policy prohibits the merge')
+    const refused = await runAction(rules.deps, job({ step: 'merge', attempt: 3, action: { kind: 'github.merge' } }))
+    expect(refused).toEqual({ ok: false, error: 'merge: GitHub\'s branch rules refuse the merge (base branch policy prohibits the merge)' })
+    expect(rules.sleeps).toEqual([])
     // Approved at an earlier commit: it merges only while the task's own interface is the same.
     // Comments only, or base merges only, keep it, and the merge says so for the task's log.
     const ui = (...outs: string[]) => fakeDeps([info('COMPLETED'), same, ...outs.map(out => ({ code: 0, out })), { code: 0, out: 'https://pr/1' }]).deps
@@ -825,6 +833,9 @@ describe('pipeline.watch', () => {
     expect(await watch({ sh }, job)).toEqual({ ok: false, error: 'pipeline: CI failed (unit, e2e): https://ci.example/run/7', detail: 'unit\tnpm test\tFAIL a.test.ts' })
     expect(calls).toEqual([['/wt', 'develop', ''], ['/wt', '7']])
     expect(await watch({ sh: async () => ({ code: 1, out: 'HTTP 502: Bad Gateway' }) }, job)).toEqual({ ok: false, later: true })
+    // The machine dropped while still listed online (herdr-core refuses the exec): polled again, never a failed pipeline.
+    const down: ActionDeps['sh'] = async () => { throw Object.assign(new Error('herdr-core rejected the request'), { kind: 'unavailable', hint: 'machine is unreachable' }) }
+    expect(await watch({ sh: down }, job)).toEqual({ ok: false, later: true, error: 'the machine did not answer: herdr-core rejected the request (unavailable: machine is unreachable)' })
   })
 
   it('watches a branch at its tip on origin: a run of the previous commit never passes for the merge\'s', async () => {

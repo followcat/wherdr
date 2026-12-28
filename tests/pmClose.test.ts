@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { markOf } from '../shared/pm/automations'
+import { stepDoneEvent } from '../shared/pm/coordinator'
 import { goesWhenDone, prState, type Card } from '../shared/pm/board'
 import { cleanupOf, mergedByStep } from '../shared/pm/cleanup'
 import type { Task } from '../shared/pm/run'
@@ -30,6 +31,26 @@ describe('Mark done (close)', () => {
     const s = onEvent(plan, initialState(), { kind: 'start' }, 0).state
     expect(onEvent(plan, { ...s, acting: true }, { kind: 'close' }, 1).refused).toMatch(/running/)
     expect(onEvent(plan, { ...s, done: true }, { kind: 'close' }, 1).refused).toBe('The task is done')
+  })
+  it('ends a pipeline watch between two polls, never a merge in flight', () => {
+    const w: Template = { id: 'w', taskTypes: { s: { steps: [{ id: 'todo' }, { id: 'merge', ends: 'action', action: { kind: 'github.merge' } }, { id: 'deploy', ends: 'action', action: { kind: 'pipeline.watch', every: '2m', timeout: '3h' } }, { id: 'done' }] } } }
+    const wp = planSteps(w, { type: 's' })
+    const merging = onEvent(wp, initialState(), { kind: 'start' }, 0).state
+    expect(merging).toMatchObject({ acting: true })
+    expect(onEvent(wp, merging, { kind: 'close' }, 1).refused).toBe('merge: its github.merge is running: wait for its result on the card, then Mark done')
+    const deploying = onEvent(wp, merging, { kind: 'action-result', ok: true }, 1).state
+    const polling = onEvent(wp, deploying, { kind: 'action-result', ok: false, later: true }, 2).state
+    expect(polling).toMatchObject({ acting: true, watch: { from: 1 } })
+    const r = onEvent(wp, polling, { kind: 'close' }, 3)
+    expect(r.refused).toBeUndefined()
+    expect(r.state).toMatchObject({ done: true, markedDone: true, acting: undefined, watch: undefined })
+    expect(r.effects).toContainEqual({ kind: 'log', text: 'deploy: watch ended, closed as done by the user' })
+  })
+  it('the coordinator closes a polling watch on the user\'s words only', () => {
+    const deploy = { id: 'deploy', ends: 'action', action: { kind: 'pipeline.watch' } } as const
+    expect(stepDoneEvent(deploy, { userSaid: 'end it' }, 'user', true)).toEqual({ kind: 'close' })
+    expect(stepDoneEvent(deploy, { userSaid: 'end it' }, 'wake', true)).toHaveProperty('refused')
+    expect(stepDoneEvent(deploy, { userSaid: 'end it' }, 'user', false)).toHaveProperty('refused')
   })
   it('refuses while its PR is open, and ends as merged once GitHub says merged', () => {
     const s = atLand()

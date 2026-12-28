@@ -36,6 +36,16 @@ export function cleanReach(raw: unknown, self?: string): { reach?: Reach[], erro
   return { reach }
 }
 
+// The sheet's change of some projects' levels ({ key: read, act or '' for off }),
+// over the stored list in the store's queue: another device's change to another project stays.
+export function cleanReachChange(raw: unknown): { change?: Record<string, ReachLevel | ''>, error?: string } {
+  const entries = Object.entries(raw as Record<string, unknown>)
+  if (entries.length > 50 || !entries.every(([k, v]) => KEY_RE.test(k) && (v === 'read' || v === 'act' || v === ''))) return { error: 'each project key: read, act or empty' }
+  return { change: Object.fromEntries(entries) as Record<string, ReachLevel | ''> }
+}
+export const changeReach = (reach: Reach[] = [], change: Record<string, ReachLevel | ''> = {}): Reach[] =>
+  Object.entries({ ...Object.fromEntries(reach.map(r => [r.project, r.level])), ...change }).flatMap(([project, level]) => (level ? [{ project, level }] : []))
+
 // The lines of its instructions (AGENTS.md); none without the setting.
 // name: a project's shown key, from its fixed one (undefined: removed).
 export function reachLines(reach: Reach[] | undefined, name: (key: string) => string | undefined) {

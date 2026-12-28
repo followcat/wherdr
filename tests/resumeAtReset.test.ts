@@ -187,7 +187,7 @@ describe('pushes and coordinator wakes', () => {
   it('pushes the limit lifted, resumed, a cancel to know of and a failed send; nothing for a silent cancel', () => {
     const ev = (mode: 'snooze' | 'resume', o: Parameters<typeof endPush>[1]) => endPush({ mode, text: 'Go on.' }, o)?.event ?? null
     expect([ev('snooze', 'fired'), ev('resume', 'fired'), ev('resume', 'moved'), ev('snooze', 'account'), ev('resume', 'late'), ev('resume', 'unseen'), ev('resume', 'failed')])
-      .toEqual(['needs-you', 'finished', 'needs-you', 'needs-you', 'needs-you', 'needs-you', 'needs-you'])
+      .toEqual(['ask', 'finished', 'ask', 'ask', 'ask', 'ask', 'ask'])
     expect([ev('resume', 'user'), ev('resume', 'wrote'), ev('resume', 'working'), ev('snooze', 'gone')]).toEqual([null, null, null, null])
     expect(endPush({ mode: 'resume', text: 'Go on.' }, 'fired')?.body).toBe('Sent: Go on.')
   })

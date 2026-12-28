@@ -61,6 +61,7 @@ export async function projectView(store: PmStore, key: string) {
 export async function updateProject(store: PmStore, key: unknown, body: Record<string, unknown>, authorization?: unknown) {
   if (body.releaseIdleMinutes !== undefined && bearer(authorization)) throw new HerdrError('forbidden', 'Only the user sets when idle agents are released, in the project\'s settings')
   if ((body.onStateChange !== undefined || body.follow === 'onStateChange') && bearer(authorization)) throw new HerdrError('forbidden', 'Only the user sets the On state change command, in the project\'s settings')
+  if (body.stopWoken !== undefined && bearer(authorization)) throw new HerdrError('forbidden', 'Only the user sets whether a wake starts a stopped coordinator, in the project\'s settings')
   // { follow: <field> }: a member takes its workspace's value of that field again.
   if (body.follow !== undefined) {
     const project = await store.followWorkspace(key, body.follow)
@@ -69,25 +70,29 @@ export async function updateProject(store: PmStore, key: unknown, body: Record<s
   }
   const { update, errors } = cleanProjectUpdate(body)
   if (!update) throw new HerdrError('bad_input', errors.map(e => `${e.path}: ${e.message}`).join('; '))
+  // Any other project has its own coordinator: the choice is in that one's autopilot.
+  if (update.stopWoken !== undefined && !(await store.project(key))?.workspace) throw new HerdrError('refused', 'Only a workspace\'s project chooses this here: set it in the project\'s coordinator autopilot')
   // A member without a workflow of its own: its agents and worktree setup are
   // kept on it (overrides), never a copy of its workspace's workflow.
   const p = await store.project(key)
   const member = !!p?.workspace && !(await store.savedWorkflow(p.key))
+  // Only the prefs and worktree fields sent change: another device's change to another one stays.
   if (body.prefs !== undefined) {
-    const { t } = await workflowOf(store, key)
-    // models (per program) is set in the workflow's JSON only: kept.
-    const prefs = { ...cleanPrefs(body.prefs), ...(!member && t.prefs?.models ? { models: t.prefs.models } : {}) }
-    const { prefs: _old, ...rest } = t
-    if (member) await store.setMemberSetup(key, { prefs })
-    else await store.saveWorkflow(t.id.toUpperCase(), Object.keys(prefs).length ? { ...rest, prefs } : rest)
+    const { p: wp } = await workflowOf(store, key)
+    // models (per program) is set in the workflow's JSON only: kept, never on a member.
+    if (member) await store.setMemberSetup(key, (now: Template) => ({ prefs: mergePrefs(now.prefs, body.prefs, false) }))
+    else await store.saveWorkflow(wp.key, ({ prefs: old, ...rest }: Template) => { const prefs = mergePrefs(old, body.prefs, true); return Object.keys(prefs).length ? { ...rest, prefs } : rest })
   }
   if (body.worktree !== undefined) {
     if (!member) await saveWorktreeSetup(store, key, body.worktree)
     else {
-      const w = cleanSetup(body.worktree), errors: WorkflowError[] = []
-      checkSetup(w, errors)
-      if (errors.length) throw new HerdrError('bad_input', errors.map(e => `${e.path}: ${e.message}`).join('; '))
-      await store.setMemberSetup(key, { worktree: w as WorktreeSetup })
+      await workflowOf(store, key)
+      await store.setMemberSetup(key, (now: Template) => { // checked there, in the store's queue
+        const w = cleanSetup({ ...now.worktree, ...asObject(body.worktree) }), errors: WorkflowError[] = []
+        checkSetup(w, errors)
+        if (errors.length) throw new HerdrError('bad_input', errors.map(e => `${e.path}: ${e.message}`).join('; '))
+        return { worktree: w as WorktreeSetup }
+      })
     }
   }
   const project = await store.updateProject(key, update)
@@ -96,20 +101,22 @@ export async function updateProject(store: PmStore, key: unknown, body: Record<s
   return { project }
 }
 
+const asObject = (raw: unknown) => (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {})
 // The workflow's worktree block, from the General tab: empty fields dropped
-// (but `share: []`, which shares no folder), none left removes it.
-const cleanSetup = (raw: unknown) => Object.fromEntries(Object.entries(raw && typeof raw === 'object' ? raw : {}).filter(([k, v]) => (Array.isArray(v) ? v.length || k === 'share' : v !== '' && v !== undefined && v !== null)))
-// An empty value goes back to the default.
-function cleanPrefs(body: unknown): Prefs {
-  const raw = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>
-  return Object.fromEntries(PREF_KEYS.flatMap(k => (typeof raw[k] === 'string' && raw[k] ? [[k, raw[k]]] : []))) as Prefs
+// (but `share: []`, which shares no folder; null: node_modules again), none left removes it.
+const cleanSetup = (raw: unknown) => Object.fromEntries(Object.entries(asObject(raw)).filter(([k, v]) => (Array.isArray(v) ? v.length || k === 'share' : v !== '' && v !== undefined && v !== null)))
+// The prefs sent over the stored ones: an empty value goes back to the default.
+function mergePrefs(old: Prefs = {}, body: unknown, models: boolean): Prefs {
+  const raw = asObject(body), { models: m, ...rest } = old
+  const next = { ...rest, ...Object.fromEntries(PREF_KEYS.flatMap(k => (typeof raw[k] === 'string' ? [[k, raw[k]]] : []))) }
+  return { ...Object.fromEntries(Object.entries(next).filter(([, v]) => v)), ...(models && m ? { models: m } : {}) } as Prefs
 }
 async function saveWorktreeSetup(store: PmStore, key: unknown, raw: unknown) {
-  const { p, t } = await workflowOf(store, key)
-  const w = cleanSetup(raw)
-  const { worktree: _old, ...rest } = t
-  const next = Object.keys(w).length ? { ...rest, worktree: w as WorktreeSetup } : rest
-  await store.saveWorkflow(p.key, next) // checked there
+  const { p } = await workflowOf(store, key)
+  await store.saveWorkflow(p.key, ({ worktree: old, ...rest }: Template) => { // checked there
+    const w = cleanSetup({ ...old, ...asObject(raw) })
+    return Object.keys(w).length ? { ...rest, worktree: w as WorktreeSetup } : rest
+  })
 }
 
 // A member back on its workspace's workflow: its own file removed (logged).
@@ -130,11 +137,13 @@ export async function saveProjectWorkflow(store: PmStore, key: unknown, next: un
 // The project's own guards (each task type's stay in its workflow). With
 // deps, the merges they now give the engine are tried again at once (retryFreedMerges).
 export async function saveProjectGuards(store: PmStore, key: unknown, guards: unknown, by: 'user' | 'Alfred', deps?: CoreAdminDeps) {
-  const { p, t } = await workflowOf(store, key)
-  const { guards: _old, ...rest } = t
-  const next = guards && typeof guards === 'object' && Object.keys(guards).length ? { ...rest, guards: guards as Guards } : rest
-  const workflow = await store.saveWorkflow(p.key, next, { by })
-  if (deps) void retryFreedMerges({ ...deps, store }, p, t, next).catch(() => {})
+  const { p } = await workflowOf(store, key)
+  let before: Template | undefined, next: Template | undefined
+  const workflow = await store.saveWorkflow(p.key, (t: Template) => {
+    const { guards: _old, ...rest } = before = t
+    return next = guards && typeof guards === 'object' && Object.keys(guards).length ? { ...rest, guards: guards as Guards } : rest
+  }, { by })
+  if (deps) void retryFreedMerges({ ...deps, store }, p, before!, next!).catch(() => {})
   return { workflow }
 }
 

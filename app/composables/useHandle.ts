@@ -6,6 +6,8 @@
 import type { ToHandle } from '#shared/pm/board'
 
 export const handleTasks = ref<ToHandle[]>([])
+// Read once at least: until then the coordinators' rows keep the server's own counts.
+export const handleLoaded = ref(false)
 let reading: { tick: number, done: Promise<boolean> } | undefined
 let sent = 0
 
@@ -15,7 +17,7 @@ export function readHandle(): Promise<boolean> {
   if (reading?.tick === tick) return reading.done
   const n = ++sent
   const done = api<ToHandle[]>('/api/pm/handle', undefined, homeReadSignal())
-    .then((v) => { if (n === sent) handleTasks.value = Array.isArray(v) ? v : []; return true }, () => false)
+    .then((v) => { if (n === sent) { handleTasks.value = Array.isArray(v) ? v : []; handleLoaded.value = true } return true }, () => false)
     .finally(() => { if (reading?.done === done) reading = undefined })
   reading = { tick, done }
   return done

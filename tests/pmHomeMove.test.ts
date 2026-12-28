@@ -66,17 +66,26 @@ it('pauses the coordinator, copies the folder, swaps the Home, starts the coordi
 })
 
 it('keeps the old Home when the start or the copy fails', async () => {
+  // When it took its terminal, and its earlier one: a move that fails changes neither.
+  const was = { project: 'ABC', tokenHash: '', terminal: 't1', since: 2000, past: [{ terminal: 't0', from: 1000, to: 2000 }], ran: { program: 'codex' } }
+  await fs.writeFile(path.join(store.files.coordinators, 'ABC.json'), JSON.stringify(was))
   // As startCoordinator does before terminal.run: a new token, the old session dropped from the record.
   h.start.mockImplementation(async () => { await store.saveCoordinator({ project: 'ABC', tokenHash: 'new' }); throw new Error('agent missing') })
   await expect(moveHome(deps(), 'ABC', 'b', urls, 'the user')).rejects.toThrow('The coordinator did not start there: agent missing. ABC keeps its Home on laptop')
   expect(await store.project('ABC')).toMatchObject({ machine: '', path: '~/project', clones: { b: '~/abc' } })
-  expect(await store.coordinator('ABC')).toEqual({ project: 'ABC', tokenHash: '', terminal: 't1', ran: { program: 'codex' } })
+  expect(await store.coordinator('ABC')).toEqual(was)
   // The old coordinator goes on.
   expect(execs.map(e => e.script).filter(x => /^[A-Z]+$/.test(x))).toEqual(['STOP', 'CONT'])
+  // A start that failed after its new terminal was saved.
+  h.start.mockImplementation(async () => { await store.saveCoordinator({ project: 'ABC', tokenHash: 'new', terminal: 't2' }); throw new Error('agent gone') })
+  await expect(moveHome(deps(), 'ABC', 'b', urls, 'the user')).rejects.toThrow('agent gone')
+  expect(await store.coordinator('ABC')).toEqual(was)
+  h.start.mockClear()
   unpackCode = 1; execs.length = 0
   await expect(moveHome(deps(), 'ABC', 'b', urls, 'the user')).rejects.toThrow('was not copied: disk full')
+  expect(await store.coordinator('ABC')).toEqual(was)
   expect(execs.map(e => e.script).filter(x => /^[A-Z]+$/.test(x))).toEqual(['STOP', 'CONT'])
-  expect(h.start).toHaveBeenCalledTimes(1)
+  expect(h.start).not.toHaveBeenCalled()
   expect((await store.project('ABC'))!.machine).toBe('')
 })
 

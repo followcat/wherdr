@@ -54,7 +54,7 @@ function pick(id: string) {
         <span class="tab-chip-label">{{ e.label }}</span>
       </button>
     </UContextMenu>
-    <button type="button" class="tab-chip tab-add" :title="t('New tab')" :aria-label="t('New tab')" :disabled="offlineView" @click="newTab(workspace)">
+    <button type="button" class="tab-chip tab-add" :title="t('New tab')" :aria-label="t('New tab')" :disabled="!liveNow" @click="newTab(workspace)">
       <UIcon name="i-lucide-plus" />
     </button>
   </nav>

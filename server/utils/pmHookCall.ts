@@ -96,7 +96,7 @@ export async function hookCall(deps: HookCallDeps, authorization: string | undef
       if (capped) return capped
       // Saved as its own record, merged at delivery (wakes.ts tickWakes): a delivery saving
       // the pending wake meanwhile can never drop it.
-      const w: Wake = { id: randomUUID().replace(/-/g, '').slice(0, 8), coordinator: key, kind: 'webhook', about: hook.name, hook: hook.id, reasons: [reason], createdAt: now, tries: 0 }
+      const w: Wake = { id: randomUUID().replace(/-/g, '').slice(0, 8), coordinator: key, kind: 'webhook', about: hook.name, hook: hook.id, asked: { [hook.project]: now }, reasons: [reason], createdAt: now, tries: 0 }
       await store.saveWakes([w])
       await log(`message for the coordinator, wake ${w.id}${c?.terminal ? '' : ': the coordinator is not running, the wake waits for it up to an hour'}`)
       return { status: 202, body: { ok: true, wake: w.id, ...(c?.terminal ? {} : { coordinator: 'not running' }) } }

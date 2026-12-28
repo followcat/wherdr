@@ -131,3 +131,12 @@ it('offers Make Home on a ready, online machine only, and moves it once confirme
   await vi.waitFor(() => expect(posts).toEqual([['home', { key: 'WEB', machine: 'a' }]]))
   await vi.waitFor(() => expect(b.emitted('changed')).toHaveLength(1))
 })
+
+it('says on a machine\'s row when its shared install is out of date, naming the workflow\'s lockfile', async () => {
+  herdrState.value = { ok: true, workspaces: [], panes: [], machines: [m('', 'Host')] }
+  const project = { key: 'WEB', name: 'Web', machine: '', path: '~/project', installs: { '': { ok: false, at: 1, why: 'differs', branch: 'preview', behind: 2, base: 'main' } } } as Project
+  const b = w = await mountSuspended(ProjectMachines, { props: { project, lockfile: 'pnpm-lock.yaml' } })
+  expect(b.find('[data-testid="pm-machine-install"]').text()).toBe('Shared install out of date on Host: clone on preview, 2 behind main, its pnpm-lock.yaml differs from the base\'s. New tasks install their own.')
+  await b.setProps({ noShare: true })
+  expect(b.find('[data-testid="pm-machine-install"]').exists()).toBe(false)
+})

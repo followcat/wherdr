@@ -5,7 +5,7 @@
 // Photos shrunk in the browser (2048 px, JPEG) then stored on the server;
 // their path goes with the message. Other files the agent can read (PDF,
 // text, code, notebooks) are stored on its machine as they are (/api/attach).
-import type { Pane, QueuedMessage } from '#shared/types'
+import type { ChatResponse, Pane, QueuedMessage } from '#shared/types'
 import type { DraftAtt } from '~/composables/useDraft'
 import { unreference } from '#shared/reference'
 import { quotesIn, removeQuote } from '~/utils/questionReply'
@@ -14,6 +14,7 @@ import { fileTile, pasteTile, photoTile } from '~/utils/attachTiles'
 import { isBareBang, isSlashCommand } from '#shared/queuedMatch'
 import { hasSlashList, type SlashCommand } from '#shared/slashCommands'
 import { viaPrompt } from '#shared/sendRoute'
+import { confirmsConversation } from '#shared/agentKind'
 import { attachmentDisplayName, type AttachKind } from '#shared/attachments'
 import { refusalText, sortForAgent } from '~/utils/fileDrop'
 import { uploadPhoto } from '~/utils/photoUpload'
@@ -33,7 +34,8 @@ import { firstSlash, matchSlash, slashKey, slashToken } from '~/utils/slashList'
 // `termShown`: the terminal is on screen, so no notice offers to open it.
 // `takeBack`: conversation view; a prompt Claude puts back into its field on Stop
 // comes back here instead (never in the terminal view, where the user sees Claude's field).
-const props = defineProps<{ pane: Pane | undefined, paneId: string, sendKeys: (keys: string[]) => Promise<void>, conversation?: boolean, escStops?: boolean, takeBack?: boolean, unanswered?: number, termShown?: boolean }>()
+// `shownFile`: the transcript of the conversation on screen, when one is.
+const props = defineProps<{ pane: Pane | undefined, paneId: string, sendKeys: (keys: string[]) => Promise<void>, conversation?: boolean, escStops?: boolean, takeBack?: boolean, unanswered?: number, termShown?: boolean, shownFile?: string | null }>()
 const emit = defineEmits<{ sent: [queued: QueuedMessage | null], showTerminal: [], showUnanswered: [] }>()
 
 // Text left in Codex's field (pane.codexField): it would be sent glued before
@@ -237,7 +239,7 @@ function guardSend() {
   justSentTimer = setTimeout(() => { justSent.value = false }, SEND_GUARD_MS)
 }
 onBeforeUnmount(() => clearTimeout(justSentTimer))
-const stopMode = computed(() => Boolean(!readOnly.value && !justSent.value && props.pane && props.pane.agent && (props.pane.status === 'working' || shellRun.value) && fieldEmpty.value))
+const stopMode = computed(() => Boolean(!readOnly.value && !connecting.value && !justSent.value && props.pane && props.pane.agent && (props.pane.status === 'working' || shellRun.value) && fieldEmpty.value))
 // Claude Code's grayed-out suggestion (see parseClaudeSuggestion): placeholder of the
 // empty field; Tab puts it in the field, without sending it. A touch screen has no Tab:
 // a "Use" button inside the field, on the right, does the same (`suggestTap`).
@@ -350,6 +352,58 @@ const hint = computed(() => desk.value && !stopMode.value)
 
 // A task's agent told something: if it waited on a question, its task leaves Tasks to review at once (POST /api/pm/answer).
 const answered = (p?: Pane) => { if (p?.task && p.coreAddress) api('/api/pm/answer', { id: p.task, terminal: p.coreAddress }).then(taskChanged, () => {}) }
+const CONNECTING_WAIT = 'Still connecting: try again in a moment'
+// Send while connecting: the text stays in the field, marked, and goes by the ordinary
+// send, once, when the live state shows the same agent (paneIdentity) and the server
+// confirms it is still in the conversation that was on screen: core's state does not tell
+// one session of a terminal from the next, so it is asked after the earlier sends. Another
+// tap or an edit cancels it; offline, or anything else there, it stays as a draft.
+interface Waiting { agent: string, file: string, check?: symbol }
+const waitingFor = shallowRef<Waiting | null>(null)
+const IDENTITY_WAIT_MS = 8000
+let waitingSince = 0
+const DOUBLE_TAP_MS = 600
+watch([text, attachments], () => { waitingFor.value = null }, { deep: true, flush: 'sync' })
+// After the render: `pane` is then the live one.
+watch([connecting, readOnly, () => props.pane], async () => {
+  const w = waitingFor.value
+  // Cut again: what the server is answering is about before the cut.
+  if (w && connecting.value) w.check = undefined
+  if (!w || !stillWaiting(w) || w.check) return
+  const check = w.check = Symbol()
+  // Cancelled, edited, cut or gone meanwhile.
+  const over = () => waitingFor.value !== w || w.check !== check || !stillWaiting(w)
+  let before: Promise<unknown> | undefined
+  let file: string | null | undefined
+  // Checked after the earlier sends, and again if another started meanwhile: nothing delays the message after the answer.
+  do {
+    before = outboxLast(props.paneId)
+    await before?.catch(() => {})
+    if (over()) return
+    file = await api<ChatResponse>(`/api/chat?pane=${encodeURIComponent(props.paneId)}&identity=1`, undefined, AbortSignal.timeout(IDENTITY_WAIT_MS))
+      .then(r => (r.available ? r.file : null), () => null)
+    if (over()) return
+  } while (before !== outboxLast(props.paneId))
+  waitingFor.value = null
+  if (file === w.file) void submit()
+  else if (file) keepDraft(t('The conversation changed meanwhile: your message was not sent, it is still in the field'))
+  else keepDraft(t('Could not check the conversation: your message was not sent, it is still in the field'))
+}, { flush: 'post' })
+// Live, with the same agent ready for it. Connecting again: it waits on; anything else ends the wait.
+function stillWaiting(w: Waiting) {
+  if (connecting.value) return false
+  const p = props.pane
+  if (readOnly.value || !herdrState.value.ok) keepDraft(t('No connection: your message was not sent, it is still in the field'))
+  else if (!p || w.agent !== paneIdentity(p, herdrState.value.session) || !viaPrompt(p)) keepDraft(t('The agent changed meanwhile: your message was not sent, it is still in the field'))
+  else if (p.status === 'blocked') keepDraft(t('The agent is asking a question: your message was not sent, it is still in the field'))
+  else return true
+  return false
+}
+function keepDraft(why: string) {
+  waitingFor.value = null
+  toast(why, true)
+}
+onBeforeUnmount(() => { waitingFor.value = null })
 async function submit(opts?: { followUp?: boolean } | Event) {
   const followUp = Boolean(opts && 'followUp' in opts && opts.followUp)
   if (readOnly.value) return toast(t('Sending unavailable offline'), true)
@@ -364,6 +418,18 @@ async function submit(opts?: { followUp?: boolean } | Event) {
   const typed = typedText.value
   const body = messageBody(typed, pastes, paths)
   if (!body || sending.value) return
+  if (waitingFor.value) {
+    if (Date.now() - waitingSince > DOUBLE_TAP_MS) waitingFor.value = null
+    return
+  }
+  if (connecting.value) {
+    // Only a message to a known conversation the server can confirm waits, never an answer nor a command: the screen may be old.
+    if (isSlashCommand(body) || props.pane?.status === 'blocked' || !viaPrompt(props.pane) || !props.shownFile || !confirmsConversation(props.pane!)) return toast(t(CONNECTING_WAIT), true)
+    waitingFor.value = { agent: paneIdentity(props.pane!, herdrState.value.session), file: props.shownFile }
+    waitingSince = Date.now()
+    haptic()
+    return
+  }
   // The ticks since the last message go after it, never after a slash command.
   const block = isSlashCommand(body) ? null : checklist.takeBlock()
   const msg = block ? `${body}\n\n${block.text}` : body
@@ -436,6 +502,7 @@ async function submit(opts?: { followUp?: boolean } | Event) {
 // ChatView.vue): the same route as a typed one; the draft stays as it is.
 async function sendText(msg: string) {
   if (readOnly.value) return toast(t('Sending unavailable offline'), true)
+  if (connecting.value) return toast(t(CONNECTING_WAIT), true)
   if (!claimSend(props.paneId, msg)) return toast(t('Already sent'))
   const p = props.pane
   if (p?.status === 'working') sentWhileWorking.value = true
@@ -694,13 +761,13 @@ async function pasteFromClipboard() {
     const found: File[] = []
     for (const item of await navigator.clipboard.read()) {
       const type = item.types.find(x => x.startsWith('image/'))
-      if (type) found.push(new File([await item.getType(type)], `presse-papiers.${type.split('/')[1]}`, { type }))
+      if (type) found.push(new File([await item.getType(type)], `clipboard.${type.split('/')[1]}`, { type }))
     }
     if (!found.length) return toast(t('No image in the clipboard'), true)
     addImages(found)
   } catch (err) {
     const e = err as Error
-    toast(e.name === 'NotAllowedError' ? t('Paste denied') : `${t('Paste failed')} : ${e.message}`, true)
+    toast(e.name === 'NotAllowedError' ? t('Paste denied') : `${t('Paste failed')}: ${e.message}`, true)
   }
 }
 
@@ -786,6 +853,7 @@ const SLASH: Record<string, [string, string][]> = {
 function openPlus() {
   const p = props.pane
   if (!p) return
+  if (connecting.value) return toast(t(CONNECTING_WAIT), true)
   const items: MenuItem[] = [
     { label: t('Photo or screenshot'), icon: 'i-lucide-image', run: () => fileInput.value?.click() },
     { label: p.agent === 'claude' ? t('File (PDF, text, code)') : t('File (text, code)'), icon: 'i-lucide-paperclip', run: () => anyFileInput.value?.click() },
@@ -862,13 +930,18 @@ defineExpose({
     <div v-if="pane?.agent === 'codex' && pane.codexField && !interrupting" class="composer-notice codex-field" role="status">
       <UIcon name="i-lucide-text-cursor-input" class="notice-icon" />
       <span class="restart-text" :title="codexFieldHint">{{ tl('In Codex’s field:', 'Dans le champ de Codex :') }} <code>{{ pane.codexField }}</code></span>
-      <button type="button" class="notice-btn" :disabled="readOnly || clearingField" :title="codexFieldHint" @click="clearCodexField">{{ tl('Clear', 'Vider') }}</button>
+      <button type="button" class="notice-btn" :disabled="readOnly || connecting || clearingField" :title="codexFieldHint" @click="clearCodexField">{{ tl('Clear', 'Vider') }}</button>
       <button v-if="!termShown" type="button" class="notice-btn" @click="emit('showTerminal')"><UIcon name="i-lucide-terminal" /><span class="notice-label">{{ t('View terminal') }}</span></button>
     </div>
     <!-- Questions of the agent's last message the draft does not answer yet
          (ChatView.vue): a tab on the top edge, out of the flow, so that it
          comes and goes without moving the field or the conversation. -->
-    <div v-if="unanswered && !readOnly" class="composer-ask-anchor">
+    <div v-if="waitingFor" class="composer-ask-anchor">
+      <button type="button" class="composer-ask" data-testid="sends-once-connected" @mousedown.prevent @click="waitingFor = null">
+        <UIcon name="i-lucide-clock" /><span>{{ t('Sends once connected · tap to cancel') }}</span>
+      </button>
+    </div>
+    <div v-else-if="unanswered && !readOnly" class="composer-ask-anchor">
       <button type="button" class="composer-ask" @mousedown.prevent @click="emit('showUnanswered')">
         <UIcon name="i-lucide-arrow-up" /><span>{{ unanswered > 1 ? tl(`${unanswered} questions unanswered`, `${unanswered} questions sans réponse`) : tl('1 question unanswered', '1 question sans réponse') }}</span>
       </button>
@@ -993,7 +1066,7 @@ defineExpose({
         <UChatPromptSubmit
           :status="stopMode ? 'streaming' : 'ready'" :disabled="sendDisabled"
           color="primary" variant="solid" streaming-color="neutral" streaming-variant="solid" streaming-icon="i-herdr-stop" size="sm"
-          class="prompt-send" :class="{ stop: stopMode, pressed: sendPressed }" :aria-label="stopMode && shellRun ? tl('Cancel the command', 'Annuler la commande') : t(stopMode ? 'Stop the agent' : 'Send')"
+          class="prompt-send" :class="{ stop: stopMode, pressed: sendPressed }" :aria-label="stopMode && shellRun ? tl('Cancel the command', 'Annuler la commande') : waitingFor ? t('Do not send') : t(stopMode ? 'Stop the agent' : 'Send')"
           @mousedown.prevent @click="onSubmitClick" @stop="interrupt"
           @touchstart="sendTap.start" @touchend="sendTap.end" @touchcancel="sendTap.cancel"
         />

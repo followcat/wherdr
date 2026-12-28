@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { createModelCtl, createModelRefresh, currentModel, opencodeModel, type ModelCtlDeps } from '../server/utils/modelctl'
+import { createModelCtl, createModelRefresh, currentModel, geminiModel, opencodeModel, type ModelCtlDeps } from '../server/utils/modelctl'
 import { createPaneModels } from '../server/utils/paneModels'
 import type { ModelInfo, ModelList, Pane } from '../shared/types'
 
@@ -198,6 +198,16 @@ describe('OpenCode config model', () => {
 
   it('has none when no config names one', () => {
     expect(opencodeModel(['', 'not json', '{"autoupdate":false}'])).toBeNull()
+  })
+})
+
+describe('Gemini settings model', () => {
+  it('takes the folder’s model.name over the user’s, labelled as its session’s', () => {
+    expect(geminiModel(['{"model":{"name":"gemini-2.5-flash"}}', '{"model":{"name":"gemini-2.5-pro"}}']))
+      .toEqual({ id: 'gemini-2.5-flash', label: 'Gemini 2.5 flash', effort: null, at: null })
+    // An older plain "model", in the user's file; a folder's settings without one.
+    expect(geminiModel(['{"ui":{"theme":"Default"}}', '{\n  // comment\n  "model": "gemini-3-pro-preview",\n}'])!.id).toBe('gemini-3-pro-preview')
+    expect(geminiModel(['', '{"model":{"maxSessionTurns":5}}'])).toBeNull()
   })
 })
 

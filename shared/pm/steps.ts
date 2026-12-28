@@ -6,8 +6,10 @@
 import { WATCH, actionField, type Evidence, type Holder, type Step, type StepAction, type Template, type TaskInput } from './workflow'
 import { mayMerge } from './guards'
 import { taskGuards, type Unapproved } from './actions'
+import { noChangeRefusal, noChangeText, skippedByNoChange, type NoChange, type NoChangeClaim } from './noChange'
 import { needsShots, POINTED_SHOTS, shotsMissing, shotsText, shotMode, type Shot } from './shots'
 import { advise, blocking, weight, reviewText, sendBackText, type Advice, type Choice, type Finding, type Round } from './verdict'
+import { HOLDS_APPROVAL } from './refusal'
 
 // text: what the holder is told at the start. guarded: a merge only the user may do.
 export interface PlannedStep extends Step { text: string, guarded?: true }
@@ -62,15 +64,23 @@ export interface StepState {
   swapped?: Record<string, true> // verdict steps after which the agent was changed
   done?: boolean
   abandoned?: true
+  noChange?: NoChange // its worker found nothing to change: its branch steps are skipped, the others run, then it is done (noChange.ts)
   markedDone?: true // done where it stood (Mark done): closed, not merged; what waits on it starts, nothing counts it as merged
   approved?: Approval // the user accepted: it stays, the merge queue merges it once the PR is clean
+  approvalRound?: number // moves on with each new screenshot and each dropped approval: a press from before is stale (stepSeen)
   catchUp?: CatchUp // the PR conflicts with or is behind its base: being updated, one at a time
   caughtUp?: CaughtUp // updated with its base: not the user's turn until GitHub reads the PR clean (caughtUpSettled)
   lookAgain?: LookAgain // why an approval was dropped: shown until the user approves again
+  goesOn?: GoesOn // an approved merge refused for a mechanical reason (HOLDS_APPROVAL): it merges by itself once the PR is ready
+  unseen?: { at: number } // its merge step, waiting for the user's look, ended merged on GitHub without it: in Tasks to review until Approved
 }
 
 // The user's Accept, kept: who, when, at which reviewed commit.
 export interface Approval { by: 'user', at: number, commit?: string }
+// why: the refusal, at: when, n: how many in a row since the step began or the user pressed (GOES_ON_MAX).
+export interface GoesOn { why: string, at: number, n: number }
+// Past this many mechanical refusals in a row, the approved merge is the user's again (Try again).
+export const GOES_ON_MAX = 3
 // Why the user is asked to look again: the engine's words (files, commits), the worker's reason when it gave one.
 export interface LookAgain { why: string, at: number, since?: string, head?: string, files?: string[], reason?: string }
 // The engine's words for an interface change since the approval.
@@ -91,16 +101,32 @@ export const caughtUpSettled = (c: CaughtUp, pr: { headRefOid: string, mergeStat
 // A merge step that waits for the user's click (a visual merge).
 export const waitsToMerge = (step: Pick<Step, 'ends' | 'action'> | undefined) => step?.ends === 'user' && step.action?.kind === 'github.merge'
 
+// What a user's button was pressed on (useTaskActions): the step, when it began, its approval round, approved or done.
+// A press that saw another is stale (staleStep): the step moved on, was approved, or new screenshots
+// came or the approval was dropped since (approvalRound: clearing approved never brings an older press back).
+export const stepSeen = (plan: Pick<PlannedStep, 'id'>[], s: StepState | undefined) =>
+  s ? `${plan[s.at]?.id ?? ''}@${s.since ?? 0}${s.approvalRound ? `#${s.approvalRound}` : ''}${s.approved ? ':approved' : ''}${s.done ? ':done' : ''}` : ''
+// The user's approval dropped (the interface changed, a send-back): its round moves on.
+export const unapprove = (s: StepState): Pick<StepState, 'approved' | 'approvalRound'> =>
+  ({ approved: undefined, ...(s.approved ? { approvalRound: (s.approvalRound ?? 0) + 1 } : {}) })
+// Why a press sent with `seen` (none: a caller that saw nothing, as the CLI) no longer applies, or undefined.
+export function staleStep(plan: Pick<PlannedStep, 'id'>[], s: StepState | undefined, seen: unknown): string | undefined {
+  if (typeof seen !== 'string' || seen === stepSeen(plan, s)) return
+  return s?.approved && seen === stepSeen(plan, { ...s, approved: undefined }) ? ALREADY_APPROVED : 'The task moved on since you looked: check it again'
+}
+const ALREADY_APPROVED = 'Already approved: it merges in its turn'
+
 // Mark done while the task's PR is open: refused, the PR closed or merged first.
 export const CLOSE_PR_OPEN = 'Its PR is open: close or merge it on GitHub first, then mark the task done'
-// Done with what it was for landed: neither abandoned nor marked done where it stood
+// Done with what it was for landed: neither abandoned, marked done where it stood nor ended with nothing to change
 // (merged automations, plan ticks, the brief's merged list count only these).
-export const landed = (s: Pick<StepState, 'done' | 'abandoned' | 'markedDone'> | undefined) => !!s?.done && !s.abandoned && !s.markedDone
+export const landed = (s: Pick<StepState, 'done' | 'abandoned' | 'markedDone' | 'noChange'> | undefined) => !!s?.done && !s.abandoned && !s.markedDone && !s.noChange
 
 export type StepEvent =
   | { kind: 'start' }
   // disputes: ids of the findings the worker contests after a send-back.
-  | { kind: 'report', from: Holder, evidence?: Partial<Record<Evidence, string>>, disputes?: string[] }
+  // noChange: it found nothing to change (noChange.ts): no proof is asked.
+  | { kind: 'report', from: Holder, evidence?: Partial<Record<Evidence, string>>, disputes?: string[], noChange?: NoChangeClaim }
   // The reviewer's findings (parseFindings); diffLines: the task's diff size, measured by the server.
   // head: the commit the reviewer read, recorded as that step's commit.
   | { kind: 'verdict', from: Holder, findings: Finding[], diffLines?: number, head?: string }
@@ -123,6 +149,7 @@ export type StepEvent =
   // pr: its PR as GitHub says now (the server reads it): open refuses; merged ends it as merged, not marked done.
   | { kind: 'close', pr?: 'open' | 'merged' | 'closed' }
   | { kind: 'skip' } // the user takes a stopped task as it is: on to the next step
+  | { kind: 'seen' } // the user saw a task merged on GitHub before they looked (unseen): off Tasks to review
   | { kind: 'back', note: string, redo?: string[] } // the user sends a step of theirs (a visual merge) back to the worker, with what to change and the worker's shots to redo
 
 export type Effect =
@@ -243,13 +270,17 @@ export function planSteps(t: Template, input: TaskInput, base?: string): Planned
     const parts = [t.instructions, tt.instructions, input.instructions, s.instructions, own?.instructions].map(x => x?.trim()).filter(Boolean)
     if (s.evidence?.length) parts.push(`Before you say you are done, give ${s.evidence.map(proofOf(s)).join(', ')}.`)
     if (s.evidence?.includes('screenshots')) parts.push(SHOT_HOW)
-    return { ...s, ...(own?.timeout ? { timeout: own.timeout } : {}), ...guarded, text: fillBase(parts.join('\n\n'), base).replaceAll('{start}', tt.start || base || 'the base branch') }
+    const noChange = s.holder === 'worker' && s.ends === 'report' && (s.allowNoChange ?? tt.allowNoChange) ? { allowNoChange: true } : {}
+    return { ...s, ...(own?.timeout ? { timeout: own.timeout } : {}), ...guarded, ...noChange, text: fillBase(parts.join('\n\n'), base).replaceAll('{start}', tt.start || base || 'the base branch') }
   })
 }
 
 export const initialState = (): StepState => ({ at: 0, started: false, proofs: {}, rounds: {} })
 // The agent's step a task waiting at `at` goes back to, or -1 when none comes before it.
 export const sendBackTo = (plan: Pick<Step, 'holder'>[], at: number) => plan.slice(0, at).findLastIndex(p => p.holder === 'worker')
+
+// The step's action only polls a pipeline (pipeline.watch, waiting for its next look or looking): Mark done may end it.
+export const onlyPolling = (step: Pick<Step, 'action'> | undefined, s: Pick<StepState, 'acting' | 'watch'>) => !!s.acting && !!s.watch && step?.action?.kind === 'pipeline.watch'
 
 export const currentStep = (plan: PlannedStep[], s: StepState): PlannedStep | undefined => plan[s.at]
 const hasAgent = (s: Step) => !!s.holder && s.holder !== 'none'
@@ -262,12 +293,13 @@ function act(s: StepState, step: PlannedStep, effects: Effect[], now: number): S
   return { ...s, acting: true, yourTurn: undefined, ...watch, tries: { ...s.tries, [step.id]: attempt } }
 }
 
-// Enters step i: a step with no end is passed through (the last one is done).
+// Enters step i: a step with no end is passed through (the last one is done),
+// and, after a report of nothing to change, a step that works on the branch or PR.
 function enter(plan: PlannedStep[], prev: StepState, i: number, now: number, effects: Effect[]): StepState {
   const step = plan[i]
-  const s: StepState = { ...prev, at: Math.min(i, plan.length - 1), started: true, since: now, deadline: undefined, paused: undefined, recheckAt: undefined, rechecks: undefined, news: undefined, waitUser: undefined, acting: undefined, watch: undefined, mergeWait: undefined, mergeBy: undefined, yourTurn: undefined, agent: undefined, fix: undefined, rereview: undefined, catchUp: undefined, caughtUp: undefined }
+  const s: StepState = { ...prev, at: Math.min(i, plan.length - 1), started: true, since: now, deadline: undefined, paused: undefined, recheckAt: undefined, rechecks: undefined, news: undefined, waitUser: undefined, acting: undefined, watch: undefined, mergeWait: undefined, mergeBy: undefined, yourTurn: undefined, agent: undefined, fix: undefined, rereview: undefined, catchUp: undefined, caughtUp: undefined, goesOn: undefined }
   if (!step) return effects.push({ kind: 'done' }), { ...s, done: true }
-  if (!step.ends) return i === plan.length - 1 ? (effects.push({ kind: 'done' }), { ...s, done: true }) : enter(plan, s, i + 1, now, effects)
+  if (!step.ends || (s.noChange && skippedByNoChange(step))) return i === plan.length - 1 ? (effects.push({ kind: 'done' }), { ...s, done: true }) : enter(plan, s, i + 1, now, effects)
   if (step.timeout) s.deadline = now + durationMs(step.timeout)
   if (step.recheck) s.recheckAt = now + durationMs(step.recheck)
   const text = step.ends === 'verdict' ? reviewText(step.text, s.reviews?.[step.id]?.at(-1)) : step.text
@@ -301,7 +333,7 @@ export function actAgain(plan: PlannedStep[], s: StepState, now: number): StepSt
 // Back to the verdict step's sendBack step, with one message: what to fix.
 function sendBack(plan: PlannedStep[], state: StepState, step: PlannedStep, findings: Finding[], now: number, effects: Effect[], minor: Finding[] = []): StepState {
   const back = plan.findIndex(p => p.id === step.sendBack)
-  const s = enter(plan, { ...state, backFrom: step.id }, back, now, [])
+  const s = enter(plan, { ...state, backFrom: step.id, noChange: undefined }, back, now, [])
   effects.push({ kind: 'instruct', step: plan[back]!.id, holder: plan[back]!.holder!, text: sendBackText(step.id, findings, minor) })
   return s
 }
@@ -310,6 +342,10 @@ export function onEvent(plan: PlannedStep[], state: StepState, ev: StepEvent, no
   const effects: Effect[] = []
   const refuse = (why: string): StepResult => ({ state, effects: [], refused: why })
   const next = () => ({ state: enter(plan, state, state.at + 1, now, effects), effects })
+  if (ev.kind === 'seen') {
+    if (!state.unseen) return refuse('Nothing waits for your look')
+    return { state: { ...state, unseen: undefined }, effects: [{ kind: 'log', text: 'seen by the user: merged on GitHub before they looked' }] }
+  }
   if (state.done) return refuse('The task is done')
   const step = plan[state.at]
   if (!step) return refuse('The task has no steps')
@@ -319,11 +355,14 @@ export function onEvent(plan: PlannedStep[], state: StepState, ev: StepEvent, no
   }
   if (!state.started) return refuse('Not started')
   if (ev.kind === 'close') {
-    if (state.acting) return refuse('A step is running: wait for it to end')
+    // A pipeline watch only polls (it changes nothing): closing ends it. A merge, a push or a PR in flight keeps the refusal.
+    const polling = onlyPolling(step, state)
+    if (state.acting && !polling) return refuse(`${step.id}: its ${step.action?.kind ?? 'action'} is running: wait for its result on the card, then Mark done`)
     if (ev.pr === 'open') return refuse(CLOSE_PR_OPEN)
     const merged = ev.pr === 'merged'
-    effects.push({ kind: 'log', text: `${step.id}: ${merged ? 'its PR is merged on GitHub, closed as done' : 'closed as done (not merged)'} by the user` }, { kind: 'done' })
-    return { state: { ...state, done: true, ...(merged ? {} : { markedDone: true as const }), yourTurn: undefined, deadline: undefined, recheckAt: undefined, waitUser: undefined, paused: undefined, watch: undefined, agent: undefined }, effects }
+    const how = polling ? 'watch ended, closed as done' : merged ? 'its PR is merged on GitHub, closed as done' : 'closed as done (not merged)'
+    effects.push({ kind: 'log', text: `${step.id}: ${how} by the user` }, { kind: 'done' })
+    return { state: { ...state, done: true, ...(merged ? {} : { markedDone: true as const }), noChange: undefined, acting: undefined, yourTurn: undefined, deadline: undefined, recheckAt: undefined, waitUser: undefined, paused: undefined, watch: undefined, agent: undefined }, effects }
   }
   const fromHolder = (from: Holder) => from === step.holder
 
@@ -331,6 +370,18 @@ export function onEvent(plan: PlannedStep[], state: StepState, ev: StepEvent, no
     case 'report': {
       if (step.ends !== 'report') return refuse(`Step "${step.id}" does not end with a report`)
       if (!fromHolder(ev.from)) return refuse(`Step "${step.id}" is held by the ${step.holder}`)
+      const from = state.backFrom, list = from ? state.reviews?.[from] : undefined
+      const reviews = from && list?.length && ev.disputes?.length
+        ? { ...state.reviews, [from]: [...list.slice(0, -1), { ...list.at(-1)!, disputed: ev.disputes }] }
+        : state.reviews
+      if (ev.noChange) {
+        const refused = noChangeRefusal(step, ev.noChange)
+        if (refused) return refuse(refused)
+        // What its note cites is evidence of the claim, kept in the task's reports: never the step's proofs (a PR to merge).
+        const noChange = { reason: ev.noChange.reason, at: now }
+        effects.push({ kind: 'log', text: `${step.id}: ${noChangeText(noChange)}` })
+        return { state: enter(plan, { ...state, reviews, backFrom: undefined, noChange }, state.at + 1, now, effects), effects }
+      }
       const given = { ...state.proofs[step.id], ...ev.evidence }
       const proofs = { ...state.proofs, [step.id]: given }
       // The final commit: a shot of the result taken before it is marked as from an earlier commit.
@@ -351,10 +402,6 @@ export function onEvent(plan: PlannedStep[], state: StepState, ev: StepEvent, no
       }
       if (fewer) effects.push({ kind: 'log', text: `${step.id}: ${shown} screenshots of the result instead of ${last}, because: ${fewer}` })
       if (needsShots(step)) state = { ...state, shotsShown: { ...state.shotsShown, [step.id]: shown } }
-      let reviews = state.reviews
-      const from = state.backFrom, list = from ? reviews?.[from] : undefined
-      if (from && list?.length && ev.disputes?.length)
-        reviews = { ...reviews, [from]: [...list.slice(0, -1), { ...list.at(-1)!, disputed: ev.disputes }] }
       return { state: enter(plan, { ...state, proofs, reviews, backFrom: undefined }, state.at + 1, now, effects), effects }
     }
     case 'verdict': {
@@ -410,7 +457,7 @@ export function onEvent(plan: PlannedStep[], state: StepState, ev: StepEvent, no
         }
         case 'abandon':
           effects.push({ kind: 'abandon' })
-          return { state: { ...done, done: true, abandoned: true }, effects }
+          return { state: { ...done, done: true, abandoned: true, noChange: undefined }, effects }
       }
       return refuse(`Unknown choice "${ev.choice}"`)
     }
@@ -419,7 +466,10 @@ export function onEvent(plan: PlannedStep[], state: StepState, ev: StepEvent, no
       const retry = step.ends === 'action' && !state.acting && state.yourTurn?.reason === 'action'
       if (step.ends !== 'user' && !retry) return refuse(`Step "${step.id}" does not wait for you`)
       if (state.acting) return refuse('Already checking')
-      state = { ...state, caughtUp: undefined }
+      // A second Accept (another device, a stale sheet) goes through the merge queue like the first; a failed merge's retry still runs.
+      if (waitsToMerge(step) && state.approved && !ev.engine && !state.yourTurn) return refuse(ALREADY_APPROVED)
+      // The user's press counts the mechanical refusals afresh; the engine running it again does not.
+      state = { ...state, caughtUp: undefined, ...(ev.engine ? {} : { goesOn: undefined }) }
       // Accept is an approval that stays, at the reviewed commit, whatever the PR's state
       // (a conflict, behind, checks running or red, its worker ended): the task leaves
       // Your turn and the merge queue merges it in its own order once the PR is ready.
@@ -458,13 +508,19 @@ export function onEvent(plan: PlannedStep[], state: StepState, ev: StepEvent, no
       }
       else if (ev.later) return { state, effects }
       const proofs = ev.evidence ? { ...state.proofs, [step.id]: { ...state.proofs[step.id], ...ev.evidence } } : state.proofs
-      if (ev.ok) return { state: enter(plan, { ...state, proofs }, state.at + 1, now, effects), effects }
+      if (ev.ok) {
+        // Merged on GitHub before the user looked (approved, the engine merges): done all the same; a step with
+        // something to look at (screenshots, its own label or badge) stays in Tasks to review until they say Seen.
+        const unseen = waitsToMerge(step) && !state.approved && (!!(step.userLabel || step.badge) || plan.slice(0, state.at).some(needsShots))
+        if (unseen) effects.push({ kind: 'log', text: `${step.id}: merged on GitHub before the user looked` })
+        return { state: enter(plan, { ...state, proofs, ...(unseen ? { unseen: { at: now } } : {}) }, state.at + 1, now, effects), effects }
+      }
       // The approval covered the screens the user saw: the interface changed since, so they look again.
       if (ev.unapproved && waitsToMerge(step)) {
         const why = lookAgainWhy(ev.unapproved)
         effects.push({ kind: 'log', text: `${step.id}: approval dropped, ${why}: the user looks again` })
         const lookAgain = { why, at: now, since: ev.unapproved.since, head: ev.unapproved.head, files: ev.unapproved.files }
-        return { state: { ...state, proofs, acting: undefined, approved: undefined, lookAgain, yourTurn: { reason: 'user', badge: 'Look again, then merge: the interface changed' } }, effects }
+        return { state: { ...state, proofs, acting: undefined, ...unapprove(state), lookAgain, yourTurn: { reason: 'user', badge: 'Look again, then merge: the interface changed' } }, effects }
       }
       if (ev.catchUp && waitsToMerge(step)) {
         effects.push({ kind: 'log', text: `${step.id}: ${ev.error ?? 'refused'}: updating it with ${ev.catchUp.base}${state.approved ? ', then it merges by itself' : ''}` })
@@ -480,14 +536,21 @@ export function onEvent(plan: PlannedStep[], state: StepState, ev: StepEvent, no
       const review = ev.review ? plan.slice(0, state.at).findLastIndex(p => p.ends === 'verdict') : -1
       if (review >= 0) {
         effects.push({ kind: 'log', text: `${step.id}: ${ev.error ?? 'new commits'}, back to ${plan[review]!.id}` })
-        return { state: { ...enter(plan, { ...state, proofs }, review, now, []), rereview: ev.review }, effects }
+        return { state: { ...enter(plan, { ...state, proofs, noChange: undefined }, review, now, []), rereview: ev.review }, effects }
       }
       const back = plan.slice(0, state.at).findLastIndex(p => p.holder === 'worker')
       if (toAgent && back >= 0) {
         // One message: what to fix, not the step's text again.
         const fix = `${error}.${w && ev.detail ? `\n\n${ev.detail}\n\n` : ' '}Fix it, commit, then say you are done.`
         effects.push({ kind: 'instruct', step: plan[back]!.id, holder: 'worker', text: fix })
-        return { state: { ...enter(plan, { ...state, proofs }, back, now, []), fix }, effects }
+        return { state: { ...enter(plan, { ...state, proofs, noChange: undefined }, back, now, []), fix }, effects }
+      }
+      // Approved, refused for a mechanical reason (checks running or red, GitHub's lag on a push, the PR not at
+      // the task's commit, a conflict): the approval holds, the engine merges by itself once the PR is ready (mechanic.ts).
+      const held = state.goesOn?.n ?? 0
+      if (waitsToMerge(step) && state.approved && error && HOLDS_APPROVAL.test(error) && held < GOES_ON_MAX) {
+        effects.push({ kind: 'log', text: `${step.id}: ${error}: no need to press again, it merges by itself on the user's approval once the PR is ready` })
+        return { state: { ...state, proofs, acting: undefined, watch: undefined, goesOn: { why: error, at: now, n: held + 1 } }, effects }
       }
       // The step stays open; the badge says what went wrong.
       const badge = failureText(step, error, proofLink(plan, state))
@@ -500,10 +563,11 @@ export function onEvent(plan: PlannedStep[], state: StepState, ev: StepEvent, no
       if (!ev.note.trim()) return refuse('Say what to change')
       const fix = `The user sent it back from "${step.id}": ${ev.note.trim()}\n${redoText(plan[back]!, ev.redo)}Fix it, commit, then say you are done.`
       effects.push({ kind: 'instruct', step: plan[back]!.id, holder: 'worker', text: fix }, { kind: 'log', text: `${step.id}: sent back by the user${state.approved ? ', approval dropped' : ''}. ${ev.note.trim()}` })
+      // A claim of nothing to change no longer holds: the worker's fix runs every step after it.
       // The screenshots stay: the worker redoes those pointed at (and those its new commits change)
       // in place (addShot's replaces). The reworked task waits for the user's look again: an earlier Merge click no longer counts.
       const lastBack = { note: ev.note.split(`\n\n${POINTED_SHOTS}`)[0]!.trim(), at: now }
-      return { state: { ...enter(plan, { ...state, approved: undefined, lastBack }, back, now, []), fix }, effects }
+      return { state: { ...enter(plan, { ...state, ...unapprove(state), lastBack, noChange: undefined }, back, now, []), fix }, effects }
     }
     case 'catch-up': {
       if (!waitsToMerge(step) || state.acting || state.catchUp) return refuse('No merge waits to be updated')
@@ -519,7 +583,7 @@ export function onEvent(plan: PlannedStep[], state: StepState, ev: StepEvent, no
       const review = ev.review ? plan.slice(0, state.at).findLastIndex(p => p.ends === 'verdict') : -1
       if (review >= 0) {
         effects.push({ kind: 'log', text: `${step.id}: updated with ${c.base}, back to ${plan[review]!.id} for the conflict resolution` })
-        return { state: { ...enter(plan, done, review, now, []), rereview: ev.review }, effects }
+        return { state: { ...enter(plan, { ...done, noChange: undefined }, review, now, []), rereview: ev.review }, effects }
       }
       // A clean merge of the base: nothing new to review, the reviewed commit moves with it.
       const r = plan.slice(0, state.at).findLast(p => p.ends === 'verdict')

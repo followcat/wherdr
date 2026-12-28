@@ -85,17 +85,31 @@ describe('project settings', () => {
 
   it('changes the name, base and agents', async () => {
     expect(await updateProject(store, 'CO', { name: 'Co', base: 'develop', prefs: { agent: 'codex', model: '' } })).toMatchObject({ project: { name: 'Co', base: 'develop' } })
-    expect((await store.workflow('CO'))!.prefs).toEqual({ agent: 'codex' })
+    expect((await store.workflow('CO'))!.prefs).toEqual({ agent: 'codex', reviewModel: 'opus' }) // the example's reviewer, not sent, kept
     // The worktree setup: empty fields dropped, all empty removes it, a bad path refused.
     await updateProject(store, 'CO', { worktree: { copy: ['.env'], share: [], command: 'npm ci', timeout: '' } })
     expect((await store.workflow('CO'))!.worktree).toEqual({ copy: ['.env'], share: [], command: 'npm ci' }) // share [] kept: none
-    await updateProject(store, 'CO', { worktree: { copy: [], command: 'npm ci' } })
-    expect((await store.workflow('CO'))!.worktree).toEqual({ command: 'npm ci' }) // no share: node_modules
+    await updateProject(store, 'CO', { worktree: { copy: [], share: null } })
+    expect((await store.workflow('CO'))!.worktree).toEqual({ command: 'npm ci' }) // share null: node_modules; command not sent, kept
     await expect(updateProject(store, 'CO', { worktree: { copy: ['../secret'] } })).rejects.toThrow(/worktree\.copy/)
-    await updateProject(store, 'CO', { worktree: { copy: [], command: '' } })
+    await updateProject(store, 'CO', { worktree: { command: '' } })
     expect((await store.workflow('CO'))!.worktree).toBeUndefined()
     expect((await updateProject(store, 'CO', { base: '' })).project).not.toHaveProperty('base')
     await expect(updateProject(store, 'CO', { base: 'a..b' })).rejects.toThrow('base: invalid branch name')
+  })
+
+  // Two devices: each save sends only the fields changed, merged on the server in the store's queue.
+  it('keeps another device\'s agent pref, guards, worktree field and reach, even when saved at once', async () => {
+    await store.addProject({ key: 'WEB', name: 'Web', machine: '', path: '/src/web' }, async (_m, f) => ({ path: f, git: true }))
+    await store.addProject({ key: 'DOC', name: 'Doc', machine: '', path: '/src/doc' }, async (_m, f) => ({ path: f, git: true }))
+    await updateProject(store, 'CO', { prefs: { reviewModel: 'phone-review-model' }, reach: { WEB: 'read', DOC: 'act' } })
+    await updateProject(store, 'CO', { prefs: { model: 'computer-model' }, reach: { WEB: 'act' } })
+    expect((await store.workflow('CO'))!.prefs).toMatchObject({ reviewModel: 'phone-review-model', model: 'computer-model' })
+    await updateProject(store, 'CO', { prefs: { reviewModel: '' }, reach: { DOC: '' } })
+    expect((await store.workflow('CO'))!.prefs).not.toHaveProperty('reviewModel') // '' back to the default
+    expect((await store.project('CO'))!.reach).toEqual([{ project: 'WEB', level: 'act' }])
+    await Promise.all([saveProjectGuards(store, 'CO', guards, 'user'), updateProject(store, 'CO', { prefs: { agent: 'codex' } }), updateProject(store, 'CO', { worktree: { command: 'npm ci' } })])
+    expect(await store.workflow('CO')).toMatchObject({ guards, prefs: { agent: 'codex', model: 'computer-model' }, worktree: { command: 'npm ci' } })
   })
 
   it('names its coordinator after the project unless the user named it; a rename follows only then', async () => {
@@ -167,8 +181,21 @@ describe('a member project\'s sheet', () => {
     expect(await store.savedWorkflow('PAY')).toBeNull()
     expect(await store.project('PAY')).toMatchObject({ base: 'main', overrides: ['base', 'prefs'], prefs: { agent: 'codex', model: 'gpt-5' } })
     expect((await store.workflow('PAY'))?.prefs).toEqual({ agent: 'codex', model: 'gpt-5' })
-    await updateProject(store, 'PAY', { prefs: {} })
+    await updateProject(store, 'PAY', { prefs: { agent: 'claude', model: 'opus' } })
     expect(await store.project('PAY')).toMatchObject({ overrides: ['base'] })
     expect((await store.workflow('PAY'))?.prefs).toEqual({ agent: 'claude', model: 'opus' })
+  })
+
+  // Two devices at once, each changing another field: both stay (merged in the store's queue).
+  it('keeps both devices\' agent and worktree setup changes saved at once', async () => {
+    const ok = async (_m: string, f: string) => ({ path: f, git: !f.endsWith('work') })
+    await store.addProject({ key: 'WS', name: 'Work', machine: '', path: '~/work', kind: 'workspace' }, ok)
+    await store.addProject({ key: 'PAY', machine: '', path: '~/work/payroll-api', workspace: 'WS' }, ok)
+    await store.saveWorkflow('WS', { ...company, id: 'ws', prefs: { agent: 'claude', model: 'opus' } })
+    await Promise.all([updateProject(store, 'PAY', { prefs: { model: 'device-a-model' } }), updateProject(store, 'PAY', { prefs: { reviewModel: 'device-b-model' } })])
+    await Promise.all([updateProject(store, 'PAY', { worktree: { command: 'npm ci' } }), updateProject(store, 'PAY', { worktree: { timeout: '10m' } })])
+    expect(await store.workflow('PAY')).toMatchObject({ prefs: { agent: 'claude', model: 'device-a-model', reviewModel: 'device-b-model' }, worktree: { command: 'npm ci', timeout: '10m' } })
+    expect(await store.savedWorkflow('PAY')).toBeNull()
+    await expect(updateProject(store, 'PAY', { worktree: { timeout: 'soon' } })).rejects.toThrow('worktree.timeout')
   })
 })

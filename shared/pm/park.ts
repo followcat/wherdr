@@ -83,19 +83,25 @@ export function resumeText(task: Task, tasks: Task[], projects: Project[]): stri
   return [`You were waiting for ${shownTaskId(projects, task.parked!.on)}: ${task.parked!.need}`, ...lines, 'Update your branch with what you need, then go on with your task.'].join('\n')
 }
 
+// Whether an ended worker's conversation can be taken up again: Claude's, Gemini's, Qwen's and Copilot's (its id,
+// pinned at launch) and omp's (its session file, once known). Any other agent is not ended while its task waits.
+export const takesUp = (program?: string) => program === 'claude' || program === 'gemini' || program === 'qwen' || program === 'copilot' || program === 'omp'
+export const canTakeUp = (r: { program?: string, session?: string }) => takesUp(r.program) && !!r.session
+
 // A started task a coordinator pauses to free its machine: why not, or undefined.
 // Only a worker's step: the worker is what the engine starts again.
-// Its worker's conversation must be one the engine takes up again (a Claude worker's pinned session).
-export function roomPauseRefusal(task: Task, holder: string | undefined, live: { role: string, program?: string, session?: string }[]): string | undefined {
+// Its worker's conversation must be one the engine takes up again (canTakeUp).
+// running: any agent of it runs; worker: its worker, when that one does.
+export function roomPauseRefusal(task: Task, holder: string | undefined, running: boolean, worker: { program?: string, session?: string } | undefined): string | undefined {
   if (task.step?.done) return `${task.id} is done`
   if (task.stopped) return `${task.id} is stopped: it holds no room`
   if (task.parked) return task.parked.room ? `${task.id} is already paused for room` : `${task.id} is parked: it holds no room`
   if (task.state === 'todo' || !task.step?.started) return `${task.id} has not started`
   if (task.state === 'waiting' || task.step.yourTurn) return `${task.id} waits for the user: pausing it would hide that from them`
   if (holder !== 'worker') return `${task.id} is at a step its worker does not hold: only a worker's step is paused for room`
-  if (!live.length) return `${task.id} has no agent running: it holds no room`
-  const worker = live.find(r => r.role === 'worker')
-  if (!worker || worker.program !== 'claude' || !worker.session) return `${task.id}'s worker conversation cannot be taken up again later (only a Claude worker's can): stop it instead, or let it finish`
+  if (!running) return `${task.id} has no agent running: it holds no room`
+  if (worker?.program === 'omp' && !worker.session) return `${task.id}'s omp worker has no session wherdr knows yet (omp writes it with its first reply): try again in a minute, or stop it instead`
+  if (!worker || !canTakeUp(worker)) return `${task.id}'s worker conversation cannot be taken up again later (only a Claude, Gemini, Qwen, Copilot or omp worker's can): stop it instead, or let it finish`
 }
 
 // task edit --after on a started task (deferRefusal): only a stopped one at its worker's step

@@ -505,6 +505,7 @@ onUnmounted(() => {
       @mousedown.prevent="onMouseDown"
     />
     <TerminalCopyLayer v-if="copySnapshot" :snapshot="copySnapshot" :metrics="copyMetrics" @close="exitCopyMode" />
+    <ConnectingTag />
     <!-- The deep history is on its way: a short strip at the top, above the
          terminal the person is reading, never a cover and never focusable. -->
     <div v-if="ctl.loadingEarlier.value" class="term-earlier" role="status" aria-live="polite">

@@ -1,14 +1,16 @@
 // A worker's `blocked:on <task|repo>: <need>` report carried out, and the
 // parked tasks whose wait is over taken up again in the same conversation.
 // The rules are in shared/pm/park.ts.
-import { BLOCKED_ON_CMD, parkOf, parseBlockedOn, resumeText, roomResumeText } from '../../shared/pm/park'
+import { BLOCKED_ON_CMD, canTakeUp, parkOf, parseBlockedOn, resumeText, roomResumeText } from '../../shared/pm/park'
 import type { Run, Task } from '../../shared/pm/run'
+import { taskWorker } from '../../shared/pm/attempts'
 import type { Project } from '../../shared/pm/project'
 import { boardOrder } from '../../shared/pm/boardOrder'
 import { showIds, shownTaskId } from '../../shared/pm/projectKey'
 import { roomWaits } from './pmPlace'
 import type { PmLaunchDeps } from './pmLaunch'
 import { endAgents } from './pmStop'
+import { noteSession } from './pmSession'
 import { reviveWorker } from './pmRelease'
 import { wakeCoordinators } from './pmWakes'
 
@@ -41,10 +43,10 @@ export async function blockedOn(deps: PmLaunchDeps, run: Run, label: string, now
     return void await tell(r.refused)
   }
   const saved = await store.logTask(r.park, 'engine', `parked: waits for ${r.park.parked!.on}: ${asked.need}`)
-  // Ended only when its conversation can be taken up again (a Claude worker's pinned session);
+  // Ended only when its conversation can be taken up again (canTakeUp);
   // another stays, idle, out of its machine's cap (agentsAtWork), and is told when it goes on.
-  const live = (await store.runs()).filter(x => x.task === task.id && x.state !== 'ended')
-  if (live.every(x => x.role !== 'worker' || (x.program === 'claude' && !!x.session))) await endAgents(deps, saved, 'released', ' while the task is parked')
+  const live = await Promise.all((await store.runs()).filter(x => x.task === task.id && x.state !== 'ended').map(x => noteSession(deps, x)))
+  if (live.every(x => x.role !== 'worker' || canTakeUp(x))) await endAgents(deps, saved, 'released', ' while the task is parked')
   await wake(r.key, r.wake)
 }
 
@@ -63,7 +65,7 @@ export async function resumeParked(deps: PmLaunchDeps, now = Date.now()) {
     const wait = `${shownTaskId(projects, task.id)}, paused for room there, starts first`
     const failed = roomFailed.get(task.id)
     if (failed && now - failed.at < ROOM_RETRY_MS) { waits.set(p.on, wait); continue }
-    const worker = (await store.runs()).filter(r => r.task === task.id && r.role === 'worker').sort((a, b) => b.startedAt - a.startedAt)[0]
+    const worker = taskWorker(await store.runs(), task)
     const text = roomResumeText(p)
     // A throw (busy: the user's Resume now meanwhile) keeps the machine this pass; the others go on.
     const t = await reviveWorker(deps, task.id, `there is room on ${p.room} again`, worker?.session ? undefined : text, undefined, ROOM_WHY, text).catch(() => 'threw' as const)
@@ -96,7 +98,7 @@ async function resumeOne(deps: PmLaunchDeps, task: Task, tasks: Task[], projects
   const { store } = deps
   const text = resumeText(task, tasks, projects)
   if (!text) return
-  const worker = (await store.runs()).filter(r => r.task === task.id && r.role === 'worker').sort((a, b) => b.startedAt - a.startedAt)[0]
+  const worker = taskWorker(await store.runs(), task)
   const why = `${task.parked!.on} is done, the parked task goes on`
   if (worker?.terminal && worker.state !== 'ended') {
     await deps.call('terminal.send', { terminal: worker.terminal, text: showIds(projects, text) }, 30000)

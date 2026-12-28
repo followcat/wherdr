@@ -100,6 +100,18 @@ describe('step actions outside the ticks', () => {
     expect(after.log!.map(l => l.text)).toContain('merge: merged')
   })
 
+  it('a task closed as done (its PR merged) while its step action runs stays done: the late result is dropped', async () => {
+    let close: (() => Promise<unknown>) | undefined
+    const { store, deps } = await setup([{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }], async () => ({ code: 0, stdout: '' }), async () => { const c = close; close = undefined; await c?.() })
+    // As Mark done on a polling watch whose PR GitHub says merged: done, no markedDone.
+    close = async () => { const x = (await store.task('WH-1'))!; await store.saveTask({ ...x, step: { ...x.step!, done: true, acting: undefined, watch: undefined } }) }
+    expect(startAction(deps, 'WH-1')).toBe(true)
+    await actionsSettled()
+    const t = (await store.task('WH-1'))!
+    expect([t.step!.done, t.step!.acting, t.step!.watch]).toEqual([true, undefined, undefined])
+    expect(t.log!.at(-1)!.text).toMatch(/^merge: the task was marked done meanwhile/)
+  })
+
   it('a task archived while its merge reads the PR never merges and stays archived', async () => {
     const merge = vi.fn(async () => ({ code: 0, stdout: '' }))
     let archive: (() => Promise<unknown>) | undefined

@@ -16,6 +16,13 @@ describe('text of a reference', () => {
     expect(plainText('## Titre\n- `code` et [lien](http://x)')).toBe('Titre code et lien')
     expect(truncate('un deux trois quatre', 15)).toBe('un deux trois…')
   })
+
+  // WHR-913: plain text on one line, snake_case kept, tables flattened.
+  it('keeps underscores inside words and flattens tables', () => {
+    expect(plainText('Set `max_retry_count` to **3**, _then_ retry')).toBe('Set max_retry_count to 3, then retry')
+    expect(plainText('| # | Question |\n|---|:---:|\n| 1 | Which DB? |')).toBe('# Question 1 Which DB?')
+    expect(plainText('2 * 3 = 6 and ~~old~~ new')).toBe('2 * 3 = 6 and old new')
+  })
 })
 
 describe('displaying a reply', () => {

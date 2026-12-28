@@ -9,9 +9,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { projectPlace } from '../../shared/pm/places'
 import { notesStore, runNotes, type NotesStore } from './notesStore'
-import { COORDINATOR_PROGRAMS, FIRST_REPLY, MAIN, PREF_WORDS, canResume, canRunCoordinator, coordinatorBy, commandList, coordinatorArgs, coordinatorEnv, updateNotice, isCoordinatorProgram, promptAsArg, promptArgOnResume, PROMPT_LEAD, withFirstMessage, mainRoleFiles, OWN_ROLE_FILES, parseCommand, roleFiles, ROOT_RULE_FILES, isPlainFolder, citedSpecChange, specChangeRefusal, specChangedText, specDiff, tellTarget, stepBackRefusal, stepDoneEvent, templateDiff, templateEditRefusal, type CoordinatorAgent, type CoordinatorProgram, type CoordinatorView, type Proposal, type ProposalAnswer, type ProposalOutcome, type Turn, type NotedTurn, PROPOSAL_ANSWERS, workCounts, workspaceView, type WorkCounts } from '../../shared/pm/coordinator'
+import { COORDINATOR_PROGRAMS, FIRST_REPLY, MAIN, PREF_WORDS, canResume, canRunCoordinator, coordinatorBy, commandList, coordinatorArgs, COPILOT_LAST_SESSION, coordinatorEnv, GEMINI_TRUST, GEMINI_USER_POLICIES, geminiTrusted, updateNotice, isCoordinatorProgram, promptAsArg, promptArgOnResume, PROMPT_LEAD, withFirstMessage, mainRoleFiles, OWN_ROLE_FILES, parseCommand, roleFiles, ROOT_RULE_FILES, isPlainFolder, citedSpecChange, specChangeRefusal, specChangedText, specDiff, tellTarget, stepBackRefusal, stepDoneEvent, templateDiff, templateEditRefusal, type CoordinatorAgent, type CoordinatorProgram, type CoordinatorView, type Proposal, type ProposalAnswer, type ProposalOutcome, type Turn, type NotedTurn, PROPOSAL_ANSWERS, workCounts, workspaceView, type WorkCounts } from '../../shared/pm/coordinator'
 import { FEATURE, WORKSPACE_FIRST, coordinatorKey, handledBy, isWorkspace, membersOf, ownWorkflow } from '../../shared/pm/workspace'
-import { initialState, onEvent, planSteps, currentStep, durationMs, waitStep } from '../../shared/pm/steps'
+import { initialState, onEvent, planSteps, currentStep, durationMs, onlyPolling, waitStep } from '../../shared/pm/steps'
 import { templateChanges } from '../../shared/pm/templateText'
 import { changeSummary, changeTitle, workflowChanges } from '../../shared/pm/workflowChanges'
 import { isDefaultWorkflow, validModel, validateTemplate } from '../../shared/pm/workflow'
@@ -26,6 +26,7 @@ import type { Template } from '../../shared/pm/workflow'
 import { allowedMachines, machineNamed, taskMachine, type Project } from '../../shared/pm/project'
 import { projectOf, showIds, shownKey, shownTaskId, storedTaskId } from '../../shared/pm/projectKey'
 import { effortText, modelRefusal, reviewerPlan, workerPlan, taskPlan, trustKeys, waitOf, type Task } from '../../shared/pm/run'
+import { taskRun } from '../../shared/pm/attempts'
 import { HerdrError } from './herdr'
 import { firstTurnKind, noteTurn } from './coordinatorTurn'
 import { AGENT_MODEL_SETTINGS, settingsModel } from './models'
@@ -42,10 +43,12 @@ import { countedCards, userEvent, userStep } from './pmBoard'
 import { ensureVisibility } from './pmVisibility'
 import { refreshGit } from './pmFolder'
 import { boardOrder, orderTasks } from '../../shared/pm/boardOrder'
+import { moveBack, moveTask } from './pmMove'
 import { endAgents, pauseForRoom, archiveTask, removeTask, resumeTask, stopTask } from './pmStop'
 import { checkOnGithub } from './pmGhCheck'
 import { noteBack } from './pmStall'
 import { reviveWorker } from './pmRelease'
+import { noteSession } from './pmSession'
 import { restartReview } from './pmWatchdog'
 import { handFix } from '../../shared/pm/release'
 import { releaseIdleText } from '../../shared/pm/releaseIdle'
@@ -54,7 +57,8 @@ import { checkTaskContext } from '../../shared/pm/context'
 import { READ_LINES, lastWords } from './pmRead'
 import { READ_COMMANDS, reachRefusal } from '../../shared/pm/reach'
 import { agentChangeRefusal, resumeRefusal } from '../../shared/pm/stop'
-import { deferRefusal } from '../../shared/pm/park'
+import { movingText } from '../../shared/pm/move'
+import { canTakeUp, deferRefusal } from '../../shared/pm/park'
 import { pacedStart, paceGauge, paceLine } from '../../shared/pm/pace'
 import { readQuotas } from './quotas'
 import { quotaByKey, reviewAccount, reviewQueueLines, runningReviews } from '../../shared/pm/reviewQueue'
@@ -352,9 +356,11 @@ async function command(deps: Deps, token: unknown, body: CliBody, visit: { on?: 
       const task = await taskOf(cmd.task)
       const plan = planOf(needPlan(), task, p)
       const state = task.step ?? initialState()
-      const ev = stepDoneEvent(currentStep(plan, state), cmd, turn)
+      const ev = stepDoneEvent(currentStep(plan, state), cmd, turn, onlyPolling(currentStep(plan, state), state))
       if ('refused' in ev) throw new HerdrError('refused', ev.refused)
       const step = currentStep(plan, state)!.id
+      // A pipeline watch that only polls: closed as the sheet's Mark done, with the user's words in the log.
+      if (ev.kind === 'close') return { task: await userEvent(store, task.id, ev, by, `on the user's message "${(rec?.turn?.said || cmd.userSaid || '').slice(0, 500)}"`) }
       // The user's words: the same path as the step's button (runs its check).
       // The log keeps the user's own message (the turn's), not the coordinator's quote.
       if (ev.kind === 'user') return { task: await store.logTask(await userStep(deps, task.id, true), by, `${step}: done on the user's message "${(rec?.turn?.said ?? '').slice(0, 500)}"`) }
@@ -456,7 +462,7 @@ async function command(deps: Deps, token: unknown, body: CliBody, visit: { on?: 
       // --spec: the message is also a spec note, for the reviewer's next round.
       const noted = (x: Task) => (cmd.spec ? store.logTask({ ...x, specNotes: [...(x.specNotes ?? []), { at: Date.now(), by, text: cmd.text }] }, by, `spec change: ${cmd.text.slice(0, 300)}`) : x)
       const holder = t && !task.step?.done ? currentStep(planOf(t, task, p), task.step ?? initialState())?.holder : undefined
-      const { role, run, released, review } = tellTarget(await store.runs(), task.id, holder, cmd.to, !!cmd.fix, !task.cleanup?.done)
+      const { role, run, released, review } = tellTarget(await store.runs(), task, holder, cmd.to, !!cmd.fix, !task.cleanup?.done)
       // A failed step action handed over with a fix: the worker reports it done, then the engine tries it again.
       const fixesAction = !!(cmd.fix && t && handFix(planOf(t, task, p), task.step, cmd.fix, Date.now()))
       const said = `From the ${main ? 'main' : inScope(projects, scope, key) ? 'project' : `${shown(scope)} project`} coordinator: ${cmd.text}${fixesAction ? `\n\nWhen done: ${DONE_CMD}` : ''}`
@@ -501,8 +507,8 @@ async function command(deps: Deps, token: unknown, body: CliBody, visit: { on?: 
       // The agent tell reaches (or the one asked), its latest run, ended or not.
       const runs = await store.runs()
       const holder = t && !task.step?.done ? currentStep(planOf(t, task, p), task.step ?? initialState())?.holder : undefined
-      const { role } = tellTarget(runs, task.id, holder, cmd.to)
-      const run = runs.filter(r => r.task === task.id && r.role === role && r.terminal).sort((a, b) => b.startedAt - a.startedAt)[0]
+      const { role } = tellTarget(runs, task, holder, cmd.to)
+      const run = taskRun(runs.filter(r => r.terminal), task, role)
       if (!run) throw new HerdrError('not_found', `The task has no ${role} yet`)
       const said = await lastWords(deps, run.terminal!, cmd.lines ?? READ_LINES)
       if (!said) throw new HerdrError('unreachable', `Nothing to read from the task's ${run.role}: its conversation and its terminal are out of reach`)
@@ -552,8 +558,8 @@ async function command(deps: Deps, token: unknown, body: CliBody, visit: { on?: 
         const saved = await store.updateTask(task.id, async (x, all) => ({ ...noCycle(afterRefusal(x.project, ids, await all(), projects, x.id, 'after', self), x), after: ids.join(',') || undefined, ...(x.state === 'waiting' && x.waiting?.includes(CHAIN_WAIT) ? { state: 'todo' as const, waiting: undefined } : {}), ...(park ? { state: 'working' as const, waiting: undefined, waitKind: undefined, stopped: undefined, parked: { on: ids[0]!, need: cmd.reason, at: Date.now(), before: afterIds(x).filter(a => !ids.includes(a)) } } : {}) }), { by, text: `${park ? 'parked: ' : ''}starts after ${ids.join(', ') || 'no task'} (${cmd.reason})` })
         // A conversation that cannot be taken up again stays; the others end, to free their machine.
         if (park && saved) {
-          const live = (await store.runs()).filter(r => r.task === saved.id && r.state !== 'ended')
-          if (live.length && live.every(r => r.role !== 'worker' || (r.program === 'claude' && !!r.session))) await endAgents(deps, saved, 'released', ' while the task is parked')
+          const live = await Promise.all((await store.runs()).filter(r => r.task === saved.id && r.state !== 'ended').map(r => noteSession(deps, r)))
+          if (live.length && live.every(r => r.role !== 'worker' || canTakeUp(r))) await endAgents(deps, saved, 'released', ' while the task is parked')
         }
         if (cmd.title === undefined && cmd.description === undefined && cmd.mergeAfter === undefined && cmd.context === undefined && !cmd.prefs) return { task: saved }
       }
@@ -588,7 +594,9 @@ async function command(deps: Deps, token: unknown, body: CliBody, visit: { on?: 
         const misfit = t ? modelRefusal(t, { type: task.type, prefs }, await namedAgents()) : undefined
         if (misfit) throw new HerdrError('refused', misfit)
         const said = Object.entries(asked).map(([k, v]) => `${PREF_WORDS[k as keyof typeof asked]}: ${v || 'the workflow\'s'}`).join(', ')
-        const saved = await store.updateTask(task.id, x => ({ ...x, prefs }), { by, text: `agents: ${said}${started ? ', from its next start, in a new conversation' : ''} (${cmd.reason})` })
+        // A new worker agent or model on a started task holds for the rest of its step: no worker fallback after it.
+        const pick = started && ('agent' in asked || 'model' in asked)
+        const saved = await store.updateTask(task.id, x => ({ ...x, prefs, ...(pick && x.step ? { picked: x.step.since } : {}) }), { by, text: `agents: ${said}${started ? ', from its next start, in a new conversation' : ''} (${cmd.reason})` })
         if (cmd.title === undefined && cmd.description === undefined) return { task: saved }
       }
       const why = specChangeRefusal(turn)
@@ -614,6 +622,20 @@ async function command(deps: Deps, token: unknown, body: CliBody, visit: { on?: 
       const task = await taskOf(cmd.task)
       if (cmd.forRoom) return { task: await pauseForRoom(deps, task.id, cmd.reason, by), paused: 'it goes on by itself once its machine has room' }
       return { task: await stopTask(deps, task.id, { who: 'coordinator', wake: turn !== 'user' }, cmd.reason, by) }
+    }
+    case 'task move': {
+      if ('back' in cmd) {
+        if (turn !== 'user') throw new HerdrError('refused', 'Only in a turn of the user: they say that the agent on the other machine is gone')
+        return { task: await moveBack(deps, (await taskOf(cmd.task)).id, by, cmd.reason) }
+      }
+      const task = await taskOf(cmd.task), to = machineNamed(needProject(), deps.machines(), cmd.to)
+      if ('refused' in to) throw new HerdrError('refused', to.refused)
+      const { task: moving, move } = await moveTask(deps, task.id, to.machine, { by, why: cmd.reason, ...(turn !== 'user' ? { wake: { autopilot: pilot } } : {}) })
+      return {
+        task: moving,
+        moving: `${movingText(move)}: its log says how it ends; if a step fails, it goes on on ${move.fromLabel}`,
+        conversation: move.fresh ? `stays on ${move.fromLabel} (${move.fresh}): the agent starts fresh there, with a handover note` : 'goes with it: the agent goes on there in the same conversation',
+      }
     }
     case 'task archive': {
       const task = await taskOf(cmd.task)
@@ -751,12 +773,12 @@ export async function answerProposal(deps: Deps, key: unknown, accept: unknown) 
   return { accepted: true }
 }
 
-// A program, and its model when one is given (Claude, Codex and omp take one).
+// A program, and its model when one is given (Claude, Codex, omp, OpenCode, Kilo, Gemini, Qwen and Copilot take one).
 const agentOf = (v: { program?: unknown, model?: unknown }): CoordinatorAgent | null => (isCoordinatorProgram(v.program)
-  ? { program: v.program, ...(typeof v.model === 'string' && validModel(v.program, v.model) && (v.program === 'claude' || v.program === 'codex' || v.program === 'omp' || v.program === 'opencode') ? { model: v.model } : {}) }
+  ? { program: v.program, ...(typeof v.model === 'string' && validModel(v.program, v.model) && (v.program === 'claude' || v.program === 'codex' || v.program === 'omp' || v.program === 'opencode' || v.program === 'kilo' || v.program === 'gemini' || v.program === 'qwen' || v.program === 'copilot') ? { model: v.model } : {}) }
   : null)
 const BAD_AGENT = 'program: an agent that can coordinate (claude, codex, omp…)'
-const BAD_PROJECT_AGENT = 'program: claude, codex, omp or opencode (a project coordinator needs one that is kept out of the repository: by wherdr for Claude and Codex, by its tools for omp and OpenCode)'
+const BAD_PROJECT_AGENT = 'program: claude, codex, omp, opencode, kilo, gemini, qwen or copilot (a project coordinator needs one that is kept out of the repository: by wherdr for Claude and Codex, by its tools for the others)'
 // No agent chosen yet: Claude, as before (the client sends the user's first agent).
 const FALLBACK: CoordinatorAgent = { program: 'claude' }
 
@@ -798,7 +820,7 @@ export async function coordinatorsView(store: PmStore): Promise<CoordinatorView[
   if (!(await store.enabled())) return []
   const now = Date.now(), [tasks, runs] = [await store.tasks(), await store.runs()]
   const projects = await store.projects(), holds = await slotsOf(store, projects)
-  const cards = await countedCards(store, projects, tasks)
+  const cards = await countedCards(store, tasks)
   // The timeline's start: yesterday's local midnight.
   const since = sinceYesterday(now), wakes = await store.wakes(now - since)
   // The automation proposals, for the card in the conversation of the one that made them.
@@ -990,12 +1012,14 @@ export async function prepareCoordinator(deps: Deps, key: string, program: Coord
   const token = await issueToken(deps.store, key)
   if (key === MAIN) await issueAlfredToken(deps.store, folder!)
   let session: string | undefined
-  if (resumeAsked && program === 'omp') session = (await exec(deps, on, OMP_LAST_SESSION, [folder])).out || undefined
-  // omp with no session file yet (stuck before its first reply): a new conversation, so a restart still unblocks it.
-  const resume = resumeAsked && (program !== 'omp' || !!session)
+  if (resumeAsked && (program === 'omp' || program === 'copilot')) session = (await exec(deps, on, program === 'omp' ? OMP_LAST_SESSION : COPILOT_LAST_SESSION, [folder])).out || undefined
+  // omp (Copilot) with no session file yet (stuck before its first reply): a new conversation, so a restart still unblocks it.
+  const resume = resumeAsked && ((program !== 'omp' && program !== 'copilot') || !!session)
   // Alfred starts with its greeting (startPrompt); a resumed conversation had it already.
   const prompt = key === MAIN && !resume ? [startPrompt(first, await readAlfredName(deps), v2, none)] : []
-  return { on, folder, resume, argv: coordinatorArgs(program, folder, p?.path, isPlainFolder(p), session ?? resume, model), prompt, machine: p?.machine || '', env: { WHERDR_PM_TOKEN: token, WHERDR_URL: url, DISABLE_AUTOUPDATER: '1', ...coordinatorEnv(program, p?.path, isPlainFolder(p)) } }
+  if (program === 'gemini' && (await exec(deps, on, WRITE_SCRIPT, [`${folder}/${GEMINI_TRUST}`], geminiTrusted(folder!, p?.path))).code !== 0) throw new HerdrError('core', `Could not write ${GEMINI_TRUST}`)
+  const policies = program === 'gemini' && p?.path && !isPlainFolder(p) ? (await exec(deps, on, GEMINI_USER_POLICIES, [])).out || undefined : undefined
+  return { on, folder, resume, argv: coordinatorArgs(program, folder, p?.path, isPlainFolder(p), session ?? resume, model, policies), prompt, machine: p?.machine || '', env: { WHERDR_PM_TOKEN: token, WHERDR_URL: url, DISABLE_AUTOUPDATER: '1', ...coordinatorEnv(program, p?.path, isPlainFolder(p), folder) } }
 }
 
 // Starts the coordinator in its folder, with its model (else its harness's default), token in its environment,
@@ -1003,15 +1027,20 @@ export async function prepareCoordinator(deps: Deps, key: string, program: Coord
 // first: messages it gets once ready, after its own start prompt.
 // resume: its last conversation again (after its machine restarted, say), with
 // the agent that ran it, instead of a new one.
+// woken: a wake starts it, so it stops again after it (pmCoordinatorRest.ts).
+// user: `first` is the user's own message.
 type StartAgent = { program?: unknown, model?: unknown, resume?: unknown }
-export async function startCoordinator(deps: Deps, key: unknown, agent: StartAgent, urls: CoordinatorUrls, first: string[] = []) {
+export async function startCoordinator(deps: Deps, key: unknown, agent: StartAgent, urls: CoordinatorUrls, first: string[] = [], user = false) {
   if (typeof key !== 'string') throw new HerdrError('not_found', 'Unknown project')
-  return coordinatorLock(key, () => startCoordinatorHeld(deps, key, agent, urls, first))
+  return coordinatorLock(key, () => startCoordinatorHeld(deps, key, agent, urls, first, undefined, user))
 }
+type Woken = Omit<WokenBy, 'terminal' | 'userAt'>
 
 // One coordinator operation at a time per project (a start, a restart, Make Home):
 // each waits for the one before, ended or failed. A holder calls the *Held functions.
 const locks = new Map<string, Promise<unknown>>()
+export const isStarting = (key: string) => locks.has(key)
+export const launchSettled = async (key: string) => { await locks.get(key) }
 export function coordinatorLock<T>(key: string, run: () => Promise<T>): Promise<T> {
   const mine = (locks.get(key) ?? Promise.resolve()).then(run)
   const done = mine.catch(() => {})
@@ -1021,7 +1050,7 @@ export function coordinatorLock<T>(key: string, run: () => Promise<T>): Promise<
 }
 
 // startCoordinator, its project's lock already held.
-export async function startCoordinatorHeld(deps: Deps, key: string, agent: StartAgent, urls: CoordinatorUrls, first: string[] = []) {
+export async function startCoordinatorHeld(deps: Deps, key: string, agent: StartAgent, urls: CoordinatorUrls, first: string[] = [], woken?: Woken, user = false) {
   const projects = await deps.store.projects()
   const ws = coordinatorKey(key, projects)
   if (ws !== key) throw new HerdrError('refused', `${key} is a member of workspace ${ws}, whose coordinator handles its tasks: it has none of its own`)
@@ -1034,7 +1063,7 @@ export async function startCoordinatorHeld(deps: Deps, key: string, agent: Start
   if (!a) throw new HerdrError('bad_input', BAD_AGENT)
   if (!canRunCoordinator(a.program, key)) throw new HerdrError('bad_input', BAD_PROJECT_AGENT)
   const { program } = a
-  if (resumeAsked && !canResume(program)) throw new HerdrError('bad_input', 'Only a Claude, Codex, Devin, Cursor, Antigravity, omp or OpenCode conversation can be resumed: start a new one')
+  if (resumeAsked && !canResume(program)) throw new HerdrError('bad_input', 'Only a Claude, Codex, Devin, Cursor, Antigravity, omp, OpenCode, Kilo, Gemini, Qwen or Copilot conversation can be resumed: start a new one')
   const c = await prepareCoordinator(deps, key, program, urls, resumeAsked, a.model)
   const { resume } = c
   // What the user applied on its cards while it did not run, said once (a resume too).
@@ -1049,6 +1078,10 @@ export async function startCoordinatorHeld(deps: Deps, key: string, agent: Start
   // Alfred's start prompt is made anew at each start: an old one is not given again.
   const pending = c.prompt.length ? [] : (before?.undelivered?.texts ?? []).filter(x => !c.prompt.includes(x) && !first.includes(x) && !proposes.includes(x))
   const prompt = [...(PROMPT_LEAD[program] ? [PROMPT_LEAD[program]!] : []), ...c.prompt, ...first, ...proposes, ...pending, ...notes]
+  // The user's own among them: their message, their start's proposal, their clicks on its cards
+  // (notes, or card notes still pending): its answer is told as one to them (pmFinish.ts).
+  const replayed = [...proposes, ...pending]
+  const fromUser = user || notes.length > 0 || (replayed.length > 0 && firstTurnKind(replayed) !== 'relay') || (pending.length > 0 && !!before?.undelivered?.user)
   // A resumed Codex reads a word after `resume --last` as a session: its messages are
   // typed. Devin's go on the resume line too, after `--` (PROMPT_ARG_FLAG).
   const asArg = promptAsArg(program, key) && (!resume || promptArgOnResume(program))
@@ -1076,17 +1109,29 @@ export async function startCoordinatorHeld(deps: Deps, key: string, agent: Start
   // Alfred keeps the agent the user picked as its own (a project coordinator keeps its default).
   // version: what this session knows (takeUpdateNotice tells it of an update).
   // Typed messages stay queued on its record until each is sent (a restart delivers the rest).
-  const { told: _told, cardNotes: _said, undelivered: _lost, ...rec } = (await deps.store.coordinator(key))!
-  await deps.store.saveCoordinator({ ...rec, terminal: address, ran: a, version: wherdrVersion(), ...(key === MAIN ? { agent: a } : {}), ...(!asArg && prompt.length ? { undelivered: queuedFirst(prompt) } : {}) })
+  const current: CoordinatorRecord = (await deps.store.coordinator(key)) ?? { project: key, tokenHash: '' }
+  const { told: _told, cardNotes: _said, undelivered: _lost, wokenBy: _woken, rested: _rested, ...rec } = current
+  await deps.store.saveCoordinator({
+    ...rec, terminal: address, ran: a, version: wherdrVersion(),
+    ...(key === MAIN ? { agent: a } : {}),
+    ...(!asArg && prompt.length ? { undelivered: queuedFirst(prompt, fromUser) } : {}),
+    // userAt as before this start: the user who wrote meanwhile keeps it up.
+    ...(woken ? { wokenBy: { ...woken, terminal: address, ...(before?.userAt !== undefined ? { userAt: before.userAt } : {}) } } : {}),
+  })
   // Its turn follows the user's clicks (issueToken cleared it): it may propose the next card.
   // Its first reply's workflow proposal follows the user's start (firstTurnKind).
   const said = [...proposes, ...pending, ...notes]
-  if (said.length) await noteTurn(deps.store, key, firstTurnKind([...proposes, ...pending]), said.join('\n\n'))
+  if (said.length) {
+    const came = (await deps.store.coordinator(key))?.userAt !== before?.userAt
+    await noteTurn(deps.store, key, firstTurnKind([...proposes, ...pending]), said.join('\n\n'))
+    // That turn is the start's own, not the user coming to it.
+    if (woken && !came) await deps.store.updateCoordinator(key, f => (f?.wokenBy?.terminal === address ? { ...f, wokenBy: { ...f.wokenBy, userAt: f.userAt } } : null))
+  }
   // Typed one after another once the program is ready (in the background: it may wait
   // on a dialog), each outcome logged; saved first, so that a failure stays on its record.
   // The start queue (startTurn) moves on once its session is up.
   // A fresh Claude, Codex or omp has them on its command line: watched until its session is up.
-  void deliverFirst(deps, key, address, prompt, up, asArg).catch(() => up())
+  void deliverFirst(deps, key, address, prompt, up, asArg, fromUser).catch(() => up())
   // This conversation replaces the one before (another agent's, or ended).
   if (before?.terminal && before.terminal !== address) await deps.call('terminal.kill', { terminal: before.terminal }, 15000).catch(() => {})
   return { terminal: address, folder: c.folder }

@@ -42,6 +42,7 @@ export interface SummaryCard {
   stopped?: Card['stopped']
   stall?: Card['stall']
   held?: string
+  ownInstall?: string
   parked?: Card['parked']
   after?: string[]
   mergeAfter?: string[]
@@ -55,7 +56,7 @@ export interface SummaryCard {
   terminal?: string
   report?: { at: number, block: boolean, text: string } // a problem the user reported, open: its first line (the whole on the sheet)
   // What the board's card shows, from the step state and times the summary leaves out.
-  state?: Pick<StepState, 'started' | 'since'> & Partial<Pick<StepState, 'done' | 'abandoned' | 'markedDone'>>
+  state?: Pick<StepState, 'started' | 'since'> & Partial<Pick<StepState, 'done' | 'abandoned' | 'markedDone' | 'unseen' | 'noChange'>>
   times?: { total: number } // start to done, once done
   turn?: string // what Your turn says when it is not yourTurn itself ('' none: the agent fixes a refusal, turnText)
   mergeStuck?: string // an approved merge the engine cannot go on with alone (mergeStuck)
@@ -95,13 +96,13 @@ export function summaryCard(c: Card, enabled = true): SummaryCard {
     ...(c.needsHuman ? { needsHuman: c.needsHuman } : {}), ...(needsPerson(c) ? { needsPerson: true as const } : {}),
     ...(c.userLabel ? { userLabel: c.userLabel } : {}),
     ...(c.asks ? { asks: { kind: c.asks.kind, text: c.asks.text } } : {}),
-    ...(c.stopped ? { stopped: c.stopped } : {}), ...(c.stall ? { stall: c.stall } : {}), ...(c.held ? { held: c.held } : {}),
+    ...(c.stopped ? { stopped: c.stopped } : {}), ...(c.stall ? { stall: c.stall } : {}), ...(c.held ? { held: c.held } : {}), ...(c.ownInstall ? { ownInstall: c.ownInstall } : {}),
     ...(c.parked ? { parked: c.parked } : {}), ...(c.after ? { after: c.after } : {}), ...(c.mergeAfter ? { mergeAfter: c.mergeAfter } : {}),
     ...(c.sameFiles ? { sameFiles: c.sameFiles } : {}), ...(c.queue ? { queue: c.queue } : {}), ...(c.queueOut ? { queueOut: c.queueOut } : {}),
     ...(status ? { status } : {}), ...(c.prNow ? { prNow: c.prNow } : {}), ...(c.pr ? { pr: c.pr } : {}), ...(c.branch ? { branch: c.branch } : {}),
     ...(c.terminal ? { terminal: c.terminal } : {}),
     ...(c.report ? { report: { at: c.report.at, block: c.report.block, text: c.report.text.split('\n')[0]!.slice(0, 200) } } : {}),
-    ...(s ? { state: { started: s.started, ...(s.since !== undefined ? { since: s.since } : {}), ...(s.done ? { done: true } : {}), ...(s.abandoned ? { abandoned: true as const } : {}), ...(s.markedDone ? { markedDone: true as const } : {}) } } : {}),
+    ...(s ? { state: { started: s.started, ...(s.since !== undefined ? { since: s.since } : {}), ...(s.done ? { done: true } : {}), ...(s.abandoned ? { abandoned: true as const } : {}), ...(s.markedDone ? { markedDone: true as const } : {}), ...(s.unseen ? { unseen: s.unseen } : {}), ...(s.noChange ? { noChange: s.noChange } : {}) } } : {}),
     ...(c.times?.total !== undefined ? { times: { total: c.times.total } } : {}),
     ...(turn !== c.yourTurn ? { turn: turn ?? '' } : {}), ...(stuck ? { mergeStuck: stuck } : {}), ...(merging ? { merging } : {}),
     ...(prUpdating(c) ? { updating: true as const } : {}), ...(line ? { line } : {}), ...(canCheckGithub(c) ? { checkable: true as const } : {}),

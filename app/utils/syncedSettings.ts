@@ -45,7 +45,8 @@ function readPending(raw: string | null): Map<SyncedSetting, string | null> {
   return out
 }
 
-export function createSettingsSync(opts: { local: LocalStore, transport?: SettingsTransport, delay?: number }) {
+// onServer: the server's whole map was applied (a load or a flush succeeded).
+export function createSettingsSync(opts: { local: LocalStore, transport?: SettingsTransport, delay?: number, onServer?: () => void }) {
   const { local } = opts
   // The copy of a renamed key (shared/settings.ts) moves to its new name, unless that one is set.
   for (const [old, key] of Object.entries(RENAMED_SETTINGS)) {
@@ -85,6 +86,7 @@ export function createSettingsSync(opts: { local: LocalStore, transport?: Settin
       keep(key, raw)
       for (const fn of appliers.get(key) || []) fn(raw)
     }
+    if (full) opts.onServer?.()
   }
 
   async function flush(): Promise<boolean> {

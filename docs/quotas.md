@@ -5,7 +5,8 @@
 ## Claude and Codex quotas
 
 The home screen shows what is left of the Claude and Codex usage limits (5-hour window and
-week, with reset times), for every online machine. wherdr reads each machine's quota files: this
+week, with reset times), for every online machine: **16% left**, or **84% used** when
+**Settings › Appearance › Quotas** is on *Used*. wherdr reads each machine's quota files: this
 machine's from disk, a core machine's through `machine.exec`, with a 30-second cache.
 An account shared by every online machine shows once at the top. Otherwise the machine quotas
 come as one block per account (Claude or Codex): its name and the machines that share it as small
@@ -157,6 +158,30 @@ replaces the old one.
   limit with no known reset holds nothing, and a limit screen read again after its reset (its bare
   time then reads as the next day) holds no longer than the reset first seen.
 
+### Continue with another agent
+
+When the agent at its limit is a task's worker or reviewer, the card also offers **Continue
+with…**, and so do the agent's menu on its Home row and the task sheet's ⋯. It lists the agents
+that can take the step on the task's machine (the programs offered in Settings › Agents and the
+named agents set for that machine) that the task's workflow has a model for: another program
+shows only when the workflow sets its model (`prefs.models`, see
+[Worker and reviewer agents](project-management.md#worker-and-reviewer-agents)), as
+`task edit --agent` would refuse it otherwise. Each shows what its account has left when known (*Claude ·
+45 % left (5 h)*: the tighter of its 5-hour and weekly windows); those out of quota, the limited
+one first, are disabled with their reset time. Picking one stops the limited agent, sets it as the
+task's worker (or reviewer) with the workflow's model for that program, and starts it again in the
+same worktree, in a new conversation told that the earlier agent's work is there; the task's
+History says *switched the worker from claude to codex (usage limit)*. The row says *Starting
+Codex…* at once, without waiting for the start. It is `POST /api/pm/agent-switch` `{"id", "role":
+"worker" | "reviewer", "agent"}`, refused unless that agent shows a live usage limit (or the task
+was stopped for it), holds the task's current step, and no switch or engine action is already
+moving the task (the engine starting the worker's fallback, or any start of that agent, included:
+*try again in a moment*). Picking the agent of the task's own fallback works: the fallback is off
+for the rest of the step.
+`GET /api/pm/agent-switch?id=&role=` gives the agents it accepts (`{"agents": [...]}`). A worker
+picked this way stays for the rest of the step: the worker's
+[fallback](project-management.md#fallback-agents) no longer takes it over. Not for Alfred or coordinators: their agent is chosen in their own settings.
+
 ## Refresh Codex quotas on demand
 
 An API client can send `POST /api/quotas/refresh` with `Content-Type: application/json` and a
@@ -227,7 +252,7 @@ switch, and the row, say until when it burns (**Burning until Sun 19:00**); it t
 reset. It needs a quota reading, which gives the reset.
 
 A reviewer account near its limit or held by its pace takes no new review:
-the project's [reviewer fallback](project-management.md#reviewer-fallback) does it.
+the project's [fallback agents](project-management.md#fallback-agents) does it.
 
 ## Codex updates
 

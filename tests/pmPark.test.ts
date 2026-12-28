@@ -3,11 +3,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPmStore } from '../server/utils/pmStore'
-import { startTask, type PmLaunchDeps } from '../server/utils/pmLaunch'
+import { reconcileRuns, startTask, type PmLaunchDeps } from '../server/utils/pmLaunch'
 import { advanceTick } from '../server/utils/pmAdvance'
 import { resumeParked } from '../server/utils/pmPark'
 import { pauseForRoom } from '../server/utils/pmStop'
 import { placeFor } from '../server/utils/pmPlace'
+import { taskWorker } from '../shared/pm/attempts'
 import { parkOf, parseBlockedOn, resumeText, roomPauseRefusal } from '../shared/pm/park'
 import { cardOf, toHandle } from '../shared/pm/board'
 import { decisionsOf } from '../shared/pm/decisions'
@@ -195,6 +196,38 @@ describe('parking on the server', () => {
     expect(await placeFor(deps, fresh)).toMatchObject({ hold: expect.not.stringContaining('paused for room') })
   })
 
+  it('paused for room with a second worker beside it: the one that had the task is taken up again, not the newer', async () => {
+    const { store, calls, deps } = await setup()
+    const own = (await store.runs())[0]!
+    expect((await store.task('WH-1'))!.run).toBe(own.id)
+    await store.saveRun({ ...own, id: 'second', startedAt: own.startedAt + 1, program: 'codex', session: undefined, terminal: 'm1/t9' })
+    await pauseForRoom(deps, 'WH-1', 'machine over its cap', 'coordinator WH')
+    expect((await store.runs()).filter(r => r.spare).map(r => r.id)).toEqual(['second'])
+    await resumeParked(deps)
+    expect(String(calls.filter(c => c[0] === 'terminal.run').at(-1)![1].line)).toContain(`'--resume' '${own.session}'`)
+  })
+
+  it.each(['aaa', 'zzz'])('a second worker (run %s) lost before the pause, or both lost at once: the one that had the task is taken up again', async (id) => {
+    const { store, calls, deps } = await setup()
+    const past = Date.now() - 600_000 // long started: one not listed any more is lost
+    const own = { ...(await store.runs())[0]!, startedAt: past }
+    await store.saveRun(own)
+    const second = { ...own, id, startedAt: own.startedAt + 1, program: 'codex' as const, session: undefined, terminal: 'm1/t9' }
+    const listed = async (ids: string[]) => ({ ...deps, graceMs: 0, call: async (method: string, p: Record<string, unknown>) => method === 'terminal.list' ? { terminals: await Promise.all(ids.map(async run => ({ address: 'm1/t1', state: 'running', labels: { 'wherdr.install': await store.install(), 'wherdr.run': run } }))), machines: [{ name: 'm1', state: 'connected' }] } : deps.call(method, p) }) as PmLaunchDeps
+    await store.saveRun(second)
+    await reconcileRuns(await listed([own.id]))
+    expect((await store.runs()).find(r => r.id === id)).toMatchObject({ state: 'ended', endedBy: 'lost', spare: true })
+    await pauseForRoom(deps, 'WH-1', 'machine over its cap', 'coordinator WH')
+    await resumeParked(deps)
+    expect(String(calls.filter(c => c[0] === 'terminal.run').at(-1)![1].line)).toContain(`'--resume' '${own.session}'`)
+    const now = (await store.task('WH-1'))!
+    await store.saveRun({ ...(await store.runs()).find(r => r.id === now.run)!, startedAt: past + 10, session: undefined })
+    await store.saveRun({ ...second, startedAt: past + 20 })
+    await reconcileRuns(await listed([]))
+    expect((await store.runs()).every(r => r.state === 'ended')).toBe(true)
+    expect(taskWorker(await store.runs(), now)?.id).toBe(now.run)
+  })
+
   it('paused for room, its start failing for another reason: the pause ends at the third try, the real reason shown, its coordinator woken', async () => {
     const { store, env, deps } = await setup()
     await pauseForRoom(deps, 'WH-1', 'machine over its cap', 'coordinator WH')
@@ -217,11 +250,16 @@ describe('parking on the server', () => {
 
 describe('pausing a task for room', () => {
   const started = { id: 'WEB-1', project: 'WEB', title: 't', description: '', type: 'feature', state: 'working', createdAt: 0, step: { at: 1, started: true, proofs: {}, rounds: {} } } as unknown as Task
-  it('only a Claude worker with its session is taken up again later: an omp worker is refused with that text, never a crash', () => {
-    expect(roomPauseRefusal(started, 'worker', [{ role: 'worker', program: 'claude', session: 's1' }])).toBeUndefined()
-    const text = "WEB-1's worker conversation cannot be taken up again later (only a Claude worker's can): stop it instead, or let it finish"
-    expect(roomPauseRefusal(started, 'worker', [{ role: 'worker', program: 'omp', session: 's1' }])).toBe(text)
-    expect(roomPauseRefusal(started, 'worker', [{ role: 'worker', program: 'omp' }])).toBe(text)
-    expect(roomPauseRefusal(started, 'worker', [{ role: 'worker', program: 'codex' }])).toBe(text)
+  it('only a Claude, Gemini, Qwen, Copilot or omp worker with its session is taken up again later: another is refused with why, never a crash', () => {
+    expect(roomPauseRefusal(started, 'worker', true, { program: 'claude', session: 's1' })).toBeUndefined()
+    const text = "WEB-1's worker conversation cannot be taken up again later (only a Claude, Gemini, Qwen, Copilot or omp worker's can): stop it instead, or let it finish"
+    expect(roomPauseRefusal(started, 'worker', true, { program: 'omp', session: '/s/a.jsonl' })).toBeUndefined()
+    expect(roomPauseRefusal(started, 'worker', true, { program: 'omp' })).toContain('has no session wherdr knows yet')
+    expect(roomPauseRefusal(started, 'worker', true, { program: 'codex' })).toBe(text)
+    expect(roomPauseRefusal(started, 'worker', true, { program: 'gemini', session: 'u1' })).toBeUndefined()
+    expect(roomPauseRefusal(started, 'worker', true, { program: 'gemini' })).toBe(text)
+    expect(roomPauseRefusal(started, 'worker', true, { program: 'qwen', session: 'u1' })).toBeUndefined()
+    expect(roomPauseRefusal(started, 'worker', true, { program: 'copilot', session: 'u1' })).toBeUndefined()
+    expect(roomPauseRefusal(started, 'worker', true, undefined)).toBe(text)
   })
 })

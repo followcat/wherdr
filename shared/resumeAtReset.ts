@@ -123,12 +123,12 @@ export function restored(list: unknown): { arms: ResumeArm[], unseen: ResumeArm[
 }
 
 // The push for an arm that ended (null: none). The limit lifted, a cancel the
-// person must know of, a failed or cut send: 'needs-you'; typed: 'finished'.
+// person must know of, a failed or cut send: 'ask'; typed: 'finished'.
 // Never one when arming nor for a silent cancel.
 export function endPush(a: Pick<ResumeArm, 'mode' | 'text'>, outcome: 'fired' | CancelReason): { event: NotificationEvent, title: string, body: string } | null {
   if (outcome === 'fired') {
     return a.mode === 'snooze'
-      ? { event: 'needs-you', title: 'Usage limit lifted', body: 'You can write to this conversation again.' }
+      ? { event: 'ask', title: 'Usage limit lifted', body: 'You can write to this conversation again.' }
       : { event: 'finished', title: 'Resumed at the reset', body: `Sent: ${(a.text ?? '').trim().slice(0, 120)}` }
   }
   if (SILENT.includes(outcome)) return null
@@ -140,7 +140,7 @@ export function endPush(a: Pick<ResumeArm, 'mode' | 'text'>, outcome: 'fired' | 
     unseen: 'wherdr restarted while typing the message: it may have been sent, and is not sent again.',
     failed: 'The message could not be typed, and is not tried again.',
   }
-  return { event: 'needs-you', title: outcome === 'unseen' ? `${what}: may have been sent` : outcome === 'failed' ? `${what} failed` : `${what} cancelled`, body: body[outcome]! }
+  return { event: 'ask', title: outcome === 'unseen' ? `${what}: may have been sent` : outcome === 'failed' ? `${what} failed` : `${what} cancelled`, body: body[outcome]! }
 }
 
 // A coordinator's wakes wait (server/utils/pmWakes.ts) while its pane shows a

@@ -111,7 +111,10 @@ describe('envoi Web Push', () => {
     sendNotification.mockImplementation(async (_s: unknown, body: string) => { sent.push(body) })
     fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ v: 1, settings: { privateNotifications: '1' } }))
     const secret = { title: 'laptop · Fix login', titleFr: 'Corriger', body: 'Open https://login.example/x?code=1', bodyFr: 'Ouvre', tag: 'pane-w1:p1', url: '/#/a/w1%3Ap1', badge: 2 }
+    const logged = vi.spyOn(console, 'log').mockImplementation(() => {})
     expect(await push.pushSend(secret)).toBe(1)
+    expect(logged.mock.calls.flat().join(' ')).not.toContain('Fix login') // nor in the server log
+    logged.mockRestore()
     expect(JSON.parse(sent[0]!)).toEqual({ title: 'wherdr', body: 'An agent needs you', tag: 'pane-w1:p1', url: '/', badge: 2 })
     fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ v: 1, settings: {} }))
     await push.pushSend(secret)

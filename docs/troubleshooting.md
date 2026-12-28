@@ -32,6 +32,12 @@
 - **A core machine is offline**: Settings › Machines shows its last error; **Reconnect**
   tries again. Check that this host can log in with `ssh -o BatchMode=yes <target> true` and that
   herdr-core is installed there ([Machines](machines.md)).
+- **Agents on a remote machine stop with *the machine was out of reach for a while***: herdr-core
+  lists a remote's terminals only while its link to that machine is up; a link that drops or
+  stalls (no answer within herdr-core's timeout) hides them all at once. The incident gives the
+  time away; *its power log: Sleep at …* means the Mac slept (keep it on power, or run
+  `caffeinate -i`), *nothing read shows the machine slept* means the link or the network
+  ([Why agents are gone](project-management.md#why-agents-are-gone)).
 - **"another wherdr server (pid N) already uses the data folder"** at startup: a wherdr is
   already running on that `DATA_DIR` (a login service and an `npm start`, or two terminals).
   Stop it (end that pid, or stop its service) or give the second one its own `DATA_DIR`. A lock left

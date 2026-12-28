@@ -5,6 +5,7 @@ import { clearTimeout, setTimeout } from 'node:timers'
 import type { ChatItem, ChatResponse, ModelInfo } from '../../shared/types'
 import type { TranscriptPane } from './transcripts'
 import { excerpt, matchAt } from '../../shared/searchText'
+import { rawOf, saidItems } from './agentMessages'
 import { ompModelLabel } from './models'
 import { HerdrError } from './herdr'
 import { type MachineFs, type ShellExec, localFs } from './fsx'
@@ -74,13 +75,14 @@ function isUserStep(step: Step): boolean {
   return step.source === 'user'
 }
 
+// The whole text: an agent's message is cut inside its wrapper (saidItems).
 function contentText(value: unknown): string {
-  if (typeof value === 'string') return clip(value)
+  if (typeof value === 'string') return value
   if (Array.isArray(value)) return value.map(contentText).filter(Boolean).join('\n')
   if (!value || typeof value !== 'object') return ''
   const obj = value as Json
-  if (obj.type === 'text') return clip(obj.text)
-  if (obj.type === 'resource') return clip(obj.resource?.text)
+  if (obj.type === 'text') return typeof obj.text === 'string' ? obj.text : ''
+  if (obj.type === 'resource') return typeof obj.resource?.text === 'string' ? obj.resource.text : ''
   if (obj.type === 'content') return contentText(obj.content)
   return ''
 }
@@ -174,9 +176,9 @@ export function parseDevin(steps: Step[], all: Step[] = steps, imagesByRef?: Map
     if (isUserStep(step)) {
       const parts = step.message
       const blocks = extraBlocks(step)
-      const text = clip(contentText(parts) || contentText(blocks))
+      const raw = contentText(parts) || contentText(blocks), text = clip(raw)
       const count = imagesByRef ? imagesByRef.get(ref('u'))?.length || 0 : payloads(parts).length + payloads(blocks).length
-      if (text || count) items.push({ role: 'user', text, ts, ref: ref('u'), ...(count ? { images: count } : {}), ...(imageHashes(ref('u')) ? { hashes: imageHashes(ref('u')) } : {}) })
+      if (text || count) items.push(...saidItems({ role: 'user', text, ts, ref: ref('u'), ...(count ? { images: count } : {}), ...(imageHashes(ref('u')) ? { hashes: imageHashes(ref('u')) } : {}) }, raw))
       continue
     }
     if (step.source !== 'agent' && step.source !== undefined) continue
@@ -196,6 +198,7 @@ export function parseDevin(steps: Step[], all: Step[] = steps, imagesByRef?: Map
       items.push({
         role: 'tool', name: title, text: clip(String(summary || title)), ts,
         ref: imgRef || ref(`t${index}`),
+        ...(call.id ? { toolPending: !hit } : {}),
         ...(imgRef && imageHashes(imgRef) ? { hashes: imageHashes(imgRef) } : {}),
         ...(output ? { out: output } : {}),
         ...(toolError(hit?.result) ? { error: true } : {}),
@@ -503,7 +506,7 @@ function createAtifTranscripts({
     if (!pane.agentSession || Date.now() >= deadline) return { hits: [], limited: Date.now() >= deadline, kind: 'devin' }
     const got = await load(pane.agentSession).catch(e => { if (isMissing(e)) return null; throw e })
     if (!got) return { hits: [], limited: false, kind: 'devin' }
-    const hits: { role: 'user' | 'assistant', text: string, excerpt: string, ts: string | null, offset: number }[] = []
+    const hits: { role: ChatItem['role'], text: string, excerpt: string, ts: string | null, offset: number, raw?: string }[] = []
     const steps = got.doc.steps
     for (let i = steps.length - 1, scanned = 0; i >= 0; i--, scanned++) {
       if (scanned && scanned % 256 === 0) await new Promise<void>(resolve => setImmediate(resolve))
@@ -513,12 +516,14 @@ function createAtifTranscripts({
       if (step.is_copied_context === true || step.source === 'system' || !Number.isSafeInteger(id) || id < 1) continue
       const user = isUserStep(step)
       if (!user && step.source !== 'agent' && step.source !== undefined) continue
-      const message = clip(contentText(step.message) || (user ? contentText(extraBlocks(step)) : ''))
-      const at = matchAt(message, text)
-      if (at < 0) continue
+      const raw = contentText(step.message) || (user ? contentText(extraBlocks(step)) : '')
+      const said: ChatItem = { role: user ? 'user' : 'assistant', text: clip(raw), ts: null }
+      const parts = user ? saidItems(said, raw) : [said], found = parts.find(i => matchAt(i.text, text) >= 0)
+      if (!found) continue
+      const { role, text: message } = found, at = matchAt(message, text)
       const ts = typeof step.timestamp === 'string' ? step.timestamp
         : typeof step.metadata?.created_at === 'string' ? step.metadata.created_at : null
-      hits.push({ role: user ? 'user' : 'assistant', text: message.slice(0, 180), excerpt: excerpt(message, at, 120, text), ts, offset: id })
+      hits.push({ raw: rawOf(found), role, text: message.slice(0, 180), excerpt: excerpt(message, at, 120, text), ts, offset: id })
       if (hits.length === 8) return { hits, limited: i > 0, kind: 'devin' }
     }
     return { hits, limited: false, kind: 'devin' }

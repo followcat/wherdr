@@ -7,16 +7,20 @@ import type { Quota } from '../types'
 import { RESTART_REASONS } from '../coreInventory'
 import { limitState } from '../quotaLimit'
 
-export type Cause = 'offline' | 'restart' | 'killed' | 'out-of-memory' | 'limit' | 'login' | 'unknown'
+export type Cause = 'offline' | 'unreachable' | 'restart' | 'killed' | 'out-of-memory' | 'limit' | 'login' | 'unknown'
 
 // A terminal as herdr-core gives it (terminal.list), and the last lines it printed when read.
 export interface TerminalFacts { state?: string, exit_code?: number | null, signal?: number | null, reason?: string | null, finished_ms?: number | null, lastLines?: string }
 // A machine as herdr-core sees it: state from terminal.list's machines (the
 // local one is always 'connected'), coreStartedAt only when known (the local core).
 // live: wherdr's agents still running there (terminal.list), when known.
-export interface MachineFacts { key: string, label: string, state: string, since?: number | null, why?: string | null, coreStartedAt?: number, live?: number }
+// reach: herdr-core's reachability of it as the engine read it (WHR-863).
+export interface MachineFacts { key: string, label: string, state: string, since?: number | null, why?: string | null, coreStartedAt?: number, live?: number, reach?: Reach }
 // An unended run whose agent is not running: terminal undefined = not found.
-export interface GoneAgent { run: Pick<Run, 'id' | 'task' | 'role' | 'program' | 'machine' | 'startedAt'>, terminal?: TerminalFacts }
+// Not found, still there after all: seen = listed again on a re-read after a
+// short grace, wrote = its conversation file's last write, away = its machine
+// out of reach since then (not back yet).
+export interface GoneAgent { run: Pick<Run, 'id' | 'task' | 'role' | 'program' | 'machine' | 'startedAt'>, terminal?: TerminalFacts, seen?: number, wrote?: number, away?: number }
 // The account's limit data at a time: what it says when the account was at its limit, else null.
 export type LimitAt = (program: string, machine: string, at: number) => string | null
 
@@ -46,9 +50,12 @@ export const recovering = (t: Pick<Task, 'state' | 'run' | 'recovery' | 'stopped
 // Stopped again right after the engine resumed it: the engine wakes the coordinator itself, once.
 export const escalated = (t: Pick<Task, 'state' | 'run' | 'recovery'>) =>
   t.state === 'waiting' && !!t.recovery && !t.recovery.waits && t.recovery.n > 1 && t.recovery.run === t.run
+// Escalated on a login failure: waits for the user (Start again in its review card, or I logged in).
+export const loginStopped = (t: Pick<Task, 'state' | 'run' | 'recovery'>) => escalated(t) && t.recovery!.cause === 'login'
 
 export const CAUSE_TEXT: Record<Cause, string> = {
   'offline': 'the machine is offline or unreachable (its herdr-core does not answer)',
+  'unreachable': 'the machine was out of reach for a while (herdr-core could not read its terminals)',
   'restart': 'herdr-core or wherdr restarted (or the machine rebooted)',
   'killed': 'the agent was killed or crashed',
   'out-of-memory': 'the agent was killed: out of memory',
@@ -56,6 +63,78 @@ export const CAUSE_TEXT: Record<Cause, string> = {
   'login': 'the account\'s login expired (/login once on that machine renews it)',
   'unknown': 'unknown: the facts read do not decide',
 }
+
+// A terminal herdr-core does not list yet in an agent's first seconds is not lost.
+export const STARTING_MS = 30_000
+// A conversation written this recently: its agent still works.
+export const WROTE_MS = 60_000
+// A machine back counts only once it stayed reachable this long in a row; away
+// longer than AWAY_LONG_MS, its agents not found make one incident.
+export const BACK_MS = 60_000, AWAY_LONG_MS = 30 * 60_000
+
+// Why an agent whose terminal was not found is still there, or null: it is then no incident.
+export function stillThere(g: GoneAgent, now: number): string | null {
+  if (g.terminal) return null
+  if (g.seen) return `terminal listed again at ${iso(g.seen)}`
+  if (now - g.run.startedAt < STARTING_MS) return `started ${Math.round((now - g.run.startedAt) / 1000)} s ago, not listed yet`
+  if (g.wrote && now - g.wrote < WROTE_MS) return `its conversation was written at ${iso(g.wrote)}`
+  if (g.away != null && now - g.away < AWAY_LONG_MS) return `its machine is out of reach since ${iso(g.away)}, not back yet`
+  return null
+}
+
+// macOS's power log (`pmset -g log`): Sleep, Wake (a full wake) or DarkWake
+// (no display: maintenance, Power Nap), which never counts as back.
+export interface Power { at: number, kind: 'Sleep' | 'Wake' | 'DarkWake', text: string }
+const PMSET_RE = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) ([+-]\d{2})(\d{2}) (Sleep|Wake|DarkWake)\s+(.*)$/
+// Its events since a time (a minute's margin), in order.
+export const powerEvents = (log: string, from: number): Power[] => log.split('\n').flatMap((line) => {
+  const m = PMSET_RE.exec(line.trim())
+  const at = m ? Date.parse(`${m[1]}T${m[2]}${m[3]}:${m[4]}`) : NaN
+  return m && at >= from - 60_000 ? [{ at, kind: m[5] as Power['kind'], text: m[6]!.replace(/\s+/g, ' ').slice(0, 100) }] : []
+})
+// Each DarkWake's length, until the Sleep after it.
+export const darkWakes = (ev: Power[]) => ev.flatMap((e, i) => {
+  const end = e.kind === 'DarkWake' ? ev.slice(i + 1).find(x => x.kind === 'Sleep') : undefined
+  return end ? [end.at - e.at] : []
+})
+
+// A machine's reachability as the engine reads it: ok = its last read answering;
+// away = since when it is out of reach (its last read answering before), through
+// brief wakes (counted), until back = answering since, BACK_MS in a row, with its
+// power log read again once that minute ran (powerAt: an older read may miss a
+// DarkWake or Sleep after it) and no DarkWake or Sleep last. gap: its last
+// time away, once back.
+export interface Reach { ok?: number, away?: number, back?: number, brief?: number, power?: Power[], powerAt?: number, gap?: Gap }
+export interface Gap { from: number, to: number, brief: number, power: Power[] }
+export function reachStep(r: Reach, connected: boolean, since: number | null | undefined, now: number): Reach {
+  if (!connected) return { ...r, away: r.away ?? r.ok ?? now, back: undefined, brief: (r.brief ?? 0) + (r.back != null ? 1 : 0) }
+  const at = typeof since === 'number' && since <= now ? since : now
+  // Connected again between two reads (its connection time, when herdr-core gives one, after the last read): away from that read.
+  const away = r.away ?? (typeof since === 'number' && r.ok != null && at > r.ok ? r.ok : undefined)
+  if (away == null) return { ...r, ok: now }
+  const last = r.power?.at(-1)
+  const back = Math.max(r.back ?? at, last?.kind === 'Wake' ? last.at : 0)
+  if (now - back < BACK_MS || r.powerAt == null || r.powerAt < back + BACK_MS || (last && last.kind !== 'Wake')) return { ...r, ok: now, away, back }
+  return { ok: now, gap: { from: away, to: back, brief: r.brief ?? 0, power: r.power ?? [] } }
+}
+
+const dur = (ms: number) => ms < 120_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`
+// What the power log shows, only when it shows sleep; else nothing is guessed.
+export const slept = (power: Power[]) => power.some(p => p.kind === 'Sleep')
+function powerText(power: Power[], brief: number) {
+  const dark = darkWakes(power)
+  return [
+    ...(brief ? [`${brief} brief wake${brief > 1 ? 's' : ''} ignored`] : []),
+    slept(power)
+      ? `its power log: ${power.slice(-6).map(p => `${p.kind} at ${iso(p.at)}`).join(', ')}${dark.length ? `; DarkWakes ignored (${dark.map(dur).join(', ')})` : ''}`
+      : 'nothing read shows the machine slept',
+  ].join('; ')
+}
+// A machine's time away said with its facts.
+export const gapText = (label: string, g: Gap) =>
+  `herdr-core on ${label} could not read it from ${iso(g.from)} to ${iso(g.to)} (${dur(g.to - g.from)}); ${powerText(g.power, g.brief)}`
+export const awayText = (label: string, r: Reach, now: number) =>
+  `herdr-core on ${label} out of reach since ${iso(r.away!)} (${dur(now - r.away!)})${r.back != null ? `, answering since ${iso(r.back)} but not back yet` : ''}; ${powerText(r.power ?? [], r.brief ?? 0)}`
 
 const OOM_RE = /out of memory|heap out of memory|oom[- ]?kill|cannot allocate memory/i
 const iso = (t: number) => new Date(t).toISOString()
@@ -65,7 +144,11 @@ function one(g: GoneAgent, m: MachineFacts, allGone: boolean, limitAt: LimitAt):
   if (!t) {
     if (m.coreStartedAt && m.coreStartedAt > g.run.startedAt)
       return { cause: 'restart', fact: `${who}: terminal not found; herdr-core on ${m.label} started at ${iso(m.coreStartedAt)}, after the agent (${iso(g.run.startedAt)})` }
-    if (allGone) return { cause: 'restart', fact: `${who}: terminal not found, like every other agent's on ${m.label} (none of wherdr's agents runs there now)` }
+    // Out of reach after the agent started: said with the gap, sleep only when its power log shows it.
+    const gap = m.reach?.gap
+    if (gap && gap.to >= g.run.startedAt) return { cause: 'unreachable', fact: `${who}: terminal not found; ${gapText(m.label, gap)}` }
+    // A restart only with its own fact (a newer core start), never from terminals missing together.
+    if (allGone) return { cause: 'unknown', fact: `${who}: terminal not found, like every other agent's on ${m.label} (none listed there now; no newer herdr-core start read)` }
     return { cause: 'unknown', fact: `${who}: terminal not found${m.coreStartedAt ? `, herdr-core on ${m.label} running since before the agent started` : ''}` }
   }
   const end = t.finished_ms ?? Date.now()
@@ -80,8 +163,10 @@ function one(g: GoneAgent, m: MachineFacts, allGone: boolean, limitAt: LimitAt):
 }
 
 // The incidents of these gone agents: one per machine and cause.
-export function diagnose(gone: GoneAgent[], machines: MachineFacts[], limitAt: LimitAt, now: number): Omit<Incident, 'id'>[] {
+// An agent still there after all (stillThere) is none.
+export function diagnose(all: GoneAgent[], machines: MachineFacts[], limitAt: LimitAt, now: number): Omit<Incident, 'id'>[] {
   const out: Omit<Incident, 'id'>[] = []
+  const gone = all.filter(g => !stillThere(g, now))
   for (const key of [...new Set(gone.map(g => g.run.machine))]) {
     const mine = gone.filter(g => g.run.machine === key)
     const m = machines.find(x => x.key === key) ?? { key, label: key || 'this machine', state: 'unknown' }
@@ -91,6 +176,7 @@ export function diagnose(gone: GoneAgent[], machines: MachineFacts[], limitAt: L
       add('offline', mine, [`herdr-core on ${m.label} does not answer: ${m.state}${m.since ? ` since ${iso(m.since)}` : ''}${m.why ? ` (${m.why})` : ''}`])
       continue
     }
+    if (m.reach?.away != null) { add('unreachable', mine, [awayText(m.label, m.reach, now)]); continue }
     // Every agent's terminal of the machine gone at once: none missing found, and none still running there.
     const allGone = mine.length > 1 && mine.every(g => !g.terminal) && m.live === 0
     const each = mine.map(g => ({ g, ...one(g, m, allGone, limitAt) }))

@@ -13,6 +13,7 @@ import { BB_STRATEGY, CODE, CORE_BUSY, LONG_LIMIT_MS, RATE_LIMITED, RETRY_MS, SC
 import type { ResolvedGuards } from '../../shared/pm/guards'
 import type { BbStatus } from '../../shared/pm/actions'
 import { actionField, isPrMerge, type MergeBy, type StepAction } from '../../shared/pm/workflow'
+import { thrownReason } from '../../shared/pm/refusal'
 
 type Shell = (script: string, args: string[], input?: string) => Promise<ShellResult>
 export interface ActionDeps {
@@ -34,6 +35,7 @@ export interface ActionJob {
   guards: ResolvedGuards
   worktree: string
   branch: string
+  pr?: string // github.merge: the PR its worker linked, when no github.pr step opened it (run.ts linkedMerge)
   allowed?: string[] // protected branches the task already reached through you
   reviewed?: string // a PR merge: the commit the last review passed
   approved?: string // github.merge: the commit the user approved; the interface changed since → asked again
@@ -112,8 +114,11 @@ Promise<{ ok: true, head: string } | { ok: false, error: string, toAgent?: boole
   return up.code === 0 ? { ok: true, head: lastLine(up.out) } : failed(up)
 }
 
-// GitHub's words for a PR in conflict with its base.
-const CONFLICT = /not mergeable|merge conflict|cannot be cleanly created/i
+// gh pr merge's refusal, read after its "is not mergeable:": a conflict, or
+// behind its base, needs a catch-up; any other reason (GitHub's branch rules:
+// "the base branch policy prohibits the merge") is a plain refusal.
+const CONFLICT = /merge conflict|cannot be cleanly created/i
+const BEHIND = /not up to date/i
 const lastLine = (out: string) => out.trim().split('\n').pop()?.trim().slice(0, 300) || ''
 // Why a script failed: a refused push says it on its "! [rejected]" line
 // (git's hints and "failed to push" come after it); else the last line.
@@ -255,7 +260,7 @@ async function perform(deps: ActionDeps, job: ActionJob, resumed = false): Promi
       // Cut before (resumed) and the PR not read yet: where GitHub left it is unknown, said plainly.
       const unknown = (why: string) => ({ ok: false, error: `merge: interrupted, and GitHub's answer about its PR could not be read (${why || 'no answer'}): look at the PR on GitHub, then try again` })
       for (;;) {
-        const r = await run(deps, SCRIPT.prInfo, [wt, branch])
+        const r = await run(deps, SCRIPT.prInfo, [wt, branch, ...(job.pr ? [job.pr] : [])])
         if (r.code !== 0) return resumed && !known ? unknown(whyFailed(errorText(r))) : fail(r)
         const info = readPrInfo(r.out)
         if (!info) {
@@ -326,7 +331,8 @@ async function perform(deps: ActionDeps, job: ActionJob, resumed = false): Promi
         if (m.code === null && cut++ < RESUMES) continue
         if (m.code === 0) return { ok: true, link: pr!.url, commit: head.trim(), base: pr!.baseRefName, reached: [pr!.baseRefName], ...keptNote(kept) }
         // GitHub's refusal ends with the commands to fix it: those are the agent's (the catch-up), not the error's.
-        const stuck = CONFLICT.test(allText(m)) ? 'conflicts with' : /not up to date/i.test(allText(m)) ? 'is behind' : undefined
+        const stuck = CONFLICT.test(allText(m)) ? 'conflicts with' : BEHIND.test(allText(m)) ? 'is behind' : undefined
+        if (!stuck && /base branch policy prohibits/i.test(allText(m))) return { ok: false, error: 'merge: GitHub\'s branch rules refuse the merge (base branch policy prohibits the merge)' }
         return stuck ? { ok: false, error: `merge: the PR ${stuck} ${pr!.baseRefName}`, catchUp: pr!.baseRefName, commit: head.trim() } : fail(m)
       }
     }
@@ -480,8 +486,14 @@ async function restricted(rules: BbRule[], branch: string, model: () => Promise<
 }
 
 // One poll of a pipeline: done, failed (with which run and job, and the tail
-// of the output), or later. An error that passes by itself is a later too.
-export async function watch(deps: Pick<ActionDeps, 'sh'>, job: Pick<ActionJob, 'action' | 'worktree'>): Promise<ActionResult> {
+// of the output), or later. An error that passes by itself is a later too, and
+// so is a machine that refused the poll (unreachable, asleep, herdr-core down):
+// a watch only reads, so the pipeline did not fail; its timeout still ends it.
+export function watch(deps: Pick<ActionDeps, 'sh'>, job: Pick<ActionJob, 'action' | 'worktree'>): Promise<ActionResult> {
+  return pollOnce(deps, job).catch((e: unknown) => ({ ok: false, later: true, error: `the machine did not answer: ${thrownReason(e)}` }))
+}
+
+async function pollOnce(deps: Pick<ActionDeps, 'sh'>, job: Pick<ActionJob, 'action' | 'worktree'>): Promise<ActionResult> {
   const a = job.action
   if (a.source === 'command') {
     const r = await tried(deps.sh, SCRIPT.watchCommand, [job.worktree, a.command!])

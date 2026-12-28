@@ -137,7 +137,7 @@ it('reads a user prompt, the reply, its thinking and its tool call with the pair
   expect(items[0]).toMatchObject({ role: 'user', text: 'Review the date parser' })
   expect(items[1]).toMatchObject({ role: 'thinking', text: 'Check the edge cases first.' })
   const tool = items.find(i => i.role === 'tool')
-  expect(tool).toMatchObject({ name: 'run_command', text: 'npm test', out: '12 passed' })
+  expect(tool).toMatchObject({ name: 'run_command', text: 'npm test', out: '12 passed', toolPending: false })
   expect(items.at(-1)).toMatchObject({ role: 'assistant', text: '**All twelve tests pass.**' })
 })
 
@@ -243,6 +243,25 @@ it('reports an unchanged token and serves increments', async () => {
   const next = await reader.chat(pane, { since: first.token })
   expect(next.unchanged).toBeUndefined()
   expect(next.items?.at(-1)?.text).toBe('Reply two')
+})
+
+it('invalidates older tool rows when an empty observation completes the call', async () => {
+  const { home } = fixture()
+  const live = openAgyFixture(home, { wal: true, rows: [
+    { role: 'agent', calls: [{ id: 'call-1', name: 'run_command', args: JSON.stringify({ CommandLine: 'npm test' }) }] },
+    ...Array.from({ length: 120 }, (_, i) => ({ role: 'agent', text: `Progress ${i}` })),
+  ] })
+  keepers.push(live)
+  const reader = createAgyTranscripts({ home })
+  const tail = await reader.chat(pane)
+  const older = await reader.chat(pane, { before: tail.start, anchor: tail.token })
+  expect(older.items?.find(i => i.role === 'tool')).toMatchObject({ ref: '0:t0', toolPending: true })
+
+  live.append([{ role: 'obs', resultOf: 'call-1', out: '' }])
+  expect(await reader.chat(pane, { from: tail.start, since: tail.token, anchor: tail.token })).toMatchObject({ rewritten: true })
+  const updated = (await reader.chat(pane, { before: tail.start })).items?.find(i => i.role === 'tool')
+  expect(updated).toMatchObject({ ref: '0:t0', toolPending: false })
+  expect(updated?.out).toBeUndefined()
 })
 
 it('searches user and assistant texts with excerpts', async () => {
@@ -1011,4 +1030,12 @@ it('delta-syncs a checkpointed database that shrinks by a partial block', async 
   expect(remote.execs()).toBe(1)
   expect(remote.bytes.get(live.file) ?? 0).toBeGreaterThan(0)
   expect(remote.bytes.get(live.file) ?? 0).toBeLessThan(size3)
+})
+
+it('cuts a long message from another agent inside its wrapper, and searches only what it says', async () => {
+  const { home, reader } = fixture()
+  writeAgyFixture(home, { rows: [{ role: 'user', text: `<hc from="t7" reach="needle">${'a'.repeat(30_000)}</hc>` }] })
+  expect((await reader.chat(pane)).items).toMatchObject([{ role: 'notice', from: 't7' }])
+  expect((await reader.search(pane, 'needle', Date.now() + 5000)).hits).toEqual([])
+  expect((await reader.search(pane, 'aaaa', Date.now() + 5000)).hits).toMatchObject([{ role: 'notice' }])
 })

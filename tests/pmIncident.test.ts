@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { diagnose, incidentLine, isOpen, limitText, openLogins, type GoneAgent, type MachineFacts } from '../shared/pm/incident'
+import { diagnose, incidentLine, isOpen, limitText, openLogins, powerEvents, reachStep, type GoneAgent, type MachineFacts } from '../shared/pm/incident'
 import { parseCommand } from '../shared/pm/coordinator'
 
 const NOW = Date.parse('2026-01-10T12:00:00Z')
@@ -17,9 +17,10 @@ describe('diagnose: why agents are gone', () => {
     expect(i!.evidence[0]).toMatch(/unreachable since .*ssh timeout/)
   })
 
-  it('restart: core started after the runs, or every terminal of a machine gone at once, or a restart reason', () => {
+  it('restart only with its own fact: a core started after the runs, or a restart reason; never every terminal missing at once', () => {
     expect(causes([agent('1')], [{ ...host, coreStartedAt: NOW - 60_000 }])).toEqual([['', 'restart', ['WEB-1']]])
-    expect(causes([agent('1', { machine: 'b' }), agent('2', { machine: 'b' })])).toEqual([['b', 'restart', ['WEB-1', 'WEB-2']]])
+    expect(causes([agent('1', { machine: 'b' }), agent('2', { machine: 'b' })], [host, { ...remote, coreStartedAt: NOW - 60_000 }])).toEqual([['b', 'restart', ['WEB-1', 'WEB-2']]])
+    expect(causes([agent('1', { machine: 'b' }), agent('2', { machine: 'b' })])).toEqual([['b', 'unknown', ['WEB-1', 'WEB-2']]])
     expect(causes([agent('1', {}, { state: 'finished', reason: 'host_shutdown', exit_code: null })])).toEqual([['', 'restart', ['WEB-1']]])
   })
 
@@ -74,5 +75,47 @@ describe('a login incident names the program', () => {
     expect(line('omp')).toBe('Waiting for login: OMP login expired on host-a')
     const login = { id: 'i1', cause: 'login' as const, label: 'host-a', program: 'omp', tasks: ['WEB-1'], runs: ['1'], at: NOW }
     expect(openLogins([login as never], [{ id: 'WEB-1', run: '1', step: {} } as never])).toMatchObject([{ id: 'i1', program: 'OMP', machine: 'host-a' }])
+  })
+})
+
+describe('diagnose: an agent not found but still there, a machine out of reach (WHR-863)', () => {
+  it('no incident for a terminal listed again, a recent conversation write, an agent just started, or its machine not back yet', () => {
+    expect(causes([{ ...agent('1'), seen: NOW - 1000 }])).toEqual([])
+    expect(causes([{ ...agent('1'), wrote: NOW - 2000 }])).toEqual([])
+    expect(causes([agent('1', { startedAt: NOW - 5000 })])).toEqual([])
+    expect(causes([{ ...agent('1'), away: NOW - 600_000 }])).toEqual([])
+    // A conversation idle for longer, a machine away for long: they decide nothing more.
+    expect(causes([{ ...agent('1'), wrote: NOW - 300_000 }])).toEqual([['', 'unknown', ['WEB-1']]])
+    expect(causes([{ ...agent('1'), away: NOW - 3_600_000 }])).toEqual([['', 'unknown', ['WEB-1']]])
+  })
+
+  it('back only after a full wake and a minute in a row; DarkWakes and brief wakes ignored; the time away is the cause, with its facts', () => {
+    const at = (min: number, s = 0) => NOW - 3_600_000 + min * 60_000 + s * 1000
+    const pm = (t: number, kind: string, text: string) => `${new Date(t).toISOString().replace('T', ' ').slice(0, 19)} +0000 ${kind}   \t${text}`
+    let r = reachStep({}, true, null, at(0))
+    expect(reachStep(r, true, null, at(0, 30)).away).toBeUndefined() // read again, no connection time: still there
+    r = reachStep(r, false, null, at(1)) // away from its last read answering
+    r = reachStep(r, true, at(2), at(2, 30)) // a brief wake: 30 s, then away again
+    r = reachStep(r, false, null, at(2, 40))
+    r = reachStep(r, true, at(5), at(5)) // answers in a DarkWake: still away, whatever its length
+    const log = [pm(at(0, 30), 'Sleep', 'Entering Sleep state due to Idle Sleep'), pm(at(5), 'DarkWake', 'DarkWake from Deep Idle due to RTC'), pm(at(5, 45), 'Sleep', 'Entering Sleep state'), pm(at(9), 'DarkWake', 'DarkWake due to Maintenance')].join('\n')
+    r = { ...r, power: powerEvents(log, r.away!), powerAt: at(9, 5) }
+    expect(reachStep(r, true, at(5), at(12)).away).toBe(at(0))
+    r = { ...r, power: powerEvents(`${log}\n${pm(at(12), 'Wake', 'Wake from Deep Idle due to UserActivity')}`, r.away!), powerAt: at(12, 5) }
+    expect(reachStep(r, true, at(5), at(12, 50)).away).toBe(at(0)) // 50 s after the full wake: not back yet
+    // A minute after the full wake, its power log read before that minute ran: not back (a DarkWake may have come since).
+    expect(reachStep(r, true, at(5), at(13, 1)).away).toBe(at(0))
+    const dark = { ...r, power: powerEvents(`${log}\n${pm(at(12), 'Wake', 'Wake')}\n${pm(at(12, 50), 'DarkWake', 'DarkWake due to Maintenance')}`, r.away!), powerAt: at(13, 1) }
+    expect(reachStep(dark, true, at(5), at(13, 2)).away).toBe(at(0))
+    r = reachStep({ ...r, powerAt: at(13, 1) }, true, at(5), at(13, 2))
+    expect(r.away).toBeUndefined()
+    expect(r.gap).toMatchObject({ from: at(0), to: at(12), brief: 1 })
+    const [i] = diagnose([agent('1', { machine: 'b', startedAt: at(-5) })], [host, { ...remote, live: 1, reach: r }], noLimit, NOW)
+    expect(i).toMatchObject({ cause: 'unreachable', label: 'host-b' })
+    expect(i!.evidence[0]).toContain('(12 min); 1 brief wake ignored; its power log: Sleep at')
+    expect(i!.evidence[0]).toContain('DarkWakes ignored (45 s)')
+    // Nothing read shows sleep: out of reach, said with the gap, never sleep.
+    const [u] = diagnose([agent('1', { machine: 'b', startedAt: at(-5) })], [host, { ...remote, live: 1, reach: { gap: { ...r.gap!, brief: 0, power: [] } } }], noLimit, NOW)
+    expect(u!.evidence[0]).toMatch(/\(12 min\); nothing read shows the machine slept$/)
   })
 })

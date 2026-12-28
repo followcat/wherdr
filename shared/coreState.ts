@@ -1,12 +1,13 @@
 import { rowGroup, type Row } from './spaces'
 import type { CoreTerminal } from './coreInventory'
-import { type CoreDocs, SPACE_LABEL, TAB_LABEL, WHERDR_TAB_LABEL, rootTerminals, SEEN_LABEL } from './coreLayout'
+import { type CoreDocs, SPACE_LABEL, TAB_LABEL, WHERDR_TAB_LABEL, WHERDR_FOLDER_LABEL, rootTerminals, SEEN_LABEL } from './coreLayout'
 import { addressOnly, coreActivity, coreTitle, coreUnread, lostToRestart, ownTitle } from './coreInventory'
 import type { HerdrState, MachineInfo, Pane } from './types'
 import { cleanTitle, maskCreds } from './paneTitle'
 import { LABEL, waitOf } from './pm/run'
 import { CODEX_UPDATED_LABEL, codexInstalling } from './codexLaunch'
 import { canonicalCmdAgent, cmdProgramFromArgv } from './cmdAliases'
+import { copilotArgvIndex } from './agentKind'
 
 // keeps_running_after_logout / logout_linger_user: herdr-core 0.1.21+, false when
 // systemd stops the user's programs at logout (no linger); absent elsewhere.
@@ -31,10 +32,10 @@ const key = (value: string) => Array.from(new TextEncoder().encode(value), b => 
 // A machine's key, from its name: a renamed machine gets a new one (coreRenameMachine
 // moves what was kept under the old one).
 export const machineKey = key
-const KNOWN_AGENTS = ['claude', 'codex', 'omp', 'pi', 'devin', 'opencode', 'gemini', 'aider', 'agy', 'cline', 'hermes']
+const KNOWN_AGENTS = ['claude', 'codex', 'omp', 'pi', 'devin', 'opencode', 'kilo', 'gemini', 'qwen', 'aider', 'agy', 'cline', 'hermes', 'copilot']
 const baseName = (c: string | null | undefined) => c?.split('/').pop() || undefined
 const canonical = (s: string) => s.replace(/^claude-code$/, 'claude').replace(/^gemini-cli$/, 'gemini')
-  .replace(/^antigravity(?:-cli)?$/, 'agy')
+  .replace(/^antigravity(?:-cli)?$/, 'agy').replace(/^\.kilo$/, 'kilo')
 // Core's agent field is an opaque kind, not an argv path: known aliases are
 // normalized, an unknown "custom/tool" stays exactly as declared.
 const canonicalAgent = (c: string | null | undefined) => (c ? canonicalCmdAgent(c) ?? canonical(c) : undefined)
@@ -95,24 +96,28 @@ export function coreState(terminals: CoreTerminal[], machines: CoreMachine[], do
       : held.get(`${machineName}/${local}`)
     const space = placed ? docs[machineName]?.spaces?.find(s => s.id === placed.space) : undefined
     const docTab = space?.tabs?.find(t => t.id === placed?.tab)
-    const workspace = placed ? `${prefix}s${key(placed.space)}` : `${prefix}w${key(cwd || terminal.address)}`
+    // A wherdr.tab split started in another folder joins its source's folder workspace.
+    const group = (!placed && terminal.labels?.[WHERDR_TAB_LABEL] && terminal.labels[WHERDR_FOLDER_LABEL]) || cwd
+    const workspace = placed ? `${prefix}s${key(placed.space)}` : `${prefix}w${key(group || terminal.address)}`
     const id = key(terminal.address)
     const own = terminal.labels?.[WHERDR_TAB_LABEL]
     const tab = placed?.tab ? `${workspace}:b${key(placed.tab)}` : own ? `${workspace}:g${key(own)}` : `${workspace}:t${id}`
     if (!result.workspaces.some(w => w.id === workspace)) {
-      const folder = space?.folder || cwd
+      const folder = space?.folder || group
       result.workspaces.push({ id: workspace, machine, ...sessionFields, label: maskCreds(space?.name || folder.split('/').filter(Boolean).pop() || 'Terminals'),
         path: folder, number: result.workspaces.length + 1, status: null, worktree: false, ...(placed ? { coreSpace: placed.space } : {}) })
     }
     const activity = coreActivity(terminal)
     const commands = [terminal.template, terminal.status?.app, ...(terminal.foreground?.argv ?? []), ...(terminal.argv ?? [])]
+    // A `copilot` word in argv is Copilot CLI only as its program (`gh copilot` is not).
+    const copilotArgv = copilotArgvIndex(terminal.foreground?.argv) >= 0 || copilotArgvIndex(terminal.argv) >= 0
     // Codex exited after updating itself: a shell now, kept for its restart card.
     const updated = Boolean(terminal.labels?.[CODEX_UPDATED_LABEL]) && !terminal.agent
     const agent = updated ? 'codex'
       : canonicalAgent(terminal.agent)
         ?? declaredAgent(terminal.template) ?? declaredAgent(terminal.status?.app)
         ?? cmdProgramFromArgv(terminal.foreground?.argv) ?? cmdProgramFromArgv(terminal.argv)
-        ?? (commands.map(commandAgent).find(c => c && KNOWN_AGENTS.includes(c)) ?? null)
+        ?? (commands.map(commandAgent).find(c => c && KNOWN_AGENTS.includes(c) && (c !== 'copilot' || copilotArgv)) ?? null)
     if (!result.tabs!.some(t => t.id === tab)) {
       result.tabs!.push({ id: tab, workspace, machine, ...sessionFields, label: maskCreds(docTab?.name || coreTitle(terminal)), ...(docTab?.name ? { docName: true as const } : {}), number: result.tabs!.length + 1, layout: null })
       if (docTab) order.set(tab, space!.tabs!.indexOf(docTab))

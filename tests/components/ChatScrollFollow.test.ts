@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import { nextTick } from 'vue'
 import ChatView from '~/components/ChatView.vue'
-import { herdrState } from '~/composables/useHerdr'
+import { desk, herdrState } from '~/composables/useHerdr'
 import { clearKeptChats } from '~/utils/chatKeep'
 import type { ChatItem, Pane } from '#shared/types'
 
@@ -45,7 +45,10 @@ describe('conversation follows the end only from the bottom', () => {
       props: { pane, localQueued: [] },
       attachTo: document.body,
       // A finished turn shows its Copy reply button (UTooltip).
-      global: { stubs: { UTooltip: { template: '<slot />' } } },
+      global: { stubs: {
+        UTooltip: { template: '<slot />' },
+        UDropdownMenu: { props: ['open'], template: '<div class="code-menu" :data-open="String(open)"><slot /></div>' },
+      } },
     })
     await expect.poll(() => w.find('.chat').text()).toContain('three steps')
     const box = w.find('.chat')
@@ -291,5 +294,26 @@ describe('conversation follows the end only from the bottom', () => {
     } finally {
       globalThis.requestAnimationFrame = origRaf
     }
+  })
+
+  it('keeps a path menu open while the conversation follows the end, and closes it on the reader\'s scroll', async () => {
+    // A computer (dropdown, not a sheet), and a reply with a path chip.
+    desk.value = true
+    items.push({ role: 'assistant', text: 'See `src/build.ts`.', ts: '2026-01-01T00:00:02Z' })
+    const { w, g, grow, scrollTo } = await mount()
+    try {
+      const menuOpen = () => w.find('.code-menu').attributes('data-open')
+      await w.find('.md-path').trigger('click')
+      expect(menuOpen()).toBe('true')
+      // The agent writes: the list grows and the view follows the end by itself
+      // (within the click's gesture window).
+      await grow()
+      await scrollTo(bottom(g))
+      expect(g.top).toBe(bottom(g))
+      expect(menuOpen()).toBe('true')
+      // The reader's own wheel closes it.
+      await scrollTo(bottom(g) - 100, true)
+      expect(menuOpen()).toBe('false')
+    } finally { w.unmount(); items.pop(); desk.value = false }
   })
 })

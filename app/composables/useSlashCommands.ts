@@ -43,7 +43,8 @@ export function useSlashCommands(pane: () => Pane | undefined) {
     if (e.list && !again && age < (e.list.error ? FAILED_MS : FRESH_MS)) return
     const agent = p.agent
     e.asking = api<SlashList>(`/api/commands?pane=${encodeURIComponent(p.id)}`)
-      .then((l) => { e.list = l }, () => { if (!e.list || e.list.error) e.list = { agent, commands: [], error: 'unavailable' } })
+      // A refresh that fails keeps the list that worked, never another agent's (the pane switched from Claude to pi).
+      .then((l) => { if (!l.error || !e.list || e.list.error || e.list.agent !== l.agent) e.list = l }, () => { if (!e.list || e.list.error || e.list.agent !== agent) e.list = { agent, commands: [], error: 'unavailable' } })
       .finally(() => { e.at = Date.now(); e.asking = null })
   }
 

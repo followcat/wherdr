@@ -4,13 +4,15 @@
 // first round); an engine action the task entered starts (outside the tick); a done task's agents
 // stop. All of it is read again from the task's state, so a restart loses
 // nothing (shared/pm/advance.ts holds the rules).
+import { opencodeLike } from '../../shared/agentKind'
 import { namedAgents } from './settings'
 import { agentsMissing } from '../../shared/pm/namedAgents'
 import { randomUUID } from 'node:crypto'
-import { DONE_CMD, READ_SEP, appendLine, dueText, parseRead, reviewFile, runFiles, runsNow, signalEvent, signalKept } from '../../shared/pm/advance'
+import { DONE_CMD, READ_SEP, appendLine, dueText, parseRead, reviewFile, runFiles, runsNow, signalEvent, signalKept, type SignalRead } from '../../shared/pm/advance'
 import { landed, onEvent, type PlannedStep } from '../../shared/pm/steps'
 import { followedBranch } from '../../shared/pm/branchName'
-import { LABEL, agentEnv, agentLine, opencodeAllow, duplicateAgents, prefOf, programName, quotaOut, reviewerPlan, runLabels, taskPlan, type LabelledTerminal, type Run, type Task } from '../../shared/pm/run'
+import { LABEL, agentEnv, agentLine, outsideDirs, duplicateAgents, prefOf, programName, quotaOut, reviewerPlan, sameAgent, userPicked, workerFallback, workerPlan, runLabels, startBase, taskPlan, tmpDirs, type LabelledTerminal, type Run, type Task } from '../../shared/pm/run'
+import { taskRun, taskWorker } from '../../shared/pm/attempts'
 import { accountOut } from '../../shared/pm/pace'
 import { codexError } from '../../shared/codexError'
 import { codexLimitReset } from './quotas'
@@ -19,7 +21,9 @@ import { reviewAccount, reviewCap, reviewTurn, reviewerOut, runningReviews } fro
 import { policyIn, readPolicies } from './pacingPolicies'
 import { showIds } from '../../shared/pm/projectKey'
 import { PATH_SETUP, launchFailure, runTerminal } from './coreCreate'
-import { WRITE_SCRIPT, contextFolders, exec, linkSkills, oneStart, prepareTmp, runOn, saveSession, unconfirmed, workspaceFiles, type PmLaunchDeps } from './pmLaunch'
+import { WRITE_SCRIPT, contextFolders, exec, linkSkills, oneStart, prepareGemini, prepareTmp, runOn, saveSession, startTask, unconfirmed, workspaceFiles, type PmLaunchDeps } from './pmLaunch'
+import { handoverText } from '../../shared/pm/stop'
+import { holdSwitch } from './pmSwitch'
 import { bindOpencodeTerminal, newOpencodeAccess, trackOpencodeSession } from './opencodeApi'
 import { contextSection } from '../../shared/pm/context'
 import { HerdrError } from './herdr'
@@ -31,16 +35,19 @@ import { isPublic, leakText, scanDiff } from '../../shared/pm/visibility'
 import type { Project } from '../../shared/pm/project'
 import { agentBack, retriesAction, wasReleased } from '../../shared/pm/release'
 import { reviveWorker } from './pmRelease'
-import { readAccounts, recordGone, type CoreList } from './pmIncidents'
+import { heldRuns, noteReach, readAccounts, readPower, recordGone, type CoreList } from './pmIncidents'
 import type { Incident } from '../../shared/pm/incident'
 import { interruptTask } from './pmRecovery'
 import { killTerminal } from './pmProcs'
 import { noteTaskError } from './pmSentinel'
 import { loginRestartText } from '../../shared/pm/recovery'
 import { isBlockedOn } from '../../shared/pm/park'
+import { isReadHold } from '../../shared/pm/sentinel'
+import { isNoChange, noChangeCmd, noChangeText, parseNoChange, skippedByNoChange, type NoChangeClaim } from '../../shared/pm/noChange'
 import { isNeedsHuman } from '../../shared/pm/needsHuman'
 import { needsHumanReport } from './pmNeedsHuman'
 import { blockedOn } from './pmPark'
+import { movingNow } from '../../shared/pm/move'
 
 // The task's commit, its diff size since the branch started, the worker's note, the verdict file,
 // its branch, then its own commits (no merges) and files per line count since its fork from the base ($5), the report file before this round, then the uncommitted changes.
@@ -59,6 +66,24 @@ git -C "$wt" log --no-merges --format='%at %s' \${m:+"$m..HEAD"} 2>/dev/null | c
 git -C "$wt" diff --numstat \${m:+"$m"} HEAD 2>/dev/null; echo "$sep"
 cat "$6" 2>/dev/null; echo; echo "$sep"
 git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null; :`
+// The commits the worker's branch has over its base ($3): its worktree's HEAD, the task's branch ($2) and the one a report would follow ($4),
+// here and on origin as it is now, less one base: origin's $3 (none set: its default branch); the local $3 when origin has none;
+// with no origin and no base, the branch's start. Fails when origin cannot be read or no base is known.
+export const AHEAD_SCRIPT = `cd "$1" || exit 1
+export GIT_TERMINAL_PROMPT=0
+ref() { git rev-parse -q --verify "$1^{commit}"; }
+tips=$(for b in "$2" "$4"; do [ -z "$b" ] || ref "refs/heads/$b"; done)
+base=
+if git remote get-url origin >/dev/null 2>&1; then
+  seen=$(git ls-remote origin HEAD "refs/heads/$3" "refs/heads/$2" "refs/heads/$4" 2>/dev/null) || exit 1
+  at() { printf '%s\\n' "$seen" | awk -v r="$1" '$2 == r { print $1; exit }'; }
+  if [ -n "$3" ]; then base=$(at "refs/heads/$3"); else base=$(at HEAD); fi
+  tips="$tips $(at "refs/heads/$2") $(at "refs/heads/$4")"
+  for c in $base $tips; do git cat-file -e "$c^{commit}" 2>/dev/null || git fetch -q origin "$c" 2>/dev/null || exit 1; done
+elif [ -z "$3" ]; then base=$(git config "branch.$2.wherdrstart"); fi
+[ -n "$base" ] || [ -z "$3" ] || base=$(ref "refs/heads/$3")
+[ -n "$base" ] || exit 1
+git rev-list --count HEAD $tips --not $base`
 // The task moves to the branch its worker pushed: its start point (and takeover tip) goes with it.
 const FOLLOW_SCRIPT = `for k in wherdrstart wherdrtaken; do s=$(git -C "$1" config "branch.$2.$k") && git -C "$1" config "branch.$3.$k" "$s"; done; exit 0`
 
@@ -70,14 +95,12 @@ async function context(deps: PmLaunchDeps, id: string): Promise<Ctx | null> {
   const t = p ? await deps.store.workflow(p.key) : null
   if (!task?.step?.started || !p || !t) return null
   // The worker's machine (its reviewer runs there too); no worker yet: the project's.
-  const worker = latest(await deps.store.runs(), id, 'worker')
+  const worker = taskWorker(await deps.store.runs(), task)
   let on: string | undefined
   try { on = runOn(deps, worker ?? p) } catch { return null }
   return { task, p, on, t, plan: taskPlan(t, task, p) }
 }
 
-const latest = (runs: Run[], task: string, role: Run['role']) =>
-  runs.filter(r => r.task === task && r.role === role).sort((a, b) => b.startedAt - a.startedAt)[0]
 const clearSignal = (deps: PmLaunchDeps, terminal: string) =>
   deps.call('terminal.label', { terminal, labels: { [LABEL.report]: '' } }, 8000).catch(() => {})
 // Reviewer accounts a Codex reviewer's screen showed out ("You've hit your usage
@@ -122,38 +145,52 @@ export async function advanceTick(deps: PmLaunchDeps, now = Date.now()) {
   const list = await deps.call<CoreList>('terminal.list', { all: true, labels: { [LABEL.install]: await store.install() } }, 8000)
   const { terminals } = list
   const alive = (r?: Run) => (r?.terminal && r.state !== 'ended' ? terminals.find(x => x.address === r.terminal && x.state !== 'finished') : undefined)
+  // Machines out of reach and back (WHR-863): a DarkWake in a Mac's power log keeps it away.
+  noteReach(list, now)
+  await readPower(deps, now).catch(() => {})
   await endDuplicates(deps, terminals).catch(() => {})
   // An agent killed, crashed or gone with its machine while wherdr runs: an incident (an agent that exited with 0 ended on its own).
-  const gone = (await store.runs()).filter(r => r.terminal && r.state !== 'ended' && !alive(r) && terminals.find(x => x.address === r.terminal)?.exit_code !== 0)
+  const lost = (await store.runs()).filter(r => r.terminal && r.state !== 'ended' && !alive(r) && terminals.find(x => x.address === r.terminal)?.exit_code !== 0)
+  // A terminal not listed but the agent still there (WHR-863): no incident, its agent left alone this tick.
+  const held = lost.length ? await heldRuns(deps, lost, list).catch(() => new Set<string>()) : new Set<string>()
+  const gone = lost.filter(r => !held.has(r.id))
   const why = gone.length ? await recordGone(deps, gone, list, now).catch(() => new Map<string, Incident>()) : new Map<string, Incident>()
+  await endGoneBeside(deps, terminals, alive, held).catch(() => {})
+  const moving = new Set((await store.tasks()).filter(movingNow).map(t => t.id))
   for (const run of await store.runs()) {
+    // A task on the move: its agent's report stays where it is, read once the move is over (pmMove.ts carries it along).
+    if (moving.has(run.task)) continue
     const said = alive(run)?.labels?.[LABEL.report]
     // Blocked on another task or repository: parked (park.ts), its signal cleared once handled.
     if (isBlockedOn(said)) { if (await blockedOn(deps, run, said!, now).then(() => true, () => false)) await clearSignal(deps, run.terminal!); continue }
     if (isNeedsHuman(said)) { if (await needsHumanReport(deps, run, said!, now).then(() => true, () => false)) await clearSignal(deps, run.terminal!); continue }
-    if (said !== 'done') continue
+    if (said !== 'done' && !isNoChange(said)) continue
     // Cleared once handled; a failure leaves it for the next tick.
-    if (await signal(deps, run, now).then(() => true, () => false)) await clearSignal(deps, run.terminal!)
+    if (await signal(deps, run, now, said === 'done' ? undefined : said).then(() => true, () => false)) await clearSignal(deps, run.terminal!)
   }
   const limited = await readLimits(deps, alive, now).catch(() => new Set<string>())
   // One task's error is logged on it, once, and never stops the others' pass.
-  for (const task of await store.tasks()) await advance(deps, task.id, alive, why, limited).catch(e => noteTaskError(store, task.id, e))
+  for (const task of await store.tasks()) await advance(deps, task.id, alive, why, limited, held).catch(e => noteTaskError(store, task.id, e))
 }
 
-// A run said it is done: the engine's event for the current step.
-async function signal(deps: PmLaunchDeps, run: Run, now: number) {
+// A run said it is done, or that nothing needs to change (noChange: its label): the engine's event for the current step.
+async function signal(deps: PmLaunchDeps, run: Run, now: number, noChange?: string) {
   const c = await context(deps, run.task)
   // Stopped: its agent's report moves nothing (it is taken up again by the user or the coordinator).
   if (!c || c.task.step!.done || c.task.stopped) return
+  if (movingNow(c.task)) throw new Error('it is moving') // its report is kept for after the move
   const step = c.plan[c.task.step!.at]
-  const files = runFiles(latest(await deps.store.runs(), run.task, 'worker')?.instructions ?? run.instructions)
+  const files = runFiles(taskWorker(await deps.store.runs(), c.task)?.instructions ?? run.instructions)
   const sep = `${READ_SEP}-${randomUUID()}`
   const r = await exec(deps, c.on, SIGNAL_READ_SCRIPT, [run.worktree, run.branch, files.note, files.verdict, c.task.base ?? '', files.before, sep])
   const read = parseRead(r.out, sep)
   // The worker rewrote its report file: the earlier rounds go back on top.
   if (read.rewrote && run.role === 'worker') await exec(deps, c.on, 'printf \'%s\\n\' "$2" > "$1"', [files.note, read.whole!])
-  const ev = signalEvent(step, run.role, read)
-  const moved = ev && 'kind' in ev && ev.kind === 'report' ? followedBranch(run.branch, read, c.task.branchStart ?? `task/${c.task.id}`) : undefined
+  const tell = (text: string) => deps.call('terminal.send', { terminal: run.terminal, text: showIds([c.p], text) }, 30000)
+  const claim = noChange === undefined ? undefined : await noChangeClaim(deps, c, run, read, noChange)
+  if (claim && 'refused' in claim) return void await Promise.all([tell(claim.refused), deps.store.logTask(c.task, 'engine', `${step?.id ?? 'step'}: ${claim.refused}`)])
+  const ev = signalEvent(step, run.role, read, claim)
+  const moved = !claim && ev && 'kind' in ev && ev.kind === 'report' ? workerBranch(c, run, read) : undefined
   if (moved) await follow(deps, c, run, moved)
   // The worker reports the work the engine handed it (a catch-up, red CI): the step's Your turn, if any, comes back.
   const work = c.task.step!.agent
@@ -165,7 +202,6 @@ async function signal(deps: PmLaunchDeps, run: Run, now: number) {
     return
   }
   if (!ev) return
-  const tell = (text: string) => deps.call('terminal.send', { terminal: run.terminal, text: showIds([c.p], text) }, 30000)
   if ('fix' in ev) return void await tell(ev.fix)
   // A public repository with no leak check of its own: the engine scans the diff first.
   if (run.role === 'worker' && isPublic(c.p)) {
@@ -176,13 +212,37 @@ async function signal(deps: PmLaunchDeps, run: Run, now: number) {
   const res = onEvent(c.plan, c.task.step!, ev, now)
   // A proof is missing: the agent is told which, the step stays.
   if (res.refused) return void await Promise.all([tell(`${res.refused}\n\nWhen done: ${DONE_CMD}`), deps.store.logTask(c.task, 'engine', `${step!.id}: ${res.refused}`)])
-  const what = ev.kind === 'verdict' ? `verdict, ${ev.findings.length} finding(s)` : 'done'
+  const said = res.state.noChange && noChangeText(res.state.noChange)
+  const skipped = claim ? c.plan.slice(c.task.step!.at + 1).filter(p => p.ends && skippedByNoChange(p)).map(p => p.id) : []
+  const what = ev.kind === 'verdict' ? `verdict, ${ev.findings.length} finding(s)${said && res.state.done ? `; ${said}` : ''}`
+    : said ? `${said}${skipped.length ? ` (skipped: ${skipped.join(', ')})` : ''}` : 'done'
   // Computed from the task read first: one stopped, answered, archived or taken as it is meanwhile is kept.
-  unmoved(await deps.store.updateTask(run.task, x => (sameTurn(x, c.task) ? { ...x, step: res.state, needsHuman: undefined, ...signalKept(x, step!.id, ev, read) } : null), { by: `${run.role} ${run.program} ${run.model}`, text: `${step!.id}: ${what}` }))
+  unmoved(await deps.store.updateTask(run.task, x => {
+    if (!sameTurn(x, c.task)) return null
+    // Nothing to change: its PR is no longer read, so what kept the engine from reading it no longer holds.
+    const unread = res.state.noChange && isReadHold(x.held)
+    return { ...x, ...(unread ? { held: undefined } : {}), step: res.state, needsHuman: undefined, ...signalKept(x, step!.id, ev, read) }
+  }, { by: `${run.role} ${run.program} ${run.model}`, text: `${step!.id}: ${what}` }))
 }
 
-// The task's step, state, stop and run are still those a copy read before its awaits.
-const sameTurn = (fresh: Task, read: Task) => JSON.stringify(fresh.step) === JSON.stringify(read.step)
+// The other branch a worker's report moves its task to: the one its note names, else the one it checked out.
+const workerBranch = (c: Ctx, run: Run, read: SignalRead) => followedBranch(run.branch, read, c.task.branchStart ?? `task/${c.task.id}`)
+
+// What a worker's "nothing to change" claims, with what its branch says; refused when it gives no reason
+// or its task is not at a step it reports on. The step's own rules are the step engine's (noChangeRefusal).
+async function noChangeClaim(deps: PmLaunchDeps, c: Ctx, run: Run, read: SignalRead, label: string): Promise<NoChangeClaim | { refused: string }> {
+  const step = c.plan[c.task.step!.at]
+  if (run.role !== 'worker' || step?.holder !== 'worker' || step.ends !== 'report') return { refused: `Refused: only a worker's own step ends with nothing to change, and the task is at step "${step?.id ?? '?'}".` }
+  const reason = parseNoChange(label)
+  if (!reason) return { refused: `Refused: say why nothing needs to change, in one sentence: ${noChangeCmd()}` }
+  if (!step.allowNoChange) return { reason }
+  const r = await exec(deps, c.on, AHEAD_SCRIPT, [run.worktree, run.branch, startBase(c.t, c.task, c.p).base ?? '', workerBranch(c, run, read) ?? ''])
+  const ahead = r.code === 0 && /^\d+$/.test(r.out) ? Number(r.out) : undefined
+  return { reason, ...(ahead !== undefined ? { ahead } : {}) }
+}
+
+// The task's step, state, stop and run are still those a copy read before its awaits; not on the move since.
+const sameTurn = (fresh: Task, read: Task) => !movingNow(fresh) && JSON.stringify(fresh.step) === JSON.stringify(read.step)
   && fresh.state === read.state && fresh.stopped?.at === read.stopped?.at && fresh.run === read.run
 // Not written (the task moved meanwhile): the signal stays for the next pass, which reads the task again.
 const unmoved = (saved: Task | null) => { if (!saved) throw new Error('the task changed while its signal was read') }
@@ -213,10 +273,23 @@ async function endDuplicates(deps: PmLaunchDeps, terminals: LabelledTerminal[]) 
   }
 }
 
+// A second one whose agent is gone while the task's own still has its run: its run ends first, so that it is never taken up again (attempts.ts).
+// One that exited with 0 ended on its own (exit), as an incident counts it; one line each in the task's log, as endDuplicates.
+async function endGoneBeside({ store }: PmLaunchDeps, terminals: CoreList['terminals'], alive: (r?: Run) => LabelledTerminal | undefined, held: Set<string>) {
+  const live = (await store.runs()).filter(r => r.state !== 'ended')
+  for (const r of live.filter(r => r.terminal && !alive(r) && !held.has(r.id))) {
+    const task = await store.task(r.task), keep = task && taskRun(live, task, r.role)
+    if (!task || !keep || keep === r) continue
+    const exited = terminals.find(x => x.address === r.terminal)?.exit_code === 0
+    await store.saveRun({ ...r, state: 'ended', endedBy: exited ? 'exit' : 'lost' })
+    await store.logTask(task, 'engine', `ended a second ${r.role} (run ${r.id}): its agent ${exited ? 'exited' : 'is gone'}, run ${keep.id} has the task`)
+  }
+}
+
 // The task's current step, carried on: its action run, its holder told, or its agents stopped.
-async function advance(deps: PmLaunchDeps, id: string, alive: (r?: Run) => LabelledTerminal | undefined, why = new Map<string, Incident>(), limited = new Set<string>()) {
+async function advance(deps: PmLaunchDeps, id: string, alive: (r?: Run) => LabelledTerminal | undefined, why = new Map<string, Incident>(), limited = new Set<string>(), held = new Set<string>()) {
   const c = await context(deps, id)
-  if (!c) return
+  if (!c || movingNow(c.task)) return // its workflow waits for the move to end
   const { task, plan } = c, s = task.step!
   const runs = await deps.store.runs()
   if (s.done) {
@@ -238,7 +311,7 @@ async function advance(deps: PmLaunchDeps, id: string, alive: (r?: Run) => Label
   // The review agent hit its account limit during the review (it ended on it, or
   // sits idle on Codex's usage-limit message): with a fallback set, the fallback
   // takes the review over from the start, at once.
-  const rv = latest(runs, id, 'reviewer'), main = reviewerPlan(c.t, task, undefined, await namedAgents())
+  const rv = taskRun(runs, task, 'reviewer'), main = reviewerPlan(c.t, task, undefined, await namedAgents())
   const hit = rv && (limited.has(rv.id) || (!alive(rv) && why.get(rv.id)?.cause === 'limit'))
   if (plan[s.at]?.holder === 'reviewer' && s.told === s.since && rv && rv.state !== 'ended' && hit
     && prefOf(c.t, task, 'reviewFallbackAgent') && 'program' in main && main.program === rv.program && main.model === rv.model) {
@@ -248,11 +321,21 @@ async function advance(deps: PmLaunchDeps, id: string, alive: (r?: Run) => Label
     const out = outOnScreen(q, rv.program, rv.machine, now) ?? accountOut(q, rv.program, rv.machine, now) ?? `${programName(rv.program)} hit its account limit during the review`
     return oneStart(id, 'reviewer', () => reviewer(deps, c, again.text, false, out)).catch(busy)
   }
+  // The worker hit its usage limit at its step (its pane shows it, or it ended on
+  // it): with a fallback set, once per step, the fallback takes the step over.
+  const wk = taskWorker(runs, task)
+  if (plan[s.at]?.holder === 'worker' && wk && wk.state !== 'ended' && task.fellBack !== s.since && !userPicked(task) && !task.stopped && !held.has(wk.id)
+    && (!!deps.panes?.().find(x => x.coreAddress === wk.terminal)?.usageLimit || (!alive(wk) && why.get(wk.id)?.cause === 'limit'))) {
+    const named = await namedAgents(), fb = workerFallback(c.t, task, named), cur = workerPlan(c.t, task, named)
+    if (fb && 'program' in fb && 'program' in cur && sameAgent(cur, wk) && !sameAgent(fb, wk)) return void await fallBack(deps, c, wk, !!alive(wk))
+  }
   const due = dueText(plan, s)
   if (!due) return
+  const worker = taskWorker(runs, task)
+  // Its agent held this tick (terminal not listed, the agent still there): neither told, ended nor started again.
+  if (held.has((due.holder === 'reviewer' ? rv : worker)?.id ?? '')) return
   const told = { ...s, told: s.since }
   if (due.holder === 'reviewer') return oneStart(id, 'reviewer', () => reviewer(deps, c, due.text, alive(rv) && rv)).catch(busy)
-  const worker = latest(runs, id, 'worker')
   // The report file is kept, a copy of it too, before the worker is told or revived:
   // this round's section, added at its end, alone gives this step's proofs (parseRead).
   const files = runFiles(worker?.instructions ?? '')
@@ -279,12 +362,44 @@ async function advance(deps: PmLaunchDeps, id: string, alive: (r?: Run) => Label
   await deps.store.logTask({ ...ws.task, step: told, run: worker!.id }, 'engine', `${plan[s.at]!.id}: sent to the worker`)
 }
 
+// The worker on its usage limit ends; its fallback starts in the same worktree,
+// told the earlier agent's work is there (pmLaunch.ts picks it by task.fellBack).
+// Held against the user's Continue with… (pmSwitch.ts): theirs, running, wins.
+async function fallBack(deps: PmLaunchDeps, { task, plan }: Ctx, wk: Run, live: boolean) {
+  const release = holdSwitch(task.id, 'the engine starts the fallback worker')
+  if (!release) return
+  try {
+    const s = task.step!, why = `${programName(wk.program)} hit its usage limit`, step = plan[s.at]!.id
+    // Read again once held: the user's pick, a stop or the switch meanwhile leaves it be.
+    const now = await deps.store.task(task.id)
+    if (!now || now.step?.since !== s.since || now.fellBack === s.since || userPicked(now) || now.stopped || (await deps.store.runs()).find(r => r.id === wk.id)?.state === 'ended') return
+    // The limited worker keeps the step until its terminal is confirmed ended: on a failed kill the fallback waits (tried again next tick).
+    const err = live ? await killTerminal(deps, wk.terminal!).then(() => '', (e: Error) => e.message || 'no answer') : ''
+    // The kill can take a while: a stop, the user's pick or another step saved meanwhile wins (written on the task as it is now).
+    const still = (x: Task) => !x.stopped && !userPicked(x) && x.step?.since === s.since && x.fellBack !== s.since
+    if (err) {
+      const text = `${step}: ${why}: the fallback worker waits, the limited worker's terminal could not be ended (${err})`
+      await deps.store.updateTask(task.id, x => (still(x) && x.log?.at(-1)?.text !== text ? x : null), { by: 'engine', text })
+      return
+    }
+    await deps.store.saveRun({ ...wk, state: 'ended', endedBy: 'stopped' })
+    const noted = await deps.store.updateTask(task.id, x => (still(x) ? { ...x, fellBack: s.since } : null), { by: 'engine', text: `${step}: ${why} (${wk.program} ${wk.model}): the fallback worker takes the step over in the same worktree` })
+    if (!noted) return
+    const handover = handoverText({ ...noted, stopped: { by: 'the engine', why, at: Date.now() } }, plan, wk.branch, wk)
+    const started = await startTask(deps, task.id, { handover, revive: true }).catch((e: Error) => e)
+    // The handover gives the step's text: not sent again.
+    if (!(started instanceof Error) && started.state === 'working' && started.step) return void await deps.store.saveTask({ ...started, step: { ...started.step, told: started.step.since } })
+    // Not started (its machine out of reach…): it waits like any failed start, and its next start picks its agent again.
+    await deps.store.updateTask(task.id, x => ({ ...x, fellBack: undefined, ...(started instanceof Error && !x.stopped ? { state: 'waiting' as const, waitKind: undefined, waiting: `could not start the fallback worker: ${started.message}` } : {}) }))
+  } finally { release() }
+}
+
 // The reviewer's turn: its file written, then the running reviewer told, or a
 // new one started in the worker's worktree (another model, pinned).
 // out: the review agent is known to be out of quota (it hit its limit during the review).
 async function reviewer(deps: PmLaunchDeps, { task, p, t, on }: Ctx, text: string, live: Run | undefined | false, out?: string) {
   const { store } = deps
-  const worker = latest(await store.runs(), task.id, 'worker')
+  const worker = taskWorker(await store.runs(), task)
   const named = await namedAgents()
   const main = reviewerPlan(t, task, undefined, named), now = Date.now(), q = await readAccounts(deps)
   let handover = !!out
@@ -339,8 +454,9 @@ async function reviewer(deps: PmLaunchDeps, { task, p, t, on }: Ctx, text: strin
     await deps.call('terminal.send', { terminal: live.terminal, text: `Review again: read ${files.review} and follow it.` }, 30000)
     return void await store.logTask({ ...task, step: told, run: live.id }, 'engine', 'review: sent to the reviewer')
   }
-  const tmpWhy = await prepareTmp(deps, on, worker.worktree)
-  if (tmpWhy) return void await waitFor(deps, task.id, `The reviewer was not started: ${tmpWhy}`)
+  const tmp = await prepareTmp(deps, on, worker.worktree)
+  if (tmp.why) return void await waitFor(deps, task.id, `The reviewer was not started: ${tmp.why}`)
+  if (tmp.note) task = await store.logTask(task, 'engine', tmp.note)
   // Skills added at the workspace's root since the worker started are linked too (the worker's start logged them).
   const skills = await linkSkills(deps, store, on, p, worker.machine, worker.worktree)
   if (skills.includes('could not')) task = await store.logTask(task, 'engine', skills)
@@ -348,19 +464,24 @@ async function reviewer(deps: PmLaunchDeps, { task, p, t, on }: Ctx, text: strin
   let run: Run = { id: randomUUID().replace(/-/g, '').slice(0, 12), task: task.id, role: 'reviewer', ...who, machine: worker.machine, worktree: worker.worktree, branch: worker.branch, instructions: files.review, attempt: 1, state: 'starting', startedAt: Date.now(), ...(ctx.folders.length ? { context: ctx.folders } : {}) }
   // The receipt first: an unconfirmed start is found again by its labels, never started twice.
   await store.saveRun(run)
-  const again = wasReleased(latest(await store.runs(), task.id, 'reviewer')) ? ' again in its worktree' : ''
+  const again = wasReleased(taskRun(await store.runs(), task, 'reviewer')) ? ' again in its worktree' : ''
   // Restarted after a login incident: told once to go on, in its first message.
   const said = task.recovery?.say ? loginRestartText('reviewer') : undefined
   await store.logTask({ ...task, step: told, run: run.id, ...(said ? { recovery: { ...task.recovery!, say: undefined } } : {}) }, 'engine',
     (switched ? `review: ${switched}, reviewed by ${plan.program} ${plan.model}` : `review: started the reviewer${again} (${plan.program} ${plan.model})`) + (said ? `; told it: ${said}` : ''))
   let address: string
-  const dirs = ctx.folders.map(f => f.dir)
+  const dirs = [...ctx.folders.map(f => f.dir), ...tmpDirs(plan.program, tmp.link)]
   // OpenCode: its local API on a port of its own, with a password of its own (opencodeApi.ts).
-  const oc = plan.program === 'opencode' ? newOpencodeAccess(run.id) : undefined
+  const oc = opencodeLike(plan.program) ? newOpencodeAccess(run.id) : undefined
+  const gem = plan.program === 'gemini' ? await prepareGemini(deps, on, worker.worktree, outsideDirs(files.review, dirs)) : {}
+  if (gem.why) {
+    await store.saveRun({ ...run, state: 'ended', endedBy: 'exit' })
+    return void await waitFor(deps, task.id, `The reviewer was not started: ${gem.why}`)
+  }
   try {
     address = await runTerminal(deps.call, {
       cwd: worker.worktree, ...(on ? { on } : {}), no_parent: true, wait: false,
-      env: { ...agentEnv(worker.worktree, oc && { password: oc.password, allow: opencodeAllow(files.review, dirs) }), ...await deps.proxyEnv?.(worker.machine) },
+      env: { ...agentEnv(worker.worktree, tmp.tmp, oc && { password: oc.password, kilo: plan.program === 'kilo', allow: outsideDirs(files.review, dirs) }, plan.program), ...await deps.proxyEnv?.(worker.machine) },
       labels: runLabels(await store.install(), run), line: `${PATH_SETUP}; ${agentLine(plan, plan.model, files.review, undefined, said, dirs, oc ? ['--port', String(oc.port)] : [])}`,
     })
   } catch (e) {

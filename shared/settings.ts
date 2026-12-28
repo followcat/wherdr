@@ -27,8 +27,10 @@ export const SYNCED_SETTINGS = [
   'namedAgents',
   // Coordinators section: their order (shared/pm/coordinatorOrder.ts)
   'coordinatorOrder',
+  // '1': a wake starts a stopped coordinator, which stops again after it (stopsWoken in shared/pm/autopilot.ts), read by the server
+  'stopWokenCoordinators',
   // Conversation
-  'typewriterSpeed', 'encryptedText', 'defaultViewMode', 'copyOnSelect',
+  'typewriterSpeed', 'encryptedText', 'defaultViewMode', 'copyOnSelect', 'conversationNotices',
   // Board
   'boardGrouping', 'boardDone', 'boardFolds', 'boardProject',
   // Notes panel: its filter (shared/notes.ts)

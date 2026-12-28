@@ -56,6 +56,12 @@
 
 ### On a phone
 
+- **Action menus**: a row's, tab's or ⋯ menu opens as a sheet from the bottom: its title on the
+  left (with the project's key badge for a project or a coordinator), the close cross at the right,
+  then the actions as full-width rows (icon, label, a chevron when it opens another place, red
+  when it stops or deletes), in blocks under their small group labels. The cross closes it; there
+  is no Cancel row. Every sheet, with a title or not, has that cross at the same place: top right,
+  beside the title's first line.
 - **Compact agent header**: a 44 px bar holds Back, one two-line identity, Terminal and Options.
   The identity shows the pane name, then its square state indicator, state label and agent kind.
   Tap it (always available, even for a lone pane) for the machine/space context and everything
@@ -107,6 +113,14 @@
   links still open separately.
 - **Offline reading** of the last known state and of recently opened conversations. Back in a
   conversation, its latest messages show at once, including one the agent has not taken yet.
+  Opening the app or coming back to it shows that state with a small **Connecting…** if the
+  connection takes more than half a second; it says offline after 5 seconds without one, or at once
+  when the browser has no network; **Retry** then starts a new attempt. Home says **Connecting…** in its
+  header. Meanwhile **Send** keeps the message in the field, marked *Sends once connected*, and sends
+  it once then; tap again, or edit it, to cancel. Offline, or with another agent or another
+  conversation there by then, it stays as a draft. A Codex, Pi, OpenCode, Kilo, Gemini or Command Code pane, whose
+  conversation the server cannot confirm, says *Still connecting: try again in a moment* instead. Answers, Retry, terminal keys, **New**, **New tab**
+  and split handles wait for the live state.
 
 ### On an iPad
 

@@ -157,8 +157,8 @@ async function pushEnd({ arm, outcome }: ResumeEnd) {
 let one: ReturnType<typeof createResumeAtReset> | null = null
 export const resumeAtReset = () => one ??= createResumeAtReset({
   send: async (p, text, id) => {
-    const [{ coreInputDeps, coreSend }, { heldMessages }] = await Promise.all([import('./coreInput'), import('./state')])
-    return coreSend(coreInputDeps(heldMessages), { pane_id: p.id, text, client_id: id, force: true })
+    const [{ coreInputDeps, coreSend }, { heldMessages }, { userWroteTo }, { pmStore }] = await Promise.all([import('./coreInput'), import('./state'), import('./pmFinish'), import('./pmStore')])
+    return coreSend(coreInputDeps(heldMessages), { pane_id: p.id, text, client_id: id, force: true }, { typed: () => userWroteTo(pmStore(), p.coreAddress) })
   },
   quotas: cachedQuotas,
   identity: async (p) => {

@@ -1,0 +1,23 @@
+ ❯ write b                                                                                   16:39 ┃
+                                                                                                   ┃
+ ! Create b.txt · awaiting approval                                                                ┃
+                                                                                                   ┃
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Create file                                                                                      │
+│ ──────────────────────────────────────────────────────────────────────────────────────────────── │
+│ b.txt +2 -0                                                                                      │
+│ /home/user/src/example-org/reporting-service/workspaces/main-dev/project                         │
+│                                                                                                  │
+│ 1 +   one                                                                                        │
+│ 2 +   two                                                                                        │
+│                                                                                                  │
+│ Do you want to create /home/user/src/example-org/reporting-service/workspaces/main-dev/project/  │
+│ b.txt?                                                                                           │
+│                                                                                                  │
+│ ❯ 1. Yes                                                                                         │
+│   2. Yes, and don't ask again for file operations when in this repo                              │
+│   (/home/user/src/example-org/reporting-api)                                                     │
+│   3. No, and tell Copilot what to do differently (Esc to stop)                                   │
+│                                                                                                  │
+│ ↑/↓ to navigate · enter to select · esc to cancel                                                │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯

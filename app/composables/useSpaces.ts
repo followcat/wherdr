@@ -17,7 +17,10 @@ export const newTabSpace = ref<string | null>(null)
 
 // New tab: "+" starts a terminal like the space's current one, no sheet; the
 // sheet opens when there is nothing to copy.
+// Nothing here starts a terminal from what is on screen until it is live (not
+// offline, not while connecting): the cached copy may be out of date.
 export function newTab(workspaceId: string) {
+  if (!liveNow.value) return
   haptic()
   const lead = leadPane(spaceTabs(workspaceId).flatMap(e => e.panes))
   const body = sameTabBody(lead || undefined, [...HERDR_AGENT_KINDS])
@@ -25,6 +28,7 @@ export function newTab(workspaceId: string) {
   newTabChoose(workspaceId)
 }
 async function quickTab(body: Record<string, unknown>) {
+  if (!liveNow.value) return
   const stay = whileHere()
   try {
     const r = await api<{ pane_id: string }>('/api/agents', { ...body, ...newTerminalSize() })
@@ -36,9 +40,9 @@ async function quickTab(body: Record<string, unknown>) {
 // Split right / down: a shell like this pane's (same machine and folder) in the same
 // tab, placed in wherdr's split tree, then the tab view on it. "Split with agent…": the
 // New agent sheet with that machine and folder, placed to the right. None for a pane
-// whose folder is unknown; off offline.
+// whose folder is unknown; off until the screen is live (offline, connecting).
 export const splitAgentPane = ref<Pane | null>(null)
-const splitOff = (p: Pane) => offlineView.value || (p.machine ? machineInfo(p.machine)?.status !== 'online' : false)
+const splitOff = (p: Pane) => !liveNow.value || (p.machine ? machineInfo(p.machine)?.status !== 'online' : false)
 export const canSplit = (p: Pane) => Boolean(sameTabBody(p, [])) && !splitOff(p)
 export function splitItems(p: Pane): MenuItem[] {
   if (!sameTabBody(p, [])) return []
@@ -81,19 +85,21 @@ export function quoteToNewAgent(p: Pane, text: string) {
   splitWithAgent(p)
 }
 export function splitWithAgent(p: Pane) {
+  if (!liveNow.value) return
   haptic()
   splitAgentPane.value = p
   newAgentOpen.value = true
 }
 // New tab with a choice of kind and folder (the sheet).
 export function newTabChoose(workspaceId: string) {
+  if (!liveNow.value) return
   haptic()
   newTabSpace.value = workspaceId
   newAgentOpen.value = true
 }
 
 // Menu entries.
-export const newTabItem = (workspaceId: string): MenuItem => ({ label: t('New tab'), icon: 'i-lucide-plus', run: () => newTab(workspaceId) })
+export const newTabItem = (workspaceId: string): MenuItem => ({ label: t('New tab'), icon: 'i-lucide-plus', disabled: !liveNow.value, run: () => newTab(workspaceId) })
 // Copy the pane's Herdr ID (its machine's, without the wherdr prefix).
 export function copyPaneIdItem(p: Pane): MenuItem {
   const id = herdrPaneId(p.id)
@@ -118,8 +124,8 @@ export function tabItems(tabId: string): MenuItem[] {
   const like = sameTabBody(leadPane(e.panes) || undefined, [...HERDR_AGENT_KINDS])
   const only = e.panes.length === 1 && !e.tab.docName ? e.panes[0] : undefined
   return [
-    ...(like ? [{ label: t('New tab like this one'), icon: 'i-lucide-copy-plus', run: () => { haptic(); quickTab(like) } }] : []),
-    { label: t('New tab…'), icon: 'i-lucide-folder-plus', run: () => newTabChoose(ws) },
+    ...(like ? [{ label: t('New tab like this one'), icon: 'i-lucide-copy-plus', disabled: !liveNow.value, run: () => { haptic(); quickTab(like) } }] : []),
+    { label: t('New tab…'), icon: 'i-lucide-folder-plus', disabled: !liveNow.value, run: () => newTabChoose(ws) },
     { kind: 'separator' },
     ...(only ? [{ label: t('Rename tab'), icon: 'i-lucide-pencil', run: () => { renameAs.value = 'tab'; renameTarget.value = only.id } }] : []),
     { label: t('Close tab'), icon: 'i-lucide-trash-2', danger: true, run: () => closeTerminals('tab', tabId) },

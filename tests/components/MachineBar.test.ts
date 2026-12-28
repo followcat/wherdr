@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import { mockNuxtImport, mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
+import { UApp } from '#components'
 import HomeView from '~/components/HomeView.vue'
 import MachineBarSettings from '~/components/MachineBarSettings.vue'
 import { desk, eventsOpen, herdrState, hostLabel } from '~/composables/useHerdr'
@@ -184,6 +185,121 @@ describe('the machine bar on the home list', () => {
     // No section per machine: the offline one sits on the bottom line.
     expect(w.findAll('.state-group .card')).toHaveLength(3)
     expect(w.findAll('.state-away-item').map(a => a.attributes('data-machine'))).toEqual(['devbox'])
+  })
+
+  it('shows a machine\'s full name, then its state, in the app\'s tooltip, never in a native one', async () => {
+    herdrState.value = { ok: true, workspaces, panes, machines: [machine('', 'acme-lab-alice'), machine('laptop', 'Laptop'), machine('devbox', 'acme-lab-anna', 'offline')] } as never
+    const w = track(await mountSuspended(defineComponent({ render: () => h(UApp, null, () => h(HomeView)) })))
+    const tab = w.get('[data-bar-id="devbox"]')
+    const tip = () => document.querySelector('[data-slot="content"] [data-slot="text"]')?.textContent
+    expect(tab.attributes('title')).toBeUndefined()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await tab.trigger('pointermove', { pointerType: 'touch' })
+      await vi.advanceTimersByTimeAsync(200)
+      expect(tip()).toBeUndefined()
+      await tab.trigger('pointermove', { pointerType: 'mouse' })
+      await vi.advanceTimersByTimeAsync(200)
+      expect(tip()).toBe('acme-lab-anna · offline')
+    }
+    finally { vi.useRealTimers() }
+  })
+
+  describe('the tooltip of a tab', () => {
+    const tip = () => document.querySelector('[data-slot="content"] [data-slot="text"]')?.textContent
+    const mountTabs = async () => {
+      herdrState.value = { ok: true, workspaces, panes, machines: [machine('', 'acme-lab-alice'), machine('devbox', 'acme-lab-anna')] } as never
+      const w = track(await mountSuspended(defineComponent({ render: () => h(UApp, null, () => h(HomeView)) }), { attachTo: document.body }))
+      return { row: w.get<HTMLElement>('.machine-bar').element, tab: w.get<HTMLElement>('[data-bar-id="devbox"]') }
+    }
+    // The tooltip is open while its tab is described by it (its text leaves later).
+    const open = (el: Element) => el.hasAttribute('aria-describedby')
+
+    it('stays when reaching the tab with the keyboard scrolls it into view', async () => {
+      const { row, tab: { element: tab } } = await mountTabs()
+      row.getBoundingClientRect = () => new DOMRect(0, 0, 300, 40)
+      // Out of view: the focus opens the tooltip, then the browser scrolls the row to the tab.
+      tab.getBoundingClientRect = () => new DOMRect(400, 0, 80, 40)
+      tab.focus()
+      await vi.waitFor(() => expect(tip()).toBe('acme-lab-anna · online'))
+      tab.getBoundingClientRect = () => new DOMRect(220, 0, 80, 40)
+      row.dispatchEvent(new Event('scroll'))
+      await nextTick()
+      expect(open(tab)).toBe(true)
+      // Scrolled away by hand: the name goes with its tab.
+      tab.getBoundingClientRect = () => new DOMRect(-90, 0, 80, 40)
+      row.dispatchEvent(new Event('scroll'))
+      await nextTick()
+      expect(open(tab)).toBe(false)
+    })
+
+    it('opens on a keyboard focus after a touch drag the browser took over', async () => {
+      const { tab } = await mountTabs()
+      await tab.trigger('pointerdown', { pointerType: 'touch' })
+      await tab.trigger('pointercancel', { pointerType: 'touch' })
+      tab.element.focus()
+      await vi.waitFor(() => expect(tip()).toBe('acme-lab-anna · online'))
+    })
+
+    it('does not open under a pen held on the tab, only under one that hovers', async () => {
+      const { tab } = await mountTabs()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        await tab.trigger('pointerdown', { pointerType: 'pen' })
+        await tab.trigger('pointermove', { pointerType: 'pen' })
+        await vi.advanceTimersByTimeAsync(200)
+        expect(open(tab.element)).toBe(false)
+        await tab.trigger('pointerup', { pointerType: 'pen' })
+        await tab.trigger('pointerleave', { pointerType: 'pen' })
+        await tab.trigger('pointermove', { pointerType: 'pen' })
+        await vi.advanceTimersByTimeAsync(200)
+        expect(open(tab.element)).toBe(true)
+      }
+      finally { vi.useRealTimers() }
+    })
+  })
+
+  it('shows a machine\'s initials only when its name would be cut, its full name and state in the accessible name', async () => {
+    machineGroups.value = [{ id: '*group:studio', name: 'My-Studio', machines: ['laptop'] }]
+    const named = (status: MachineInfo['status']) => ({ ok: true, workspaces, panes, machines: [machine('', 'acme-lab-alice'), machine('laptop', 'mac-mini'), machine('devbox', 'acme-lab-annie', status)] }) as never
+    herdrState.value = named('offline')
+    const w = await mountHome()
+    const labels = () => w.findAll('.machine-bar-label').map(i => i.text())
+    expect(labels()).toEqual(['All', 'My-Studio', 'ALAL', 'mac-mini', 'ALAN'])
+    const tab = w.get('[data-bar-id="devbox"]')
+    expect(tab.attributes('aria-label')).toBe('acme-lab-annie, offline, 0')
+    expect(w.get('[data-bar-id="laptop"]').attributes('aria-label')).toBe('mac-mini, online, 1')
+    // The cards keep the full name.
+    expect(w.findAll('.state-group .card-origin').map(b => b.text())).toContain('acme-lab-alice')
+    // The same codes once that machine is online, or a tab is hidden.
+    herdrState.value = named('online')
+    machineBarHidden.value = ['']
+    await nextTick()
+    expect(labels()).toEqual(['All', 'My-Studio', 'mac-mini', 'ALAN'])
+    // The picker has room for the full name.
+    machineBarStyle.value = 'picker'
+    machineBarSaved.value = 'devbox'
+    await nextTick()
+    expect(w.get('[data-testid="machine-bar-picker"]').text()).toContain('acme-lab-annie')
+  })
+
+  it('shows the only machine\'s initials when the state lists no machine', async () => {
+    machineGroups.value = [{ id: '*group:studio', name: 'Studio', machines: [''] }]
+    herdrState.value = { ok: true, workspaces: workspaces.slice(0, 2), panes: panes.slice(0, 2) }
+    hostLabel.value = 'acme-lab-alice'
+    const w = await mountHome()
+    expect(w.findAll('.machine-bar-label').map(i => i.text())).toEqual(['All', 'Studio', 'ALA'])
+    expect(w.get('[data-bar-id=""]').attributes('aria-label')).toBe('acme-lab-alice, online, 2')
+    hostLabel.value = ''
+  })
+
+  it('never caps the width of initials, only of names: a code\'s last character can be what differs', async () => {
+    const parts = 'a b c d e f g h i j k l m n o p'.split(' ')
+    herdrState.value = { ok: true, workspaces, panes, machines: [machine('', parts.join('-')), machine('laptop', parts.join('_')), machine('devbox', 'averyveryverylongname')] } as never
+    const w = await mountHome()
+    const labels = w.findAll('.machine-bar-label')
+    expect(labels.map(l => l.text())).toEqual(['All', 'ABCDEFGHIJKLMNOP1', 'ABCDEFGHIJKLMNOP2', 'averyveryverylongname'])
+    expect(labels.map(l => l.classes('code'))).toEqual([false, true, true, false])
   })
 
   it('a tap shows that machine only, and the choice is kept on the device', async () => {
@@ -397,22 +513,18 @@ describe('a tab showing one machine', () => {
     expect(w.find('[data-bar-id="devbox"]').classes()).toContain('offline')
   })
 
-  it('a group\'s menu opens its settings', async () => {
+  it('a machine group\'s menu edits it, All\'s opens the tab settings', async () => {
     machineGroups.value = [{ id: '*group:solo', name: 'Solo', machines: ['laptop'] }]
     machineBarSaved.value = '*group:solo'
     const w = await mountHome()
     await press(w.find('[data-bar-id="*group:solo"]').element)
-    expect(menuState.items.map(i => i.label)).toEqual(['Group settings'])
-    navigate.mockClear()
-    menuState.items[0]!.run!()
-    expect(navigate).toHaveBeenCalledWith({ path: '/settings', query: { section: 'appearance', group: '*group:solo' } })
+    expect(menuState.items.map(i => i.label)).toEqual(['Edit group…', 'Delete group', undefined, 'Tab settings…'])
     menuState.open = false
-    // "All" has no menu.
     await press(w.find('[data-bar-id="*"]').element)
-    expect(menuState.open).toBe(false)
+    expect(menuState.items.map(i => i.label)).toEqual(['Tab settings…'])
   })
 
-  it('Settings › Group settings opens that group\'s editor', async () => {
+  it('Settings › Edit group… opens that group\'s editor', async () => {
     machineGroups.value = [{ id: '*group:solo', name: 'Solo', machines: ['laptop'] }]
     navigate.mockClear()
     const w = track(await mountSuspended(MachineBarSettings, { route: { path: '/settings', query: { section: 'appearance', group: '*group:solo' } } }))

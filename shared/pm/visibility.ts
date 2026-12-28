@@ -79,23 +79,37 @@ const SAFE_HOME = /^(user|username|you|me|name|runner|ubuntu|node|alice|bob|some
 const SAFE_MAIL = /^git@|@example\.(com|org|net)$|noreply|no-reply|@localhost$/i
 const LEAKS: { what: string, re: RegExp, ok?: (m: RegExpExecArray) => boolean }[] = [
   { what: 'home path', re: /(?:\/home\/|\/Users\/|[A-Z]:\\Users\\)([A-Za-z0-9._-]+)/, ok: m => SAFE_HOME.test(m[1]!) || m[1] === '$USER' },
-  { what: 'e-mail address', re: /[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/, ok: m => SAFE_MAIL.test(m[0]) },
+  // {1,64}: an address's longest name; unbounded, a long line without one takes minutes.
+  { what: 'e-mail address', re: /[\w.+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/, ok: m => SAFE_MAIL.test(m[0]) },
   { what: 'token', re: /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{40,}|glpat-[\w-]{20,}|sk-(?:ant-)?[\w-]{20,}|AKIA[0-9A-Z]{16}|xox[abprs]-[\w-]{10,})\b/ },
   { what: 'private key', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
 ]
 export interface Leak { file: string, what: string }
 
+// eslint-disable-next-line no-control-regex
+const noText = (c: string | undefined) => c === undefined || /[\u0000-\u001F\u007F\uFFFD]/.test(c)
+
 // The lines a diff (git diff -U0) adds that look like a leak: one per file and kind.
 export function scanDiff(diff: string): Leak[] {
   const out: Leak[] = []
-  let file = ''
+  let file = '', hunk = false
   for (const line of diff.split('\n')) {
-    if (line.startsWith('+++ ')) { file = line.slice(4).replace(/^b\//, ''); continue }
+    // Within a hunk, a line that starts with "+++ " is one it adds, never a file's header.
+    if (line.startsWith('@@')) hunk = true
+    else if (line.startsWith('diff ')) hunk = false
+    const header = !hunk && line.startsWith('+++ ')
+    if (header) file = line.slice(4).replace(/^b\//, '')
     if (!line.startsWith('+')) continue
+    // A file's name (icon@2x.png) makes up an address by chance, and so do a binary file's bytes: only one
+    // between bytes that are not text there (control bytes, U+FFFD, the line's ends), never one in a sentence.
+    // eslint-disable-next-line no-control-regex
+    const binary = /[\u0000\uFFFD]/.test(line)
     for (const l of LEAKS) {
+      if (header && l.what === 'e-mail address') continue
       const re = new RegExp(l.re.source, 'g')
       for (let m = re.exec(line); m; m = re.exec(line)) {
         if (l.ok?.(m)) continue
+        if (binary && l.what === 'e-mail address' && noText(line[m.index - 1]) && noText(line[m.index + m[0].length])) continue
         if (!out.some(x => x.file === file && x.what === l.what)) out.push({ file, what: l.what })
         break
       }

@@ -14,20 +14,25 @@ export interface MenuItem {
   mono?: boolean
   // Keyboard shortcut (computer dropdown menus), Nuxt UI keys.
   kbds?: string[]
+  // Opens another place (settings, the board): a chevron at the row's end (phone sheet).
+  nav?: boolean
   run?: () => void
 }
 
-export const menuState = reactive<{ open: boolean, items: MenuItem[], title?: string }>({ open: false, items: [] })
-export function openMenu(items: MenuItem[], title?: string) {
+// A project's or coordinator's key badge, shown before the sheet's title.
+export interface MenuBadge { text: string, color?: string }
+export const menuState = reactive<{ open: boolean, items: MenuItem[], title?: string, badge?: MenuBadge }>({ open: false, items: [] })
+export function openMenu(items: MenuItem[], title?: string, badge?: MenuBadge) {
   menuState.items = items
   menuState.title = title
+  menuState.badge = badge
   menuState.open = true
 }
 // Phone: access to Settings from a view's menu (on a computer, the
 // sidebar already offers them). Back returns to that view.
 export function settingsMenuItems(): MenuItem[] {
   if (desk.value) return []
-  return [{ kind: 'separator' }, { label: t('Settings'), icon: 'i-lucide-settings-2', run: () => navigateTo('/settings') }]
+  return [{ kind: 'separator' }, { label: t('Settings'), icon: 'i-lucide-settings-2', nav: true, run: () => navigateTo('/settings') }]
 }
 
 export const newAgentOpen = ref(false)

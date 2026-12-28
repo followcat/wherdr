@@ -9,7 +9,7 @@ import { chatIdentityKey, peekKeptChat } from '~/utils/chatKeep'
 // ChatView's one-at-a-time loader behind it.
 const cache = createChatIntentCache((pane, query, signal) => {
   const startedAt = performance.now()
-  const read = api<ChatResponse>(`/api/chat?${query}`, undefined, withDeadline(signal, CHAT_READ_MS))
+  const read = api<ChatResponse>(`/api/chat?${query}&ahead=1`, undefined, withDeadline(signal, CHAT_READ_MS))
   if (import.meta.dev) read.then(() => console.debug(`[chat] preload request: ${Math.round(performance.now() - startedAt)} ms`), () => {})
   return read
 })
@@ -19,7 +19,7 @@ let watching = false
 // the identity server on a real read). OpenCode is the same: its session
 // is selected only by the foreground process's own cwd and start, not by
 // a speculative tail.
-const allowed = (pane: Pane) => !locked.value && !netDown.value && !offlineView.value
+const allowed = (pane: Pane) => !locked.value && !netDown.value && !offlineView.value && !connecting.value
   && eventsOpen.value && !paneStale(pane) && Boolean(pane.agent) && pane.agent !== 'cmd' && pane.agent !== 'opencode'
 const key = (pane: Pane) => chatIntentKey(pane, herdrState.value.session)
 const keepKey = (pane: Pane) => chatIdentityKey({
@@ -40,7 +40,7 @@ export function useChatIntent() {
     watching = true
     effectScope(true).run(() => {
       // Outlive individual cards so lock/reconnect always invalidates pending reads.
-      watch([locked, netDown, offlineView, eventsOpen, () => herdrState.value.session], () => cache.clear(), { flush: 'sync' })
+      watch([locked, netDown, offlineView, connecting, eventsOpen, () => herdrState.value.session], () => cache.clear(), { flush: 'sync' })
       watch(() => JSON.stringify([herdrState.value.panes.map(key), herdrState.value.machines?.map(m => [m.key, m.status])]), () => cache.clear(), { flush: 'sync' })
     })
   }

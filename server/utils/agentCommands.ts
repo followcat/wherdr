@@ -1,5 +1,5 @@
-// The slash commands and skills an omp, Claude Code, OpenCode or pi terminal really has, asked of
-// the agent itself: which skills it loaded (user and project folders, imported Claude folders,
+// The slash commands and skills an omp, Claude Code, OpenCode, pi, Gemini or Copilot terminal really has,
+// asked of the agent itself (Gemini: read from its files): which skills it loaded (user and project folders, imported Claude folders,
 // plugins), which commands, prompt templates, MCP prompts and built-ins it offers is only known
 // to the agent that runs.
 //  - omp: `omp --mode rpc` answers the `get_available_commands` request;
@@ -7,8 +7,11 @@
 //    request (the listing its SDK reads);
 //  - OpenCode: `opencode serve` started for a moment answers `GET /command` (its commands, MCP
 //    prompts and skills; a TUI without --port listens on nothing, so the running one cannot be asked);
-//  - pi: `pi --mode rpc --no-session --no-extensions --no-mcp` answers the `get_commands` request.
-// None is a model call: no turn, no cost, no conversation file. All four run on the terminal's
+//  - pi: `pi --mode rpc --no-session --no-extensions --no-mcp` answers the `get_commands` request;
+//  - Gemini CLI has no listing to ask: its custom commands are TOML files (~/.gemini/commands and
+//    the folder's .gemini/commands), printed by a shell loop and read here, never run;
+//  - Copilot CLI: `copilot skill list --json` (every skill is a slash command, /<name>).
+// None is a model call: no turn, no cost, no conversation file. All six run on the terminal's
 // machine (machine.exec, so a remote machine answers for itself), in the terminal's folder
 // (its project skills and commands count), with the PATH the machine's terminals have.
 // What the agent keeps to its own screen (omp's /new, /resume, /settings…, Claude's /resume,
@@ -22,6 +25,7 @@ import { USER_PATH_SETUP } from './agentAvailability'
 import { coreShell, machineOfAddress, agentDescendants, processInfo } from './coreTranscripts'
 import { collectPiProc, isPiArgv, parsePiArgs, parsePiEnviron, PI_ENVIRON_SH } from './piTranscripts'
 import { withBuiltins } from './agentBuiltins'
+import { parse as parseToml } from 'smol-toml'
 import { HerdrError } from './herdr'
 import type { ShellExec } from './fsx'
 
@@ -51,6 +55,8 @@ const REQUEST: Record<Agent, string> = {
   claude: `{"type":"control_request","request_id":"${REQUEST_ID}","request":{"subtype":"initialize"}}\n`,
   opencode: '',
   pi: `{"id":"${REQUEST_ID}","type":"get_commands"}\n`,
+  gemini: '',
+  copilot: '',
 }
 
 // The terminal's PATH (the one its agent was found on), mise's shims after it. The terminal's
@@ -81,12 +87,29 @@ OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_SERVER_PASSWORD="$pw" opencode serve --pu
 pid=$!
 url=; i=0
 while [ $i -lt 200 ]; do
+  # Alive read before its output: a server that printed its address, then exited, is still read.
+  alive=1; kill -0 $pid 2>/dev/null || alive=
   url=$(grep -o 'http://[0-9.:]*' "$out" | head -n 1); [ -n "$url" ] && break
-  kill -0 $pid 2>/dev/null || break
+  [ -n "$alive" ] || break
   sleep 0.1; i=$((i+1))
 done
 [ -n "$url" ] && curl -s --max-time 15 -u "opencode:$pw" "$url/command"; echo
 kill $pid 2>/dev/null; rm -f "$out"`,
+  // Each file (under 64 KB, links followed as Gemini does) after a RS line naming its scope and
+  // path; the folder's own only outside the home folder (Gemini skips it there). RS "end" closes.
+  gemini: `${HEAD}command -v gemini >/dev/null 2>&1 || exit 127
+home=$(cd "$HOME" && pwd -P)
+for scope in user project; do
+  if [ $scope = user ]; then d="$home/.gemini/commands"; else [ "$(pwd -P)" = "$home" ] && continue; d="$(pwd -P)/.gemini/commands"; fi
+  [ -d "$d" ] || continue
+  (cd "$d" && find -L . -type f -name '*.toml' -size -64k 2>/dev/null | LC_ALL=C sort | head -n 500) | while IFS= read -r f; do
+    printf '\\036%s %s\\n' "$scope" "\${f#./}"; cat "$d/$f"; echo
+  done
+done
+printf '\\036end\\n'`,
+  // Its skills only (1.0.129): the project's, the user's, the plugins' and its own built-in ones.
+  copilot: `${HEAD}command -v copilot >/dev/null 2>&1 || exit 127
+COPILOT_AUTO_UPDATE=false COPILOT_TELEMETRY_DISABLED=true copilot skill list --json </dev/null 2>/dev/null`,
   // pi stays alive if its stdin stays open across machine.exec, so stop it once the "cmds" line arrives.
   pi: `${HEAD}command -v pi >/dev/null 2>&1 || exit 127
 d=$(mktemp -d "\${TMPDIR:-/tmp}/pi-cmds.XXXXXX") || exit 1
@@ -227,7 +250,95 @@ export function parseOpencodeCommands(stdout: string): SlashCommand[] | null {
   return null
 }
 
-const PARSE: Record<Agent, (stdout: string) => SlashCommand[] | null> = { omp: parseOmpCommands, claude: parseClaudeCommands, opencode: parseOpencodeCommands, pi: parsePiCommands }
+// Gemini CLI 0.74.1's top-level built-ins (BuiltinCommandLoader), less those of a nightly or
+// development build, of a setting off by default (voice) and of an IDE (ide: none outside one):
+// a command file of one of these names does not take it (see parseGeminiCommands). upgrade is
+// built in for a Google sign-in, the most common. A guess: agents, hooks, permissions and plan
+// are built in only when their setting is on, and counted as built in.
+const GEMINI_BUILTIN_NAMES = ['about', 'agents', 'auth', 'bug', 'bug-memory', 'chat', 'clear', 'commands', 'compress', 'copy', 'corgi',
+  'docs', 'export-session', 'directory', 'editor', 'extensions', 'help', 'footer', 'shortcuts', 'hooks', 'rewind', 'init', 'mcp',
+  'memory', 'model', 'permissions', 'plan', 'policies', 'privacy', 'quit', 'restore', 'resume', 'stats', 'theme', 'tools', 'skills',
+  'settings', 'gemma', 'tasks', 'vim', 'setup-github', 'terminal-setup', 'upgrade']
+
+// A command file as Gemini 0.74.1 accepts it (a TOML document with a string `prompt` and, if any,
+// a string `description`), or null.
+function geminiFile(body: string): { description?: string } | null {
+  let d: Record<string, unknown>
+  try { d = parseToml(body) } catch { return null }
+  if (typeof d.prompt !== 'string' || (d.description !== undefined && typeof d.description !== 'string')) return null
+  return d as { description?: string }
+}
+
+interface GeminiFile { name: string, scope: 'user' | 'workspace', desc?: string }
+
+// Gemini 0.74.1's SlashCommandResolver: the built-ins come first and keep their names; a command
+// file whose name is taken becomes "user.<name>" / "workspace.<name>" ("1", "2"… after it if that
+// is taken too), and a command file that held the name is renamed the same way.
+function resolveGemini(files: GeminiFile[]): GeminiFile[] {
+  const BUILTIN = null
+  const held = new Map<string, GeminiFile | typeof BUILTIN>(GEMINI_BUILTIN_NAMES.map(n => [n, BUILTIN]))
+  const seen = new Set(GEMINI_BUILTIN_NAMES)
+  const renamed = (f: GeminiFile) => {
+    const base = `${f.scope}.${f.name}`
+    let name = base
+    for (let i = 1; held.has(name); i++) name = `${base}${i}`
+    return name
+  }
+  for (const f of files) {
+    // A file named like one renamed before ("user.clear") does not take its place.
+    if (!seen.has(f.name) && !held.has(f.name)) {
+      seen.add(f.name)
+      held.set(f.name, f)
+      continue
+    }
+    const name = renamed(f)
+    // Only a file that kept its own name is renamed; one renamed already stays.
+    const owner = seen.has(f.name) ? held.get(f.name) : null
+    if (owner) {
+      const to = renamed(owner)
+      held.delete(f.name)
+      held.set(to, { ...owner, name: to })
+    }
+    held.set(name, { ...f, name })
+  }
+  return [...held.values()].filter((f): f is GeminiFile => f !== BUILTIN)
+}
+
+// Gemini CLI 0.74.1: a file's path under its commands folder, without ".toml", is its name, folders
+// joined by ":" ("git/commit.toml" is /git:commit), each part sanitized as Gemini does; the user's
+// files come before the folder's. A file Gemini would refuse is skipped. Extensions' commands are
+// not read (which extensions are active is Gemini's).
+export function parseGeminiCommands(stdout: string): SlashCommand[] | null {
+  const parts = stdout.split('\x1E')
+  if (!parts.some(p => /^end\r?\n?$/.test(p))) return null
+  const files: GeminiFile[] = []
+  for (const part of parts.slice(1)) {
+    const nl = part.indexOf('\n')
+    const head = /^(user|project) (.+)\.toml$/.exec(nl < 0 ? part : part.slice(0, nl))
+    const file = head ? geminiFile(part.slice(nl + 1)) : null
+    if (!head || !file) continue
+    const name = head[2]!.split('/').map((s) => {
+      const c = s.replace(/[^\w\-.]/g, '_')
+      return c.length > 50 ? `${c.slice(0, 47)}...` : c
+    }).join(':')
+    const desc = text(file.description || `Custom command from ${head[2]!.split('/').pop()}.toml`)
+    files.push({ name, scope: head[1] === 'user' ? 'user' : 'workspace', desc })
+  }
+  return finish(resolveGemini(files).map(f => ({ name: f.name, kind: 'command', aliases: undefined, desc: f.desc, hint: undefined })))
+}
+
+// Copilot CLI 1.0.129: `[{name,description,source,path,enabled}]`, pretty-printed; a turned-off skill is left out.
+export function parseCopilotCommands(stdout: string): SlashCommand[] | null {
+  let list: unknown
+  try { list = JSON.parse(stdout.slice(stdout.indexOf('['))) } catch { return null }
+  if (!Array.isArray(list)) return null
+  return finish(list.flatMap((entry): SlashCommand[] => {
+    const c = asRecord(entry)
+    return c && validName(c.name) && c.enabled !== false ? [{ name: c.name, kind: 'skill', aliases: undefined, desc: text(c.description), hint: undefined }] : []
+  }))
+}
+
+const PARSE: Record<Agent, (stdout: string) => SlashCommand[] | null> = { omp: parseOmpCommands, claude: parseClaudeCommands, opencode: parseOpencodeCommands, pi: parsePiCommands, gemini: parseGeminiCommands, copilot: parseCopilotCommands }
 
 async function ask(exec: ShellExec, agent: Agent, cwd: string, agentDir = ''): Promise<SlashList> {
   const args = agent === 'pi' && agentDir ? [cwd, agentDir] : [cwd]

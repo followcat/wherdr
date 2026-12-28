@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { clearKeptChats } from '~/utils/chatKeep'
 import { mountSuspended, registerEndpoint } from '@nuxt/test-utils/runtime'
 import ChatView from '~/components/ChatView.vue'
-import { cachedAt, herdrState } from '~/composables/useHerdr'
+import { cachedAt, connecting, herdrState, netDown } from '~/composables/useHerdr'
 import { claimSend } from '~/composables/useOutbox'
 import type { ChatItem, Pane } from '#shared/types'
 
@@ -22,7 +22,13 @@ const items: ChatItem[] = [
   { role: 'user', text: 'Later.', ts: '2026-01-01T09:01:00Z' },
   { role: 'assistant', text: block('And the next one, how?'), ts: '2026-01-01T09:02:00Z' },
 ]
-registerEndpoint('/api/chat', () => ({ available: true, token: `choices${items.length}`, file: '/tmp/demo/transcript.jsonl', items }))
+// `slow`: the transcript read lands while the skeleton is up (WHR-913).
+let slow = 0
+registerEndpoint('/api/chat', async () => {
+  if (slow) await new Promise(r => setTimeout(r, slow))
+  return { available: true, token: `choices${items.length}`, file: '/tmp/demo/transcript.jsonl', items }
+})
+registerEndpoint('/api/files/resolve', { method: 'POST', handler: () => ({ found: { 'plans/gone.md': [] } }) })
 const mount = () => mountSuspended(ChatView, { props: { pane, localQueued: [] }, global: { stubs: { UTooltip: { template: '<slot />' } } } })
 const live = (el: { classes: () => string[], findAll: (s: string) => { element: Element }[] }) =>
   !el.classes().includes('done') && el.findAll('button').every(b => !b.element.hasAttribute('disabled'))
@@ -65,6 +71,24 @@ describe('choice buttons in the conversation', () => {
       await expect.poll(() => w.findAll('.w-choices').length).toBe(2)
       await expect.poll(() => w.findAll('.w-choices').every(g => g.classes().includes('done'))).toBe(true)
     } finally { w.unmount() }
+  })
+
+  it('while connecting the options are disabled, the card not closed', async () => {
+    herdrState.value = { ok: true, workspaces: [], panes: [pane] }
+    connecting.value = true
+    const w = await mount()
+    try {
+      const last = () => w.findAll('.w-choices').at(-1)!
+      await expect.poll(() => w.findAll('.w-choices').length).toBe(2)
+      await expect.poll(() => last().findAll('button').every(b => b.element.hasAttribute('disabled'))).toBe(true)
+      expect(last().classes()).not.toContain('done')
+      connecting.value = false
+      await expect.poll(() => live(last())).toBe(true)
+      // Offline straight from there.
+      cachedAt.value = Date.now()
+      netDown.value = true
+      await expect.poll(() => live(last())).toBe(false)
+    } finally { connecting.value = netDown.value = false; cachedAt.value = null; w.unmount() }
   })
 
   // WHR-802: cards of one message with no question before them each keep their own answer.
@@ -110,6 +134,26 @@ describe('choice buttons in the conversation', () => {
       expect(first!.findAll('button').map(b => b.attributes('aria-pressed'))).toEqual(['false', 'true'])
       expect(w.find('[data-testid="questions-card"]').classes()).not.toContain('done')
     } finally { w.unmount() }
+  })
+
+  // WHR-913: the DOM passes ran on the empty list of the skeleton window and never again:
+  // the answered card came back live, the missing path stayed unmuted.
+  it('greys an answered card and mutes a missing path when the transcript lands under the skeleton', async () => {
+    items.splice(0, items.length, { role: 'assistant', text: block('How shall I merge it? See `plans/gone.md`.'), ts: '2026-01-01T09:00:00Z' })
+    herdrState.value = { ok: true, workspaces: [], panes: [pane] }
+    let w = await mount()
+    try {
+      await expect.poll(() => w.findAll('.w-choices button').length).toBe(2)
+      await w.findAll('.w-choices button')[1]!.trigger('click')
+      items.push({ role: 'user', text: w.emitted('choose')?.[0]?.[0] as string, ts: '2026-01-01T09:01:00Z' })
+    } finally { w.unmount() }
+    slow = 450
+    w = await mount()
+    try {
+      await expect.poll(() => w.findAll('.w-choices').length, { timeout: 3000 }).toBe(1)
+      await expect.poll(() => w.find('.w-choices').classes()).toContain('done')
+      await expect.poll(() => w.findAll('.md-path-missing').map(c => c.text())).toEqual(['plans/gone.md'])
+    } finally { slow = 0; w.unmount() }
   })
 
   // WHR-283: a single option is a one-click confirm.

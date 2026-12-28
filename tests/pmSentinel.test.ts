@@ -51,7 +51,7 @@ describe('engine liveness', () => {
       if (method === 'terminal.list') return { terminals: [] }
       return { state: 'running' }
     }
-    const deps = { call, store, machines: () => [{ key: 'm1', label: 'm1', local: false, status: 'online' }], launchWatchMs: 0 } as unknown as PmLaunchDeps
+    const deps = { call, store, machines: () => [{ key: 'm1', label: 'm1', local: false, status: 'online' }], launchWatchMs: 0, graceMs: 0 } as unknown as PmLaunchDeps
     for (const id of ['WH-1', 'WH-2']) {
       await store.addTask({ project: 'WH', title: `Fix ${id}`, type: 'simple' })
       await startTask(deps, id)

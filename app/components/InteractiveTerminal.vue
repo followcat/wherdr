@@ -14,7 +14,7 @@ const ctl = createTerminal(props.paneId, {
   setBanner: b => { banner.value = b },
   hasBanner: () => Boolean(banner.value),
   fill: () => true,
-  input: () => props.active && !copying.value,
+  input: () => props.active && !copying.value && !connecting.value,
   watchOnly: true,
 })
 watch(pageVisible, v => ctl.setVisible(v))
@@ -64,7 +64,7 @@ const ui = { overlay: 'hw-scrim interactive-terminal-scrim', content: 'interacti
         <UButton size="xs" color="warning" variant="outline" @click="banner.fn()">{{ banner.btn }}</UButton>
       </div>
       <TerminalView :ctl="ctl" :park="false" @copying="copying = $event" @keydown.stop @pointerdown.once="ctl.takeControl()" />
-      <Keybar :ctl="ctl" all-digits :inert="copying" @keydown.stop />
+      <Keybar :ctl="ctl" all-digits :inert="copying || connecting" @keydown.stop />
     </template>
   </UModal>
 </template>

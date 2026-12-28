@@ -5,7 +5,7 @@
 import { cleanAutopilot, routinesOf } from '../../../shared/pm/autopilot'
 import { coreAdminDeps } from '../../utils/coreAdminDeps'
 import { HerdrError } from '../../utils/herdr'
-import { pmStore } from '../../utils/pmStore'
+import { pmStore, type CoordinatorRecord } from '../../utils/pmStore'
 import { MAIN } from '../../../shared/pm/coordinator'
 import { runNow } from '../../utils/pmWakes'
 
@@ -17,11 +17,14 @@ export default defineApi(async (_event, body) => {
   if (body.runNow === true) return { sent: await runNow({ ...coreAdminDeps(), store }, key) }
   const r = cleanAutopilot(body.autopilot)
   if ('error' in r) throw new HerdrError('bad_input', r.error)
-  const c = await store.coordinator(key)
   // A new routine, or a changed time, counts from now: no wake for a slot before it was set.
-  const old = routinesOf(c?.autopilot), ran: Record<string, number | undefined> = { ...(c?.atRan ? { at: c.atRan } : {}), ...c?.routineRan }
-  const routineRan = Object.fromEntries(routinesOf(r.autopilot).map(x => [x.id, (old.some(o => o.id === x.id && o.when === x.when) && ran[x.id]) || Date.now()]))
+  const routineRan = (c?: CoordinatorRecord) => {
+    const old = routinesOf(c?.autopilot), ran: Record<string, number | undefined> = { ...(c?.atRan ? { at: c.atRan } : {}), ...c?.routineRan }
+    return Object.fromEntries(routinesOf(r.autopilot).map(x => [x.id, (old.some(o => o.id === x.id && o.when === x.when) && ran[x.id]) || Date.now()]))
+  }
   // Saved by the user: already one schedule, never migrated again (Every off stays off).
-  await store.saveCoordinator({ project: key, tokenHash: '', ...c, autopilot: r.autopilot, oneWake: true, routineRan, atRan: undefined })
+  // On the record as it is in the store's queue: what the engine wrote meanwhile (its terminal, cards) stays.
+  const change = (c?: CoordinatorRecord): CoordinatorRecord => ({ project: key, tokenHash: '', ...c, autopilot: r.autopilot, oneWake: true, routineRan: routineRan(c), atRan: undefined })
+  if (!(await store.updateCoordinator(key, change))) await store.saveCoordinator(change())
   return r
 })

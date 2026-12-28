@@ -41,11 +41,14 @@ describe('message thumbnail', () => {
     const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
     keepPreview('b.jpg', 'blob:local-b')
     const w = await mountSuspended(ThumbImg, { props: { src: '/uploads/b.jpg' } })
-    expect(w.get('img').attributes('src')).toBe('blob:local-b')
+    const img = w.get('img').element
+    expect(img.getAttribute('src')).toBe('blob:local-b')
     expect(probes.at(-1)!.src).toBe('/uploads/b.jpg')
     probes.at(-1)!.onload!()
     await nextTick()
-    expect(w.get('img').attributes('src')).toBe('/uploads/b.jpg')
+    // The same element (WHR-867): a new <img> would show a blank frame.
+    expect(w.get('img').element).toBe(img)
+    expect(img.getAttribute('src')).toBe('/uploads/b.jpg')
     expect(revoke).toHaveBeenCalledWith('blob:local-b')
     w.unmount()
   })

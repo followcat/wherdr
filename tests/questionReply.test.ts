@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { addAnswer, addQuote, answerEnd, answerOf, decisionRows, isClosedQuestion, isOpenQuestion, rowNumbers, rowRef, rowSettled, tableOf, tableRef, toggleOkAll, unansweredCount, isQuoted, questionsIn, quotesIn, removeQuote, tappedAnswer } from '../app/utils/questionReply'
+import { decisionRows } from '../shared/questions'
+import { addAnswer, addQuote, answerEnd, answerOf, isClosedQuestion, isOpenQuestion, rowNumbers, rowRef, rowSettled, tableOf, tableRef, toggleOkAll, unansweredCount, isQuoted, quotesIn, removeQuote, tappedAnswer } from '../app/utils/questionReply'
+import { questionsIn } from '../shared/questions'
 import { messageRef, parseRef, pointRef, refLine } from '../shared/reference'
 
 // A question or a point of the message of 11:37, as its button refers to it.
@@ -292,6 +294,7 @@ describe('decisionRows', () => {
     // The "#" column does not number: text, a repeated number, a long one.
     expect(decisionRows(['#', 'Question'], [['a', 'Merge now?']])).toBeNull()
     expect(decisionRows(['#', 'Question'], [['1', 'Merge now?'], ['1', 'Tag it?']])).toBeNull()
+    expect(decisionRows(['#', 'Question'], [['1', 'Merge now?'], ['01', 'Tag it?']])).toBeNull()
     expect(decisionRows(['#', 'Question'], [['1234', 'Merge now?']])).toBeNull()
     expect(decisionRows(['Count', 'Question'], [['1', 'Merge now?']])).toBeNull()
     // Only some cells ask, and no header or advice says more.

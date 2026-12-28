@@ -47,6 +47,8 @@ export const RATE_PROBE = `gh api graphql -f query='{rateLimit{used remaining re
 // warning is never read as a result, and an error still shows where
 // herdr-core returns no stderr.
 const IN = `cd "$1" || exit 1; shift; _e=$(mktemp) || exit 1; trap 'rm -f "$_e"' EXIT;`
+// What a PR read gives the engine (prInfo): the branch's open PR, or the linked one.
+const PR_FIELDS = 'url,baseRefName,headRefOid,mergeStateStatus,statusCheckRollup,files,additions,deletions,commits'
 // Does merged PR head $p hold HEAD ($h)? A head pushed from elsewhere is fetched first.
 const HOLDS = `{ [ "$p" = "$h" ] || { git cat-file -e "$p^{commit}" 2>/dev/null || git fetch -q origin "$p" 2>/dev/null; git merge-base --is-ancestor "$h" "$p" 2>/dev/null; }; }`
 const CLEAN = `[ -z "$(git status --porcelain)" ] || { echo "uncommitted changes: commit them, then say you are done"; exit ${CODE.SEND_BACK}; };`
@@ -178,11 +180,28 @@ printf '%s\\n' "\${cur#* }"`,
   // \n of a commit message into a line break, cutting the JSON. Commits are
   // kept to their oids. Only gh's JSON line is read, its stderr apart; none:
   // gh's output as it was, unreadable, tried again.
+  // $2: the PR its worker linked, when no step of the engine opened it: that one
+  // only, never another PR of the branch; merged, it is found from any branch;
+  // open while the branch lists another open PR, it is read by itself (same fields).
   prInfo: `${IN} h=$(git rev-parse HEAD) || exit 1
-o=$(gh pr list --head "$1" --state open -L 1 --json url,baseRefName,headRefOid,mergeStateStatus,statusCheckRollup,files,additions,deletions,commits -q 'map(.commits |= map({oid}))' 2>"$_e") || { cat "$_e"; exit 1; }
+o=$(gh pr list --head "$1" --state open -L 1 --json ${PR_FIELDS} -q 'map(.commits |= map({oid}))' 2>"$_e") || { cat "$_e"; exit 1; }
 j=$(printf '%s\\n' "$o" | grep '^\\[' | tail -1)
 [ -n "$j" ] || { printf '%s\\n' "$h" "$o"; exit 0; }
-if [ "$j" = "[]" ]; then
+if [ -n "$2" ]; then
+  case "$j" in *"\\"url\\":\\"$2\\""*) ;; *)
+    v=$(gh pr view "$2" --json state,url,baseRefName,headRefOid -q '.state+" "+.headRefOid+" "+.url+" "+({url,baseRefName,headRefOid,merged:true} | tojson)' 2>"$_e") || { cat "$_e"; exit 1; }
+    v=$(printf '%s\\n' "$v" | grep -E '^[A-Z]+ [0-9a-f]{40} ' | tail -1)
+    read -r s p u pj <<EOF
+$v
+EOF
+    if [ "$s" = MERGED ]; then ${HOLDS} || pj=$(printf '%s\\n' "$pj" | sed 's/}$/,"stray":true}/'); j="[$pj]"
+    else case "$j" in *"\\"url\\":\\"$u\\""*) ;; *)
+      [ "$s" = OPEN ] && [ "$j" != "[]" ] || { printf '%s\\n' "$h" "[]"; exit 0; }
+      o=$(gh pr view "$2" --json ${PR_FIELDS} -q '[.] | map(.commits |= map({oid}))' 2>"$_e") || { cat "$_e"; exit 1; }
+      j=$(printf '%s\\n' "$o" | grep '^\\[' | tail -1)
+      [ -n "$j" ] || { printf '%s\\n' "$h" "$o"; exit 0; };; esac; fi;;
+  esac
+elif [ "$j" = "[]" ]; then
   m=$(gh pr list --head "$1" --state merged --json url,baseRefName,headRefOid -q '.[] | .headRefOid+" "+(. + {merged: true} | tojson)' 2>"$_e") || { cat "$_e"; exit 1; }
   m=$(printf '%s\\n' "$m" | grep -E '^[0-9a-f]{40} ')
   while read -r p pj; do [ -n "$p" ] && ${HOLDS} && { j="[$pj]"; break; }; done <<EOF
@@ -469,7 +488,7 @@ export function keepsBranch(g: ResolvedGuards, branch: string, bases: (string | 
 }
 
 // Errors that pass by themselves: a git host refusing a push for a while,
-// a branch policy not yet updated, a server error, the network, herdr-core
+// a server error, the network, herdr-core
 // refusing a command while it already runs as many as it can.
 export const CORE_BUSY = /execs are running already/i
 // gh's words when GitHub's answer is not JSON (an error page, often under load):
@@ -479,7 +498,7 @@ export const CORE_BUSY = /execs are running already/i
 export const NOT_JSON = /invalid character '.{1,4}' looking for beginning of value|unexpected end of JSON input/i
 const TRANSIENT = [
   CORE_BUSY,
-  /commit_refs/i, /base branch policy prohibits the merge/i, /HTTP 5\d\d/, /\b50[234]\b/, /bad gateway|service unavailable/i,
+  /commit_refs/i, /HTTP 5\d\d/, /\b50[234]\b/, /bad gateway|service unavailable/i,
   /could not resolve host/i, /connection (reset|refused|timed out)/i, /operation timed out/i, /remote end hung up/i,
   /RPC failed|early EOF/i, /cannot lock ref/i, /rate limit/i, NOT_JSON,
 ]

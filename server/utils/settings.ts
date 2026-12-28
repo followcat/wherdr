@@ -129,8 +129,10 @@ export async function readSettings(file = SETTINGS_FILE): Promise<SettingsMap> {
   return loadSettings(file).catch(() => ({}))
 }
 
-// The named agents (Settings › Agents) the engine starts tasks with.
-export const namedAgents = async (file = SETTINGS_FILE): Promise<NamedAgent[]> => readNamedAgents((await readSettings(file)).namedAgents)
+// The named agents (Settings › Agents) the engine starts tasks with. Decided
+// on: an unreadable file throws (the start waits for the engine's next try),
+// never an empty list that would make every named agent unknown.
+export const namedAgents = async (file = SETTINGS_FILE): Promise<NamedAgent[]> => readNamedAgents((await loadSettings(file)).namedAgents)
 
 // Extra hc session socket paths explicitly configured in settings.json, validated fail-closed.
 export const hcSockets = async (file = SETTINGS_FILE, opts: HcSocketFilterOptions = {}): Promise<string[]> =>

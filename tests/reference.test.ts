@@ -78,6 +78,36 @@ describe('long excerpts', () => {
     expect(ref.excerpt).toMatch(/^First words .*… .*last words\.$/)
     expect(refLine(ref)).not.toContain('\n')
   })
+  it('never cuts an emoji in half (the terminal would send back U+FFFD)', () => {
+    const at = (n: number) => `${'a'.repeat(n)}🚀${'b'.repeat(300)}`
+    for (let n = 30; n < 90; n++) {
+      expect(messageRef(at(n)).excerpt.isWellFormed(), `message ${n}`).toBe(true)
+      expect(pointRef(at(n)).excerpt.isWellFormed(), `point start ${n}`).toBe(true)
+      expect(pointRef(`${'b'.repeat(300)}🚀${'a'.repeat(n)}`).excerpt.isWellFormed(), `point end ${n}`).toBe(true)
+    }
+    const passage = quoteForNewAgent(pointRef('x'), null, `${'a'.repeat(PASSAGE_MAX - 2)}🚀 tail`)
+    expect(passage.isWellFormed()).toBe(true)
+  })
+  it('tells apart two long points with the same start and end', () => {
+    const point = (middle: string) => pointRef(`Shall I keep the cache ${'of the API '.repeat(8)}${middle}${' and the web'.repeat(8)} or drop it?`, '11:37', 'k3f')
+    const a = point('for the first project ')
+    const b = point('for another project here ')
+    expect(a.excerpt).toBe(b.excerpt)
+    expect(sameRef(a, b)).toBe(false)
+    expect(sameRef(a, point('for the first project '))).toBe(true)
+    expect(parseRef(refLine(a))).toEqual(a)
+    // A line sent before the code of the whole point still matches it.
+    expect(sameRef(a, { ...a, id: 'k3f' })).toBe(true)
+    // A short point keeps the message's code alone.
+    expect(pointRef('Ship it?', '11:37', 'k3f').id).toBe('k3f')
+  })
+})
+
+describe('a quote of a whole message', () => {
+  it('leaves its cards out of the excerpt', () => {
+    const ref = messageRef('Which one should lead the release notes?\n\n```wherdr\nchoices "Rate limits" | "Themes"\n```\n', '02:08')
+    expect(ref.excerpt).toBe('Which one should lead the release notes?')
+  })
 })
 
 describe('text that only looks like a reference', () => {
@@ -142,6 +172,11 @@ describe('pasted text', () => {
     expect(refsIn(messageBody(draft, [], []))).toHaveLength(0)
     // Whatever trims or re-indents it on the way to the transcript.
     expect(refsIn(` ${draft} `.trim())).toHaveLength(0)
+    expect(refsIn(draft.split('\n').map(l => l.trim()).join('\n'))).toHaveLength(0)
+  })
+  it('is escaped when indented too: sending trims it', () => {
+    const draft = unreference(' ↳ Quote point 11:37 : Shall I publish? —\n\t↳ Quote point 11:37 : And tag it? —')
+    expect(draft).toBe(' \\↳ Quote point 11:37 : Shall I publish? —\n\t\\↳ Quote point 11:37 : And tag it? —')
     expect(refsIn(draft.split('\n').map(l => l.trim()).join('\n'))).toHaveLength(0)
   })
   it('is escaped once: pasting the escaped text again changes nothing', () => {

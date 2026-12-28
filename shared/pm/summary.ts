@@ -17,7 +17,7 @@ const WHO = { worker: 'Worker', reviewer: 'Reviewer', user: 'User', coordinator:
 
 // The prompt's version, the first part of every key: a new one writes every
 // open task's TL;DR again, once.
-export const TLDR_VERSION = 'v2'
+export const TLDR_VERSION = 'v3'
 
 export const TLDR_PROMPT = [
   'Write a TL;DR of this software task for its owner, who is not a developer and must decide on it in 10 seconds (merge it or send it back).',
@@ -58,9 +58,21 @@ export function tldrSource(task: Source, plan: PlannedStep[]): { key: string, la
 
 export const tldrPrompt = (input: string) => `${TLDR_PROMPT}\n\n---\n\n${input}`
 
-// The model's answer, kept short: at most 5 lines, 700 characters, no code formatting.
-export const cleanTldr = (out: string) =>
-  out.replaceAll('`', '').trim().split('\n').filter(l => l.trim()).slice(0, 5).join('\n').slice(0, 700).trim()
+// A cap against a runaway answer only: the TL;DR is meant to be read whole.
+export const TLDR_MAX = 2000
+
+// The model's answer: at most 5 lines, no code formatting, shown in full. Past
+// TLDR_MAX it ends at the end of a whole line; a single line over it ends with "…".
+export function cleanTldr(out: string) {
+  const lines = out.replaceAll('`', '').trim().split('\n').map(l => l.trimEnd()).filter(l => l.trim()).slice(0, 5)
+  let text = lines[0] ?? ''
+  if (text.length > TLDR_MAX) return `${text.slice(0, TLDR_MAX - 1).trimEnd()}…`
+  for (const l of lines.slice(1)) {
+    if (text.length + 1 + l.length > TLDR_MAX) break
+    text += `\n${l}`
+  }
+  return text.trim()
+}
 
 // An agent's question (Tasks to review): its last message in 2 or 3 plain
 // lines, written again only when the question changes (its key). The whole

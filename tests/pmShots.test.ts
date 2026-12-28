@@ -109,7 +109,7 @@ describe('screenshots evidence', () => {
     expect(addShot(plan, working(), shot('before'))).toEqual({ refused: 'Step "work" asks for screenshots of the result only' })
     expect(addShot(plan, { ...working(), at: 2 }, shot('after'))).toEqual({ refused: 'Step "merge" asks for no screenshots' })
     const ok = addShot(plan, working(), shot('after'))
-    expect(ok).toEqual({ state: { ...working(), shots: { work: [shot('after')] } } })
+    expect(ok).toEqual({ state: { ...working(), shots: { work: [shot('after')] }, approvalRound: 1 } })
     const full = { ...working(), shots: { work: Array.from({ length: 24 }, (_, i) => shot('after', i)) } }
     expect(addShot(plan, full, shot('after'))).toEqual({ refused: 'Step "work" has 24 screenshots already' })
   })
@@ -212,6 +212,9 @@ describe('screenshot upload', () => {
     expect(await store.shot(task.id, file)).toEqual(png)
     expect((await store.task(task.id))?.step?.shots).toEqual({ work: [shot('after')] })
     await fs.writeFile(path.join(dir, 'shots', task.id, shot('after').file), png)
+    // More than 10 picked: refused, never cut; sent from a step that has moved on: stale.
+    await expect(userSendBack(store, task.id, 'x', Array.from({ length: 11 }, (_, i) => `${String(i).padStart(12, 'a')}.png`))).rejects.toMatchObject({ code: 'bad_input' })
+    await expect(userSendBack(store, task.id, 'x', [], '', 'merge@1')).rejects.toMatchObject({ code: 'stale' })
     const back = await userSendBack(store, task.id, 'The button is cut off', [file, shot('after').file, 'missing.png'])
     const fix = back.step!.fix!
     expect(fix).toContain('The button is cut off\n\nScreenshots the user points at:')

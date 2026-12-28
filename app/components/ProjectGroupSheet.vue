@@ -2,10 +2,16 @@
 // A coordinator row's Add to group… (WHR-739): files its project in one of the
 // project groups (their tabs above the coordinators, useProjectBar.ts), or in a
 // new one named here, without opening Settings. Saved at once; a group it is
-// already in shows checked.
+// already in shows checked. Also a Home tab's Add to group… (useHomeTabMenus.ts):
+// with `machines`, `project` is a machine's base key filed in a machine group.
+import type { TabBarModel } from '~/composables/useMachineBar'
 import { newGroupId } from '~/utils/machineBar'
 
-const props = defineProps<{ project: string, name: string }>()
+const props = defineProps<{ project: string, name: string, machines?: boolean }>()
+const bar = computed(() => (props.machines ? machineBarModel : projectBarModel))
+type Group = TabBarModel['groups']['value'][number]
+const membersOf = (g: Group) => g[bar.value.field] ?? []
+const groups = computed(() => bar.value.groups.value.map(g => ({ id: g.id, name: g.name, members: membersOf(g) })))
 const open = defineModel<boolean>('open', { default: false })
 
 const creating = ref(false)
@@ -13,13 +19,15 @@ const newName = ref('')
 watch(open, (o) => { if (o) { creating.value = false; newName.value = '' } })
 
 function add(id: string) {
-  projectGroups.value = projectGroups.value.map(g => (g.id === id && !g.projects.includes(props.project) ? { ...g, projects: [...g.projects, props.project] } : g))
+  const { groups: list, field } = bar.value
+  list.value = list.value.map(g => (g.id === id && !membersOf(g).includes(props.project) ? { ...g, [field]: [...membersOf(g), props.project] } : g))
   open.value = false
 }
 function create() {
   const name = newName.value.trim()
   if (!name) return
-  projectGroups.value = [...projectGroups.value, { id: newGroupId(), name, projects: [props.project] }]
+  const { groups: list, field } = bar.value
+  list.value = [...list.value, { id: newGroupId(), name, [field]: [props.project] }]
   open.value = false
 }
 function startNew() {
@@ -32,12 +40,12 @@ function startNew() {
   <AppSheet v-model:open="open" :title="tl(`Add ${name} to a group`)">
     <div class="sheet-form pgroup" data-testid="project-group-sheet">
       <button
-        v-for="g in projectGroups" :key="g.id" type="button" class="pgroup-row" :disabled="g.projects.includes(project)"
-        :aria-label="g.projects.includes(project) ? tl(`${g.name}: already in it`) : g.name" data-testid="project-group-pick" @click="add(g.id)"
+        v-for="g in groups" :key="g.id" type="button" class="pgroup-row" :disabled="g.members.includes(project)"
+        :aria-label="g.members.includes(project) ? tl(`${g.name}: already in it`) : g.name" data-testid="project-group-pick" @click="add(g.id)"
       >
-        <UIcon :name="g.projects.includes(project) ? 'i-lucide-check' : 'i-lucide-group'" class="pgroup-icon" />
+        <UIcon :name="g.members.includes(project) ? 'i-lucide-check' : 'i-lucide-group'" class="pgroup-icon" />
         <span class="pgroup-name">{{ g.name }}</span>
-        <small class="pgroup-count">{{ g.projects.length }}</small>
+        <small class="pgroup-count">{{ g.members.length }}</small>
       </button>
       <form v-if="creating" class="pgroup-new" data-testid="project-group-new" @submit.prevent="create">
         <UInput v-model="newName" size="md" class="w-full" maxlength="40" :placeholder="tl('Group name')" :aria-label="tl('Group name')" />

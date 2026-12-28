@@ -42,8 +42,9 @@ export function queueOut(f: Pick<MechFacts, 'task' | 'plan' | 'pr' | 'head' | 'a
   if (!pr || !head || pr.headRefOid !== head) return waits.length ? waitText(waits) : NOT_PUSHED
   if (pr.mergeStateStatus === 'DIRTY') return 'conflict with its base'
   if (pr.mergeStateStatus === 'BEHIND') return `updating with ${pr.baseRefName}`
-  // Its merge tried at this commit and refused: the user's (Try again, Merge), out of line meanwhile.
-  if (s.yourTurn?.reason === 'action' && Object.keys(task.mech ?? {}).some(k => k === `merge:${head}` || k.startsWith(`merge:${head}:`)))
+  // Its merge tried at this commit and refused, or its red CI past the agent's fixes (mechanic.ts):
+  // the user's (Try again, Merge), out of line meanwhile.
+  if (s.yourTurn?.reason === 'action' && Object.keys(task.mech ?? {}).some(k => k === `merge:${head}` || k.startsWith(`merge:${head}:`) || k === `red-out:${head}`))
     return `${MERGE_REFUSED}${s.yourTurn.error ?? s.yourTurn.badge}`
   const ready = prReady(pr, head, plan[s.at]?.action?.checks)
   if (!ready.ok) return ready.later ? 'waiting for its checks' : 'checks failed'

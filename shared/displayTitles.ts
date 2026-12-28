@@ -37,7 +37,7 @@ export function desktopHeaderTitle(p: Pane, workspace: Workspace | null | undefi
 export function conversationSubtitle(p: Pane, workspace?: Workspace | null): string {
   const title = stripEnvCommandTitle(cleanTitle(p.title).replace(/\s*\|\s*\S+$/, '').trim(), p.agent)
   if (!title || /^\S+@\S+:/.test(title)) return ''
-  const generic = [p.agent, p.name, 'Claude Code', 'Claude', 'Codex', 'Gemini CLI', 'OpenCode', 'Kimi', 'Antigravity', ...CMD_GENERIC_TITLES]
+  const generic = [p.agent, p.name, 'Claude Code', 'Claude', 'Codex', 'Gemini CLI', 'OpenCode', 'Kilo CLI', 'Kimi', 'Antigravity', ...CMD_GENERIC_TITLES]
   if (generic.some(x => x && x.trim().toLocaleLowerCase() === title.toLocaleLowerCase())) return ''
   if (title.toLocaleLowerCase() === spaceTitle(p, workspace).toLocaleLowerCase()) return ''
   const tab = explicitTabTitle(p)

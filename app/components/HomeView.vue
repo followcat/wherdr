@@ -19,8 +19,9 @@ import { hasHeaderActions, registerHeaderActionsSlot } from '~/utils/headerActio
 import { quietPeriodEnd } from '~/utils/quietPeriodEnd'
 import { onceEvery } from '~/utils/onceEvery'
 import { listMode } from '~/utils/layoutMode'
-import { stateMachines } from '~/utils/homeGrouping'
-import { BAR_ALL, barMachineSelection } from '~/utils/machineBar'
+import { byProject, stateMachines } from '~/utils/homeGrouping'
+import { orderKeys } from '#shared/pm/coordinatorOrder'
+import { BAR_ALL, barMachineSelection, machineCodes } from '~/utils/machineBar'
 import { type CountGroup, countsTotal, projectFocusKeys, tabCounts, taskProject } from '~/utils/projectTabs'
 import type { TabEntry } from '~/components/HomeTabRow.vue'
 import { individualAgentRows, individualAgentTitle, isIndividualAgentRow } from '~/utils/homeAgentRows'
@@ -112,8 +113,12 @@ watch([linkShown, socketWake], ([up]) => {
 const homeSkeleton = useDelayedFlag(computed(() => !listShown.value && !homeLoadError.value && !(linkShown.value && !st.value.ok && !!st.value.error)))
 const counts = computed(() => tabCounts(...counted(projectFocus.value), machineBarSelection.value))
 
+// Coming back: the last known state shows while the live one is awaited, with the
+// same "Connecting…" as the other views (ConnectingTag), once it lasts.
+const connectingShown = useDelayedFlag(connecting, CONNECTING_TAG_MS)
 const conn = computed(() => {
   if (offlineView.value) return { ok: false, text: t('offline'), idle: false }
+  if (connectingShown.value || (connecting.value && !linkShown.value)) return { ok: false, text: t('Connecting…'), idle: true }
   if (!linkShown.value) return { ok: false, text: everOpen.value ? t('offline — reconnecting…') : t('connecting…'), idle: !everOpen.value }
   if (!st.value.ok) return { ok: false, text: t('herdr-core unavailable'), idle: false }
   return { ok: true, text: 'wherdr v3', idle: false }
@@ -286,6 +291,28 @@ const stateCardByKey = computed(() => new Map(stateEntries.value.map(e => [e.lea
   agents: e.agents.length > 1 ? e.agents.map(c => ({ pane: c.row.lead, machine: c.machine })) : undefined,
 }])))
 const stateGroups = computed(() => groupsOf(stateEntries.value.map(e => e.lead.row)))
+// Group by (this device): the Agents section's sub-groups, one per state, or one per project (the
+// coordinators' order, a workspace's members under it; agents of no task last), its states inside.
+const homeProjects = computed(() => {
+  const by = new Map(projectCoordinators.value.map(c => [c.project, c]))
+  return orderKeys([...by.keys()], coordinatorOrder.value).flatMap(k => [{ ...by.get(k)!, key: k }, ...(by.get(k)!.workspace?.members ?? [])])
+    .map(p => ({ key: p.key, name: p.name, label: p.label ?? p.key, color: p.color }))
+})
+const homeSubgroups = computed(() => homeGroupBy.value === 'status'
+  ? stateGroups.value.map(g => ({ key: g.key as string, kind: g.key as string, title: g.title, badge: undefined, count: g.list.length, parts: [g] }))
+  : byProject(stateEntries.value.map(e => e.lead.row), rowProject, homeProjects.value.map(p => p.key)).map(({ project, rows }) => {
+      const p = homeProjects.value.find(x => x.key === project)
+      return {
+        key: `project:${project ?? ''}`, kind: 'project', title: p?.name ?? project ?? tl('No project'), badge: p && { text: p.label, color: p.color }, count: rows.length,
+        parts: groupsOf(rows),
+      }
+    }))
+// The square of a status heading: Ready is hollow, like a Ready agent's (docs/design.md).
+const headingState = (key: string) => (key === 'ready' ? 'idle' : key)
+const GROUP_BY: Record<HomeGroupBy, string> = { status: tl('Status'), project: tl('Project & status') }
+const groupByItems = computed(() => (Object.keys(GROUP_BY) as HomeGroupBy[]).map(g => ({
+  label: GROUP_BY[g], type: 'checkbox' as const, checked: homeGroupBy.value === g, onUpdateChecked: () => { homeGroupBy.value = g },
+})))
 // Machine bar: "All", then each machine (a named session counts as its machine),
 // with its state and the number of agents the list counts.
 // A tab counts what it lists (the same helper as the counters): the rows of
@@ -293,8 +320,11 @@ const stateGroups = computed(() => groupsOf(stateEntries.value.map(e => e.lead.r
 const countGroup = (g: RowGroup): CountGroup => (g === 'unknown' ? 'ready' : g)
 // A task agent's row belongs to its task's project (project tabs); any other row to none.
 const rowProject = (r: StudioHomeRow) => (isIndividualAgentRow(r) ? taskProject(taskAgentOf(r.lead)?.task) : undefined)
-const countedRows = computed(() => standaloneRows(spaceRows(homeState.value)).filter(r => !paneStale(r.lead))
-  .map(r => ({ base: baseOfPane(r.lead), group: countGroup(rowGroup(r)), project: rowProject(r) })))
+// Every row the list could show; tabCounts keeps an offline machine's task agents and groups a task's agents per tab.
+const countedRows = computed(() => standaloneRows(spaceRows(homeState.value)).map(r => ({
+  base: baseOfPane(r.lead), group: countGroup(rowGroup(r)), project: rowProject(r),
+  task: isIndividualAgentRow(r) ? taskAgentOf(r.lead)?.task : undefined, urgency: urgency(r.lead), offline: paneStale(r.lead),
+})))
 const countedCoordinators = computed(() => [
   ...(alfredPane.value && !paneStale(alfredPane.value) ? [{ tabMachines: null, group: countGroup(paneGroup(alfredPane.value)), project: undefined }] : []),
   ...projectCoordinators.value.flatMap((c) => {
@@ -309,6 +339,12 @@ const counted = (keys: Set<string> | null) => {
   const only = <T extends { project?: string }>(list: T[]) => (keys ? list.filter(x => !!x.project && keys.has(x.project)) : list)
   return [only(countedRows.value), only(countedCoordinators.value)] as const
 }
+// A machine's tab shows its initials when its name would be cut; every known machine counts, shown or not,
+// so that a code stays the same when a tab is hidden or a machine goes offline.
+// Herdr's state may list no machine: then it is the one shown in the session row.
+const barCodes = computed(() => machineCodes(machineBaseKeys.value.length
+  ? machineBaseKeys.value.map(id => ({ id, name: barItemLabel(id) }))
+  : [{ id: soloMachine.value.key, name: soloMachine.value.label }]))
 // Machine tabs: with a project picked, they count its work and dim where it has none.
 const barEntries = computed<TabEntry[]>(() => machineBarShown.value.map((id) => {
   const n = countsTotal(tabCounts(...counted(projectFocus.value), barMachineSelection(id, machineGroups.value)))
@@ -321,7 +357,8 @@ const barEntries = computed<TabEntry[]>(() => machineBarShown.value.map((id) => 
   const mine = listed.length ? listed : id === soloMachine.value.key ? [soloMachine.value] : []
   const status: MachineInfo['status'] = mine.some(m => m.status === 'online') ? 'online' : mine.some(m => m.status === 'connecting') ? 'connecting' : 'offline'
   const label = (listed.length ? machineName(listed[0]!.key) : mine[0]?.label) || id || t('This machine')
-  return { id, label, status, title: `${label} · ${t(STATE_LABEL[status])}`, n, group: false, none }
+  const state = t(STATE_LABEL[status])
+  return { id, label, code: barCodes.value.get(id), status, title: `${label} · ${state}`, aria: `${label}, ${state}, ${n}`, n, group: false, none }
 }))
 // Project tabs (useProjectBar.ts), above the coordinators: each counts its work on the machine tab.
 const projectEntries = computed<TabEntry[]>(() => projectBarShown.value.map((id) => {
@@ -330,7 +367,7 @@ const projectEntries = computed<TabEntry[]>(() => projectBarShown.value.map((id)
   const group = projectGroups.value.find(g => g.id === id)
   const c = projectCoordinators.value.find(x => x.project === id)
   const label = group?.name ?? c?.name ?? id
-  return { id, label, title: label, status: null, n, group: !!group, color: c?.color, workspace: !!c?.workspace, none: !n }
+  return { id, label, title: label, status: null, n, group: !!group, color: c?.color, badge: c ? c.label ?? c.project : undefined, workspace: !!c?.workspace, none: !n }
 }))
 // Each project tab reopens its last conversation, like the machine tabs (useMachineConversation.ts).
 const switchProjectConversation = useProjectConversation()
@@ -355,18 +392,14 @@ function barMachine(id: string): MachineInfo | null {
   const listed = machines.value.filter(m => baseKeyOf(m) === id)
   return listed.find(m => m.key === id) ?? listed[0] ?? (id === soloMachine.value.key ? soloMachine.value : null)
 }
-// Right click (computer) or long press (phone) on a bar item: a machine's
-// actions (those of its "…" menu), a group's settings. "All" has none.
+// Right click (computer) or long press (phone) on a tab (useHomeTabMenus.ts):
+// a machine's own actions (those of its "…" menu) come first.
 function barMenuItems(id: string): MenuItem[] {
-  const group = machineGroups.value.find(g => g.id === id)
-  if (group) {
-    return [
-      { label: tl('Group settings', 'Réglages du groupe'), icon: 'i-lucide-settings-2', run: () => navigateTo({ path: '/settings', query: { section: 'appearance', group: group.id } }) },
-    ]
-  }
   const m = barMachine(id)
-  return m ? machineMenuItems(m) : []
+  return homeTabMenu('machines', id, m ? machineMenuItems(m) : [])
 }
+const projectMenuItems = (id: string) => homeTabMenu('projects', id)
+const tabGroupingOpen = computed({ get: () => !!tabGrouping.value, set: (v) => { if (!v) tabGrouping.value = null } })
 // A single tab, or "All" and the only machine (the same list): no bar.
 const barShown = computed(() => {
   const tabs = barEntries.value.filter(b => b.id !== BAR_ALL)
@@ -602,7 +635,7 @@ function resetListWidth() {
         <UButton icon="i-lucide-search" color="neutral" variant="ghost" size="lg" class="icon-btn" :aria-label="tl('Search conversations, tasks, settings and actions')" @click="openSearch" />
       </UTooltip>
       <UTooltip :text="t('New')" :kbds="shortcutKbds('new-space')" :content="{ side: 'right' }">
-        <UButton icon="i-lucide-plus" color="neutral" variant="ghost" size="lg" class="icon-btn" :aria-label="t('New')" :disabled="!linkShown || offlineView" @click="newAgent" />
+        <UButton icon="i-lucide-plus" color="neutral" variant="ghost" size="lg" class="icon-btn" :aria-label="t('New')" :disabled="!liveNow" @click="newAgent" />
       </UTooltip>
       <UTooltip :text="tl('Board', 'Tableau')" :content="{ side: 'right' }">
         <UButton icon="i-lucide-square-kanban" color="neutral" variant="ghost" size="lg" class="icon-btn" :aria-label="tl('Board', 'Tableau')" @click="openBoard" />
@@ -682,7 +715,7 @@ function resetListWidth() {
       <!-- Reviews first: right under Alfred, above a long Coordinators section. -->
       <AlfredRow v-if="st.ok" />
       <!-- Project tabs: a tap focuses everything under them on that project. -->
-      <HomeTabRow v-if="st.ok && projectRowShown" :entries="projectEntries" :pick="projectBarPick" :bar-style="projectBarStyle" :label="tl('Projects shown')" testid="project-bar" @pick="pickProject" />
+      <HomeTabRow v-if="st.ok && projectRowShown" :entries="projectEntries" :pick="projectBarPick" :bar-style="projectBarStyle" :label="tl('Projects shown')" testid="project-bar" :menu="projectMenuItems" @pick="pickProject" />
       <div class="project-panes">
       <Transition :name="swipeDirection < 0 ? 'home-next' : 'home-prev'" @before-leave="retireHomeContent">
       <div :key="projectBarPick ?? BAR_ALL" class="home-pane">
@@ -701,21 +734,33 @@ function resetListWidth() {
       <UpdateBanner v-if="updateBanner" :info="updateBanner" dismissible />
 
       <p v-if="machineBarSelection?.length === 0" class="machine-empty">{{ tl('No machines in this group.', 'Aucune machine dans ce groupe.') }}</p>
-      <section v-for="g in stateGroups" :key="g.key" class="agent-group state-group" :class="g.key">
-        <h2 class="group-title"><span>{{ g.title }}</span><span class="count">{{ g.list.reduce((n, r) => n + rowCountInSection(r), 0) }}</span>
-          <UDropdownMenu v-if="g.key === 'ready'" :items="readySortItems" :content="{ align: 'end' }" :ui="{ content: 'hw-dropdown' }">
-            <UButton :icon="READY_SORT_LABELS[readySort][1]" color="neutral" variant="ghost" size="xs" class="group-sort" :aria-label="`${t('Sort ready')} : ${t(READY_SORT_LABELS[readySort][0])}`" />
+      <section v-if="stateGroups.length" class="agent-group" data-testid="agent-section">
+        <h2 class="group-title"><span class="group-name">{{ t('Agents') }}</span><span class="count">{{ stateEntries.length }}</span>
+          <UDropdownMenu :items="groupByItems" :content="{ align: 'end' }" :ui="{ content: 'hw-dropdown fit' }">
+            <UButton :label="`${tl('Group by')}: ${GROUP_BY[homeGroupBy]}`" trailing-icon="i-lucide-chevron-down" color="neutral" variant="ghost" size="xs" class="group-pick" data-testid="home-group-by" />
           </UDropdownMenu>
         </h2>
-        <template v-for="(cards, i) in g.lists" :key="i">
-          <p v-if="g.key === 'ready' && g.lists.length > 1" class="ready-subgroup-label">{{ t(i === 0 ? 'Unread' : 'Read') }}</p>
-          <div class="card-list">
-            <template v-for="r in cards" :key="r.key">
-              <StudioGroupCard v-if="isStudioGroup(r)" :group="r" :open="studioOpen(r)" :machine-label="studioMachineLabel(r)" @toggle="toggleStudio(r)" @open-studio="openStudioRow(r)" />
-              <AgentCard v-else :pane="r.lead" :row="r" :machine-badge="stateCardByKey.get(r.key)?.machine" :agents="stateCardByKey.get(r.key)?.agents" />
-            </template>
+        <div v-for="g in homeSubgroups" :key="g.key" class="state-group" :class="g.kind" data-testid="agent-subgroup">
+          <h3 class="subgroup-title"><span v-if="g.kind !== 'project'" class="card-state" :class="headingState(g.kind)" aria-hidden="true"><i /></span><ProjectBadge v-if="g.badge" :text="g.badge.text" :color="g.badge.color" /><span class="group-name">{{ g.title }}</span><span class="count">{{ g.count }}</span>
+            <UDropdownMenu v-if="g.key === 'ready'" :items="readySortItems" :content="{ align: 'end' }" :ui="{ content: 'hw-dropdown' }">
+              <UButton :icon="READY_SORT_LABELS[readySort][1]" color="neutral" variant="ghost" size="xs" class="group-sort" data-testid="ready-sort" :aria-label="`${t('Sort ready')} : ${t(READY_SORT_LABELS[readySort][0])}`" />
+            </UDropdownMenu>
+          </h3>
+          <div v-for="s in g.parts" :key="s.key" class="status-group" :class="s.key">
+            <h4 v-if="g.kind === 'project'" class="group-title" data-testid="agent-status"><span class="card-state" :class="headingState(s.key)" aria-hidden="true"><i /></span><span>{{ s.title }}</span><span class="count">{{ s.list.length }}</span>
+              <UDropdownMenu v-if="s.key === 'ready'" :items="readySortItems" :content="{ align: 'end' }" :ui="{ content: 'hw-dropdown' }">
+                <UButton :icon="READY_SORT_LABELS[readySort][1]" color="neutral" variant="ghost" size="xs" class="group-sort" data-testid="ready-sort" :aria-label="`${t('Sort ready')} : ${t(READY_SORT_LABELS[readySort][0])}`" />
+              </UDropdownMenu>
+            </h4>
+            <!-- Ready: unread first, then read, in one list; their squares and bold titles tell them apart. -->
+            <div class="card-list">
+              <template v-for="r in s.lists.flat()" :key="r.key">
+                <StudioGroupCard v-if="isStudioGroup(r)" :group="r" :open="studioOpen(r)" :machine-label="studioMachineLabel(r)" @toggle="toggleStudio(r)" @open-studio="openStudioRow(r)" />
+                <AgentCard v-else :pane="r.lead" :row="r" :machine-badge="stateCardByKey.get(r.key)?.machine" :agents="stateCardByKey.get(r.key)?.agents" />
+              </template>
+            </div>
           </div>
-        </template>
+        </div>
       </section>
       <div v-if="st.ok && !agents.length" class="empty hw-grid">
         <div class="empty-box">
@@ -747,7 +792,7 @@ function resetListWidth() {
     </div>
 
     <div class="fab-wrap">
-      <UButton class="fab hw-cta" icon="i-lucide-plus" color="primary" variant="solid" size="xl" :disabled="!linkShown || offlineView" @click="newAgent">
+      <UButton class="fab hw-cta" icon="i-lucide-plus" color="primary" variant="solid" size="xl" :disabled="!liveNow" @click="newAgent">
         {{ t('New') }}
       </UButton>
     </div>
@@ -760,5 +805,6 @@ function resetListWidth() {
       />
     </Teleport>
     <BacklotStudioSheet :adapter="backlot.adapter" :store="backlot.store" :queue="backlot.queue" @closed="clearStudioLink" />
+    <ProjectGroupSheet v-model:open="tabGroupingOpen" :project="tabGrouping?.id ?? ''" :name="tabGrouping?.name ?? ''" :machines="tabGrouping?.bar === 'machines'" />
   </section>
 </template>

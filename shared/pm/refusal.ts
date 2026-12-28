@@ -17,6 +17,12 @@ export function agentCatchingUp(c: ToldOf): Told | undefined {
   if (sent) return /^(conflict|behind)/.test(c.prNow ?? '') ? 'updating' : 'updated'
 }
 
+// An approved merge's refusal that a mechanical update ends, with nothing new for
+// the user to see: an update with its base (a conflict, behind), checks running or
+// red (the engine sends red ones to the agent), GitHub not showing a push yet, the
+// PR not at the task's latest commit. The approval holds: no Try again (steps.ts).
+export const HOLDS_APPROVAL = /the PR (?:conflicts with|is behind) |merge conflict|cannot be cleanly created|checks still running|waiting for check|check\(s\) failed|GitHub still shows the PR head|still waiting|the PR head is not the task's commit/i
+
 // short: the card's status line. long: the sheet, with what to do next.
 // told: where the agent's catch-up stands; waits: nothing for the user to do yet.
 export interface Said { short: string, long: string, waits?: true }
@@ -29,24 +35,41 @@ const INTERRUPTED: Record<string, [string, string]> = {
   'git.push': ['The push', 'check whether the branch is on the remote'],
   'git.verify-merged': ['The merge check', ''],
 }
+// A wait that ran out (steps.ts): a pipeline watch past its `timeout` ("pipeline: still running after 3h. <the
+// command's last output>"), a merge past MERGE_WAIT for GitHub to show its push ("… after 15 min").
+// The card keeps the command's cutoff ("status command hit its 60s limit"), the sheet has it under Details.
+const WATCH_TIMEOUT = /^pipeline: still running after (\S+?)(?:\.\s+(.+)|\.?$)/s
+const watchSaid = (limit: string, cutoff?: string): Said => ({
+  short: `The pipeline did not finish within ${limit}${cutoff ? `. ${cutoff}` : ''}`,
+  long: `The pipeline did not finish within its time limit (${limit}). Mark the task done to end it without this step, or watch again: wherdr waits up to ${limit} more.`,
+})
 const KNOWN: [RegExp, (m: RegExpMatchArray, told?: Told) => Said][] = [
+  [WATCH_TIMEOUT, m => watchSaid(m[1]!, m[2])],
   [/the PR head is not the task's commit/, () => ({
     short: 'The PR is not at the task\'s latest commit',
     long: 'The PR on GitHub is not at the task\'s latest commit: its branch moved (often the agent fixing a conflict or a check). Press again once the PR has the new commits.',
   })],
+  [/still (?:shows the PR head|waiting)\b.* after (\d+) min$/, m => ({
+    short: `GitHub did not show the push within ${m[1]} min`,
+    long: `The merge waited ${m[1]} min for GitHub to show the PR's latest commits. Press again to wait again, or open the PR to check it.`,
+  })],
+  [/checks still failing after (\d+) fixes by the agent: (.+)$/, m => ({
+    short: `Checks still failing after ${m[1]} fixes (${m[2]})`,
+    long: `CI still fails on ${m[2]} after ${m[1]} fixes by the agent: look at the PR's checks, then ask the agent to fix them again, or try again.`,
+  })],
   [/(\d+) check\(s\) failed/, m => ({ short: 'checks failed', long: `${m[1]} check(s) failed on the PR: the agent is asked to fix them. Press again once they are green.` })],
   [/checks still running|waiting for check/, () => ({ short: 'checks still running', long: 'The PR\'s checks have not finished. Press again once they are green.' })],
   // "the PR conflicts with v3" (pmActions.ts), "conflict with v3 in a.ts" (the catch-up), GitHub's own words.
-  [/conflicts? with (?!its )([\w./-]+)|conflict|not mergeable|cannot be cleanly created/i, (m, told) => {
+  [/base branch policy prohibits the merge|branch rules refuse|review is required|required status check/i, () => ({
+    short: 'GitHub\'s branch rules refuse the merge',
+    long: 'GitHub\'s rules for the target branch refuse the merge for now (a review or a check they require). Press again once they allow it.',
+  })],
+  [/conflicts? with (?!its )([\w./-]+)|conflict|cannot be cleanly created/i, (m, told) => {
     const base = m[1] ?? 'its target branch', short = `The PR conflicts with ${base}`
     if (told === 'updating') return { short: `${short}: the agent is updating it`, long: `${short}: the agent is updating it. Press again once it is done.`, waits: true }
     if (told === 'updated') return { short: `The agent brought the PR up to date with ${base}`, long: `The agent brought the PR up to date with ${base}: press again to merge.` }
     return { short, long: `${short}: the engine brings it up to date, or asks the agent to. Press again once it is.` }
   }],
-  [/base branch policy prohibits the merge|review is required|required status check/i, () => ({
-    short: 'GitHub\'s branch rules refuse the merge',
-    long: 'GitHub\'s rules for the target branch refuse the merge for now (a review or a check they require). Press again once they allow it.',
-  })],
   // pmActions.ts: "merge: github.merge was interrupted before its result was known" (a restart mid-action), or "… was interrupted 3 times".
   // Each action kind named in words, with what to check before trying again.
   [/(\S*) was interrupted( \d+ times)?/, (m) => {
@@ -84,7 +107,7 @@ export function refusalSaid(text: string, told?: Told): Said {
 // the call, the network, a timeout, the Git host's 5xx or rate limit, a machine
 // offline, or a setting only the user's: the working branch): Try again only. unknown: Try again first, the agent second.
 export type ActionFix = 'code' | 'outside' | 'unknown'
-const CODE_FIX = /conflicts? with|is behind|not mergeable|cannot be cleanly created|check\(s\) failed|refused|rejected\]|fast-forward|\(fetch first\)|since the review|head is not the task's commit|commits the task's worktree never had/i
+const CODE_FIX = /conflicts? with|is behind|cannot be cleanly created|check\(s\) failed|checks still failing|refused|rejected\]|fast-forward|\(fetch first\)|since the review|head is not the task's commit|commits the task's worktree never had/i
 const OUTSIDE_FIX = /herdr-core|unreachable|offline|machine_unknown|timed out|did not respond|interrupted|(?:HTTP|status|error)[ :]*5\d\d\b|bad gateway|service unavailable|could not resolve host|connection (reset|refused|timed out|closed)|remote end hung up|RPC failed|early EOF|rate limit|unreadable PR details|working branch in Settings|looking for beginning of value|end of JSON input/i
 export function actionFix(error: string | undefined): ActionFix {
   if (!error) return 'unknown'
@@ -121,16 +144,21 @@ export const MODEL_REFUSED = /^The agent refused model /
 // plain sentence, the raw text under Details, and only the buttons that can
 // end it, the recommended one first. continue: go on with the same model;
 // retry: Try again; fix: Ask the agent to fix it (only when the fix is the
-// agent's, `fixable` from the card); pr: Open the PR. undefined: no such block.
+// agent's, `fixable` from the card); pr: Open the PR; done: Mark done (the
+// sheet's confirmation); watch: a pipeline watch again, up to `limit` more.
+// undefined: no such block.
 const UNKNOWN_SAY = 'The step\'s action failed for a reason wherdr does not recognize: try again. If it fails the same way, look at Details or ask the coordinator.'
-export type BlockAct = 'continue' | 'retry' | 'fix' | 'pr'
-export interface Block { say: string, detail?: string, acts: BlockAct[] }
+export type BlockAct = 'continue' | 'retry' | 'fix' | 'pr' | 'done' | 'watch'
+export interface Block { say: string, detail?: string, acts: BlockAct[], limit?: string }
 export function blockSaid(b: { error?: string, waiting?: string, fixable: boolean, pr: boolean, told?: Told }): Block | undefined {
   if (b.waiting && MODEL_REFUSED.test(b.waiting)) return {
     say: 'The agent stopped on a model refusal. If its work was done, continue with the same model; if not, stop the task and start it with another model.',
     detail: b.waiting, acts: ['continue'],
   }
   if (b.error === undefined) return
+  // A watch past its time limit: another try waits as long again, so ending the task without it comes first.
+  const limit = b.error.match(WATCH_TIMEOUT)?.[1]
+  if (limit) return { say: watchSaid(limit).long, detail: b.error, acts: ['done', 'watch'], limit }
   // A failure no pattern knows: a plain sentence, the raw text under Details, and no agent:
   // nothing says the fix is its.
   const fix = actionFix(b.error), said = refusalSaid(b.error, b.told)

@@ -1,13 +1,15 @@
 // Tasks and the agent runs that work on them. A run's terminal carries
 // wherdr.* labels on herdr-core, so the engine finds it again after a restart.
+import { opencodeLike } from '../agentKind'
 import type { NeedsHuman } from './needsHuman'
 import type { Project } from './project'
-import { checkPrefs, effortArgs, modelMisfit, modelProgram, programName, reviewerCheck, validModel, type ContextSpec, type Program, type TextPref, type WorkflowError, type Prefs, type Step, type Template, type Weight, type Guards } from './workflow'
+import { SAME_MODEL, checkPrefs, effortArgs, modelMisfit, modelProgram, programName, reviewerCheck, validModel, type ContextSpec, type Program, type TextPref, type WorkflowError, type Prefs, type Step, type Template, type Weight, type Guards } from './workflow'
 import { commandWords, resolveAgent, type AgentRef, type NamedAgent } from './namedAgents'
 import type { ContextFolder } from './context'
-import { fillBase, planSteps, type StepState } from './steps'
+import { fillBase, planSteps, type PlannedStep, type StepState } from './steps'
 import { needsShots, shotMode } from './shots'
 import type { Stopped } from './stop'
+import type { Move } from './move'
 import type { Report } from './report'
 import type { TaskTldr } from './summary'
 import type { WorkReport } from './history'
@@ -53,7 +55,9 @@ export interface Task {
   fixes?: { step: string, n: number } // mechanical fixes the coordinator's wakes made in this step (tell --fix)
   run?: string // the current run
   weight?: Weight // light, standard or heavy, set by the user or the coordinator (weight.ts); else from its type
-  machine?: string // where its first start put it: it always goes back there (none, once started: its project's machine)
+  machine?: string // where its first start put it, or its last move: it goes back there (none, once started: its project's machine)
+  move?: Move // it is moving to another machine (move.ts), or its last move failed
+  moves?: { step: string, n: number } // moves the coordinator's wakes made in this step (task move)
   step?: StepState // where the step engine has it
   base?: string // the project's working branch when it started ('' none): a later change leaves it alone
   branch?: string // its branch, named at its first start (branchName.ts), or the one its worker said it pushed
@@ -89,6 +93,9 @@ export interface Task {
   held?: string // an automatic start waits for memory on its machine (memory.ts): the engine starts it once memory is back
   machineWait?: string // the engine's start found this machine (key) unreachable: held, it starts once a machine that fits is back (startHeld, startChained)
   sentinel?: Sentinel // the liveness sentinel's tries at its current step (sentinel.ts)
+  ownInstall?: string // its worktree setup could not share the clone's install: why (sharedInstall.ts installReason), for its card's badge
+  fellBack?: number // the step (its since) at which its worker hit its usage limit and the fallback worker took over: once per step
+  picked?: number // the step (its since) at which the user picked its worker's agent (Continue with…, task edit --agent): no fallback for the rest of it
   reviewWait?: string // the reviewer account its review waits on, in that account's queue (reviewQueue.ts)
   files?: string[] // the files or folders it plans to change (files.ts)
   context?: ContextSpec // read-only context folders of the workspace's other members for its agents (context.ts); wins over its task type's
@@ -123,6 +130,18 @@ export const linkedPr = <P extends { url: string }>(prs: P[], link: string | und
 export const prLink = (t: Pick<Task, 'links' | 'step'>) =>
   [...(t.links ?? []).map(l => l.url), ...Object.values(t.step?.proofs ?? {}).map(p => p?.link ?? '')].map(prUrl).filter(Boolean).at(-1)
 
+// The task's PR as its steps recorded it: the one its github.pr step opened,
+// else the last PR a step gave as its proof (its worker opened it).
+const opensPr = (p: PlannedStep) => p.action?.kind === 'github.pr'
+export const taskPr = (plan: PlannedStep[], s: Pick<StepState, 'proofs'> | undefined) =>
+  plan.filter(opensPr).map(p => s?.proofs[p.id]?.link).findLast(l => !!l)
+  ?? plan.map(p => prUrl(s?.proofs[p.id]?.link ?? '')).findLast(l => !!l)
+// At a github.merge step no github.pr step comes before: the PR a step linked, which that step merges.
+export const linkedMerge = (plan: PlannedStep[], s: Pick<StepState, 'at' | 'proofs'>) =>
+  plan[s.at]?.action?.kind === 'github.merge' && !plan.slice(0, s.at).some(opensPr) ? taskPr(plan.slice(0, s.at), s) : undefined
+// The engine follows its PR: an earlier step opened it, or it is at the merge of a linked one.
+export const followsPr = (plan: PlannedStep[], s: Pick<StepState, 'at' | 'proofs'>) => plan.slice(0, s.at).some(opensPr) || !!linkedMerge(plan, s)
+
 export interface TaskLogEntry { at: number, by: string, text: string }
 export type SpecNote = TaskLogEntry
 
@@ -141,7 +160,7 @@ export interface Run {
   id: string
   task: string
   role: 'worker' | 'reviewer'
-  program: string // claude, codex, omp or opencode
+  program: string // claude, codex, omp, opencode, kilo, gemini, qwen or copilot
   agent?: string // the named agent (Settings › Agents) that started it
   model: string // pinned at launch
   machine: string // herdr-core machine key, '' = the wherdr host
@@ -152,11 +171,14 @@ export interface Run {
   attempt: number // 1, or 2 after an agent that exited at once
   state: 'starting' | 'running' | 'ended'
   endedBy?: 'exit' | 'lost' | 'stopped' | 'released' // released: idle while its task waited for the user (release.ts)
+  spare?: true // ended while another of its role was the task's: that one is taken up again, never this one (attempts.ts)
   startedAt: number
   endedAt?: number // when the engine released it (release.ts)
+  stalled?: true // ended by the stall restart (pmStall.ts): its conversation is never taken up again
   idleLimit?: ReleaseIdle // the limit it was released at (release.ts); absent: the default 10 minutes
   peakMb?: number // the most its worktree's processes took, sampled each tick (peaks.ts)
-  session?: string // Claude's conversation id, pinned at launch (Codex's and OpenCode's, once found to take it up again): a resume takes it up again
+  session?: string // its conversation, which a resume takes up again: Claude's, Gemini's, Qwen's and Copilot's id, pinned at launch; omp's session file on its machine, once known (pmSession.ts); Codex's and OpenCode's id, once found
+  gone?: true // it never started, or was seen ended: no terminal of it is looked for any more
   context?: ContextFolder[] // the read-only context folders it was given (context.ts): cleanup keeps them while its task is not done
 }
 
@@ -165,25 +187,33 @@ export const LABEL = { install: 'wherdr.install', task: 'wherdr.task', run: 'whe
 export type WaitKind = NonNullable<Task['waitKind']>
 // What a running agent waits for: its wherdr.report label (blocked:<kind>),
 // else herdr-core's 'blocked' status, a tool's permission prompt.
+// What its card shows of what its agent asks (Card.asks.text): a press sent with another is stale.
+// A permission request whole (its command may span lines), a question's first line.
+export const askText = (t: Pick<Task, 'waiting' | 'waitKind'>) => (t.waitKind === 'permission' ? t.waiting ?? '' : t.waiting?.split('\n')[0] ?? '')
+
 export function waitOf(t: { labels?: Record<string, string>, status?: string | { state?: string } | null } | null | undefined): WaitKind | undefined {
   const m = /^blocked:(question|permission|auth)$/.exec(t?.labels?.[LABEL.report] ?? '')
   if (m) return m[1] as WaitKind
   const s = typeof t?.status === 'string' ? t.status : t?.status?.state
   if (s === 'blocked') return 'permission'
 }
-// The folder trust dialog (Claude's or Codex's) on a folder wherdr made itself
+// The folder trust dialog (Claude's, Codex's or Gemini's) on a folder wherdr made itself
 // (a task's worktree, a coordinator's or Alfred's folder): the keys that pick
 // its "trust" option from where the cursor is, then confirm; none for any other screen.
-const TRUST_OPTION = /^\s*(?:[❯›>]\s*)?(?:\d+\.\s+)?(Yes, I trust this folder|Yes, proceed|Yes, continue|Trust and continue|No, exit|No, quit|Back to\b)/
+// Gemini names the folder by its last part only: "Trust folder (<name>)".
+const TRUST_OPTION = /^\s*(?:[❯›>●]\s*)?(?:\d+\.\s+)?(Yes, I trust this folder|Yes, proceed|Yes, continue|Trust and continue|Trust folder \(|Trust parent folder\b|Don't trust|No, exit|No, quit|Back to\b)/
 export function trustKeys(screen: string, folder: string): string[] | undefined {
   // The folder exactly: alone on its line (Claude, Codex's folder access) or
   // Codex's "You are in <folder>"; never a longer path, nor one with spaces ending in it.
-  const named = screen.split('\n').some(l => { const t = l.trim(); return t === folder || /^[>›]?\s*You are in$/.test(t.slice(0, -folder.length).trimEnd()) && t.endsWith(` ${folder}`) })
+  // Gemini draws its dialog in a box: its side borders are not part of a line.
+  const lines = screen.split('\n').map(l => l.replace(/^\s*│/, '').replace(/│\s*$/, ''))
+  const gemini = `Trust folder (${folder.replace(/\/$/, '').split('/').pop()})`
+  const named = lines.some(l => { const t = l.trim(); return t === folder || /^[>›]?\s*You are in$/.test(t.slice(0, -folder.length).trimEnd()) && t.endsWith(` ${folder}`) || t.endsWith(gemini) })
   if (!/trust/i.test(screen) || !named) return undefined
-  const options = screen.split('\n').filter(l => TRUST_OPTION.test(l))
-  const yes = options.findIndex(l => !/^(No|Back)\b/.test(TRUST_OPTION.exec(l)![1]!))
+  const options = lines.filter(l => TRUST_OPTION.test(l))
+  const yes = options.findIndex(l => !/^(No|Back|Don't)\b/.test(TRUST_OPTION.exec(l)![1]!))
   if (yes < 0 || options.length < 2) return undefined
-  const at = Math.max(0, options.findIndex(l => /^\s*[❯›>]/.test(l)))
+  const at = Math.max(0, options.findIndex(l => /^\s*[❯›>●]/.test(l)))
   return [...Array<string>(Math.abs(yes - at)).fill(yes > at ? 'down' : 'up'), 'enter']
 }
 // An agent that stopped because it is not logged in.
@@ -228,25 +258,53 @@ export const taskPaths = (home: string, id: string, branch = `task/${id}`, pm = 
 // machine's /tmp (often small, in memory, and shared by every agent): ignored
 // by git, removed with the worktree, kept when the agents are released.
 export const TMP_DIR = '.wherdr-tmp'
-// opencode: an OpenCode run's local API password (server-side only, never in
+// tmp: TMPDIR, the folder's short link (prepareTmp), for sockets made under it.
+// CLAUDE_CODE_TMPDIR keeps the real one: it marks the task's processes (procs.ts).
+// opencode: an OpenCode (or Kilo) run's local API password (server-side only, never in
 // the line, a log or the board) and the folders outside its worktree it may
-// write without a permission prompt (opencodeAllow).
-export const agentEnv = (worktree: string, opencode?: { password: string, allow: string[] }) => {
+// write without a permission prompt (outsideDirs).
+// gemini: a Gemini run, which reads its trusted folders (geminiTrust) and
+// wherdr's settings (geminiSettingsFile) from wherdr's files.
+// qwen: a Qwen run, its startup update check skipped (0.32: the variable its own
+// relaunch sets; its auto-update runs only after that check).
+// copilot: a Copilot run (COPILOT_ENV).
+export const agentEnv = (worktree: string, tmpdir: string, opencode?: { password: string, allow: string[], kilo?: boolean }, program?: string) => {
+  const gemini = program === 'gemini'
   const tmp = `${worktree}/${TMP_DIR}`
-  return { DISABLE_AUTOUPDATER: '1', TMPDIR: tmp, CLAUDE_CODE_TMPDIR: tmp, NODE_COMPILE_CACHE: tmp, ...(opencode ? opencodeEnv(opencode.password, opencode.allow) : {}) }
+  return { DISABLE_AUTOUPDATER: '1', TMPDIR: tmpdir, CLAUDE_CODE_TMPDIR: tmp, NODE_COMPILE_CACHE: tmp, ...(opencode ? opencodeEnv(opencode.password, opencode.allow, opencode.kilo) : {}),
+    ...(gemini ? { GEMINI_CLI_TRUSTED_FOLDERS_PATH: geminiTrustFile(worktree), GEMINI_CLI_SYSTEM_SETTINGS_PATH: geminiSettingsFile(worktree) } : {}), ...(program === 'qwen' ? QWEN_ENV : program === 'copilot' ? COPILOT_ENV : {}) }
 }
+export const QWEN_ENV = { QWEN_CODE_SKIP_UPDATE_CHECK_ONCE: 'true' }
+// Copilot CLI (1.0.129, `copilot help environment`): every tool allowed and, for exactly
+// "true", its folder trusted with no dialog; no CLI or plugin update downloaded;
+// its own client telemetry off.
+export const COPILOT_ENV = { COPILOT_ALLOW_ALL: 'true', COPILOT_AUTO_UPDATE: 'false', COPILOT_TELEMETRY_DISABLED: 'true' }
+// Gemini CLI asks whether to trust its folder, and each --include-directories
+// one, even in yolo mode; this file (GEMINI_CLI_TRUSTED_FOLDERS_PATH, for that
+// process only: the user's own list stays as it is) trusts the worktree and the
+// folders it works in beside it (outsideDirs), so no dialog shows.
+export const geminiTrustFile = (worktree: string) => `${worktree}/${TMP_DIR}/gemini-trusted.json`
+// Gemini's system settings for that process only, with wherdr's keys (GEMINI_SCRIPT).
+export const geminiSettingsFile = (worktree: string) => `${worktree}/${TMP_DIR}/gemini/settings.json`
+export const geminiTrust = (worktree: string, outside: string[]) =>
+  `${JSON.stringify(Object.fromEntries([worktree, ...outside].map(d => [d, 'TRUST_FOLDER'])), null, 2)}\n`
 // OpenCode asks before it touches a folder outside its project (external_directory):
-// these are allowed up front, each with what is in it.
-const opencodeEnv = (password: string, allow: string[]) => ({
-  OPENCODE_DISABLE_AUTOUPDATE: '1',
-  OPENCODE_SERVER_USERNAME: 'opencode',
-  OPENCODE_SERVER_PASSWORD: password,
-  OPENCODE_PERMISSION: JSON.stringify({ external_directory: Object.fromEntries(allow.flatMap(d => [[d, 'allow'], [`${d}/*`, 'allow']])) }),
-})
-// The folders an OpenCode run works in beside its worktree: its task's folder
-// (instructions, files.txt, report.md, the review files) and its context folders.
-export const opencodeAllow = (instructions: string, dirs: string[] = []) =>
+// these are allowed up front, each with what is in it. Kilo reads the same
+// variables named KILO_ (its API user set to OpenCode's, so opencodeApi.ts
+// answers both), and KILO_NO_DAEMON keeps it off a running `kilo daemon`, which
+// would serve it instead of its own --port API, without this environment.
+const opencodeEnv = (password: string, allow: string[], kilo = false) => {
+  const p = kilo ? 'KILO' : 'OPENCODE'
+  return { [`${p}_DISABLE_AUTOUPDATE`]: '1', ...(kilo ? { KILO_NO_DAEMON: '1' } : {}), [`${p}_SERVER_USERNAME`]: 'opencode', [`${p}_SERVER_PASSWORD`]: password,
+    [`${p}_PERMISSION`]: JSON.stringify({ external_directory: Object.fromEntries(allow.flatMap(d => [[d, 'allow'], [`${d}/*`, 'allow']])) }) }
+}
+// The folders an OpenCode, Gemini, Qwen or Copilot run works in beside its worktree: its task's
+// folder (instructions, files.txt, report.md, the review files) and its context folders.
+export const outsideDirs = (instructions: string, dirs: string[] = []) =>
   [instructions.slice(0, instructions.lastIndexOf('/')), ...dirs].filter(Boolean)
+// The programs that ask before writing outside their worktree judge the link by
+// its own path: it is one more folder they may use (dirArgs, outsideDirs).
+export const tmpDirs = (program: string, link: string | undefined) => (link && (program === 'claude' || opencodeLike(program) || geminiLike(program) || program === 'copilot') ? [link] : [])
 // Below this, the machine's /tmp would make the agent's shell commands fail.
 export const MIN_TMP_FREE_KB = 500 * 1024
 // The temp folder script's output: the KB free in /tmp. Unknown: no refusal.
@@ -260,7 +318,9 @@ const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 // The shell line that starts the agent: model pinned, first message points at the file.
 // session: Claude's conversation id, new (--session-id), or taken up again
 // (--resume) with `resume` as its first message; Codex's only taken up again
-// (`resume <id>`: its id is never pinned at launch, codexSessionScript finds it).
+// (`resume <id>`: its id is never pinned at launch, codexSessionScript finds it);
+// omp's too, by its session file. --resume, never omp's --restore: that one takes
+// no first message, and runs a cut-off turn's tool calls again by itself.
 // then: said after the instructions, in the same first message.
 // dirs: read-only context folders (context.ts) the agent may read (see dirArgs).
 // agent: a program, or a named agent (Settings › Agents): its command and fixed
@@ -272,24 +332,43 @@ const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 // agent.effort: its reasoning effort, passed the way its program takes it (effortArgs).
 // OpenCode: its first message goes with --prompt, its conversation is taken up
 // again with --session (its id is never pinned at launch: opencodeApi.ts finds it).
+// Kilo the same, with --auto: its shell asks for any command off its allowlist.
+// Gemini: its id pinned as Claude's (--session-id, then --resume), its first
+// message with --prompt-interactive, yolo as Codex and omp (GEMINI_OPTS), and
+// its task's folder with the others in its workspace (dirArgs). Qwen the same
+// flags (0.32: --session-id does create the session; -i stays interactive).
+// Copilot: --session-id both sets a new session's id and takes it up again,
+// --yolo (tools, paths and URLs allowed), its first message with -i (stays
+// interactive) and its task's folder with --add-dir (dirArgs).
 export function agentLine(agent: string | AgentRef & { effort?: string }, model: string, instructions: string, session?: { id: string, resume?: string | true }, then?: string, dirs: string[] = [], extra: string[] = []) {
   const { program, command, effort } = typeof agent === 'string' ? { program: agent, command: undefined, effort: undefined } : agent
-  const own = program === 'claude' && session ? (session.resume ? ['--resume', session.id] : ['--session-id', session.id])
+  const own = (program === 'claude' || geminiLike(program)) && session ? (session.resume ? ['--resume', session.id] : ['--session-id', session.id])
     : program === 'codex' && session?.resume ? ['resume', session.id]
-      : program === 'opencode' && session?.resume ? ['--session', session.id] : []
+      : opencodeLike(program) && session?.resume ? ['--session', session.id]
+        : program === 'omp' && session?.resume ? [`--resume=${session.id}`]
+          : program === 'copilot' && session ? ['--session-id', session.id] : []
   const said = !session?.resume || !own.length ? [`Read ${instructions} and follow it.${then ? ` ${then}` : ''}`] : session.resume === true ? [] : [session.resume]
-  const first = program === 'opencode' && said.length ? ['--prompt', ...said] : said
+  const first = said.length && FIRST_FLAG[program] ? [FIRST_FLAG[program], ...said] : said
   const [exe, ...options] = command ? commandWords(command) : [program]
-  return ['exec', exe!, ...options, ...(program === 'codex' ? CODEX_NO_UPDATE : []), ...dirArgs(program, dirs), ...extra, '--model', model, ...effortArgs(program, effort), ...own, ...first].map((s, i) => (i < 2 ? s : quote(s))).join(' ')
+  return ['exec', exe!, ...options, ...(program === 'codex' ? CODEX_NO_UPDATE : geminiLike(program) ? GEMINI_OPTS : program === 'kilo' ? ['--auto'] : program === 'copilot' ? ['--yolo'] : []), ...dirArgs(program, geminiLike(program) || program === 'copilot' ? outsideDirs(instructions, dirs) : dirs), ...extra, '--model', model, ...effortArgs(program, effort), ...own, ...first].map((s, i) => (i < 2 ? s : quote(s))).join(' ')
 }
+
+const FIRST_FLAG: Record<string, string> = { opencode: '--prompt', kilo: '--prompt', gemini: '--prompt-interactive', qwen: '--prompt-interactive', copilot: '-i' }
+const GEMINI_OPTS = ['--approval-mode', 'yolo']
+// Gemini and Qwen, its fork: the same launch flags.
+const geminiLike = (program: string) => program === 'gemini' || program === 'qwen'
 
 // How a program gets access to folders beside its worktree: the one place that
 // knows each program. Claude: one --add-dir per folder, each followed by an
 // option (the flag takes a list: a word after it would be read as a folder, the
 // first message included); omp the same (--add-dir, repeatable). Codex: its sandbox
 // already reads everywhere, and --add-dir would make the folder writable.
+// Gemini: one --include-directories per folder (its file tools refuse any path
+// outside its workspace; each folder is trusted too, geminiTrust). Qwen the same.
+// Copilot: one --add-dir per folder (repeatable, one folder each).
 export function dirArgs(program: string, dirs: string[]): string[] {
-  return program === 'claude' || program === 'omp' ? dirs.flatMap(d => ['--add-dir', d]) : []
+  if (geminiLike(program)) return dirs.flatMap(d => ['--include-directories', d])
+  return program === 'claude' || program === 'omp' || program === 'copilot' ? dirs.flatMap(d => ['--add-dir', d]) : []
 }
 
 // A task's working branch: the one it started with, else its project's now.
@@ -373,10 +452,53 @@ export function workerPlan(t: Template, task: Pick<Task, 'type' | 'prefs'>, name
   return { ...ref, model, ...(effort ? { effort } : {}) }
 }
 
+// The same agent: program, named agent and model. omp's conversation is only taken up again by the one it was with.
+type Who = { program?: string, agent?: string, model?: string }
+export const sameAgent = (a: Who, b: Who) => a.program === b.program && a.agent === b.agent && a.model === b.model
+
 // Why a task's prefs give its worker or its reviewer a model of another
 // program's family (task add, task edit), or undefined.
 export function modelRefusal(t: Template, task: Pick<Task, 'type' | 'prefs'>, named: readonly NamedAgent[] = []): string | undefined {
-  for (const p of [workerPlan(t, task, named), reviewerPlan(t, task, undefined, named)]) if ('misfit' in p) return p.reason
+  const worker = workerPlan(t, task, named)
+  for (const p of [worker, reviewerPlan(t, task, undefined, named)]) if ('misfit' in p) return p.reason
+  // The task's own fallback (task add --fallback-agent): checked as the workflow's at its save.
+  const fallback = 'program' in worker && (task.prefs?.fallbackAgent || task.prefs?.fallbackModel) ? workerFallback(t, task, named) : undefined
+  if (fallback && 'reason' in fallback) return fallback.reason
+}
+
+// The worker started instead when the worker's account is at its limit (at a
+// start, or mid-step): fallbackAgent and fallbackModel, nearest level first,
+// under the reviewer's rules against the worker ("same": its model). It thinks
+// as hard as the worker. undefined: none set.
+export function workerFallback(t: Template, task: Pick<Task, 'type' | 'prefs'>, named: readonly NamedAgent[] = []): AgentRef & { model: string, effort?: string } | { reason: string, misfit?: true } | undefined {
+  const agent = prefOf(t, task, 'fallbackAgent'), model = prefOf(t, task, 'fallbackModel')
+  if (!agent && !model) return
+  if (!agent || !model) return { reason: 'fallbackAgent and fallbackModel go together' }
+  const worker = workerPlan(t, task, named)
+  if ('reason' in worker) return worker
+  const r = reviewerCheck(worker, agent, model, 'fallbackModel', named)
+  if ('reason' in r) return r
+  // It writes the code the reviewer reviews: another model than the reviewer's, unless the reviewer is the worker's ("same").
+  const rv = reviewerPlan(t, task, undefined, named)
+  if (prefOf(t, task, 'reviewModel') !== SAME_MODEL && 'model' in rv && rv.model === r.model) return { reason: `The fallback worker must use another model than the reviewer (${r.model})` }
+  return worker.effort ? { ...r, effort: worker.effort } : r
+}
+
+// The fallback is off for the rest of a step at which the user picked the worker's agent.
+export const userPicked = (task: Pick<Task, 'picked' | 'step'>) => task.picked !== undefined && task.picked === task.step?.since
+
+// Continue with another agent (pmSwitch.ts): the task's prefs with `agent` for
+// its worker or reviewer and the workflow's model for that program, checked as
+// task edit --agent checks them, or why it is refused. The task's own fallback
+// is not checked against the pick: a worker picked by the user has none for the
+// rest of the step (userPicked), so its fallback's account may be the one picked.
+export function switchPrefs(t: Template, task: Pick<Task, 'type' | 'prefs'>, role: 'worker' | 'reviewer', agent: string, named: readonly NamedAgent[]): { prefs?: Prefs } | { reason: string } {
+  const [a, m] = role === 'worker' ? ['agent', 'model'] as const : ['reviewAgent', 'reviewModel'] as const
+  const r = taskPrefsOf({ ...task.prefs, [a]: agent, [m]: '' }, named)
+  if ('errors' in r) return { reason: r.errors.map(e => e.message).join('; ') }
+  const { fallbackAgent: _a, fallbackModel: _m, ...rest } = r.prefs ?? {}
+  const misfit = modelRefusal(t, { type: task.type, prefs: rest }, named)
+  return misfit ? { reason: misfit } : r
 }
 
 // Program and model of the reviewer: reviewAgent and reviewModel, nearest
@@ -401,9 +523,9 @@ export function reviewerPlan(t: Template, task: Pick<Task, 'type' | 'prefs'>, ou
   return 'reason' in fallback ? fallback : { ...fallback, switched: out }
 }
 
-// The named agents a task's worker and reviewer use: the machine it runs on needs them.
+// The named agents a task's worker, reviewer and fallback worker use: the machine it runs on needs them.
 export function taskAgents(t: Template, task: Task, named: readonly NamedAgent[]): string[] {
-  return [workerPlan(t, task, named), reviewerPlan(t, task, undefined, named)].flatMap(p => ('agent' in p && p.agent ? [p.agent] : []))
+  return [workerPlan(t, task, named), reviewerPlan(t, task, undefined, named), workerFallback(t, task, named)].flatMap(p => (p && 'agent' in p && p.agent ? [p.agent] : []))
 }
 
 // A task's own prefs (task add --agent), checked as the workflow's: an agent
@@ -471,6 +593,9 @@ export function parseWsFiles(out: string, cap: number, first = false): WsFiles {
 // Each file under a heading naming it, after the workflow's own instructions.
 export const wsFilesSection = (files: WsFiles['files']) => files.flatMap(f => [`## Workspace instructions (${f.path})`, '', f.text || '(empty)', ''])
 
+// A merge step the user ends (Accept, or a merge on their Git host): never the agent's.
+const usersMerge = (s: Pick<Step, 'ends' | 'action'>) => s.ends === 'user' && ['github.merge', 'git.verify-merged'].includes(s.action?.kind ?? '')
+export const USERS_MERGE = 'The merge is the user\'s: never run `gh pr merge`, nor merge on the Git host, yourself.'
 // The instructions file: the task, then every level's instructions, broadest
 // first, then the workspace's instructions files and the context folders (ws), then how to upload screenshots when a worker step asks for them, then
 // a public repository's rule (leakCheck: its own check, see ownLeakCheck). plan: the path of its
@@ -488,6 +613,7 @@ export function instructionsText(p: Project, t: Template, task: Task, run: Pick<
     ...uiGuide('task', { key: p.key }),
     ...(isPublic(p) ? publicWorkerSection(leakCheck) : []),
     `You work in ${run.worktree} on branch ${run.branch} of project ${p.name}. If you push your work to another branch, add a line \`Branch: <its name>\` to your note: the engine then follows that branch.`, '',
+    ...(typeSteps(t, task.type).some(usersMerge) ? [USERS_MERGE, ''] : []),
   ].join('\n')
 }
 

@@ -8,6 +8,8 @@
 export const UI_TARGETS = {
   'appearance.theme': { link: '#/settings?section=appearance', label: 'Appearance › Theme' },
   'appearance.home-screen': { link: '#/settings?section=appearance', label: 'Appearance › Home screen' },
+  'appearance.machine-tabs': { link: '#/settings?section=appearance', label: 'Appearance › Home screen › Machine tabs' },
+  'appearance.project-tabs': { link: '#/settings?section=appearance', label: 'Appearance › Home screen › Project tabs' },
   'appearance.quotas': { link: '#/settings?section=appearance', label: 'Appearance › Quotas' },
   'conversation.default-pane': { link: '#/settings?section=conversation&tab=display', label: 'Conversation › Default pane view' },
   'conversation.copy-on-select': { link: '#/settings?section=conversation&tab=display', label: 'Conversation › Copy on select' },

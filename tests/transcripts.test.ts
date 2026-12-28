@@ -1,11 +1,14 @@
 // Transcripts: Claude (real lines from a test session + a few synthetic
 // lines) and Codex (reduced test rollout + synthetic tool calls).
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { createChatDelta } from '../server/utils/chatDelta'
-import { createTranscripts, extractImage, ompTerminalName, parseLines, stripBlobs } from '../server/utils/transcripts'
+import { chatSince } from '../server/utils/chatSince'
+import { createShellFs, type ShellExec } from '../server/utils/fsx'
+import { claudeParser, createTranscripts, extractImage, ompTerminalName, parseLines, stripBlobs } from '../server/utils/transcripts'
 
 const fx = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8')
 const HOME = '/home/user'
@@ -27,6 +30,27 @@ describe('Claude', () => {
     expect(sleep.error).toBe(true)
     const ask = items.find(i => i.role === 'tool' && i.name === 'AskUserQuestion')!
     expect(ask.text).toMatch(/couleur/)
+  })
+
+  it('updates each tool call when its own result arrives, without changing a previous read', () => {
+    const parser = claudeParser()
+    parser.feed([JSON.stringify({ type: 'assistant', message: { content: [
+      { type: 'tool_use', id: 'read', name: 'Read', input: { file_path: 'notes.txt' } },
+      { type: 'tool_use', id: 'bash', name: 'Bash', input: { command: 'ls' } },
+      { type: 'tool_use', name: 'Glob', input: { pattern: '*.txt' } },
+    ] } })])
+    const started = parser.result()
+    expect(started.map(i => i.toolPending)).toEqual([true, true, undefined])
+
+    const result = (id: string) => JSON.stringify({ type: 'user', message: { content: [
+      { type: 'tool_result', tool_use_id: id, content: 'ok' },
+    ] } })
+    parser.feed([result('bash')])
+    expect(parser.result().map(i => i.toolPending)).toEqual([true, false, undefined])
+    expect(started[1]!.toolPending).toBe(true)
+
+    parser.feed([result('read')])
+    expect(parser.result().map(i => i.toolPending)).toEqual([false, false, undefined])
   })
 
   it('montre un message pris en cours de tour (attachment queued_command)', () => {
@@ -86,6 +110,49 @@ describe('Codex', () => {
     const tools = items.filter(i => i.role === 'tool').map(i => `${i.name}:${i.text}`)
     expect(tools).toEqual(['shell:bash -lc ls -la', 'exec:git status --short', 'exec:write_stdin', 'shell:npm test'])
   })
+  it.each([true, false])('completes only the returned call (function output uses an array: %s)', functionArray => {
+    const response = (payload: object) => JSON.stringify({ type: 'response_item', payload })
+    const output = [{ type: 'input_text', text: 'tool output' }]
+    const lines = [
+      response({ type: 'function_call', call_id: 'a', name: 'shell', arguments: '{"command":"pwd"}', status: 'completed' }),
+      response({ type: 'custom_tool_call', call_id: 'b', name: 'exec', input: 'ls' }),
+      response({ type: 'function_call_output', call_id: 'missing', output: 'unmatched result' }),
+      response({ type: 'custom_tool_call_output', call_id: 'b', output: functionArray ? '' : output }),
+      response({ type: 'function_call_output', call_id: 'a', output: functionArray ? output : '' }),
+    ]
+    const started = parseLines(lines.slice(0, 3).join('\n'), 'codex')
+    expect(started.map(item => item.toolPending)).toEqual([true, true])
+    expect(parseLines(lines.slice(0, 4).join('\n'), 'codex').map(item => item.toolPending)).toEqual([true, false])
+    const finished = parseLines(lines.join('\n'), 'codex')
+    expect(finished.map(item => ({ text: item.text, pending: item.toolPending }))).toEqual([
+      { text: 'pwd', pending: false }, { text: 'ls', pending: false },
+    ])
+    expect(finished.every(item => item.out === undefined && item.omp === undefined)).toBe(true)
+    expect(started.map(item => item.toolPending)).toEqual([true, true])
+  })
+  it('keeps progress unknown for tool calls without an identifier', () => {
+    expect(items.filter(item => item.role === 'tool').map(item => item.toolPending))
+      .toEqual([undefined, undefined, undefined, undefined])
+  })
+  it('tracks local shell completion from matching execution events or a function result', () => {
+    const call = (ids: object) => JSON.stringify({ type: 'response_item', payload: {
+      type: 'local_shell_call', status: 'completed', action: { type: 'exec', command: ['pwd'] }, ...ids,
+    } })
+    const completed = (id: string, source = 'agent') => JSON.stringify({ type: 'event_msg', payload: {
+      type: 'item_completed', item: { type: 'CommandExecution', source, id, status: 'failed', exit_code: 1 },
+    } })
+    const result = JSON.stringify({ type: 'response_item', payload: {
+      type: 'function_call_output', call_id: 'legacy', output: '/work/demo',
+    } })
+    const lines = [
+      completed('a'), call({ call_id: 'a' }), call({ call_id: 'b', id: 'item-b' }), call({ id: 'legacy' }),
+      completed('item-b'), completed('b', 'user_shell'), completed('b'), result,
+    ]
+    const pending = (count: number) => parseLines(lines.slice(0, count).join('\n'), 'codex').map(item => item.toolPending)
+    expect(pending(6)).toEqual([false, true, true])
+    expect(pending(7)).toEqual([false, false, true])
+    expect(pending(8)).toEqual([false, false, false])
+  })
   it('compte les images', () => {
     const img = items.find(i => i.images)!
     expect(img.text).toBe('Regarde ça')
@@ -122,6 +189,7 @@ describe('extractImage', () => {
     ].join('\n')
     const xt = parseLines(codex, 'codex').find(i => i.role === 'tool')!
     expect(xt.images).toBe(1)
+    expect(xt.toolPending).toBe(false)
     expect(extractImage(JSON.parse(codex.split('\n')[1]!), 0)!.type).toBe('image/webp')
   })
 })
@@ -208,6 +276,65 @@ describe('createTranscripts', () => {
     const it2 = r.items!.find(i => i.images)!
     const img = await t.image(codex, r.file!, it2.ref!, 0)
     expect(img!.type).toBe('image/png')
+  })
+
+  it('a woken Codex coordinator\'s background work is not known: a command may run on after its call answered', async () => {
+    const id = '00000000-0000-4000-8000-0000000c0de7'
+    writeFileSync(path.join(codexDir, `rollout-2026-09-25T22-00-00-${id}.jsonl`), [
+      { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: '{"cmd":"sleep 600"}', call_id: 'c1' } },
+      { type: 'response_item', payload: { type: 'function_call_output', call_id: 'c1', output: 'Process running with session ID 7' } },
+    ].map(o => JSON.stringify({ timestamp: '2026-09-25T22:00:01Z', ...o })).join('\n') + '\n')
+    expect(await t.openJobs({ id: 'w3:p1', agent: 'codex', cwd: '/x', agentSession: id }, 0)).toBeNull()
+  })
+
+  it.each(['initial', 'older'] as const)('matches Codex tool results across read windows on the %s page', async page => {
+    const id = page === 'initial' ? '00000000-0000-4000-8000-0000000000a1' : '00000000-0000-4000-8000-0000000000b2'
+    const codex = { id: `codex:${page}`, agent: 'codex', cwd: '/x', agentSession: id }
+    const response = (payload: object) => `${JSON.stringify({ type: 'response_item', payload })}\n`
+    const call = (call_id: string, input: string) => response({ type: 'custom_tool_call', call_id, name: 'exec', input })
+    const output = (call_id: string, output: unknown) => response({ type: 'custom_tool_call_output', call_id, output })
+    const shell = (id: string, command: string) => response({ type: 'local_shell_call', id, action: { command: [command] } })
+    const completed = (id: string, source = 'agent') => `${JSON.stringify({
+      type: 'event_msg', payload: { type: 'item_completed', item: { type: 'CommandExecution', id, source } },
+    })}\n`
+    const windowBytes = 2 * 1024 * 1024
+    const gap = `${JSON.stringify({ type: 'turn_context', padding: 'x'.repeat(windowBytes / 2) })}\n`.repeat(2)
+    const rollout = [
+      call('a', 'first call'), call('b', 'second call'), call('reused', 'earlier call'),
+      shell('shell-late', 'first shell'), shell('user-shell', 'second shell'),
+      completed('shell-early'), output('start-later', 'premature result'),
+      gap,
+      output('a', { invalid: true }),
+      output('b', [{ type: 'input_image', image_url: 'data:image/png;base64,AQID' }]),
+      output('b', 'no more images'), completed('shell-late'), completed('user-shell', 'user_shell'),
+      call('reused', 'later call'), output('reused', ''), shell('shell-early', 'third shell'),
+      call('start-later', 'started after result'),
+    ].join('')
+    // On the older-page path, the initial read stops at the start of this
+    // full page. Use its actual cursor, just like loadOlder.
+    const newer = output('a', 'outside the requested older page') + Array.from({ length: 120 }, () => response({
+      type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Newer reply' }],
+    })).join('')
+    const newestPage = `${'{}'.padEnd(windowBytes - newer.length - 1)}\n${newer}`
+    writeFileSync(path.join(codexDir, `rollout-2026-09-25T21-30-00-${id}.jsonl`), rollout + (page === 'older' ? newestPage : ''))
+
+    let r = await t.chat(codex, {})
+    if (page === 'older') {
+      expect(r.items).toHaveLength(120)
+      expect(r.start).toBe(Buffer.byteLength(rollout))
+      r = await t.chat(codex, { before: r.start })
+      expect(r.older).toBe(true)
+    }
+    expect(r.start).toBe(0)
+    expect(r.items?.map(item => [item.text, item.toolPending])).toEqual([
+      ['first call', true], ['second call', false], ['earlier call', true],
+      ['first shell', false], ['second shell', true],
+      ['later call', false], ['third shell', false], ['started after result', true],
+    ])
+    const image = r.items![1]!
+    expect(image.images).toBe(1)
+    expect(image.hashes).toEqual(['039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81'])
+    expect(await t.image(codex, r.file!, image.ref!, 0)).toEqual({ type: 'image/png', body: Buffer.from([1, 2, 3]) })
   })
 
   it('answers "no conversation" when the session path is a directory', async () => {
@@ -410,6 +537,43 @@ describe('omp', () => {
     expect(await t.image(piSpoofPane, spoofChat.file!, spoofImgItem!.ref!, 0)).toBeNull()
   })
 
+  // Calls a (its result fails, with a photo), b and c, their results past a read window; c has none.
+  const split = {
+    omp: {
+      call: (id: string, ts: string) => ({ type: 'message', timestamp: ts, message: { role: 'assistant', content: [{ type: 'toolCall', id, name: 'bash', arguments: { command: id } }] } }),
+      result: (id: string, ts: string, isError = false) => ({ type: 'message', timestamp: ts, message: { role: 'toolResult', toolCallId: id, isError, content: [{ type: 'text', text: 'out' }, ...(isError ? [{ type: 'image', data: 'AQID', mimeType: 'image/png' }] : [])] } }),
+      reply: (ts: string) => ({ type: 'message', timestamp: ts, message: { role: 'assistant', content: [{ type: 'text', text: 'Reply' }] } }),
+    },
+    claude: {
+      call: (id: string, ts: string) => ({ type: 'assistant', timestamp: ts, message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command: id } }] } }),
+      result: (id: string, ts: string, is_error = false) => ({ type: 'user', timestamp: ts, message: { content: [{ type: 'tool_result', tool_use_id: id, is_error, content: is_error ? [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AQID' } }] : 'out' }] } }),
+      reply: (ts: string) => ({ type: 'assistant', timestamp: ts, message: { content: [{ type: 'text', text: 'Reply' }] } }),
+    },
+  }
+  it.each(['omp', 'claude'] as const)('matches %s results with their calls across read windows and pages', async (agent) => {
+    const home = mkdtempSync(path.join(tmpdir(), 'hw-split-')), id = '00000000-0000-4000-8000-0000000000c3'
+    const dir = path.join(home, agent === 'omp' ? '.omp/agent/sessions/-x' : '.claude/projects/-x'), file = path.join(dir, `${id}.jsonl`)
+    mkdirSync(dir, { recursive: true })
+    const k = split[agent], at = (s: number) => new Date(Date.UTC(2026, 0, 1) + s * 1000).toISOString()
+    const text = (lines: object[]) => lines.map(l => `${JSON.stringify(l)}\n`).join('')
+    const gap = text(Array.from({ length: 3 }, () => ({ type: 'custom', padding: 'x'.repeat(1024 * 1024) })))
+    const calls = text([k.call('a', at(10)), k.call('b', at(11)), k.call('c', at(12))])
+    const results = text([k.result('a', at(20), true), k.result('b', at(21)), k.result('unknown', at(22))])
+    const t = createTranscripts({ home, herdr: async () => ({}) })
+    const pane = { id: 'wS:p1', agent, cwd: '/x', agentSession: agent === 'omp' ? file : id }
+    writeFileSync(file, calls + gap + results)
+    const tools = (list: { role: string }[] | null | undefined) => list?.filter(i => i.role === 'tool')
+    const known = [{ toolPending: false, error: true, images: 1, hashes: [expect.any(String)] }, { toolPending: false }, { toolPending: true }]
+    const near = await t.chat(pane, {})
+    expect(tools(near.items)).toMatchObject(known)
+    const shown = near.items!.find(i => i.images)!
+    expect((await t.image(pane, near.file!, shown.ref!, shown.imageAt ?? 0))?.body).toEqual(Buffer.from([1, 2, 3]))
+    // More than a page of replies since the calls.
+    writeFileSync(file, text([k.reply(at(1))]) + gap + calls + gap + text(Array.from({ length: 130 }, () => k.reply(at(15)))) + results + gap + text(Array.from({ length: 130 }, () => k.reply(at(30)))))
+    expect(tools((await t.chat(pane, {})).items)).toEqual([])
+    expect(tools(await chatSince(o => t.chat(pane, o), Date.parse(at(5))))).toMatchObject(known)
+  })
+
   it('names omp terminals like omp does', () => {
     expect(ompTerminalName('pts/3')).toBe('pts-3')
     expect(ompTerminalName('/dev/pts/15\n')).toBe('pts-15')
@@ -589,6 +753,89 @@ describe('omp', () => {
     // A pane whose birth is unknown has nothing to be compared with: the file is read as before.
     argv = ['omp']
     expect(await t.locate({ id: 'wS:nb', agent: 'omp', cwd: '/x' })).toEqual(found)
+  })
+
+  it('the session a terminal\'s omp is in: read each time, only from a record written since the terminal started', async () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'hw-omp-now-'))
+    const dir = path.join(home, '.omp/agent/sessions/--x--'), record = path.join(home, '.omp/agent/terminal-sessions/pts-3')
+    mkdirSync(dir, { recursive: true })
+    mkdirSync(path.dirname(record), { recursive: true })
+    const [a, b] = ['a', 'b'].map(n => path.join(dir, `${n}.jsonl`)) as [string, string]
+    writeFileSync(a, lines)
+    writeFileSync(b, lines)
+    const crumb = (session: string, ago = 0) => {
+      writeFileSync(record, `/x\n${session}\ncwdstat 1 2\n`)
+      const at = new Date(Date.now() - ago)
+      utimesSync(record, at, at)
+    }
+    const herdr = async () => ({ process_info: { foreground_processes: [{ pid: 7, name: 'omp', argv: ['omp', `--resume=${a}`] }] } })
+    const t = createTranscripts({ home, herdr, ttyOf: async () => 'pts/3' })
+    const omp = { id: 'wN:p1', agent: 'omp', cwd: '/x', bornAt: Date.now() - 15_000 }
+    // The tty's previous omp wrote it, be it in the very second this terminal started: it says nothing of this one.
+    crumb(b, 60_000)
+    expect(await t.ompSession(omp)).toBeNull()
+    for (const [written, born, known] of [[10_200, 10_800, false], [10_000, 10_800, false], [10_800, 10_800, true], [10_900, 10_800, true]] as const) {
+      utimesSync(record, written / 1000, written / 1000)
+      expect(await t.ompSession({ ...omp, bornAt: born }), `${written} for ${born}`).toEqual(known ? { file: b } : null)
+    }
+    crumb(a)
+    expect(await t.ompSession(omp)).toEqual({ file: a })
+    // /new or /resume right after: seen at once, where locate still keeps the one before.
+    await t.locate(omp)
+    crumb(b)
+    expect(await t.locate(omp)).toMatchObject({ file: a })
+    expect(await t.ompSession(omp)).toEqual({ file: b })
+    crumb(path.join(dir, 'absent.jsonl'))
+    expect(await t.ompSession(omp)).toEqual({ file: null })
+    expect(await t.ompSession({ ...omp, bornAt: undefined })).toBeNull()
+    // Only in omp's folder for the terminal's directory, reached through no link.
+    const other = path.join(home, '.omp/agent/sessions/--y--'), out = mkdtempSync(path.join(tmpdir(), 'hw-omp-out-'))
+    mkdirSync(other)
+    writeFileSync(path.join(other, 'c.jsonl'), lines)
+    writeFileSync(path.join(out, 'c.jsonl'), lines)
+    symlinkSync(path.join(out, 'c.jsonl'), path.join(dir, 'link.jsonl'))
+    for (const f of [path.join(other, 'c.jsonl'), path.join(dir, 'link.jsonl')]) {
+      crumb(f)
+      expect(await t.ompSession(omp), f).toEqual({ file: null })
+    }
+    rmSync(dir, { recursive: true })
+    symlinkSync(out, dir)
+    crumb(path.join(dir, 'c.jsonl'))
+    expect(await t.ompSession(omp)).toEqual({ file: null })
+    // A directory under home: `-<path under home>`.
+    const under = path.join(home, '.omp/agent/sessions/-w-t')
+    mkdirSync(under)
+    writeFileSync(path.join(under, 'd.jsonl'), lines)
+    crumb(path.join(under, 'd.jsonl'))
+    expect(await t.ompSession({ ...omp, cwd: path.join(home, 'w/t') })).toEqual({ file: path.join(under, 'd.jsonl') })
+  })
+
+  it('the session a remote terminal\'s omp is in is read past the cache of file dates', async () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'hw-omp-remote-'))
+    const dir = path.join(home, '.omp/agent/sessions/--x--'), record = path.join(home, '.omp/agent/terminal-sessions/pts-3')
+    mkdirSync(dir, { recursive: true })
+    mkdirSync(path.dirname(record), { recursive: true })
+    const [a, b] = ['a', 'b'].map(n => path.join(dir, `${n}.jsonl`)) as [string, string]
+    writeFileSync(a, lines)
+    const born = Date.now() - 5_000
+    const crumb = (session: string, at: number) => {
+      writeFileSync(record, `/x\n${session}\ncwdstat 1 2\n`)
+      utimesSync(record, at / 1000, at / 1000)
+    }
+    const herdr = async () => ({ process_info: { foreground_processes: [{ pid: 7, name: 'omp', argv: ['omp', `--resume=${a}`] }] } })
+    const shell: ShellExec = async (script, args = []) => {
+      const r = spawnSync('sh', ['-c', script, 'sh', ...args])
+      return { code: r.status, stdout: r.stdout, stderr: String(r.stderr) }
+    }
+    const t = createTranscripts({ home, herdr, fs: createShellFs(shell, { statTtlMs: 60_000 }), ttyOf: async () => 'pts/3' })
+    const omp = { id: 'wR:p1', agent: 'omp', cwd: '/x', bornAt: born }
+    // Cached: the previous omp's date, and no file b.
+    crumb(a, born - 600)
+    expect(await t.ompSession(omp)).toBeNull()
+    crumb(b, born + 600)
+    expect(await t.ompSession(omp)).toEqual({ file: null })
+    writeFileSync(b, lines)
+    expect(await t.ompSession(omp)).toEqual({ file: b })
   })
 
   it('keeps reading an omp session as omp while the pane reports another agent', async () => {

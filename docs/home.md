@@ -28,8 +28,11 @@
   asks something else, the answer is refused. The same request still takes it, whatever the
   terminal's size or a live line such as Claude's auto-block countdown: a permission is known by
   its tool call in the transcript (Claude, Codex, omp), whose full command the card shows.
-- **Rows**: one line per card; an agent outside a task adds its current activity on a second
-  line, and terminal spaces are filed under Ready. Every agent terminal is its own row, with its
+- **Rows**: one line per card, starting with the agent's state square, then its logo; an agent
+  outside a task adds its current activity on a second line, and terminal spaces are filed under
+  Ready. The open row (Alfred, a coordinator, an agent, or a task's row while any of its agents is open) alone gets the accent left bar and a
+  light accent tint; Your turn and Unread have no bar of their own (their heading, square and
+  bold title say it). Every agent terminal is its own row, with its
   pane or tab label.
 - **Backlot studio groups**: terminals carrying `backlot.studio` fold into one collapsible row per
   studio and machine, and Hollywood's terminals into one `Hollywood` row. The header shows the
@@ -49,12 +52,12 @@
   Studios with newer unknown ledger kinds show a read-only **Upgrade backlot** banner with
   actions disabled.
 - **Task agents**: an agent the [project engine](project-management.md) started for a task keeps
-  its own status, but its row is named after its task: the state square, the task id badge, the
+  its own status, but its row is named after its task: the task id badge, the
   task title (cut when long; a pane you renamed keeps your name, in the conversation header and
   search too) and how long it has been in its state (`8 min`, `2 h`). A second line gives its
   role, then its machine (when the list mixes several) and its last message: **DEV** (working on
   the task), **REVIEW**, **FIX** (sent back by the review, red CI or you) or **CATCH-UP** (merging
-  the base branch). The line starts with the small icon of the agent that runs the role (Claude,
+  the base branch). The line starts with that agent's state square (its tooltip says the state), then the small icon of the agent that runs the role (Claude,
   Codex…); a reviewer's verdict reads as a short line (`Passed, 0 findings`, `2 findings: 1 major,
   1 minor`), never its raw JSON. Several agents of the
   same task (the worker and its reviewer) share one row, in the group of the most urgent: the
@@ -66,7 +69,13 @@
   narrow, Search, then Board move into a ⋯ menu, Settings always stays a button), the counters, the quotas (a
   machine's own quotas under them), Alfred, the [project tabs](#projects-as-tabs), *Needs you
   now*, the [Tasks to review](#tasks-to-review) card, the [coordinators](#coordinators), then the agents of
-  the machines shown, by state (Your turn, Working, Ready). When the list mixes several machines,
+  the machines shown, in one *AGENTS* section. *Group by*, on its title line, sorts them under
+  *Status* (the default: Your turn, Working, Ready) or *Project & status*: the projects in the
+  coordinators' order, each with its statuses inside, agents of no project last under *No project*.
+  Every heading has its count, and a status its color and square (pulsing for Your turn and
+  Working, hollow for Ready). The Ready sort is on the Ready heading, under each project in
+  *Project & status*. Ready lists the unread agents first, then the read ones, in one list with
+  no sub-label: a filled square and bold title mark the unread, a hollow square the read. The choice is kept on each device. When the list mixes several machines,
   each card carries its machine's name. There is no section per machine. The list never scrolls
   sideways: long titles and badges are cut with an ellipsis, and its scrollbar stays thin, shown
   while the pointer is over the list.
@@ -110,9 +119,9 @@ model: change the model inside Alfred. Its menu (right click, or long press on a
 screen), *Restart with…*, moves it
 to another agent at once (when an account runs out of tokens, for instance): the old session
 stops and the new one carries on from the same home folder, `alfred/` in
-wherdr's data folder. Picking the agent it already runs (Claude, Codex or OMP) resumes
+wherdr's data folder. Picking the agent it already runs (Claude, Codex, OMP, OpenCode, Kilo Code, Gemini CLI, Qwen Code or Copilot) resumes
 its conversation instead of starting a new one: the window says so, and its button reads *Resume*. There, `AGENTS.md` (and `CLAUDE.md`, `GEMINI.md`,
-`QWEN.md`, which point to it) is wherdr's and rewritten at each start; `identity.md` (its name and tone) and `memory.md` (what it learns about
+`QWEN.md`, which point to it, and Gemini's and Qwen's no-update `.gemini/settings.json` and `.qwen/settings.json`) is wherdr's and rewritten at each start; `identity.md` (its name and tone) and `memory.md` (what it learns about
 you, cleaned up at each start) are its own. Give it another name and the row
 shows it as soon as its turn ends. Its replies are headed with its name, and the message field
 says *Message to Alfred…*. Its start instructions, sent by wherdr, show as a collapsed *Start instructions
@@ -146,8 +155,8 @@ whatever lines it holds (chips, members, a notice): the selected tone and the ac
 full height, and hover, the press on a phone and the keyboard focus ring light the whole card
 (a chip or a member's line, which open something else, only change themselves); Alfred's card
 does the same. Under an active row
-(its agent working or waiting for you, or a task of its project at work or waiting; a workspace's:
-its members' too), chips name its running tasks: each the agent cards' state square (pulsing violet
+(its agent working or waiting for you, or a task of its project at work or waiting, a chip showing
+and leaving with its task's Working card; a workspace's: its members' too), chips name its running tasks: each the agent cards' state square (pulsing violet
 while working, amber while waiting for you, those first) and the task's id, *ABC-12*, side by side,
 wrapping onto the next line (five tasks take two lines), never a sideways scroll; a single machine's
 tab lists that machine's tasks only. A tap on a chip opens its task's sheet (an agent whose task is
@@ -171,24 +180,40 @@ phone, where it opens as a sheet) offers, in order: *Open the board* (filtered o
 *Rename…* (an inline field; empty gives it its project's name back), *Mute notifications* /
 *Unmute notifications* (the conversation header's levels, kept across its restarts), *Add to
 group…* (files its project in a project group, or a new one), *Restart with…*, which picks another agent that becomes its default (its folder and memory stay, the
-current session stops; picking the agent it already runs resumes its conversation instead of starting a new one), and *Stop the coordinator*, after a short confirm: its agent ends and it
-starts again on the next message or wake. Mute and Stop show while it runs. Alfred's row keeps
+current session stops; picking the agent it already runs resumes its conversation instead of starting a new one), and *Stop the coordinator*, after a short confirm: its agent ends; its wakes
+start it again only with [*Wake stopped coordinators*](project-management.md#wake-a-stopped-coordinator) on (12 starts a day at most; a background job, a pull request it watches or a check it scheduled keeps it up). Mute and Stop show while it runs. Alfred's row keeps
 its own menu. A coordinator shows only in its own row, never again among the agents. Its
 conversation header's ⋯ menu (on a phone and a computer) starts with the same three entries,
 *Open the board*, *Project settings* (*Workspace settings* for a workspace) and *Autopilot*,
 before the conversation's own; Alfred's and other agents' menus have none of them.
 
+A row whose project has tasks waiting for you says how many at its end (*2 need you*), whatever its
+coordinator's state, stopped or not started too. *n need you* is a link: one task opens its sheet;
+several open *Tasks to review* filtered to the project. It reads the same live list as *Tasks to review*:
+a task you merge, approve or send back leaves both at once, and a new one waiting joins both at once. A parked task (it waits for another task, no
+agent works on it) never counts as *working* on a coordinator's, a workspace's or a member's row.
+
 A [workspace](workspaces.md)'s coordinator is its **workspace row**, in the same list (its
 members have none of their own): its key badge and name, its coordinator's state, then its
-members' key badges with how many tasks are *working* and *waiting for you* (*2 working · 1
-waiting for you*: its members' and its own features'). A member with a task waiting has a small
+members' key badges with how many tasks are *working*; *n need you* stands on the row itself (both count
+its members' and its own features'). A member with a task waiting has a small
 orange square on its badge. A tap on the badges lists the members, each opening its board and
-showing its own counts. On a touch screen the badges and each member's line are 44 px tall. *n waiting for you* counts what *Tasks to review* lists (not what you snoozed or dismissed; a task whose agent works counts as *working*). It is a link: one task opens its sheet; several open
+showing its own counts. On a touch screen the badges and each member's line are 44 px tall. *n need you* counts what *Tasks to review* lists (not what you snoozed or dismissed; a task whose agent works counts as *working*). It is a link: one task opens its sheet; several open
 the workspace's board, or, on a member's line, *Tasks to review* filtered to that member. Its menu is a coordinator's, with *Workspace settings* for *Project settings*;
 *Open the board* shows the workspace's features and every member's tasks. It reorders
 like any coordinator.
 
-Every coordinator shows under **All**; to see fewer, make a [group of projects](#projects-as-tabs)
+**Show**, on the *COORDINATORS* line (kept on each device), chooses which coordinators are listed:
+
+- **All** (the default): every one.
+- **Active**: the running ones, even if idle (not *Stopped*, not *Not started*), and any that *Working* keeps.
+- **Working**: those working or waiting for you now, and those with a task of their project working or
+  waiting for you now, stopped or not: the same rule that shows a row's task chips. An idle conversation, however recent, is not enough.
+
+The tooltip of each option says the same in a few words. With *Active* or *Working* the count reads *5 of 12*. A workspace counts its members' tasks as its own, and
+lists the members the same rule keeps (*Active*: all of them while its coordinator runs).
+
+To focus on some projects, make a [group of projects](#projects-as-tabs)
 and pick its tab. *Add to group…* in a row's menu files its project in one of your project groups,
 or in a new one you name there, without opening Settings.
 
@@ -231,17 +256,24 @@ Settings › Agents › **Offered agents** is the one list behind every agent ch
 sheet, a project coordinator's agent, Alfred's. Uncheck a program to hide it everywhere; drag
 a row by its ⠿ handle (or use its arrows) to reorder: the first is the default and comes first
 in every picker. Programs only: each starts with its own default model, changed inside the
-agent. Alfred runs with any of Claude, Codex, OMP, Pi, OpenCode, Kimi, Gemini CLI, Qwen Code,
+agent. Alfred runs with any of Claude, Codex, OMP, Pi, OpenCode, Kilo Code, Kimi, Gemini CLI, Qwen Code,
 Copilot, Amp, Droid, Devin, Cursor Agent and Antigravity CLI (other programs are left out of its picker: wherdr knows no instructions
-file they read). A project's coordinator runs with Claude, Codex, omp or OpenCode only: those are the ones that
+file they read). A Qwen Code pane opens in Conversation view, its questions and permissions as cards;
+a Copilot pane opens in Conversation view, its questions, permissions and folder trust as cards.
+A project's coordinator runs with Claude, Codex, omp, OpenCode, Kilo Code, Gemini CLI, Qwen Code or Copilot only: those are the ones that
 can be kept out of the project's repository. wherdr does it for Claude (a deny rule) and Codex (the
 sandbox). omp is kept out by its tool list: it starts without an edit tool (and without
 `ast_edit`, `eval`, `task`, `debug` and `lsp`; the `write` tool left only reaches omp's internal devices, not files), but its shell can still write, as Claude's can. OpenCode is kept out the same way: it starts with
 its edit permission denied (no edit or write tool), may read the repository without a prompt, and
-its shell can still write. So omp and OpenCode
+its shell can still write; Kilo Code, its fork, the same. Gemini CLI too: a policy file wherdr writes in the coordinator's folder
+denies its `write_file` and `replace` tools; its shell can still write. Qwen Code starts with its `write_file`,
+`edit` and `notebook_edit` tools turned off (`--exclude-tools`); its shell can still write. Copilot starts with its file
+writes in the repository denied (`--deny-tool 'write(<repository>/**)'`); its shell can still write. So omp, OpenCode, Kilo Code, Gemini CLI, Qwen Code and Copilot
 are offered for a project's coordinator but never picked for you: with no explicit choice, the first
-offered Claude or Codex is the default, even when omp or OpenCode is first in your order (the first
-of them is the default only when neither is offered). Choices and order follow you on every device.
+offered Claude or Codex is the default, even when omp, OpenCode, Kilo Code, Gemini CLI, Qwen Code or Copilot is first in your order (the first
+of them is the default only when neither is offered). A task's worker and reviewer run with Claude,
+Codex, omp, OpenCode, Kilo Code, Gemini CLI, Qwen Code or Copilot ([Worker and reviewer agents](project-management.md#worker-and-reviewer-agents)).
+Choices and order follow you on every device.
 
 ### Proxies
 
@@ -263,9 +295,9 @@ Settings › Agents › **Named agents** gives a name to a command on some machi
 executable on the machine's PATH (often a wrapper script) and its fixed options, for a second
 account of the same program (a subscription and an API key) or launch options such as
 `--thinking medium`. Each one has a name (`omp-sub`), the program it runs (claude, codex,
-omp or opencode: wherdr reads its conversation, choices and status as that program's), the command
+omp, opencode, kilo or gemini: wherdr reads its conversation, choices and status as that program's), the command
 (`omp-sub --thinking medium`) and the machines that have it; *Add named agent*, then edit or
-remove a row. A workflow names it in `prefs.agent`, `reviewAgent` or `reviewFallbackAgent`
+remove a row. A workflow names it in `prefs.agent`, `reviewAgent`, `fallbackAgent` or `reviewFallbackAgent`
 ([Worker and reviewer agents](project-management.md#worker-and-reviewer-agents)). The list
 follows you on every device and is read by the engine.
 
@@ -289,11 +321,24 @@ When several hc sessions have terminals, the **session switcher** replaces the v
 The **machine tabs** at the top of the list are **All**, then one tab per machine (the host, the
 machine wherdr runs on, shown by its host name with a **HOST** badge, and each core machine,
 online or offline) with its count: the total of its counters (its rows,
-Alfred and its coordinators). A tap shows that machine alone, with its projects' coordinators
+Alfred and its coordinators). A machine's tab shows its full name when it fits (13 characters
+or fewer: `studio`, `mac-mini`); a longer name shows its initials instead, split on `-`, `_`, `.`
+and spaces, a number kept whole (`notebook-pro-alice`: **NPA**, `build-server-10`: **BS10**), the
+same on a phone and a computer. Its full name, then its state, show in a tooltip on hover or
+keyboard focus, and screen readers read the full name, the state and the count
+(`notebook-pro-anna, offline, 1`). A long name of one part stays as it is, cut. Machines with
+the same initials get more letters (**NPAL**, **NPAN**), else a number. Groups and **All** keep
+their names, and the picker and every other place show a machine's full name. A tap shows that machine alone, with its projects' coordinators
 and tasks to review,
 with its Claude and Codex quotas at the top; an offline or reconnecting machine says so there.
-The tabs hide when they would show a single machine. A machine's actions (New agent here, Keep awake,
-Reconnect, Machine settings) open on a right click or long press of its tab. With the tabs hidden,
+The tabs hide when they would show a single machine. Each tab has a **menu**, on a right click or
+a long press: a machine's tab its actions (New agent here, Keep awake, Reconnect, Machine settings),
+then *Add to group…* (an existing machine group or a new one named there), *Hide this tab* and
+*Tab settings…* (Settings › Appearance › Home screen › Machine tabs); a group's tab *Edit group…*,
+*Delete group* (after a confirm) and *Tab settings…*; **All** *Tab settings…* only. With the
+*Picker* style, a right click on the picker opens the current tab's menu. As on the rows, a long
+press on a tab, a group's tab or the picker opens the menu only: no text selection, no iOS callout.
+With the tabs hidden,
 the list shows no machine chips while every machine is online: the New sheet picks the machine.
 An offline or reconnecting machine gets one compact line at the bottom (state, name, known
 agents) with **Reconnect**. A task's agent on it keeps its card in its group (Working, say), its square grey
@@ -356,6 +401,13 @@ stays open (Alfred belongs to every tab); one it does not hold gives way to the 
 to the empty screen when it has none, or when that one is gone or no longer in the tab. Like the
 machine tabs' memory, it is kept on the device. On a phone the list stays first.
 
+Each project tab has a **menu**, on a right click or a long press, like the machine tabs: *Open the
+board*, *Project settings* (its sheet), *Add to group…* (an existing project group or a new one
+named there, as in a coordinator row's menu), *Hide this tab* (it still shows under All and in its
+groups) and *Tab settings…* (Settings › Appearance › Home screen › Project tabs). A group's tab has
+*Edit group…* (its members, its name), *Delete group* (after a confirm) and *Tab settings…*;
+**All** has *Tab settings…* only.
+
 Settings › Appearance › Home screen › **Project tabs**, right under Machine tabs, sets them the
 same way: **Show the project tabs** (on by default), the **Auto · Tabs · Picker** style (Auto by
 default), their order (drag the ⠿ handles, or the up and down arrows on them), one checkbox per
@@ -369,8 +421,8 @@ the [coordinators](#coordinators). These settings follow you across devices.
   in Settings › Agents, in the order set there: the first is preselected) or
   a plain terminal, the machine (the current machine tab's first online machine; on **All**, or
   when none is online, the host), a folder (recent folders, a folder browser, Git detection), a
-  name, **resume** the last conversation (Claude, Codex, OpenCode), and an optional first message
-  (typed once the agent is ready; OpenCode gets it on its command line, `--prompt`). The terminal is started
+  name, **resume** the last conversation (Claude, Codex, OpenCode, Kilo Code, Gemini CLI: `-r latest`), and an optional first message
+  (typed once the agent is ready; OpenCode and Kilo Code get it on their command line, `--prompt`). The terminal is started
   by core in that folder; it joins the space whose folder holds it, else a new space.
   With saved proxies (below), a **Proxy** picker offers **None** plus the entries of the chosen
   machine; the last choice on that machine is preselected, and remembered on the server at launch.

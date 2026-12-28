@@ -14,6 +14,9 @@ export const SHOT_TYPES: Record<string, string> = { 'image/png': 'png', 'image/j
 export const SHOT_FILE_RE = /^[a-f0-9]{12}\.(png|jpg|webp)$/
 export const MAX_SHOTS = 24 // per step
 export const SHOT_MAX_BYTES = 10 * 1024 * 1024
+// A send-back names at most this many screenshots: more is refused, never cut (userSendBack, ReviewReject).
+export const SEND_BACK_SHOTS = 10
+export const SEND_BACK_SHOTS_TEXT = `${SEND_BACK_SHOTS} screenshots at most: unpick some`
 export const SHOT_TOKEN_HEADER = 'x-wherdr-shot-token'
 // Heads the list of screenshots a send-back points at, after the user's own note.
 export const POINTED_SHOTS = 'Screenshots the user points at:'
@@ -93,7 +96,8 @@ export const shotSet = (task: string, shots: Shot[], mode: ShotMode): string[] =
 // step before it take new ones. replaces: the file of the shot this one redoes,
 // which takes its place (the old one goes to the earlier ones); the others stay
 // shown. Without it, the shot joins the set. It drops the user's approval of
-// the merge: they approved the screens they saw, not this one.
+// the merge: they approved the screens they saw, not this one; its approval
+// round moves on, so a press made before it is stale (stepSeen).
 export function addShot(plan: PlannedStep[], state: StepState | undefined, shot: Shot, since?: string, replaces?: string): { state: StepState } | { refused: string } {
   const open = state?.started && !state.done ? plan[state.at] : undefined
   if (!state || !open) return { refused: 'The task has no open step' }
@@ -113,5 +117,5 @@ export function addShot(plan: PlannedStep[], state: StepState | undefined, shot:
   else if (list.length >= MAX_SHOTS) return { refused: `Step "${step.id}" has ${MAX_SHOTS} screenshots already` }
   else list = [...list, shot]
   const shotsHead = shot.commit ? { shotsHead: { ...state.shotsHead, [step.id]: shot.commit } } : {}
-  return { state: { ...state, shots: { ...state.shots, [step.id]: list }, ...(earlier ? { earlierShots: earlier } : {}), ...shotsHead, approved: undefined, ...(state.approved ? { lookAgain: { why: 'new screenshots since your approval', at: shot.at } } : {}) } }
+  return { state: { ...state, shots: { ...state.shots, [step.id]: list }, ...(earlier ? { earlierShots: earlier } : {}), ...shotsHead, approved: undefined, approvalRound: (state.approvalRound ?? 0) + 1, ...(state.approved ? { lookAgain: { why: 'new screenshots since your approval', at: shot.at } } : {}) } }
 }

@@ -8,8 +8,10 @@ import { taskPlan } from '../../shared/pm/run'
 import { currentStep, durationMs, initialState } from '../../shared/pm/steps'
 import { shotUrl } from '../../shared/pm/shots'
 import { shownTaskId } from '../../shared/pm/projectKey'
-import { startCoordinator, type CoordinatorUrls } from './pmCoordinator'
+import { launchSettled, startCoordinator, type CoordinatorUrls } from './pmCoordinator'
 import { noteTurn } from './coordinatorTurn'
+import { mayHaveReached } from './coreHeld'
+import { userWroteTo } from './pmFinish'
 import { noteBack } from './pmStall'
 import type { CoreAdminDeps } from './coreCreate'
 import type { PmStore } from './pmStore'
@@ -82,10 +84,16 @@ export async function withdrawReport(store: PmStore, id: unknown) {
 // run starts with it as its first message.
 async function toCoordinator(deps: Deps, project: string, msg: string, said: string, urls: CoordinatorUrls) {
   // A member's task: its workspace's coordinator.
-  const key = coordinatorKey(project, await deps.store.projects()), c = await deps.store.coordinator(key)
+  const key = coordinatorKey(project, await deps.store.projects())
+  // One a wake is starting now gets the message, rather than a second start in its place.
+  await launchSettled(key)
+  const c = await deps.store.coordinator(key)
   // A shell kept across a herdr-core restart is no coordinator: started again (the shell killed).
   const live = c?.terminal && await deps.call<CoreTerminal>('terminal.get', { terminal: c.terminal }, 3000).then(programRuns, () => false)
-  if (live) await deps.call('terminal.send', { terminal: c!.terminal, text: msg }, 30000)
-  else await startCoordinator(deps, key, {}, urls, [msg])
+  if (live) {
+    const wrote = () => userWroteTo(deps.store, c!.terminal)
+    await deps.call('terminal.send', { terminal: c!.terminal, text: msg }, 30000).catch(async (e) => { if (mayHaveReached(e)) await wrote(); throw e })
+    await wrote()
+  } else await startCoordinator(deps, key, {}, urls, [msg], true)
   await noteTurn(deps.store, key, 'user', said)
 }

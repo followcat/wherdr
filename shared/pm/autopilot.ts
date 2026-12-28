@@ -5,6 +5,7 @@ import { byBoardOrder } from './boardOrder'
 import type { Run, Task } from './run'
 import type { PlannedStep } from './steps'
 import { chainState } from './advance'
+import { needsHumanOpen } from './needsHuman'
 import { resumeWait } from './recovery'
 import { escalated, recovering } from './incident'
 import { due, parseSchedule } from './schedule'
@@ -33,6 +34,7 @@ export interface Autopilot {
   hours?: { from: number, to: number } // local hours, to excluded; from > to spans midnight
   lookForWork?: true // keep the scheduled wakes when there is nothing to do (goals that add their own tasks)
   lookPerDay?: number // with lookForWork: tasks those wakes may add a day (LOOK_PER_DAY when unset)
+  stopWoken?: boolean // a wake starts the stopped coordinator, then it stops again; unset: wherdr's setting (stopsWoken)
   keepBusy?: false // Keep the board busy, on unless turned off: the engine starts the next to-do task itself (busyQueue)
 }
 
@@ -118,8 +120,17 @@ export function cleanAutopilot(raw: unknown): { autopilot: Autopilot } | { error
     ...(h ? { hours: { from: h.from as number, to: h.to as number } } : {}),
     ...(o.lookForWork === true ? { lookForWork: true as const, lookPerDay: lookPerDay ?? LOOK_PER_DAY } : {}),
     ...(o.keepBusy === false ? { keepBusy: false as const } : {}),
+    ...(typeof o.stopWoken === 'boolean' ? { stopWoken: o.stopWoken } : {}),
   } }
 }
+
+// Does a wake start this stopped coordinator, to stop it again once there is
+// nothing left to coordinate (server/utils/pmCoordinatorRest.ts)? For a workspace's member (the wake is about
+// its tasks), the member's own choice, then the coordinator's,
+// else wherdr's setting (`stopWokenCoordinators`, '1': on). Whether its autopilot is on does not matter: a step
+// check or a reply wakes it either way.
+export const stopsWoken = (ap: Pick<Autopilot, 'stopWoken'> | undefined, setting: string | undefined, member?: { stopWoken?: boolean }) =>
+  member?.stopWoken ?? ap?.stopWoken ?? setting === '1'
 
 // Keep the board busy: with the autopilot on, unless the user turned it off.
 export const keepsBusy = (ap: Autopilot | undefined) => !!ap?.on && ap.keepBusy !== false
@@ -311,9 +322,10 @@ export const addedBySelf = (t: Pick<Task, 'addedBy' | 'log'>, key: string, by: s
 // A block the engine fixes itself (selfFix.ts) is stuck too, once, as it starts: with the
 // event on, the coordinator acts before the engine's failed fixes (its give-up still wakes it, as Engine);
 // nor a task stopped again right after the engine resumed it: the engine woke the coordinator for it (recovery.ts).
+// projects: each reason's own, in the same order.
 // skipped: questions not woken for, already answered by a tell (Task.answered).
 export function autopilotEvents(ap: Autopilot, tasks: Task[], seen: Record<string, TaskStatus>, self?: { key: string, by: string }) {
-  const now: Record<string, TaskStatus> = {}, reasons: string[] = [], skipped: string[] = []
+  const now: Record<string, TaskStatus> = {}, reasons: string[] = [], skipped: string[] = [], projects: string[] = []
   for (const t of tasks) {
     const s = now[t.id] = taskStatus(t)
     const failed = s === 'ready' && t.step?.yourTurn?.reason === 'action'
@@ -327,9 +339,12 @@ export function autopilotEvents(ap: Autopilot, tasks: Task[], seen: Record<strin
       : s === 'waiting' || s === 'stalled' || failed ? (t.stopped || escalated(t) ? undefined : 'stuck') : s === 'done' || s === 'ready' ? s : undefined
     const why = s === 'stalled' ? t.stall?.reason : failed || judgment === 'decide' ? t.step?.yourTurn?.badge : t.waiting
     const kind = judgment ?? (ev && ap.events.includes(ev) ? ev : undefined)
-    if (kind) reasons.push(`${t.id} (${t.title}): ${kind}${kind !== 'added' && kind !== 'done' && kind !== 'ready' && why ? `: ${why.split('\n')[0]}` : ''}`)
+    if (kind) {
+      reasons.push(`${t.id} (${t.title}): ${kind}${kind !== 'added' && kind !== 'done' && kind !== 'ready' && why ? `: ${why.split('\n')[0]}` : ''}`)
+      projects.push(t.project)
+    }
   }
-  return { seen: now, reasons, skipped }
+  return { seen: now, reasons, skipped, projects }
 }
 
 // Commands that are the user's only, whatever the turn: the coordinator's
@@ -362,6 +377,19 @@ export const FIXES_PER_STEP = 2
 const stepKey = (t: Pick<Task, 'step'>) => `${t.step?.at ?? 0}:${t.step?.since ?? 0}`
 export const fixesInStep = (t: Pick<Task, 'step' | 'fixes'>) => t.fixes?.step === stepKey(t) ? t.fixes.n : 0
 export const countFix = (t: Pick<Task, 'step' | 'fixes'>) => ({ step: stepKey(t), n: fixesInStep(t) + 1 })
+
+// Moves to another machine a coordinator's wakes may make per task and step, so that a task never bounces.
+export const MOVES_PER_STEP = 2
+const movesInStep = (t: Pick<Task, 'step' | 'moves'>) => t.moves?.step === stepKey(t) ? t.moves.n : 0
+export const countMove = (t: Pick<Task, 'step' | 'moves'>) => ({ step: stepKey(t), n: movesInStep(t) + 1 })
+// `task move` in a wake: why not, beside what refuses the user's too (moveRefusal). asks: its
+// agent waits for an answer or a permission.
+export function wakeMoveRefusal(task: Pick<Task, 'id' | 'state' | 'step' | 'stopped' | 'moves' | 'needsHuman'>, ap: Autopilot | undefined, asks = false): string | undefined {
+  if (!ap?.on) return 'In a wake, a task is moved only with the autopilot on'
+  if (task.stopped) return `${task.id} is stopped: in a wake, only a task at work is moved`
+  if (asks || needsHumanOpen(task) || task.state === 'waiting' || task.step?.yourTurn) return `${task.id} waits for the user: moving it would hide that from them`
+  if (movesInStep(task) >= MOVES_PER_STEP) return `Already moved ${MOVES_PER_STEP} times in this step: it stays where it is, tell the user if it must move`
+}
 
 // `tell <task>`: in a wake, only to answer an agent's question, or with
 // `fix` (a project coordinator, its autopilot on) to unblock a mechanical
