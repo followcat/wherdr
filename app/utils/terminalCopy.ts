@@ -1,19 +1,33 @@
-// Frozen copy of the visible terminal and the scoped clipboard helpers of the
-// phone copy surface. Only the visible grid, captured once: no history read,
-// no guess about whether unrelated TUI rows belong to the same paragraph.
+// Frozen copy of the terminal (bounded scrollback window on normal buffers,
+// visible grid on alternate screens) and the scoped clipboard helpers of the
+// phone copy surface.
 import type { Terminal } from '@xterm/xterm'
-import { screenSpans } from './screenSpans'
+import { copyBufferSpans, type ScreenSpan } from './screenSpans'
 import { trimSelection } from './terminalSelection'
 
-export function captureTerminalScreen(term: Terminal) {
+export interface TerminalCopySnapshot {
+  lines: ScreenSpan[][]
+  columns: number
+  fontFamily: string | undefined
+  fontSize: number | undefined
+  viewportLine?: number
+  viewportRowOffset?: number
+}
+
+export function captureTerminalScreen(
+  term: Terminal,
+  opts?: { before?: number, after?: number },
+): TerminalCopySnapshot {
+  const { lines, viewportLine, viewportRowOffset } = copyBufferSpans(term, opts)
   return {
-    lines: screenSpans(term),
+    lines,
     columns: term.cols,
     fontFamily: term.options.fontFamily,
     fontSize: term.options.fontSize,
+    viewportLine,
+    viewportRowOffset,
   }
 }
-export type TerminalCopySnapshot = ReturnType<typeof captureTerminalScreen>
 
 // Text of the current native selection restricted to the frozen snapshot
 // `root`. Android's system Select all can cover the whole page, including the

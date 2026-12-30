@@ -27,9 +27,9 @@ const metrics = { fontFamily: 'JetBrains Mono, monospace', fontSize: '13px', lin
 // Every mounted layer is tracked: a test that mounts a second wrapper must
 // not leave the first one's document listeners alive across later tests.
 const wrappers = new Set<{ unmount(): void }>()
-async function mounted() {
+async function mounted(snap: TerminalCopySnapshot = snapshot) {
   const w = await mountSuspended(TerminalCopyLayer, {
-    props: { snapshot, metrics },
+    props: { snapshot: snap, metrics },
     attachTo: document.body,
   })
   wrappers.add(w)
@@ -177,5 +177,44 @@ describe('frozen copy layer', () => {
     document.dispatchEvent(new Event('selectionchange'))
     document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     expect(w.emitted('close')).toBeUndefined()
+  })
+
+  it('opens scrolled to the captured viewport line when scrollback precedes it', async () => {
+    const withHistory: TerminalCopySnapshot = {
+      ...snapshot,
+      viewportLine: 2,
+      viewportRowOffset: 1,
+    }
+    const w = await mounted(withHistory)
+    const scroller = w.get('.terminal-copy-scroll').element as HTMLElement
+    // Without a browser layout engine (rects are 0x0), alignToViewport falls
+    // back to (viewportLine + viewportRowOffset) * lineHeight (3 * 16).
+    expect(scroller.scrollTop).toBe(48)
+  })
+
+  it('uses laid-out span rects when available so wrapped scrollback aligns accurately', async () => {
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('terminal-copy-scroll')) {
+        return { top: 44, bottom: 444, left: 0, right: 320, width: 320, height: 400, x: 0, y: 44, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.tagName === 'SPAN' && this.textContent === 'last') {
+        return { top: 210, bottom: 226, left: 6, right: 40, width: 34, height: 16, x: 6, y: 210, toJSON: () => ({}) } as DOMRect
+      }
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+    })
+    try {
+      const w = await mounted({ ...snapshot, viewportLine: 3, viewportRowOffset: 0 })
+      const scroller = w.get('.terminal-copy-scroll').element as HTMLElement
+      // 210 - 44 - padTop(0 in happy-dom) = 166
+      expect(scroller.scrollTop).toBe(166)
+    } finally {
+      rectSpy.mockRestore()
+    }
+  })
+
+  it('keeps scrollTop at 0 when the viewport starts at the top of the snapshot', async () => {
+    const w = await mounted({ ...snapshot, viewportLine: 0, viewportRowOffset: 0 })
+    const scroller = w.get('.terminal-copy-scroll').element as HTMLElement
+    expect(scroller.scrollTop).toBe(0)
   })
 })

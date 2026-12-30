@@ -53,17 +53,47 @@ function cellColor(cell: IBufferCell, fg: boolean, theme: Record<string, string 
   return '#' + (PALETTE[i] ?? 'ffffff')
 }
 
-// The visible rows only, at the current history position. A wrapped row
-// continues the previous logical line: join it so a copied long line stays in
-// one piece, like desktop selection copy. A viewport starting mid-paragraph
-// keeps the visible suffix.
-export function screenSpans(term: Terminal): ScreenSpan[][] {
+export interface ScreenSpansRange {
+  startY?: number
+  endY?: number
+}
+
+export interface BufferCopySpans {
+  lines: ScreenSpan[][]
+  viewportLine: number
+  viewportRowOffset: number
+}
+
+// Default bounded scrollback window captured around the live viewport for
+// phone Copy Mode: generous enough to scroll and select multi-screen history
+// while keeping the frozen DOM fast on mobile devices.
+export const COPY_SCROLLBACK_BEFORE = 600
+export const COPY_SCROLLBACK_AFTER = 400
+const MAX_WRAP_EXTENSION = 32
+
+function readBufferRows(term: Terminal, startY: number, endY: number, anchorY: number): BufferCopySpans {
   const buf = term.buffer.active
   const theme = (term.options.theme ?? {}) as Record<string, string | undefined>
   const lines: ScreenSpan[][] = []
-  for (let y = buf.viewportY; y < Math.min(buf.length, buf.viewportY + term.rows); y++) {
+  let viewportLine = 0
+  let viewportRowOffset = 0
+  let curWrappedRows = 0
+  const from = Math.max(0, Math.min(startY, buf.length))
+  const to = Math.max(from, Math.min(endY, buf.length))
+  for (let y = from; y < to; y++) {
     const line = buf.getLine(y)
-    const spans: ScreenSpan[] = line?.isWrapped && lines.length ? lines.pop()! : []
+    const joinsPrev = Boolean(line?.isWrapped && lines.length)
+    if (y === anchorY) {
+      if (joinsPrev) {
+        viewportLine = lines.length - 1
+        viewportRowOffset = curWrappedRows + 1
+      } else {
+        viewportLine = lines.length
+        viewportRowOffset = 0
+      }
+    }
+    const spans: ScreenSpan[] = joinsPrev ? lines.pop()! : []
+    curWrappedRows = joinsPrev ? curWrappedRows + 1 : 0
     let cur: ScreenSpan | null = spans[spans.length - 1] ?? null
     for (let x = 0; x < term.cols; x++) {
       const cell = line?.getCell(x)
@@ -107,5 +137,51 @@ export function screenSpans(term: Terminal): ScreenSpan[][] {
       if (i > 0) spans.pop()
     }
   }
-  return lines
+  return { lines, viewportLine, viewportRowOffset }
+}
+
+// The visible rows only, at the current history position (or an explicit row
+// range). A wrapped row continues the previous logical line: join it so a
+// copied long line stays in one piece, like desktop selection copy.
+export function screenSpans(term: Terminal, range?: ScreenSpansRange): ScreenSpan[][] {
+  const buf = term.buffer.active
+  const startY = range?.startY ?? buf.viewportY
+  const endY = range?.endY ?? Math.min(buf.length, buf.viewportY + term.rows)
+  return readBufferRows(term, startY, endY, buf.viewportY).lines
+}
+
+// Bounded scrollback window around the current viewport on the normal buffer,
+// plus the logical-line anchor so the copy surface opens at the exact reading
+// position without jumping. Alternate screens stay strictly to the visible
+// grid (they have no scrollback).
+export function copyBufferSpans(
+  term: Terminal,
+  opts: { before?: number, after?: number } = {},
+): BufferCopySpans {
+  const buf = term.buffer.active
+  const vpStart = Math.max(0, Math.min(buf.viewportY, buf.length))
+  const vpEnd = Math.min(buf.length, vpStart + term.rows)
+  if (buf.type === 'alternate') {
+    return readBufferRows(term, vpStart, vpEnd, vpStart)
+  }
+  const wantBefore = Math.max(0, opts.before ?? COPY_SCROLLBACK_BEFORE)
+  const wantAfter = Math.max(0, opts.after ?? COPY_SCROLLBACK_AFTER)
+  const availBefore = vpStart
+  const availAfter = Math.max(0, buf.length - vpEnd)
+  const takeBefore = Math.min(availBefore, wantBefore + Math.max(0, wantAfter - availAfter))
+  const takeAfter = Math.min(availAfter, wantAfter + Math.max(0, wantBefore - availBefore))
+  let startY = vpStart - takeBefore
+  let endY = vpEnd + takeAfter
+  // Avoid splitting a wrapped logical line at the top or bottom boundary.
+  let back = 0
+  while (startY > 0 && back < MAX_WRAP_EXTENSION && buf.getLine(startY)?.isWrapped) {
+    startY--
+    back++
+  }
+  let fwd = 0
+  while (endY < buf.length && fwd < MAX_WRAP_EXTENSION && buf.getLine(endY)?.isWrapped) {
+    endY++
+    fwd++
+  }
+  return readBufferRows(term, startY, endY, vpStart)
 }

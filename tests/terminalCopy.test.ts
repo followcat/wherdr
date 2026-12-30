@@ -44,11 +44,19 @@ const cell = (c: FakeCell = {}) => ({
   isStrikethrough: () => c.strike ? 1 : 0,
 }) as IBufferCell
 
-function grid(rows: FakeRow[], viewportY: number, height: number, cols = 12, options: Record<string, unknown> = {}) {
+function grid(
+  rows: FakeRow[],
+  viewportY: number,
+  height: number,
+  cols = 12,
+  options: Record<string, unknown> = {},
+  type: 'normal' | 'alternate' = 'normal',
+) {
   return {
     cols, rows: height, options,
     buffer: {
       active: {
+        type,
         viewportY,
         length: rows.length,
         getLine: (y: number) => {
@@ -62,15 +70,57 @@ function grid(rows: FakeRow[], viewportY: number, height: number, cols = 12, opt
   } as unknown as Terminal
 }
 
-const text = (term: Terminal) =>
-  captureTerminalScreen(term).lines.map(l => l.map(s => s.text).join('')).join('\n')
+const text = (term: Terminal, opts?: { before?: number, after?: number }) =>
+  captureTerminalScreen(term, opts).lines.map(l => l.map(s => s.text).join('')).join('\n')
 
 describe('frozen terminal snapshot', () => {
-  it('captures only the visible viewport, bounded by the buffer', () => {
+  it('captures scrollback around the visible viewport and anchors viewportLine', () => {
     const rows = [{ text: 'older' }, { text: 'one' }, { text: 'two' }, { text: 'three' }]
-    expect(text(grid(rows, 1, 2))).toBe('one\ntwo')
-    // Viewport taller than the buffer: stops at the buffer's length.
-    expect(text(grid(rows, 2, 8))).toBe('two\nthree')
+    const snap = captureTerminalScreen(grid(rows, 1, 2))
+    expect(snap.lines.map(l => l.map(s => s.text).join('')).join('\n')).toBe('older\none\ntwo\nthree')
+    expect(snap.viewportLine).toBe(1)
+    expect(snap.viewportRowOffset).toBe(0)
+    // Viewport taller than the buffer: stops at the buffer's length and keeps its anchor.
+    const tall = captureTerminalScreen(grid(rows, 2, 8))
+    expect(tall.lines.map(l => l.map(s => s.text).join('')).join('\n')).toBe('older\none\ntwo\nthree')
+    expect(tall.viewportLine).toBe(2)
+  })
+
+  it('keeps alternate screens strictly to the visible viewport', () => {
+    const rows = [{ text: 'older' }, { text: 'one' }, { text: 'two' }, { text: 'three' }]
+    const snap = captureTerminalScreen(grid(rows, 1, 2, 12, {}, 'alternate'))
+    expect(snap.lines.map(l => l.map(s => s.text).join('')).join('\n')).toBe('one\ntwo')
+    expect(snap.viewportLine).toBe(0)
+  })
+
+  it('bounds huge scrollback around the viewport and reallocates unused side budget', () => {
+    const rows = Array.from({ length: 30 }, (_, i) => ({ text: `r${i}` }))
+    // Mid-buffer: 3 before + 2 visible + 2 after = rows 7..13, anchor at r10 (index 3).
+    const mid = captureTerminalScreen(grid(rows, 10, 2), { before: 3, after: 2 })
+    expect(mid.lines.map(l => l.map(s => s.text).join(''))).toEqual(['r7', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13'])
+    expect(mid.viewportLine).toBe(3)
+    // At the bottom (0 rows after): the unused `after: 2` budget shifts above -> 5 rows before.
+    const tail = captureTerminalScreen(grid(rows, 28, 2), { before: 3, after: 2 })
+    expect(tail.lines.map(l => l.map(s => s.text).join(''))).toEqual(['r23', 'r24', 'r25', 'r26', 'r27', 'r28', 'r29'])
+    expect(tail.viewportLine).toBe(5)
+  })
+
+  it('joins wrapped lines across the viewport boundary and tracks viewportRowOffset', () => {
+    const rows: FakeRow[] = [
+      { text: 'header' },
+      { text: 'abcdefghijkl' },
+      { text: 'middle123456', wrapped: true },
+      { text: 'tail', wrapped: true },
+      { text: 'after' },
+    ]
+    const snap = captureTerminalScreen(grid(rows, 2, 2))
+    expect(snap.lines.map(l => l.map(s => s.text).join(''))).toEqual([
+      'header',
+      'abcdefghijklmiddle123456tail',
+      'after',
+    ])
+    expect(snap.viewportLine).toBe(1)
+    expect(snap.viewportRowOffset).toBe(1)
   })
 
   it('reads no cell beyond the terminal columns', () => {
@@ -80,7 +130,7 @@ describe('frozen terminal snapshot', () => {
 
   it('keeps indentation and hard blank lines', () => {
     expect(text(grid([{ text: 'old' }, { text: '  code   ' }, { text: '' }, { text: 'next' }, { text: 'below' }], 1, 3)))
-      .toBe('  code\n\nnext')
+      .toBe('old\n  code\n\nnext\nbelow')
   })
 
   it('joins only explicit wrapped rows; a full-width code row stays a hard newline', () => {
