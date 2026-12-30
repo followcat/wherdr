@@ -142,14 +142,33 @@ it('a wheel report is not typing: the gesture sending it carries on', async () =
   } finally { wrapper.unmount() }
 })
 
-it('a normal-screen program tracking the mouse still gets the wheel', async () => {
+it('a normal-screen program tracking the mouse still gets the wheel when there is no scrollback', async () => {
   const { ctl, open, wrapper } = setup()
   try {
     const { ws, term } = await open()
     term.private('h', 1006)
     term.buffer.active.type = 'normal'
+    term.buffer.active.baseY = 0
     ctl.scroll(3)
     expect(wheeled(ws)).toEqual([UP.repeat(3)])
+  } finally { wrapper.unmount() }
+})
+
+it('scrolls local history instead of sending wheel reports when a normal-screen app has scrollback', async () => {
+  const { ctl, open, wrapper } = setup()
+  try {
+    const { ws, term } = await open()
+    const scrollToLine = vi.spyOn(term, 'scrollToLine')
+    term.private('h', 1002, 1003, 1006)
+    term.buffer.active.type = 'normal'
+    term.buffer.active.baseY = 120
+    term.buffer.active.viewportY = 120
+    // Initial tail sync before user scrolls up
+    ws.receive({ type: 'terminal.frame', bytes: 'eA==' })
+    scrollToLine.mockClear()
+    expect(ctl.scroll(5)).toBe(true)
+    expect(wheeled(ws)).toEqual([])
+    expect(scrollToLine).toHaveBeenCalledWith(115)
   } finally { wrapper.unmount() }
 })
 

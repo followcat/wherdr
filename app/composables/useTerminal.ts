@@ -1370,9 +1370,14 @@ export function createTerminal(paneId: string, options: TerminalOptions) {
     // The replay is not written yet: the finger has no window to move, and its
     // rows would land on a screen that is about to be replaced.
     if (covering.value) return false
-    // A program tracking the mouse gets the wheel (its own history: Claude
-    // Code's fullscreen view); otherwise xterm scrolls the history it kept.
-    if (term.modes.mouseTrackingMode !== 'none' && opts.input?.() !== false) {
+    // A full-screen app (or a normal-screen app with no scrollback of its own)
+    // tracking the mouse gets the wheel; when a normal-screen program leaves
+    // mouse tracking on while writing into xterm's scrollback (e.g. agy after
+    // its Swarm board), scroll xterm's local history instead of dropping drags.
+    const buf = term.buffer.active
+    const appOwnsWheel = term.modes.mouseTrackingMode !== 'none'
+      && (buf.type === 'alternate' || buf.baseY === 0)
+    if (appOwnsWheel && opts.input?.() !== false) {
       if (!tws || tws.readyState !== 1) return false
       wheelCell = pointCell(x, y) ?? { column: Math.floor(term.cols / 2), row: Math.floor(term.rows / 2) }
       // Not terminal.input: scrolling neither cancels a touch gesture nor takes control.
