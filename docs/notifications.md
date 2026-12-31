@@ -7,8 +7,11 @@
 With notifications enabled on a device, wherdr sends a Web Push when an agent **needs you** (its
 terminal becomes blocked, or errors) or has **finished** (it goes from working to idle or done).
 These come from herdr-core's events, with herdr-app's rules: nothing for a sub-agent (a terminal
-with a parent), at most one push per terminal, turn and kind, only if the state still holds after
-a short settle, and none for an agent currently on screen. Details in
+with a parent), one push per request and one per finished turn, only if the state still holds after
+a short settle (4 seconds), and none for an agent currently on screen. An agent that asks again
+after its first request was answered notifies again, in the same turn too. A status that leaves
+its wait for less than the settle and comes back is the same request, unless herdr-core names
+another permission: a second question asked that fast after the first is not told apart. Details in
 [herdr-core › Notifications](core.md#notifications).
 
 **Do not disturb** (top of Settings → Notifications) stops every push, for this device or for all
@@ -27,13 +30,30 @@ notification itself keeps the app icon. Android draws only that image's transpar
 replacement in `BRANDING_DIR` (`icons/badge-96.png`) must be white on transparent. A device that
 already gets notifications takes a new image with the app's next update, without enabling them again.
 
+**A notification closes by itself** on a device whose app is open, once what it tells is read or
+over. An agent's: when you read its conversation on that device, when it no longer waits for you,
+or when its finished turn was marked read elsewhere. The grouped *decisions wait for you*: when none
+of the decisions it counts waits any more (opening one of them changes nothing). The app looks when
+it opens or comes back, then every 10 seconds; while it is closed, notifications stay. An agent's
+stays too while its state is not sure: its machine offline or reconnecting, or its wait gone for
+less than the settle. So do these, until you swipe them away: those shown before this version; the other kinds (*needs you now*, a
+stalled task, a coordinator not answering); a grouped one of more than 100 decisions; those of an
+agent wherdr no longer lists. A question only the agent's screen shows (a folder to trust, a Codex
+question asked while it works) closes only when you read its conversation.
+
+**On an iPhone or iPad this is not guaranteed.** A new notification is meant to replace the older one
+about the same thing (they share a tag), but iOS does not do it reliably
+([WebKit bug 258922](https://bugs.webkit.org/show_bug.cgi?id=258922)): both may stay in the
+notification centre. One may also stay there once it is read or over: swipe it away.
+
 Every push goes through the same rules: the grouped *decisions wait for you* push leaves out
 the types switched off and the projects whose coordinator is muted, and *the coordinator is not
 answering* follows that coordinator's exception, like an agent's push.
 
 One thing sends one push, and every new need pushes. A task that waits for you tells it itself:
 its agent's own push is left out. A permission or question that begins while its task's *needs
-you now* push is open is a new need: it goes into the grouped push. To know, the finish of a
+you now* push is open is a new need: it goes into the grouped push. So is the next question or
+permission of the same agent once the one before was answered. To know, the finish of a
 worker or reviewer is held 90 seconds, longer while its question is left to its coordinator; the
 switches count as they are when it is sent. It is dropped when a push about its task went out,
 before or after it, for what that same turn handed over or still asks; not when that push was

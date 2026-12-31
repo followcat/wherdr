@@ -34,7 +34,8 @@
   herdr-core is installed there ([Machines](machines.md)).
 - **Agents on a remote machine stop with *the machine was out of reach for a while***: herdr-core
   lists a remote's terminals only while its link to that machine is up; a link that drops or
-  stalls (no answer within herdr-core's timeout) hides them all at once. The incident gives the
+  stalls (no answer within herdr-core's timeout) hides them all at once. Agents that are only hidden
+  keep running, with no incident, until the machine answers for them. The incident gives the
   time away; *its power log: Sleep at …* means the Mac slept (keep it on power, or run
   `caffeinate -i`), *nothing read shows the machine slept* means the link or the network
   ([Why agents are gone](project-management.md#why-agents-are-gone)).

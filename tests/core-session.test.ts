@@ -176,13 +176,13 @@ function alerts() {
   const held = new Map<string, CoreTerminal>()
   const sent: string[] = []
   const a = createCoreAlerts({ settleMs: 100, current: x => held.get(x), send: (x, k) => sent.push(`${x}:${k}`) })
-  const status = (address: string, state: string, extra: Partial<CoreTerminal> = {}) => {
+  const status = (address: string, state: string, extra: Partial<CoreTerminal> = {}, msg?: string) => {
     const before = held.get(address)
-    const after = { ...(before ?? term(address)), ...extra, status: { state } }
+    const after = { ...(before ?? term(address)), ...extra, status: { state, msg } }
     held.set(address, after)
     a.onEvent({ type: 'status', terminal: address }, before, after)
   }
-  return { status, sent, a }
+  return { status, sent, a, held }
 }
 
 it('alerts once when an agent needs input or finishes, after the settle delay', async () => {
@@ -213,6 +213,47 @@ it('sends nothing for a sub-agent, a flicker, a repeat in the same turn or a fir
   status('t3', 'idle') // nothing known before: not a finish
   await vi.advanceTimersByTimeAsync(100)
   expect(sent).toEqual(['t2:finished'])
+})
+
+it('a request after an answered one alerts again in the same turn, a flicker does not', async () => {
+  const { status, sent, a, held } = alerts()
+  const to = async (state: string, ms: number, msg?: string) => { status('t1', state, {}, msg); await vi.advanceTimersByTimeAsync(ms) }
+  const asked = () => sent.splice(0).length
+  await to('working', 500)
+  await to('blocked', 500)
+  expect(asked()).toBe(1)
+  await to('working', 50) // a flicker: its notification is not over either
+  expect(a.justLeft('t1')).toBe(true)
+  await to('blocked', 500)
+  expect(asked()).toBe(0)
+  await to('working', 100)
+  expect(a.justLeft('t1')).toBe(false)
+  await to('blocked', 500)
+  expect(asked()).toBe(1)
+  // Answered while wherdr was disconnected: no event said so.
+  held.set('t1', term('t1', { status: { state: 'working' } }))
+  await to('blocked', 500)
+  expect(asked()).toBe(1)
+})
+
+it('another permission alerts even at once after the first, other words for the same one do not', async () => {
+  const { status, sent } = alerts()
+  const to = async (state: string, ms: number, msg?: string) => { status('t1', state, {}, msg); await vi.advanceTimersByTimeAsync(ms) }
+  await to('blocked', 50, 'permission prompt')
+  await to('blocked', 500, 'approve Bash: npm test') // named before the settle: its alert still goes
+  await to('blocked', 500, 'permission prompt')
+  expect(sent).toHaveLength(1)
+  await to('working', 50)
+  await to('blocked', 500, 'approve Bash: npm run build')
+  expect(sent).toHaveLength(2)
+  await to('blocked', 500, 'approve Edit: app/title.ts')
+  expect(sent).toHaveLength(3)
+  await to('working', 50)
+  await to('blocked', 50, 'approve Bash: npm ci') // then other words for it before the settle
+  await to('blocked', 500, 'permission prompt')
+  expect(sent).toHaveLength(4)
+  await to('blocked', 500, 'approve Bash: npm ci')
+  expect(sent).toHaveLength(4)
 })
 
 it('says when the work that ended began: a flicker is the same work, an answered question starts a new one', async () => {

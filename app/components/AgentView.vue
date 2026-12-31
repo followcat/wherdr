@@ -687,7 +687,7 @@ const viewStyle = computed(() => (kbOpen.value ? { height: `${vvHeight.value}px`
 
 <template>
   <section
-    :id="cell ? undefined : 'agent'" :class="[cell ? ['cell-view', { active }] : 'view', { 'phone-chrome': compactPhone }]" :style="cell ? undefined : viewStyle" :data-pane="cell ? paneId : undefined"
+    :id="cell ? undefined : 'agent'" :class="[cell ? ['cell-view', { active }] : 'view', { 'phone-chrome': compactPhone, 'keybar-toggle': keybarToggleShown }]" :style="cell ? undefined : viewStyle" :data-pane="cell ? paneId : undefined"
     @touchstart="onSwipeStart" @touchmove="onSwipeMove" @touchend="onSwipeEnd" @touchcancel="onSwipeEnd"
     @pointerdown.capture="cell && emit('activate')" @focusin="cell && emit('activate')" @click="refocus"
     @dragenter="onDrag" @dragover="onDrag" @dragleave="onDrag" @drop="onDrop"

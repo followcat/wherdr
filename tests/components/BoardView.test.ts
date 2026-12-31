@@ -474,7 +474,7 @@ it('the board\'s project is preselected; a task after others posts them and its 
   select(sheet, 'add-task-after').vm.$emit('update:modelValue', ['CO-1', 'CO-2'])
   expect(selectLabels(sheet, 'add-task-weight')).toEqual(['Auto: heavy (screenshots)', 'Light', 'Standard', 'Heavy'])
   select(sheet, 'add-task-weight').vm.$emit('update:modelValue', 'light')
-  sheet.findComponent({ name: 'UInput' }).vm.$emit('update:modelValue', 'Then deploy')
+  sheet.findAllComponents({ name: 'UInput' })[1]!.vm.$emit('update:modelValue', 'Then deploy')
   sheet.findComponent({ name: 'USwitch' }).vm.$emit('update:modelValue', true)
   await nextTick()
   document.querySelector<HTMLElement>('[data-testid="add-task-submit"]')!.click()

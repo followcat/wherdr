@@ -559,7 +559,9 @@ body.short-bottom { --safe-bottom: 0px; }
 .state-group.blocked > .subgroup-title, .status-group.blocked > .group-title { color: var(--blocked); }
 .state-group.working > .subgroup-title, .status-group.working > .group-title { color: var(--working); }
 .state-group.ready > .subgroup-title, .status-group.ready > .group-title { color: var(--done); }
-.status-group > .group-title::before { background: currentColor; }
+/* A state's square starts its heading at the left edge, like the badge above and the rows below. */
+.status-group > .group-title::before { content: none; }
+:is(.subgroup-title, .status-group > .group-title) > .card-state { justify-items: start; }
 .agent-group.blocked .group-title { color: var(--rose); }
 .agent-group.blocked .group-title::before { background: var(--rose); }
 /* Home's attention cards (ReviewCard, NeedsYouCard): a full-width row with a blocked-colored left rule. */
@@ -903,9 +905,9 @@ body.short-bottom { --safe-bottom: 0px; }
 .phone-keybar-toggle .iconify { width: 20px; height: 20px; }
 .phone-keybar-toggle.on { color: var(--accent); border-color: var(--accent); }
 /* The last line of the chat (its time on the right) stays clear of the toggle. */
-.phone-chrome:has(.phone-keybar-controls) .chat-list { padding-bottom: 48px; }
+.phone-chrome.keybar-toggle .chat-list { padding-bottom: 48px; }
 /* The terminal too: its rows end above the toggle (8px + 36px), never under it. */
-.phone-chrome:has(.phone-keybar-controls) #term { bottom: 44px; }
+.phone-chrome.keybar-toggle #term { bottom: 44px; }
 .phone-keybar-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* File dragged from the Finder / file explorer: drop zone over the whole view. */
 .file-drop {
@@ -1206,6 +1208,7 @@ body.kb #termWrap { overflow: hidden; }
 .chat-list { padding: 18px 16px 8px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 /* Never wider than its column: a row that cannot shrink must not make the whole conversation scroll sideways (code blocks and tables keep their own scroll). */
 .chat-msgs, .chat-list > * { min-width: 0; max-width: 100%; }
+.chat-list > [data-tucked] { display: none !important; } /* ChatView tuckRows */
 .chat-note {
   align-self: center; font: 500 10.5px/1 var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--dim);
   padding: 6px 0;

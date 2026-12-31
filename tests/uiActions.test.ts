@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { parseCommand } from '../shared/pm/coordinator'
-import { actionStamp, cardNow, keepCards, parseActionLine, UI_CARD_MS, type UiCard } from '../shared/uiActions'
+import { actionStamp, cardNow, keepCards, parseActionLine, stepDoes, UI_CARD_MS, type UiCard } from '../shared/uiActions'
 import type { PlannedStep } from '../shared/pm/steps'
 import type { Task } from '../shared/pm/run'
 
@@ -40,6 +40,20 @@ describe('ui action: the stamp', () => {
     const a = { id: 'a', task: 'WEB-3', kind: 'step', at: 10 } as UiCard, b = { id: 'b', task: 'WEB-3', kind: 'resume', at: 10 } as UiCard
     expect(keepCards([a, b], { ...a, id: 'c', at: 20 }, 30).map(c => c.id)).toEqual(['c', 'b'])
   })
+})
+
+it('says what a step\'s button does, from the step itself', () => {
+  const steps = [
+    { id: 'pick', ends: 'user', userLabel: 'Create these tasks' }, { id: 'pr', column: 'Review', ends: 'action', action: { kind: 'github.pr', base: 'develop' } },
+    { id: 'merge', ends: 'user', userLabel: 'Merge', action: { kind: 'github.merge' } }, { id: 'land', ends: 'user', userLabel: 'Promote', action: { kind: 'git.land', target: 'uat' } },
+    { id: 'look', ends: 'user', userLabel: 'Looks good' }, { id: 'done' },
+  ] as PlannedStep[]
+  const says = (at: number, pr?: { base: string }) => stepDoes({ plan: steps, state: { ...atMerge.step!, at }, pr })
+  expect(says(0)).toBe('Create these tasks: the task goes on to Review')
+  expect(says(2)).toBe('Accept: merges the PR into develop once it is ready')
+  expect(says(2, { base: 'main' })).toBe('Accept: merges the PR into main once it is ready') // the PR's own base, as last read
+  expect(says(3)).toBe('Promote: merges its branch into uat')
+  expect(says(4)).toBe('Looks good: the task is done')
 })
 
 describe('ui action: the command and the block', () => {

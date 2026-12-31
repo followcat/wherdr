@@ -25,6 +25,8 @@ export interface PromptDetail {
   file?: string
   added?: number
   removed?: number
+  // Why the agent says it asks (Claude's line under the command).
+  reason?: string
   // Command cut on the server side (very long): the app says so.
   truncated?: boolean
 }
@@ -68,7 +70,11 @@ export interface InteractiveMenu {
 // `pasted`: the long pasted texts its text holds (see server/utils/pastes.ts).
 // `back`: no agent will take it: the
 // app puts its text back into the message field.
-export interface QueuedMessage { inputText?: string, id: string, text: string, at?: number, state?: 'held' | 'failed', reason?: 'busy' | 'no_input' | 'turn' | 'lost' | 'unseen', pasted?: string[], back?: boolean }
+export interface QueuedMessage { inputText?: string, id: string, text: string, at?: number, state?: 'held' | 'failed', reason?: 'busy' | 'no_input' | 'turn' | 'lost' | 'unseen', pasted?: string[], back?: boolean, followUp?: boolean }
+// `followUp` above: waits for the end of Pi's turn (server/utils/coreHeld.ts).
+// One the server gave back instead of typing it (Stop, Pi gone, or a send that may have reached it):
+// one device (`by`, once it did) takes its text into `pane`'s field; then only the id is listed, for the others to drop its bubble.
+export interface ReturnedMessage { id: string, pane: string, why: 'stop' | 'gone' | 'unsure', text?: string, pasted?: string[], by?: string }
 
 // Claude Code's screen while working (see server/utils/claudeScreen.ts): the
 // "!" command running, the last message sent, the messages
@@ -164,7 +170,7 @@ export interface Pane {
   task?: string
   // Its role on that task ('worker', 'reviewer'), from its wherdr.role label.
   role?: string
-  // A task agent's wait (its wherdr.report label or a permission prompt): its task's wait clears as soon as it goes (pmMechanic.ts clearGoneWaits).
+  // A task agent's wait (its wherdr.report label or a permission prompt): its task's wait clears once it goes (pmMechanic.ts clearGoneWaits).
   wait?: 'question' | 'permission' | 'auth'
   // Agent name shown by Herdr (`display_agent`), if it says more than the agent kind.
   displayAgent?: string
@@ -181,6 +187,8 @@ export interface Pane {
   // backlot: the terminal's backlot.studio label, when it belongs to a studio.
   backlotStudio?: string
   bornAt?: number
+  // Pi: the process running there (its terminal's foreground), to tell it from another Pi started after it.
+  agentPid?: number
   // Number of the agent's last state change (Herdr's `state_change_seq`,
   // increasing on a machine): "recent" sort of Ready.
   stateSeq?: number
@@ -190,8 +198,6 @@ export interface Pane {
   queued?: QueuedMessage[]
   // Ids of the app's messages the server typed there lately (server/utils/delivered.ts).
   delivered?: string[]
-  // Ids of server-held messages explicitly cleared (e.g. Pi Stop), so other devices drop them without phantom "Sending…".
-  cancelledHeld?: string[]
   // The app's messages it pasted there whose send ended unconfirmed (an error
   // after the paste, a restart mid-send): maybe typed, never retyped, with
   // when that paste started and its send ended (delivered.ts `pasted`).
@@ -335,6 +341,8 @@ export interface HerdrState {
   machines?: MachineInfo[]
   // hc sessions followed by the server, primary first.
   sessions?: SessionInfo[]
+  // Pi's follow-ups given back (here, not on a pane: theirs may be gone).
+  returned?: ReturnedMessage[]
 }
 
 // 'bash': Claude Code "!" command (bash mode), 'cmd': local "/" command.

@@ -85,6 +85,9 @@
 - **First load**: until the quotas, Alfred, the coordinators, the tasks to review and the task
   agents have all been read once, the list shows the shapes of its sections (headings and rows at their real
   size) and the counters show no number, then everything appears at once in its final order.
+  These reads start together as soon as the app opens, before the live state is in, each sent once.
+  When the app reopens on a device that kept all of them, the whole last-known list shows at once
+  instead, under **Connecting…**, and each section is replaced as its fresh read comes.
   Later refreshes keep what is shown. A read that fails, or has not answered after 10 seconds,
   no longer holds the others: the list shows the sections that came, with an error naming the
   ones that did not (*Quotas did not load.*, *Tasks to review did not load.*) and **Try again**;

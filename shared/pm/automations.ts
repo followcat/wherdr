@@ -4,7 +4,7 @@
 // project's tasks. Stored in DATA_DIR/projects/automations/<KEY>.json. The
 // coordinator or Alfred proposes a change (`wherdr pm automation propose`),
 // the user accepts or refuses it; the user alone switches one on or off.
-import type { Task } from './run'
+import { waitEndsItself, type Task } from './run'
 import { nextRun, parseSchedule } from './schedule'
 import { isPrUrl } from './board'
 import { landed } from './steps'
@@ -71,9 +71,9 @@ export function markOf(t: Task): Mark {
     rounds,
     ...(s?.yourTurn?.reason === 'user' ? { turn: s.yourTurn.badge } : {}),
     ...(failed ? { failed } : {}),
-    ...(s?.yourTurn || t.state === 'waiting' ? { needs: true } : {}),
+    ...(s?.yourTurn || (t.state === 'waiting' && !waitEndsItself(t)) ? { needs: true } : {}),
     // Done with a PR: merged. A study task ends done without one; one marked done where it stood is not merged.
-    ...(landed(s) && (t.links ?? []).some(l => isPrUrl(l.url)) ? { merged: true } : {}),
+    ...(landed(s) && (t.links ?? []).some(l => !l.origin && isPrUrl(l.url)) ? { merged: true } : {}),
   }
 }
 

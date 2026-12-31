@@ -1,10 +1,9 @@
 // Messages of each conversation shown before the server confirms them (see
 // utils/outbox.ts). Sends of a conversation go out one after the other, in
 // the order they were typed, whatever each one takes on the server.
-import { reactive, watch } from 'vue'
-import type { ChatItem, Pane, QueuedMessage } from '#shared/types'
+import { nextTick, reactive, watch } from 'vue'
+import type { ChatItem, Pane, QueuedMessage, ReturnedMessage } from '#shared/types'
 import { type OutboxItem, type RecentSend, SendTimeout, TAB_BEAT_MS, addSending, adoptHeld, askReceipt, beat, chainSend, dropLanded, failLocal, fromSaved, isRepeat, mergeSaved, newOutboxId, prune, recentSends, removedElsewhere, resend, returnHeld, settle, tabOwns, toSave } from '~/utils/outbox'
-import { kindLabel } from '~/utils/format'
 import { tl } from '~/utils/i18n'
 import { sendMessage } from './useActions'
 import { ApiError, api, herdrState, toast } from './useHerdr'
@@ -102,9 +101,6 @@ export const outboxLast = (paneId: string) => chains.get(paneId)
 const recent = new Map<string, RecentSend[]>()
 // When the last successful read of each conversation started (see utils/outbox.ts prune).
 const reads = new Map<string, number>()
-// Last known agent kind per conversation while held messages exist, so exit/replacement toasts
-// name the original agent and detect replacement/shell fallback.
-const lastAgent = new Map<string, string>()
 
 // ChatView: a read of this conversation's transcript, started at `at`, answered.
 export function outboxRead(paneId: string, at: number) {
@@ -174,7 +170,7 @@ function deliver(p: Pane | undefined, paneId: string, id: string, text: string, 
   return run.then(
     (q) => { update(paneId, l => settle(l, id, q, Date.now())); return q },
     (err) => {
-      // Cleared by Stop before this delayed retry arrived: drop cleanly without "Not sent".
+      // Given back by the server (a Stop): its text comes by outboxReturned, never "Not sent".
       if (err instanceof ApiError && err.code === 'cancelled') {
         update(paneId, l => l.filter(x => x.id !== id))
         return null
@@ -192,7 +188,7 @@ function deliver(p: Pane | undefined, paneId: string, id: string, text: string, 
         return askReceipt(ask, ms => new Promise(res => setTimeout(res, ms))).then((seen) => {
           if (seen === 'sent') { update(paneId, l => settle(l, id, null, Date.now())); return null }
           if (seen === 'queued') {
-            const held: QueuedMessage = { id, text, at: Date.now(), state: 'held' }
+            const held: QueuedMessage = { id, text, at: Date.now(), state: 'held', ...(followUp ? { followUp: true } : {}) }
             update(paneId, l => settle(l, id, held, Date.now()))
             return held
           }
@@ -246,46 +242,99 @@ export function outboxTakenBack(paneId: string, text: string) {
   if (outboxFor(paneId).some(gone)) update(paneId, l => l.filter(q => !gone(q)))
 }
 
-export function outboxPrune(paneId: string, server: QueuedMessage[], delivered?: string[], cancelledHeld?: string[]) {
-  if (boxes.has(paneId)) update(paneId, l => prune(l, server, Date.now(), reads.get(paneId) ?? 0, delivered, cancelledHeld))
+export function outboxPrune(paneId: string, server: QueuedMessage[], delivered?: string[], returned?: string[]) {
+  if (boxes.has(paneId)) update(paneId, l => prune(l, server, Date.now(), reads.get(paneId) ?? 0, delivered, returned))
 }
 
 // With each state, for every conversation with messages here or held for it on
-// the server (open or not): the messages the server holds show here too, from
-// any device and after a reload (adoptHeld). Agent gone (exited, stopped by its
-// update, lost to restart, or replaced) while messages waited on the server:
-// they come back into that conversation's message field, after what is typed
-// there, on each device that showed them, in one of its tabs. A held message
-// whose sending timed out ('unseen': it may have reached the agent) comes back
-// too, for the user to check. Explicitly Stop-cleared held messages are dropped
-// cleanly via `p.cancelledHeld` so other devices never show phantom "Sending…".
-// A failed or partial state (stateOk false) changes nothing.
+// the server (open or not): the messages the server holds for its Codex show
+// here too, from any device and after a reload (adoptHeld). Codex gone (exited,
+// or stopped by its update) while messages waited for it on the server: they
+// come back into that conversation's message field, after what is typed there,
+// on each device that showed them, in one of its tabs (one that gave it back
+// removed it from storage). A held message whose sending timed out ('unseen':
+// it may have reached Codex) comes back too, for the user to check. Then the
+// server's records prune the rest. A failed or partial state (stateOk false)
+// changes nothing.
 export function outboxSync(paneId: string, p: Pane | undefined, stateOk: boolean) {
   if (!stateOk) return
   const server = p?.queued || []
-  const cancelled = p?.cancelledHeld || []
-  const prevAgent = lastAgent.get(paneId)
-  const hasHeld = outboxFor(paneId).some(q => q.state === 'held' && !q.local) || server.some(q => q.state === 'held')
-  if (p?.agent && (!prevAgent || !hasHeld)) lastAgent.set(paneId, p.agent)
-  const gone = !p || Boolean(p.stopped || p.lostToRestart) || Boolean(prevAgent && hasHeld && p.agent !== prevAgent)
+  const gone = !p || Boolean(p.stopped)
   const shown = outboxFor(paneId)
-  const adopted = adoptHeld(shown, server, cancelled)
+  const adopted = adoptHeld(shown, server)
   if (adopted !== shown) update(paneId, () => adopted)
   const list = outboxFor(paneId)
   const elsewhere = removedElsewhere(stored(paneId), seen.get(paneId) || new Set(), list.filter(q => q.state === 'held' && !q.local))
   const { kept, back } = returnHeld(list.filter(q => !elsewhere.has(q.id)), server, gone)
   if (back.length || elsewhere.size) update(paneId, () => kept)
   if (back.length) {
-    const agent = prevAgent || p?.agent
     for (const text of back) restoreDraft(useDraft(paneId), text, [], true)
     toast(gone
-      ? (agent ? tl(`${kindLabel(agent)} stopped before your message reached it: it is back in the field`) : tl('The agent stopped before your message reached it: it is back in the field'))
-      : (agent ? tl(`${kindLabel(agent)} may not have received your message: it is back in the field, check before sending it again`) : tl('The agent may not have received your message: it is back in the field, check before sending it again')))
+      ? tl('Codex stopped before your message reached it: it is back in the field')
+      : tl('Codex may not have received your message: it is back in the field, check before sending it again'))
   }
-  outboxPrune(paneId, server, p?.delivered, cancelled)
-  if (!outboxFor(paneId).length && !unsure.has(paneId) && !server.some(q => q.state === 'held')) lastAgent.delete(paneId)
+  outboxPrune(paneId, server, p?.delivered, herdrState.value.returned?.map(r => r.id))
 }
+
+// Pi's follow-ups the server gave back (HerdrState.returned): the first device in use to
+// take one gets its text into that conversation's field, then says so. An answer lost on
+// the way is asked again: the server keeps the text until then, and the ids this browser
+// put in a field are remembered, so none comes twice.
+const TAKEN = 'outbox-returned'
+const RETURNED_RETRY_MS = 5000
+const settledBack = new Set<string>()
+// This browser's id, kept across its tabs and reloads: a text it took is no other's to take,
+// so a lost answer or a closed tab leaves it to be found here again.
+const DEVICE = 'outbox-device'
+let device = ''
+export function outboxDevice(): string {
+  if (device) return device
+  try {
+    device = localStorage.getItem(DEVICE) || newOutboxId()
+    localStorage.setItem(DEVICE, device)
+  } catch { device ||= tab }
+  return device
+}
+let taking = false
+let takeAgain: ReturnType<typeof setTimeout> | undefined
+const takenBefore = (): string[] => {
+  try { const l = JSON.parse(localStorage.getItem(TAKEN) || '[]'); return Array.isArray(l) ? l : [] } catch { return [] }
+}
+export async function outboxReturned() {
+  if (taking || document.hidden) return
+  const next = () => herdrState.value.returned?.find(r => r.text !== undefined && (!r.by || r.by === outboxDevice()) && !settledBack.has(r.id) && !skipped.has(r.id))
+  const skipped = new Set<string>() // another device's for now, or no answer
+  const back: ReturnedMessage[] = []
+  taking = true
+  for (let r = next(); r; r = next()) {
+    const say = (done: boolean) => api<{ yours: boolean }>('/api/returned', { id: r!.id, by: outboxDevice(), done }, AbortSignal.timeout(10_000))
+    try {
+      if (!takenBefore().includes(r.id)) {
+        if (!(await say(false)).yours) { skipped.add(r.id); continue }
+        if (takenBefore().includes(r.id)) { settledBack.add(r.id); continue } // another tab was first
+        releaseSend(r.pane, r.text!)
+        restoreDraft(useDraft(r.pane), r.text!, r.pasted ?? [], true)
+        back.push(r)
+        try { localStorage.setItem(TAKEN, JSON.stringify([...takenBefore(), r.id].slice(-100))) } catch { /* this page only */ }
+        await nextTick() // the draft is stored
+      }
+      await say(true)
+      settledBack.add(r.id)
+    } catch { skipped.add(r.id) }
+  }
+  taking = false
+  clearTimeout(takeAgain)
+  if (skipped.size) takeAgain = setTimeout(outboxReturned, RETURNED_RETRY_MS)
+  if (!back.length) return
+  const n = back.length, why = back[0]!.why
+  toast(why === 'unsure' ? tl('Pi may not have received your message: it is back in the field, check before sending it again')
+    : why === 'gone' ? tl('Pi stopped before your message reached it: it is back in the field')
+      : n === 1 ? tl('Your queued follow-up is back in the field') : tl(`${n} queued follow-ups are back in the field`))
+}
+if (import.meta.client) document.addEventListener('visibilitychange', () => void outboxReturned())
+
 watch(herdrState, (s) => {
+  if (s.ok) void outboxReturned()
   const held = s.ok ? s.panes.filter(p => p.queued?.some(q => q.state === 'held')).map(p => p.id) : []
   for (const id of new Set([...boxes.keys(), ...unsure.keys(), ...held])) outboxSync(id, s.panes.find(x => x.id === id), s.ok)
 })

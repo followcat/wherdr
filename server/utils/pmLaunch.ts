@@ -305,7 +305,10 @@ export async function prepareGemini(deps: Pick<CoreAdminDeps, 'call'>, on: strin
 const NOT_FOUND = '127' // the shell found no such program: starting again cannot help
 
 export const EXEC_TIMEOUT_SECS = 60
+export const EXEC_MAX_SECS = 600 // herdr-core refuses a machine.exec above it
 export async function exec(deps: Pick<CoreAdminDeps, 'call'>, on: string | undefined, script: string, args: string[], input?: string, timeout = EXEC_TIMEOUT_SECS) {
+  // Refused here too, so that a test with a fake core fails on it.
+  if (!(timeout > 0 && timeout <= EXEC_MAX_SECS)) throw new Error(`timeout must be more than 0 and at most ${EXEC_MAX_SECS} s, not ${timeout}`)
   const r = await deps.call<{ code: number | null, stdout: string, stderr?: string, timed_out?: boolean }>('machine.exec', {
     argv: ['sh', '-c', script, 'sh', ...args], ...(on ? { on } : {}), timeout,
     ...(input !== undefined ? { input: Buffer.from(input).toString('base64') } : {}),
@@ -731,7 +734,7 @@ export async function reconcileRuns(deps: PmLaunchDeps) {
   const found = reconcile(ownLast(live, await store.tasks()), list.terminals, install)
   noteReach(list, Date.now())
   // Not listed but still there (WHR-863): left as it is, the next ticks read it again.
-  const held = await heldRuns(deps, found.filter(f => f.state === 'lost').map(f => f.run), list).catch(() => new Set<string>())
+  const held = await heldRuns(deps, found.filter(f => f.state === 'lost').map(f => f.run), list).catch(() => new Set(found.filter(f => f.state === 'lost').map(f => f.run.id)))
   // Why each agent is gone, from facts: recorded as incidents, the task waits with it.
   const why = await recordGone(deps, found.filter(f => f.state !== 'running' && !held.has(f.run.id)).map(f => f.run), list).catch(() => new Map<string, Incident>())
   for (const f of found) {

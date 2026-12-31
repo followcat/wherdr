@@ -1,6 +1,9 @@
 // Web Push notifications: device subscription, test, notification language.
 import { type Quiet, type QuietScope, quietActive } from '../../shared/quiet'
 import type { PushDeviceView } from '../../shared/pushDelivery'
+import type { ShownAlert } from '../../shared/alertAbout'
+import { askInBatches, closeOpenAlerts } from '../utils/openAlerts'
+import { onceEvery } from '../utils/onceEvery'
 
 
 function urlB64ToUint8(b64: string) {
@@ -25,6 +28,18 @@ export async function syncPushLanguage(lang = language) {
   const reg = await navigator.serviceWorker.ready
   const sub = await reg.pushManager.getSubscription()
   if (sub) await api('/api/push/subscribe', { ...sub.toJSON(), lang })
+}
+
+// Closes this device's notifications that are read or over (utils/openAlerts.ts).
+// reading: the conversation on screen, if any. The server is asked at most every 5 s.
+const askOver = onceEvery(5000)
+const alertsOver = async (alerts: ShownAlert[]) => (await api<{ over: boolean[] }>('/api/push/over', { alerts })).over
+export async function closeAlerts(reading: () => string | null) {
+  try {
+    // Not `ready`: it never settles in a browser without a registered worker.
+    const reg = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration() : undefined
+    if (reg) await closeOpenAlerts(reg, reading, alerts => askOver.take() ? askInBatches(alerts, alertsOver) : Promise.resolve([]))
+  } catch { /* they stay until the next look */ }
 }
 
 const LAST_ENDPOINT = 'pushEndpoint'

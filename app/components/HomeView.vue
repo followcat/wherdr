@@ -61,12 +61,24 @@ const st = computed(() => (homeShown.value ? (shownState = { ...herdrState.value
 const coreHint = computed(() => coreNoticeHint(st.value.errorKind))
 const agents = computed(() => withoutBacklotDaemons(st.value.panes))
 const homeState = computed(() => ({ ...st.value, panes: agents.value }))
-// Mounted only while the list is shown: mounting again reads at once.
+// Home's first reads, sent as soon as the list shows, not once herdr-core's state
+// is in: the sections, which render only then, use them (homeReadFresh).
+const HOME_READS = { quotas: reloadQuotas, alfred: loadAlfred, coordinators: () => loadCoordinators(), handle: readHandle, agents: loadTaskAgents }
+function readHomeSections(sections: (keyof typeof HOME_READS)[]) {
+  for (const k of sections) { noteHomeRead(k); void HOME_READS[k]() }
+}
+// Mounted only while the list is shown: mounting again reads at once (Alfred, the
+// coordinators and the tasks to review only until in: their sections then poll).
 const HomePollers = defineComponent({
   name: 'HomePollers',
   setup() {
     useQuotaLoader()
     useTaskAgentsLoader()
+    const early = ['alfred', 'coordinators', 'handle'] as const
+    onMounted(() => { if (!locked.value) readHomeSections(early.filter(k => homeFirstLoad[k] !== 'ok')) })
+    // Unlocked: the sections mount again with the next state, so their reads start now,
+    // those in before the lock included, with whatever else never loaded.
+    watch(locked, (on) => { if (!on) readHomeSections([...new Set([...early, ...resetHomeLoad()])]) })
     return () => null
   },
 })
@@ -79,36 +91,36 @@ const baseOfPane = (p: Pane) => { const m = machineInfo(p.machine); return m ? m
 // short load shows none (useDelayedFlag); herdr-core down shows its notice. A
 // failed read, or one pending past the deadline, opens the list too, with an
 // error naming that section and Try again above it (WHR-783).
-// The state kept on this device lacks those sections: shown alone only while
-// the network is down, without opening the gate.
+// The state and sections kept on this device open the gate too, when no section
+// is missing (WHR-1013); without them, that state shows alone only while the
+// network is down, without opening the gate.
+watch(savedHome, v => (v ? showSavedSections(v.sections, v.quotas) : forgetSavedSections()), { immediate: true, flush: 'sync' })
 const homeLate = ref(false)
 let homeDeadline: ReturnType<typeof setTimeout> | undefined
 const armHomeDeadline = () => { clearTimeout(homeDeadline); homeLate.value = false; homeDeadline = setTimeout(() => { homeLate.value = true }, HOME_LOAD_DEADLINE) }
-// Counted from when the sections can read: herdr-core in, the list shown (its pollers mounted).
+// Counted from when the sections can show: herdr-core in, the list shown (its pollers mounted).
 watch([() => st.value.ok, homeShown], ([ok, shown]) => { if (ok && shown && !homeListReady.value) armHomeDeadline() }, { immediate: true })
 onBeforeUnmount(() => clearTimeout(homeDeadline))
 const listShown = computed(() => homeListReady.value || (offlineView.value && netDown.value))
 // Only with the live link up: a read failed while the network was still down
 // (a reloaded page, the state kept offline) keeps the skeletons, not the error.
 // Shown while a section never loaded; its next successful read (a poll, a wake) clears it.
-const homeLoadError = computed(() => linkShown.value && st.value.ok && !homeSectionsLoaded() && (homeLoadEnded() || homeLate.value))
-watchEffect(() => { if (!homeListReady.value && st.value.ok && !offlineView.value && (homeSectionsLoaded() || homeLoadError.value)) homeListReady.value = true })
-function retryHomeLoad() {
-  resetHomeLoad()
+// Nor while the last known list shows under "Connecting…".
+const homeLoadError = computed(() => linkShown.value && st.value.ok && !(homeFromDevice.value && connecting.value) && !homeSectionsLoaded() && (homeLoadEnded() || homeLate.value))
+watchEffect(() => { if (!homeListReady.value && st.value.ok && (homeFromDevice.value || (!offlineView.value && (homeSectionsLoaded() || homeLoadError.value)))) homeListReady.value = true })
+function retryHomeLoad(failedOnly = false) {
+  const again = resetHomeLoad(failedOnly)
   armHomeDeadline()
-  const p = homeFirstLoad
-  if (p.alfred !== 'ok') loadAlfred()
-  if (p.coordinators !== 'ok') loadCoordinators()
-  if (p.agents !== 'ok') loadTaskAgents()
-  if (p.quotas !== 'ok') reloadQuotas()
-  homeRetryTick.value++
+  readHomeSections(again)
 }
 // Every section not in yet (failed, or still pending: a read sent offline may
 // fail only later) reads again when the live link comes up and on every wake
 // (visible, pageshow, online, focus): no Try again and no wait for the next
 // poll once the network is back.
-watch([linkShown, socketWake], ([up]) => {
-  if (up && homeShown.value && !homeSectionsLoaded()) retryHomeLoad()
+// A link up at its first try proves the network was there: reads still on their way are left to end.
+// Over the list kept on this device linkShown is already up: the socket itself counts.
+watch([linkShown, socketWake, () => homeFromDevice.value && eventsOpen.value], ([up, wake], [, lastWake]) => {
+  if (up && homeShown.value && !homeSectionsLoaded()) retryHomeLoad(wake === lastWake && linkFirstTry())
 })
 const homeSkeleton = useDelayedFlag(computed(() => !listShown.value && !homeLoadError.value && !(linkShown.value && !st.value.ok && !!st.value.error)))
 const counts = computed(() => tabCounts(...counted(projectFocus.value), machineBarSelection.value))
@@ -708,7 +720,7 @@ function resetListWidth() {
       <MachineQuotaBlocks v-if="!oneMachine" :blocks="machineQuotaBlocks" />
       </template>
 
-      <SettingsSkeleton v-if="homeLoadError" :error="homeLoadErrorText()" @retry="retryHomeLoad" />
+      <SettingsSkeleton v-if="homeLoadError" :error="homeLoadErrorText()" @retry="retryHomeLoad()" />
       <HomeSkeleton v-else-if="homeSkeleton" />
       <!-- Mounted while hidden: each section reads its data, shown once all have. -->
       <div v-show="listShown && !homeSkeleton" data-testid="home-sections">

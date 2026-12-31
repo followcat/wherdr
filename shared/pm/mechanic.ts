@@ -9,7 +9,7 @@
 import { isTransient, prReady, type PrInfo } from './actions'
 import { isProtected, type ResolvedGuards } from './guards'
 import { NOT_PUSHED, mergeGoesOn } from './mergeQueue'
-import { DEFAULT_ROUNDS, waitsToMerge, type PlannedStep } from './steps'
+import { DEFAULT_ROUNDS, WORKERS_ERROR, sendBackTo, waitsToMerge, type PlannedStep } from './steps'
 import { linkedMerge, type Task } from './run'
 import { blockOf } from './selfFix'
 
@@ -81,11 +81,11 @@ export const ciOf = (pr: PrState | undefined, head: string | undefined): NonNull
 // the merge queue's first in line; 30 min once merged. Otherwise quiet: 2 min,
 // doubled at each read that finds it unchanged (same: how many in a row), up
 // to 10 min; a PR waiting its turn in the queue is read again at once when its
-// base moves (pmMechanic.ts). ±25% so tasks do not all ask at once.
+// base moves (pmMechanic.ts). quiet: nothing in this PR is waited for. ±25% so tasks do not all ask at once.
 export const QUIET_MS = 2 * 60_000, IDLE_MAX_MS = 10 * 60_000, MERGED_MS = 30 * 60_000
-export interface PaceAt { queue?: number, queueOut?: string, same?: number }
+export interface PaceAt { queue?: number, queueOut?: string, same?: number, quiet?: boolean }
 export function prPace(pr: PrState | undefined, head: string | undefined, rnd = Math.random(), at: PaceAt = {}) {
-  const moving = !pr || checksRun(pr) || pr.headRefOid !== head || !pr.mergeStateStatus || pr.mergeStateStatus === 'UNKNOWN' || (at.queue === 1 && !at.queueOut)
+  const moving = !at.quiet && (!pr || checksRun(pr) || pr.headRefOid !== head || !pr.mergeStateStatus || pr.mergeStateStatus === 'UNKNOWN' || (at.queue === 1 && !at.queueOut))
   const base = pr?.merged ? MERGED_MS : moving ? 0 : Math.min(QUIET_MS * 2 ** (at.same ?? 0), IDLE_MAX_MS)
   return base * (0.75 + rnd / 2)
 }
@@ -111,6 +111,9 @@ export function nextMove(f: MechFacts): { move: Move, key: string } | undefined 
   // Interrupted by a restart: run again (a merge done meanwhile is recorded as merged).
   if (failed && blockOf(task) === 'interrupted' && (step.ends === 'action' ? !step.guarded : waitsToMerge(step) && !!s.approved))
     return pick(`again:${step.id}:${n}`, { kind: 'retry-action', step: step.id })
+  // Blocked on what is its worker's to fix, never sent to it (before wherdr did): run again, once, which sends it.
+  if (failed && !s.backs?.[step.id] && WORKERS_ERROR.test(s.yourTurn!.error ?? '') && sendBackTo(plan, s.at) >= 0)
+    return pick(`hand-back:${step.id}:${s.since ?? 0}`, { kind: 'retry-action', step: step.id })
   // A push, PR or landing that failed on a passing error, outside a guarded merge.
   if (step.ends === 'action' && !s.acting && s.yourTurn?.reason === 'action' && RETRIED.includes(step.action!.kind) && !step.guarded
     && isTransient(1, s.yourTurn.badge) && (s.tries?.[step.id] ?? 0) < 3)

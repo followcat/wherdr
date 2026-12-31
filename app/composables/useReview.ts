@@ -3,6 +3,7 @@
 // All, a project (`p:KEY`) or a machine group (its id); null until the user
 // picks (then Follow tab).
 import { unseenMerge, waitsOnYou, type Card } from '#shared/pm/board'
+import { endsItself } from '#shared/pm/run'
 import type { SummaryCard } from '#shared/pm/boardSummary'
 import { syncedRef } from './useSyncedSettings'
 
@@ -19,7 +20,7 @@ export const showReview = (v = true, focused = false) => { reviewOpen.value = v;
 // a task whose agent works.
 export const reviewWaits = (c: Card) => waitsOnYou(c, taskAgentWorking)
 // The same rule on the board's summary card, which says needsPerson itself.
-export const reviewWaitsSummary = (c: SummaryCard) => ((!!c.yourTurn && !c.state?.done) || unseenMerge(c)) && !c.hidden && (!taskAgentWorking(c.id) || !!c.needsPerson)
+export const reviewWaitsSummary = (c: SummaryCard) => ((!!c.yourTurn && !c.state?.done) || unseenMerge(c)) && !c.hidden && !endsItself(c.asks) && (!taskAgentWorking(c.id) || !!c.needsPerson)
 export const reviewFilter = syncedRef<string | null>('reviewFilter', raw => raw || null, v => v || null)
 
 // The filter as it applies: a group or project removed since it was picked falls back to the default.

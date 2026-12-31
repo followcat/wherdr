@@ -351,7 +351,7 @@ describe('on a real repo', () => {
     git(repo, 'fetch', '-q'); git(repo, 'checkout', '-q', '-b', 'other', 'origin/dev')
     fs.writeFileSync(path.join(repo, 'b.txt'), 'theirs\n'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'theirs'); git(repo, 'push', '-q', 'origin', 'HEAD:dev')
     fs.writeFileSync(path.join(wt, 'b.txt'), 'mine\n'); git(wt, 'commit', '-qam', 'mine')
-    expect(await runAction(deps, at(5))).toEqual({ ok: false, error: 'land: conflict in b.txt', toAgent: true })
+    expect(await runAction(deps, at(5))).toEqual({ ok: false, error: 'land: conflict with origin/dev in b.txt', toAgent: true })
     expect(git(wt, 'status', '--porcelain')).toBe('')
 
     // A merge to main done outside any step of yours raises the alert.
@@ -433,7 +433,7 @@ describe('on a real repo', () => {
     expect(git(repo, 'show', 'refs/heads/dev:b.txt')).toBe('mine')
     git(repo, 'update-ref', 'refs/heads/dev', git(repo, 'commit-tree', '-p', 'refs/heads/dev', '-m', 'x', git(repo, 'rev-parse', 'main^{tree}')))
     fs.writeFileSync(path.join(wt, 'b.txt'), 'again\n'); git(wt, 'commit', '-qam', 'again')
-    expect(await runAction(deps, at(4))).toEqual({ ok: false, error: 'land: conflict in b.txt', toAgent: true })
+    expect(await runAction(deps, at(4))).toEqual({ ok: false, error: 'land: conflict with dev in b.txt', toAgent: true })
   })
 
   it('gives a squash merge the commit title, and git.land\'s merge commit the message', async () => {

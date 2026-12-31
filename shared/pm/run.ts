@@ -3,7 +3,7 @@
 import { opencodeLike } from '../agentKind'
 import type { NeedsHuman } from './needsHuman'
 import type { Project } from './project'
-import { SAME_MODEL, checkPrefs, effortArgs, modelMisfit, modelProgram, programName, reviewerCheck, validModel, type ContextSpec, type Program, type TextPref, type WorkflowError, type Prefs, type Step, type Template, type Weight, type Guards } from './workflow'
+import { SAME_MODEL, checkPrefs, effortArgs, modelMisfit, modelProgram, programName, isPrMerge, reviewerCheck, validModel, type ContextSpec, type Program, type TextPref, type WorkflowError, type Prefs, type Step, type Template, type Weight, type Guards } from './workflow'
 import { commandWords, resolveAgent, type AgentRef, type NamedAgent } from './namedAgents'
 import type { ContextFolder } from './context'
 import { fillBase, planSteps, type PlannedStep, type StepState } from './steps'
@@ -23,10 +23,14 @@ import { uiGuide } from './uiGuide'
 import type { StateEvent } from './onState'
 import type { RepliedMark } from './elsewhere'
 import type { ReleaseIdle } from './releaseIdle'
+import type { PromptDetail } from '../types'
 
 // Who made a task: the user (the board, their turn), the coordinator in a
 // wake, an automation, a mission, a project's webhook.
 export type TaskOrigin = 'user' | 'coordinator' | 'automation' | 'mission' | 'webhook'
+
+// origin: the issue or PR the task was added from (githubLink.ts), never the task's own PR.
+export interface TaskLink { label: string, url: string, origin?: true }
 
 export interface Task {
   id: string // <project key>-<n>
@@ -39,6 +43,7 @@ export interface Task {
   needsHuman?: NeedsHuman // its worker cannot go on without a person (needsHuman.ts): a push now and again, its own list
   waitKind?: 'question' | 'permission' | 'auth' // what it waits for
   waitAsk?: string // the OpenCode permission request its wait shows (its id): the one-tap Allow or Deny answers that one only
+  perm?: PermissionAsk // the permission request as read on its agent's screen (pmPermission.ts readAsk)
   waitAt?: number // when the engine saw that wait: Tasks to review holds a young one back (decisions.ts)
   answered?: number // when a coordinator's tell answered its question; cleared once the agent's question is gone (no second wake: autopilot.ts)
   mech?: Record<string, number> // the engine's mechanical moves made (key → when): never twice
@@ -65,7 +70,7 @@ export interface Task {
   fromBranch?: string // a branch to continue (a v2 task's): its first start takes it when the remote still has it, else starts from the base
   prefs?: Prefs
   tags?: string[] // short texts, shown on the card
-  links?: { label: string, url: string }[] // the PR, the ticket…
+  links?: TaskLink[] // the PR, the ticket…
   shotToken?: string // the agent's key for POST /api/pm/shot (never sent to the browser)
   log?: TaskLogEntry[] // who changed what, newest last
   specNotes?: SpecNote[] // spec changes added after its description (task note, tell --spec), newest last
@@ -111,6 +116,9 @@ export interface Task {
   tldr?: TaskTldr // a cheap model's few lines for the user to decide, per significant change (summary.ts)
   tldrHeld?: true // a new one waits for the pace of the Claude account
   question?: string // its agent's last message while it waits on a question, whole (Markdown)
+  questionAt?: string // when that message was written, as its conversation says
+  questionAfter?: string // the message to its agent it came after (pmRead.ts messageKey)
+  questionDraft?: true // read while its agent still worked: until the next message to its agent, other words are the same question
   questionTldr?: TaskTldr // that question in a few plain lines, per question (summary.ts)
   replied?: RepliedMark // the user answered its agent from its conversation (pmReply.ts): its sheet says so until the engine accepts the agent's report, verdict or question, which drop it; never moves the task
   recovery?: Recovery // its agent gone with an incident: the engine resumes it (recovery.ts)
@@ -128,7 +136,7 @@ export const prUrl = (u: string) => /^(.*\/pull\/\d+)(?:[/?#].*)?$/.exec(u)?.[1]
 export const linkedPr = <P extends { url: string }>(prs: P[], link: string | undefined) => (link ? prs.find(x => prUrl(x.url) === link) : undefined)
 // A task's PR, when a step or its worker linked one (a worker's report, the PR step's proof): the last linked.
 export const prLink = (t: Pick<Task, 'links' | 'step'>) =>
-  [...(t.links ?? []).map(l => l.url), ...Object.values(t.step?.proofs ?? {}).map(p => p?.link ?? '')].map(prUrl).filter(Boolean).at(-1)
+  [...(t.links ?? []).filter(l => !l.origin).map(l => l.url), ...Object.values(t.step?.proofs ?? {}).map(p => p?.link ?? '')].map(prUrl).filter(Boolean).at(-1)
 
 // The task's PR as its steps recorded it: the one its github.pr step opened,
 // else the last PR a step gave as its proof (its worker opened it).
@@ -185,6 +193,14 @@ export interface Run {
 export const LABEL = { install: 'wherdr.install', task: 'wherdr.task', run: 'wherdr.run', role: 'wherdr.role', report: 'wherdr.report' } as const
 
 export type WaitKind = NonNullable<Task['waitKind']>
+// prompt: what is asked, whole. unread: the screen does not say it: no Allow, the user answers in the agent.
+// until: when the agent refuses it by itself (Claude's countdown).
+export interface PermissionAsk { prompt?: PromptDetail, unread?: true, until?: number }
+// A request that ends by itself calls nobody: no push, no count, no wake. LAPSE_MS after its end, still
+// there, it calls as any other: the time the engine takes to see it gone, or followed by another one.
+export const LAPSE_MS = 45_000
+export const endsItself = (p: Pick<PermissionAsk, 'until'> | undefined, now = Date.now()) => p?.until !== undefined && now < p.until + LAPSE_MS
+export const waitEndsItself = (t: Pick<Task, 'state' | 'waitKind' | 'perm'>, now?: number) => t.state === 'waiting' && t.waitKind === 'permission' && endsItself(t.perm, now)
 // What a running agent waits for: its wherdr.report label (blocked:<kind>),
 // else herdr-core's 'blocked' status, a tool's permission prompt.
 // What its card shows of what its agent asks (Card.asks.text): a press sent with another is stale.
@@ -596,12 +612,40 @@ export const wsFilesSection = (files: WsFiles['files']) => files.flatMap(f => [`
 // A merge step the user ends (Accept, or a merge on their Git host): never the agent's.
 const usersMerge = (s: Pick<Step, 'ends' | 'action'>) => s.ends === 'user' && ['github.merge', 'git.verify-merged'].includes(s.action?.kind ?? '')
 export const USERS_MERGE = 'The merge is the user\'s: never run `gh pr merge`, nor merge on the Git host, yourself.'
+// Who follows the CI of the worker's branch or PR, by the engine's own rule (followsPr) at each later step;
+// nothing when the task has no PR, push or watch of its work.
+const landsWork = (s: PlannedStep) => isPrMerge(s.action?.kind) || ['git.land', 'git.verify-merged'].includes(s.action?.kind ?? '')
+export function checksSection(plan: PlannedStep[]): string[] {
+  const work = plan.findIndex(s => s.holder === 'worker')
+  if (work < 0) return []
+  const later = plan.slice(work + 1)
+  // As if each step asked for a link had given its PR's.
+  const linking = plan.filter(s => s.evidence?.includes('link'))
+  const proofs = Object.fromEntries(linking.map(s => [s.id, { link: 'https://github.com/o/r/pull/1' }]))
+  const followed = plan.find((s, at) => at > work && !!s.ends && followsPr(plan, { at, proofs }))
+  // A watch of a named branch, or a command after the merge, is a deploy's: not this task's own work.
+  const watches = later.filter((s, i) => s.action?.kind === 'pipeline.watch' && !s.action.branch && !(s.action.source === 'command' && later.slice(0, i).some(landsWork)))
+  const opens = later.some(opensPr), merge = later.find(s => isPrMerge(s.action?.kind))
+  const pushes = linking.some(s => s.holder === 'worker') || later.some(s => ['git.push', 'git.verify-merged'].includes(s.action?.kind ?? ''))
+  if (!opens && !merge && !pushes && !watches.length) return []
+  const lines = watches.map(s => `At step "${s.id}", wherdr watches the CI of your work: do not wait for it or watch it yourself. A failure there ${s.action!.onFail === 'worker' ? 'comes back to you' : 'goes to the user'}.`)
+  if (followed) lines.push(`${opens ? 'wherdr opens the PR after your report, then follows its checks' : `From step "${followed.id}" on, wherdr follows the checks of the linked PR`} and sends failures back to you: do not wait for them or watch them.${opens ? '' : ' Open a PR only when a step asks for it.'}`)
+  else if (opens) lines.push('wherdr opens the PR after your report, then stops: it does not follow the checks, and no failure comes back to you. Do not wait for them.')
+  else {
+    if (merge) lines.push(`wherdr looks at the PR's checks only at step "${merge.id}": it waits for them there, and a failure goes to the user.`)
+    else if (!watches.length) lines.push('wherdr does not follow the checks in this workflow.')
+    if (!watches.length) lines.push('If you push or open a PR, follow its checks once before you report, with one watch that has a time limit, and fix what fails. If a monitor already runs, use it instead of a second one.')
+  }
+  return ['## CI checks', '', ...lines, 'The instructions above win over this section. Reading a result or a failed run\'s log once is always fine.', '']
+}
+
 // The instructions file: the task, then every level's instructions, broadest
-// first, then the workspace's instructions files and the context folders (ws), then how to upload screenshots when a worker step asks for them, then
+// first, then the workspace's instructions files and the context folders (ws), then who follows the CI (checksSection), then how to upload screenshots when a worker step asks for them, then
 // a public repository's rule (leakCheck: its own check, see ownLeakCheck). plan: the path of its
 // feature's plan file, when the task names lines of it (refs).
 export function instructionsText(p: Project, t: Template, task: Task, run: Pick<Run, 'worktree' | 'branch'>, shots?: { base: string, token: string }, leakCheck?: string, ws: string[] = [], plan?: string) {
-  const step = typeSteps(t, task.type).find(s => s.holder === 'worker')
+  const steps = typeSteps(t, task.type)
+  const step = steps.find(s => s.holder === 'worker')
   const parts = [t.instructions, t.taskTypes[task.type]?.instructions, step?.instructions].map(s => s?.trim()).filter(Boolean).map(s => fillBase(s!, taskBase(task, p)))
   const visual = shotStep(t, task.type)
   return [
@@ -609,11 +653,12 @@ export function instructionsText(p: Project, t: Template, task: Task, run: Pick<
     ...(plan && task.refs?.length ? [`Plan lines: ${task.refs.join(', ')} in ${plan}`, `These lines of the workspace's plan file are the part of the plan this task covers. wherdr ticks them itself once the task is done: never edit that file.`, ''] : []),
     '## Instructions', '', ...(parts.length ? parts : ['(none)']), '',
     ...ws,
+    ...checksSection(taskPlan(t, task, p)),
     ...(visual && shots ? shotsSection(visual, task, shots) : []),
     ...uiGuide('task', { key: p.key }),
     ...(isPublic(p) ? publicWorkerSection(leakCheck) : []),
     `You work in ${run.worktree} on branch ${run.branch} of project ${p.name}. If you push your work to another branch, add a line \`Branch: <its name>\` to your note: the engine then follows that branch.`, '',
-    ...(typeSteps(t, task.type).some(usersMerge) ? [USERS_MERGE, ''] : []),
+    ...(steps.some(usersMerge) ? [USERS_MERGE, ''] : []),
   ].join('\n')
 }
 

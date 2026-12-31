@@ -37,7 +37,7 @@ import { agentBack, retriesAction, wasReleased } from '../../shared/pm/release'
 import { reviveWorker } from './pmRelease'
 import { heldRuns, noteReach, readAccounts, readPower, recordGone, type CoreList } from './pmIncidents'
 import type { Incident } from '../../shared/pm/incident'
-import { interruptTask } from './pmRecovery'
+import { foundAgain, interruptTask } from './pmRecovery'
 import { killTerminal } from './pmProcs'
 import { noteTaskError } from './pmSentinel'
 import { loginRestartText } from '../../shared/pm/recovery'
@@ -149,11 +149,13 @@ export async function advanceTick(deps: PmLaunchDeps, now = Date.now()) {
   noteReach(list, now)
   await readPower(deps, now).catch(() => {})
   await endDuplicates(deps, terminals).catch(() => {})
+  await foundAgain(deps, terminals, now).catch(() => {})
   // An agent killed, crashed or gone with its machine while wherdr runs: an incident (an agent that exited with 0 ended on its own).
   const lost = (await store.runs()).filter(r => r.terminal && r.state !== 'ended' && !alive(r) && terminals.find(x => x.address === r.terminal)?.exit_code !== 0)
   // A terminal not listed but the agent still there (WHR-863): no incident, its agent left alone this tick.
-  const held = lost.length ? await heldRuns(deps, lost, list).catch(() => new Set<string>()) : new Set<string>()
-  const gone = lost.filter(r => !held.has(r.id))
+  const held = lost.length ? await heldRuns(deps, lost, list).catch(() => new Set(lost.map(r => r.id))) : new Set<string>()
+  // One the list missed may have exited with 0 (heldRuns adds it).
+  const gone = lost.filter(r => !held.has(r.id) && terminals.find(x => x.address === r.terminal)?.exit_code !== 0)
   const why = gone.length ? await recordGone(deps, gone, list, now).catch(() => new Map<string, Incident>()) : new Map<string, Incident>()
   await endGoneBeside(deps, terminals, alive, held).catch(() => {})
   const moving = new Set((await store.tasks()).filter(movingNow).map(t => t.id))
@@ -293,6 +295,8 @@ async function advance(deps: PmLaunchDeps, id: string, alive: (r?: Run) => Label
   const { task, plan } = c, s = task.step!
   const runs = await deps.store.runs()
   if (s.done) {
+    // One not listed but not known to be gone: ended once its machine answers.
+    if (runs.some(x => x.task === id && held.has(x.id))) return
     for (const r of runs.filter(x => x.task === id && x.state !== 'ended')) {
       if (alive(r)) await killTerminal(deps, r.terminal!).catch(() => {})
       await deps.store.saveRun({ ...r, state: 'ended', endedBy: 'exit' })

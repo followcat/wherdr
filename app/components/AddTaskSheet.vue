@@ -1,11 +1,13 @@
 <script setup lang="ts">
-// Add a task from the board: its project (the board's when filtered on one),
+// Add a task from the board: a GitHub issue or pull request link that fills the
+// project, title and description (never adds, never starts), its project (the board's when filtered on one),
 // title, type (each with its steps in one line), weight (Auto: its type's),
 // description (markdown), the tasks of the same project it starts after, and Start now. The board reloads
 // at once; a refused start is said there, the task stays added.
 import type { BoardProject, Card } from '#shared/pm/board'
 import type { Task } from '#shared/pm/run'
 import { WEIGHTS, type Weight } from '#shared/pm/workflow'
+import { DESCRIPTION_MAX, TITLE_MAX, parseGithubLink, type GithubFill } from '#shared/pm/githubLink'
 import { projectOption } from '~/utils/projectOption'
 
 const AUTO = 'auto'
@@ -40,9 +42,72 @@ const afterItems = computed(() => props.cards.filter(c => c.project === project.
 // A new project: its first type, and no 'after' from another project.
 watch(project, () => { type.value = types.value[0]?.id ?? ''; after.value = [] }, { immediate: true })
 
+// The GitHub link: read once it stands still, an older answer dropped as soon as
+// the link changes. Each text the user typed (not what a link filled, or changed
+// while it was read) is kept until they ask for GitHub's.
+type Texts = Pick<GithubFill, 'title' | 'description'>
+const link = ref('')
+const reading = ref(false)
+const linkError = ref('')
+const canRetry = ref(false)
+const filled = ref<Texts & { cut: boolean }>({ title: '', description: '', cut: false })
+const held = ref<Partial<Texts>>({}) // GitHub's texts not put over the user's
+const several = ref<string[]>([]) // the names of the projects of this repository, when more than one
+const texts = { title, description }
+const heldText = computed(() => {
+  const keys = Object.keys(held.value)
+  return keys.length === 2 ? tl('Your title and description are kept.') : keys[0] === 'title' ? tl('Your title is kept.') : keys.length ? tl('Your description is kept.') : ''
+})
+const cut = computed(() => filled.value.cut && description.value === filled.value.description)
+let wait: ReturnType<typeof setTimeout> | undefined
+let asking: AbortController | undefined
+function dropRead() {
+  clearTimeout(wait)
+  asking?.abort()
+  asking = undefined
+  reading.value = canRetry.value = false
+  linkError.value = ''
+  held.value = {}
+  several.value = []
+}
+onBeforeUnmount(dropRead)
+watch(link, () => { dropRead(); if (link.value.trim()) wait = setTimeout(readLink, 300) })
+
+function use(key: keyof Texts, text: string) {
+  texts[key].value = text
+  filled.value[key] = text
+}
+function useHeld() {
+  for (const [k, text] of Object.entries(held.value)) use(k as keyof Texts, text)
+  held.value = {}
+}
+async function readLink() {
+  dropRead()
+  const from = parseGithubLink(link.value)
+  if (!from) { linkError.value = tl('Not a GitHub issue or pull request link'); return }
+  const mine = asking = new AbortController(), before = { project: project.value, title: title.value, description: description.value }
+  reading.value = true
+  try {
+    const got = await api<GithubFill>(`/api/pm/github-link?url=${encodeURIComponent(from.url)}`, undefined, mine.signal)
+    if (asking !== mine) return
+    const found = props.projects.filter(p => got.projects.includes(p.key))
+    if (found.length > 1) several.value = found.map(p => p.name)
+    if (project.value === before.project && !found.some(p => p.key === project.value)) project.value = found.length === 1 ? found[0]!.key : ''
+    filled.value.cut = got.cut
+    for (const k of ['title', 'description'] as const) {
+      const now = texts[k].value
+      if (now === got[k]) filled.value[k] = now
+      else if (now !== before[k] || (now.trim() && now !== filled.value[k])) held.value[k] = got[k]
+      else use(k, got[k])
+    }
+  }
+  catch (e) { if (asking === mine) { linkError.value = (e as Error).message; canRetry.value = true } }
+  finally { if (asking === mine) reading.value = false }
+}
+
 const problems = computed(() => ({
   project: !project.value ? tl('Pick a project', 'Choisis un projet') : '',
-  title: !title.value.trim() ? tl('Give it a title', 'Donne-lui un titre') : title.value.trim().length > 200 ? tl('200 characters at most', '200 caractères au plus') : '',
+  title: !title.value.trim() ? tl('Give it a title', 'Donne-lui un titre') : title.value.trim().length > TITLE_MAX ? tl('200 characters at most', '200 caractères au plus') : '',
   type: project.value && !type.value ? tl('This project has no task type: pick a template in Settings › Projects', 'Ce projet n’a aucun type de tâche : choisis un modèle dans Réglages › Projets') : '',
 }))
 const valid = computed(() => !Object.values(problems.value).some(Boolean))
@@ -56,6 +121,7 @@ async function add() {
   try {
     const { task } = await api<{ task: Task }>('/api/pm/task', {
       project: project.value, title: title.value.trim(), type: type.value, description: description.value,
+      ...(parseGithubLink(link.value) ? { github: link.value.trim() } : {}),
       ...(weight.value !== AUTO && !feature.value ? { weight: weight.value } : {}),
       ...(after.value.length && !feature.value ? { after: after.value.join(',') } : {}),
     })
@@ -73,12 +139,23 @@ async function add() {
   <AppSheet v-model:open="open" :title="tl('Add a task', 'Ajouter une tâche')" tall>
     <form id="add-task" class="sheet-form" data-testid="add-task" novalidate @submit.prevent="add">
       <KeyWord word="task" class="add-task-word" />
+      <label class="field-label" for="add-task-link">{{ tl('GitHub link') }} <span class="muted">{{ tl('(optional)', '(facultatif)') }}</span></label>
+      <UInput id="add-task-link" v-model="link" size="xl" class="w-full" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" :placeholder="tl('Issue or pull request URL')" data-testid="add-task-link" />
+      <div role="status">
+        <p v-if="reading" class="muted add-task-note" data-testid="add-task-reading">{{ tl('Reading it from GitHub…') }}</p>
+        <p v-else-if="linkError" class="form-error" data-testid="add-task-link-error">{{ linkError }}</p>
+        <p v-if="heldText" class="muted add-task-note" data-testid="add-task-kept">{{ heldText }}</p>
+      </div>
+      <UButton v-if="canRetry" color="neutral" variant="outline" size="xl" class="mono-btn hit-44 add-task-link-btn" icon="i-lucide-refresh-cw" data-testid="add-task-retry" @click="readLink">{{ tl('Try again') }}</UButton>
+      <UButton v-if="heldText" color="neutral" variant="outline" size="xl" class="mono-btn hit-44 add-task-link-btn" icon="i-lucide-replace" data-testid="add-task-replace" @click="useHeld">{{ tl('Replace with GitHub’s') }}</UButton>
+
       <label class="field-label">{{ tl('Project', 'Projet') }}</label>
       <ProjectSelect v-model="projectPick" :items="projectItems" size="xl" class="w-full" :aria-label="tl('Project', 'Projet')" data-testid="add-task-project" />
+      <p v-if="several.length" class="muted add-task-note" data-testid="add-task-several">{{ tl(`Several projects use this repository: ${several.join(', ')}. Pick the right one.`) }}</p>
       <p v-if="shown('project')" class="form-error" data-testid="add-task-error">{{ shown('project') }}</p>
 
       <label class="field-label" for="add-task-title">{{ tl('Title', 'Titre') }}</label>
-      <UInput id="add-task-title" v-model="title" size="xl" class="w-full" maxlength="200" data-testid="add-task-title" />
+      <UInput id="add-task-title" v-model="title" size="xl" class="w-full" :maxlength="TITLE_MAX" data-testid="add-task-title" />
       <p v-if="shown('title')" class="form-error" data-testid="add-task-error">{{ shown('title') }}</p>
 
       <template v-if="project">
@@ -94,7 +171,8 @@ async function add() {
       </template>
 
       <label class="field-label" for="add-task-description">{{ tl('Description', 'Description') }} <span class="muted">{{ tl('(optional, markdown)', '(facultatif, markdown)') }}</span></label>
-      <UTextarea id="add-task-description" v-model="description" :rows="4" autoresize :maxrows="12" size="xl" class="w-full" maxlength="20000" data-testid="add-task-description" />
+      <UTextarea id="add-task-description" v-model="description" :rows="4" autoresize :maxrows="12" size="xl" class="w-full" :maxlength="DESCRIPTION_MAX" data-testid="add-task-description" />
+      <p v-if="cut" class="muted add-task-note" data-testid="add-task-cut">{{ tl('GitHub’s text was too long: it is cut to fit here.') }}</p>
 
       <template v-if="afterItems.length && !feature">
         <label class="field-label">{{ tl('After', 'Après') }} <span class="muted">{{ tl('(optional)', '(facultatif)') }}</span></label>
@@ -119,5 +197,7 @@ async function add() {
 
 <style scoped>
 .add-task-plan { margin: 6px 2px 0; font-size: 12px; overflow-wrap: anywhere; }
+.add-task-note { margin: 8px 2px 0; font-size: 13px; overflow-wrap: anywhere; }
+.add-task-link-btn { margin-top: 10px; }
 .add-task-word { margin: 0 2px 10px; }
 </style>

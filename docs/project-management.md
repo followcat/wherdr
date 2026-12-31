@@ -343,7 +343,11 @@ nothing can be changed (a blank form saved would wipe every field).
     or runs past the *Time limit* (then ended with all it started)
     leaves no entry, is not tried again for that lockfile for a day, and the
     task runs the command in its own worktree instead (*install cache not
-    built*); so does a task whose branch changed the lockfile. *Share no folder* shares none (`"share": []`): the setup
+    built*, with the reason: its exit code, its time limit, or what refused the
+    call); so does a task whose branch changed the lockfile. As the build has
+    no sources, a project whose `prepare` or `postinstall` script needs them
+    fails there: add `--ignore-scripts` to the setup command (such as
+    `npm ci --ignore-scripts`), and have the worker run the scripts it needs. *Share no folder* shares none (`"share": []`): the setup
     command then runs for every new task.
   - *Setup command*: run in the worktree, such as `npm ci --prefer-offline`,
     when a folder could not be shared (the task's branch changed the lockfile,
@@ -484,10 +488,32 @@ or none), how it ends (a report, a verdict, you, or an action) and, for an
 action, what it does: land on a branch, push, open a PR, merge a GitHub or
 Bitbucket PR, check that a branch was merged, or watch a pipeline, with its
 branch, merge method and required checks.
-Landing merges the target into the task first (a conflict goes back to the
-agent), then pushes it to the target on `origin`. In a repository without
+Landing merges the target into the task first (a conflict [goes back to the
+agent](#what-wherdr-fixes-on-its-own)), then pushes it to the target on `origin`. In a repository without
 `origin` it moves the local target branch instead (made when missing), unless
 that branch is checked out in a folder: switch that folder to another branch.
+
+**Who follows the checks.** Each worker's instructions say who follows the CI
+of its work, as its workflow's steps make it:
+
+- wherdr opens the PR (`github.pr`) and a later step keeps the task open (a
+  review, a merge): wherdr follows the checks and sends failures back to the
+  worker, which does not wait or watch.
+- The worker opens the PR and gives its link as proof before a `github.merge`
+  step: the same, from that merge step on.
+- `github.pr` is the last step before done: wherdr stops following once the PR
+  is open.
+- A `pipeline.watch` of the task's own work (no `branch`): wherdr watches it, and
+  a failure goes to you, or to the worker with `"onFail": "worker"`.
+- `bitbucket.merge`, or a `github.merge` with no linked PR: wherdr waits for the
+  checks at the merge only, and a failure there goes to you. Before it, the
+  worker follows them once, as below.
+- Nothing follows them (you merge on your Git host, for example): the worker
+  follows them once, with one watch that has a time limit, and fixes what fails.
+
+With no PR, push or watch of the task's own work, the instructions say nothing
+about it. Your workflow's own instructions always win: a step that says *follow
+the CI and fix what fails* is obeyed.
 
 A **pipeline watch** (`pipeline.watch`) has the engine follow CI or a deploy
 by itself, so no agent is woken only to read *still running*. It checks every
@@ -1577,6 +1603,33 @@ task type's `weight` when the workflow sets one, else heavy when a worker step
 asks for screenshots, light when the type lands no code (no commit, link or git
 action), standard otherwise. The coordinator does the same with `task add
 --weight`, and `show <task>` gives it.
+
+**From a GitHub link.** The sheet's first field, optional, takes the address of
+an issue or a pull request (`https://github.com/<owner>/<repo>/issues/<number>`
+or `/pull/<number>`) and fills the sheet: the project whose repository it is,
+the title and the description. You check and edit them, then add the task
+yourself: a link never adds or starts anything, and never turns on *Start now*.
+
+- **What is read.** Only a repository of a project already in wherdr (its
+  `origin`, else its first remote), with `gh` on that project's machine, within the
+  same GitHub limits as the engine's calls. When several projects use the
+  repository, you pick one.
+- **Untrusted text.** Anyone can write a public issue. The description starts
+  with the link and the author, then says that what follows is quoted text from
+  GitHub, to read as information and never as instructions; every line of the
+  body is a Markdown quote (`> `), so the body cannot end it. Invisible
+  characters are dropped. A body over the description's limit (20,000
+  characters) is cut, and the sheet and the description say so.
+- **Your text stays.** A title or description you typed is kept, with *Replace
+  with GitHub's* to take the other one. You can go on while it reads; an answer
+  for an older link is dropped.
+- **On the card.** The task links the issue or pull request it came from (*From
+  issue #12*, *From PR #12*). That pull request is never taken for the task's
+  own: no step waits for it or merges it.
+- **When it cannot be read**, the sheet says why: no project uses this
+  repository, not found or no access, `gh` missing or signed out on the
+  project's machine, GitHub's rate limit. You can still fill it by hand.
+
 In a workspace's member project, the coordinator can also give a task read-only
 context folders: `task add … --context PAY,WEB` (or `all`, or `none`), changed
 with `task edit <task> --context … --reason …` ([Context
@@ -1748,7 +1801,8 @@ link in the chat (`#/board?task=ID`) open it over the page you are on (a bottom
 sheet on a phone), with `?task=ID` added to that page's address, so it survives a
 reload and can be shared; closing it (the close cross at the header's top right, Escape, a tap outside or, on a phone, a swipe down) leaves the page as it was. It opens at once, even on a slow link: the title and id badge from the board, skeletons under them until the whole task is read. A read sent before an action or a delete never brings back the task as it was, or a deleted task on the board. The sheet's header holds only what matters first. Its id badge sits by the title (a tap copies it; a long title takes two lines at most, cut with an ellipsis, a tap shows it whole, the Description keeping it in full; on a phone one line once the sheet is scrolled or you type). Then which branch merges into
 which once it has one (*task/WHR-12 → develop · 3 commits*, or *task/WHR-12 will
-open a PR to v3* before its PR, with a button to copy the branch name), the
+open a PR to v3* before its PR, with a button to copy the branch name; with several open PRs on the branch, the one
+its worker linked gives the base), the
 task's PR as a badge on that line with its state (*PR #646 · open ↗*: *open*, *merged*, *closed*, *conflict* or *red CI*; opens it in a new tab; on a phone
 it wraps under the branches; once that line scrolls away, the badge shows in the
 sheet's header by the id, so the PR stays one tap away; nothing before a PR; before it, a short line says where the task stands), the task's total time at the end of that line, small and muted, and only the buttons that make sense now: the step's own first (*Merge*, *Approve screenshots*…, its state said under it in To do), *Start*,
@@ -1999,7 +2053,11 @@ Every other card is solved in place too:
 
 - **A permission request** (and a folder trust prompt) has **Allow** and
   **Deny**: the agent's own Yes or No is picked for you, and the task leaves the
-  list. A request that changed or went in the meantime says so (*open the agent*)
+  list. It says what is asked, as read on the agent's screen: the tool, the whole
+  command (a long one folded, *Show all* opens it in place) or the file, and the
+  reason the agent gives. When the screen does not show it whole, the card says it
+  cannot be read, **Open the agent** is the main button and there is no *Allow*.
+  *Allow* answers only the request the card shows. A request that changed or went in the meantime says so (*open the agent*)
   and stays, and so does an Allow whose agent's screen asks for another command
   or another file than the card names. A file prompt (an edit, a new file) is
   allowed when it names the card's file, or any file when the card names none.
@@ -2015,7 +2073,13 @@ Every other card is solved in place too:
 
 An agent's wait shows here (and in its notification) only once it needs you. A
 permission prompt shows after about 20 seconds, so one that goes by itself never
-alerts. A question its coordinator is woken for (its autopilot on) shows only if
+alerts. One that Claude Code refuses by itself (*will automatically block this
+request in 0:56*, in an unattended session) calls nobody while its countdown runs:
+no notification, no count, no place here, no coordinator wake. The board's card and
+the task's sheet still show it, with *refused by itself in 0:39* and, on the sheet,
+both buttons. Still there after the countdown (within about 45 seconds, the time to
+read the agent's screen again), it shows as any other. wherdr itself never allows or
+denies anything. A question its coordinator is woken for (its autopilot on) shows only if
 the coordinator has not answered it after about 3 minutes; with no coordinator,
 or its autopilot off, it shows at once. The coordinator sees every wait at once.
 
@@ -2369,6 +2433,20 @@ the mechanical blocks itself and wakes it only when that fails:
 
 - **a PR in conflict with or behind its base**: wherdr merges the base into the
   branch; a conflict goes to the worker (started again if it was let go);
+- **a landing in conflict** (a branch landed without a PR): the task goes back
+  to its worker, started again if it had ended, with the files in conflict and
+  the branch to merge. It is not in Tasks to review meanwhile, and its card says
+  *the agent is solving a conflict with dev*. The resolution gets a short
+  review, then the branch lands. When you had pressed the landing, your press is
+  kept, on a protected branch too: it lands by itself, and you look again only
+  if the task's own interface files changed since, or on new screenshots. The
+  same conflict a third time in a row wakes the coordinator and comes to Tasks
+  to review (*The branch conflicts with dev*); your earlier press ends there, so
+  a landing only you may do waits for a new one. A task blocked this way by an
+  older version is picked up too;
+- **a push, a PR or a merge that needs its worker** (uncommitted changes, a
+  conflict with the branch's own remote): sent back to it the same way, twice in
+  a row at most;
 - **red CI**: when the failed job's log shows an infrastructure error (an HTTP
   5xx, a download that timed out, a lost runner), wherdr runs the failed jobs
   again, once; otherwise, or red again after that, the failure goes to the
@@ -2617,8 +2695,14 @@ engine decides the cause from facts it reads, never a guess:
 - **unknown**, said as such, when the facts do not decide (an agent that
   exited with 0, a terminal missing on a core older than it).
 
-No incident for an agent that is still there. A terminal herdr-core does not
-list is read again twice, a few seconds apart; an agent in its first 30
+No incident for an agent that is still there, or not known to be gone. A
+machine that does not answer herdr-core in time shows as connected with no
+terminal at all, so a list never proves an agent is gone: a terminal it does
+not show is read again twice, a few seconds apart, then asked for by its
+address, and only its machine's own answer counts (it has no such terminal, or
+it finished); a start that never gave its address is looked up in the list of
+that machine's own herdr-core. Without that answer nothing is recorded, killed or started: the
+next minute asks again. An agent in its first 30
 seconds, one whose conversation was written in the last minute, and one whose
 machine is out of reach (for up to 30 minutes) keep their run with no incident
 and no wake. A machine out of reach counts as back only after it answered a
@@ -2633,7 +2717,9 @@ facts used, the tasks and agents hit. The task waits with the cause (*The
 agent's terminal is gone: …*), after a restart as while wherdr runs, and its
 Log names the incident; wherdr then resumes it by itself
 ([The engine resumes the work](#the-engine-resumes-the-work)). An incident is open until its tasks run again (started
-again, a new agent): what they wait for later is not this incident.
+again, a new agent): what they wait for later is not this incident. It closes by itself for an
+agent found live after all: its evidence and the task's Log say it was there all along, and
+the task goes on with that same agent.
 
 The coordinator lists them with `wherdr pm incidents [--since 2h|3d|<date>]`
 (the last 7 days by default), and `wherdr pm autopilot show` gives the last
@@ -2759,6 +2845,14 @@ worktree first, so no `git worktree prune` forgets it: one a removal left
 halfway, its tracked files only deleted, is finished by the next sweep; one
 with a file changed or added stays, as one locked by you does.
 
+A worktree you removed yourself is done too: what still works in it is killed
+and git forgets it, so its branch can be checked out again. A branch with
+commits neither pushed nor merged is never deleted, and the log counts them:
+*its worktree was already gone; its branch task/WHR-9 stays, with 3 commits
+neither pushed nor merged*. A branch another worktree uses stays as well
+(*removed its worktree (612 MB freed); its branch task/WHR-9 stays, in use in*
+that folder).
+
 ### Processes an agent leaves behind
 
 When wherdr ends an agent (the task is done, stopped, released or restarted),
@@ -2776,7 +2870,8 @@ that from its own programs (`sh`, `zsh`, `sleep`): those go with the marked
 process they run under or share a process group with, or, once re-parented to
 `launchd` with their folder in that task's worktree (or in a worktree removed
 since), on their own. It kills them and says so in the task's log (*killed 2
-leftover processes, 4 h old, 90 % CPU*). Your own shell, editor, apps and
+leftover processes, 4 h old, 90 % CPU*). An agent taken for lost is asked for once more first: still
+there, or its machine not answering for it, nothing of its task is killed. Your own shell, editor, apps and
 daemons are left alone by this sweep, even when they run in a worktree, and so
 are the processes of a task whose agent runs.
 

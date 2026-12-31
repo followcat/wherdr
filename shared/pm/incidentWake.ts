@@ -34,9 +34,10 @@ function waitWhy(t: Task, i: Incident, tasks: Task[]): string {
 // The wake's lines for one coordinator: its project's tasks, or every one (project undefined: Alfred).
 export function incidentReasons(i: Incident, tasks: Task[], project?: string): string[] {
   const mine = i.tasks.map(id => tasks.find(t => t.id === id)).filter((t): t is Task => !!t && (!project || t.project === project))
-  const resumed: string[] = [], waits: string[] = [], you: string[] = [], user: string[] = [], done: string[] = []
+  const resumed: string[] = [], there: string[] = [], waits: string[] = [], you: string[] = [], user: string[] = [], done: string[] = []
   for (const t of mine) {
     if (t.step?.done) done.push(t.id)
+    else if (t.run && i.back?.includes(t.run)) there.push(t.id)
     else if (recovering(t) && t.recovery!.incident === i.id) waits.push(`${t.id} (${waitWhy(t, i, tasks)})`)
     else if (escalated(t)) you.push(`${t.id} (stopped again right after the engine resumed it: start it again once the cause is fixed, or tell the user)`)
     else if (t.state === 'waiting' && t.waitKind) user.push(`${t.id} (${WAIT_TEXT[t.waitKind]})`)
@@ -48,6 +49,7 @@ export function incidentReasons(i: Incident, tasks: Task[], project?: string): s
   return [
     `Incident ${i.id} on ${i.label} at ${iso(i.at)}: ${CAUSE_TEXT[i.cause]}. Evidence (read by the engine): ${list(i.evidence.slice(0, 6))}${i.evidence.length > 6 ? `; and ${i.evidence.length - 6} more (wherdr pm incidents)` : ''}.`,
     `Resumed: ${resumed.length ? resumed.join(', ') : 'none'}.`,
+    ...(there.length ? [`Never stopped (their agents were there all along): ${there.join(', ')}.`] : []),
     ...(waits.length ? [`Still waits (the engine resumes it by itself): ${list(waits)}.`] : []),
     ...(you.length ? [`Needs you: ${list(you)}.`] : []),
     ...(user.length ? [`Needs the user: ${list(user)}.`] : []),

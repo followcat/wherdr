@@ -8,6 +8,7 @@ import { HOT, KILL_SCRIPT, PROCS_SCRIPT, ageText, groupTargets, hotProcs, hotTar
 import { taskPaths } from '../../shared/pm/run'
 import { homeOf } from './coreCreate'
 import { exec, runOn, type PmLaunchDeps } from './pmLaunch'
+import { askRun } from './pmIncidents'
 import { wakeCoordinators } from './pmWakes'
 import { pmDir } from './pmHome'
 
@@ -43,7 +44,8 @@ const hotSeen = new Map<string, HotSeen>()
 const plural = (n: number) => `${n} leftover process${n === 1 ? '' : 'es'}`
 
 // Every machine a task ran on: the processes marked with the temp folder of a
-// task that has no live agent (or is gone) go.
+// task that has no live agent (or is gone) go. An agent taken for lost is asked
+// for once more: there, or its machine not answering for it, nothing is killed.
 export async function sweepOrphans(deps: PmLaunchDeps, now = Date.now()) {
   const { store } = deps
   if (!(await store.enabled())) return
@@ -60,6 +62,8 @@ export async function sweepOrphans(deps: PmLaunchDeps, now = Date.now()) {
     const procs = parseProcs(ps.out), keep = machine ? [] : [process.pid]
     const gone = new Set<number>()
     const kill = async (id: string, pids: number[], what: string) => {
+      const lost = (await store.runs()).filter(r => r.task === id && r.machine === machine && r.endedBy === 'lost' && !r.gone)
+      if ((await Promise.all(lost.map(r => askRun(deps, r)))).some(a => a.is !== 'gone')) return
       if ((await exec(deps, on, KILL_SCRIPT, pids.map(String), undefined, 15).catch(() => null))?.code !== 0) return
       pids.forEach(p => gone.add(p))
       countKilled(machine, pids.length)

@@ -93,6 +93,7 @@ export interface CoreEntry {
   readonly sessionKey: string
   readonly sessionName: string
   readonly session: CoreSession
+  readonly alerts: ReturnType<typeof createCoreAlerts>
   call: <T>(method: string, params?: object, timeout?: number) => Promise<T>
   machines: () => CoreMachine[]
   snapshot: () => CoreTerminal[] | null
@@ -329,6 +330,7 @@ export function createCorePool(opts: CorePoolOptions): CorePool {
       sessionKey,
       sessionName: sName,
       session,
+      alerts,
       call,
       machines: () => cache?.machines ?? [],
       snapshot: () => session.snapshot() ?? (lastTerminals.length ? lastTerminals : null),

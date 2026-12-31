@@ -124,7 +124,8 @@ sw.addEventListener('push', (e) => {
       // Android's status bar draws this image's alpha channel only: the mark on
       // transparent (an icon with a background shows as a plain square).
       badge: '/icons/badge-96.png',
-      data: { url: d.url || '/' },
+      // about: what it tells about, for the open app to close it once read or settled.
+      data: { url: d.url || '/', ...(d.about ? { about: d.about } : {}) },
     })
     try {
       if (typeof d.badge === 'number' && sw.navigator.setAppBadge) await sw.navigator.setAppBadge(d.badge)

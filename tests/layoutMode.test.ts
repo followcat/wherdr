@@ -66,6 +66,12 @@ describe('layout by window size', () => {
     expect(layout.length).toBeGreaterThan(0)
     for (const q of layout) expect([DESK_QUERY, PHONE_QUERY, TOUCH_TABLET_QUERY]).toContain(q)
   })
+  // WHR-1022: `:has()` on the agent's view makes each node added inside restyle the whole
+  // conversation, 0.7 s on a phone in a long one. A class says it instead.
+  it('main.css: no :has() on the view around the conversation', () => {
+    const css = fs.readFileSync(new URL('../app/assets/css/main.css', import.meta.url), 'utf8')
+    expect(css).not.toMatch(/(?:\.phone-chrome|\.view|#agent)[^\s,{]*:has\(/)
+  })
 })
 
 describe('touch tablet recognised by its screen (on-screen keyboard open)', () => {

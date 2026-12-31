@@ -55,6 +55,12 @@ describe('the notification a push shows', () => {
     // The payload's badge is the app icon's count, not an image.
     expect(setAppBadge).toHaveBeenCalledWith(3)
   })
+  it('keeps what it tells about, also in a private one', async () => {
+    const about = { at: 1, kind: 'needs-you' as const }
+    expect(push.privatePayload({ ...agentPush, about })).toEqual({ ...push.PRIVATE_PUSH, tag: 'pane-1', url: '/', badge: 3, about })
+    await push.pushSend({ ...agentPush, about })
+    expect(showNotification.mock.calls[0]![1]).toMatchObject({ data: { url: '/?open=t1', about } })
+  })
 })
 
 // Decodes an 8-bit RGBA, non-interlaced PNG: every IDAT chunk, inflated, row filters undone.

@@ -80,15 +80,14 @@ export function resend(list: OutboxItem[], id: string): OutboxItem[] {
 // so that once the message lands the old "Not sent" does not come back.
 // One older than LOCAL_MAX_MS goes. One the server lists as typed (`delivered`, its answer lost) is a sent
 // message from then on, gone after the next read like any other.
-export function prune(list: OutboxItem[], server: QueuedMessage[], now: number, readAt = 0, delivered: string[] = [], cancelledHeld: string[] = []): OutboxItem[] {
+export function prune(list: OutboxItem[], server: QueuedMessage[], now: number, readAt = 0, delivered: string[] = [], returned: string[] = []): OutboxItem[] {
   const known = new Set(server.map(q => q.id))
   const typed = new Set(delivered)
-  const cancelled = new Set(cancelledHeld)
+  const back = new Set(returned)
   const out: OutboxItem[] = []
   for (const q0 of list) {
-    // Explicitly cleared by Stop on the server: drop cleanly on every device so
-    // it never turns into a phantom "Sending…" bubble.
-    if (q0.state !== 'sending' && cancelled.has(q0.id) && !known.has(q0.id)) continue
+    // Given back by the server: into one device's field, a bubble on none.
+    if (q0.state !== 'sending' && back.has(q0.id) && !known.has(q0.id)) continue
     const q = q0.local && typed.has(q0.id) ? { id: q0.id, text: q0.text, at: q0.at, settledAt: now } : q0
     if (q.state === 'sending') out.push(q)
     // Held on the server for an agent not ready yet: the local copy stays until
@@ -119,8 +118,9 @@ export function prune(list: OutboxItem[], server: QueuedMessage[], now: number, 
 export type SavedOutbox = Record<string, OutboxItem[]>
 export function toSave(list: OutboxItem[], tab?: string): OutboxItem[] {
   return list.filter(q => q.local || q.state === 'sending' || q.state === 'held')
-    .map(q => q.state === 'held' && !q.local ? { id: q.id, text: q.text, at: q.at, state: 'held' as const, ...(q.pasted?.length ? { pasted: q.pasted } : {}) } : ({ id: q.id, text: q.text, at: q.at, state: 'failed' as const, local: true, ...(q.followUp ? { followUp: true } : {}), ...kept(q), ...(q.unsure || q.state === 'sending' ? { unsure: true, ...(tab ? { tab } : {}) } : {}) }))
+    .map(q => q.state === 'held' && !q.local ? { id: q.id, text: q.text, at: q.at, state: 'held' as const, ...heldKept(q) } : ({ id: q.id, text: q.text, at: q.at, state: 'failed' as const, local: true, ...(q.followUp ? { followUp: true } : {}), ...kept(q), ...(q.unsure || q.state === 'sending' ? { unsure: true, ...(tab ? { tab } : {}) } : {}) }))
 }
+const heldKept = (q: QueuedMessage | OutboxItem) => ({ ...(Array.isArray(q.pasted) && q.pasted.length ? { pasted: q.pasted } : {}), ...(q.followUp ? { followUp: true } : {}) })
 const isHeld = (q: OutboxItem) => q.state === 'held' && !q.local
 export function fromSaved(raw: unknown, mine: (q: OutboxItem) => boolean = () => true): { boxes: SavedOutbox, back: SavedOutbox } {
   const boxes: SavedOutbox = {}, back: SavedOutbox = {}
@@ -128,7 +128,7 @@ export function fromSaved(raw: unknown, mine: (q: OutboxItem) => boolean = () =>
   for (const [paneId, list] of Object.entries(raw as Record<string, unknown>)) {
     const ok = savedItems(list)
     const still = ok.filter(q => !q.unsure).map(q => isHeld(q)
-      ? { id: q.id, text: q.text, at: q.at, state: 'held' as const, ...(Array.isArray(q.pasted) && q.pasted.length ? { pasted: q.pasted } : {}) }
+      ? { id: q.id, text: q.text, at: q.at, state: 'held' as const, ...heldKept(q) }
       : { id: q.id, text: q.text, at: q.at, state: 'failed' as const, local: true, ...(q.followUp ? { followUp: true } : {}), ...kept(q) })
     // Another live tab's: left alone, neither restored nor removed here.
     const lost = ok.filter(q => q.unsure && mine(q)).map(q => ({ id: q.id, text: q.text, at: q.at, unsure: true }))
@@ -178,11 +178,12 @@ export function dropLanded(list: OutboxItem[], landed: (q: OutboxItem) => boolea
 // for the message field. Codex gone (`gone`: exited, or stopped by its update):
 // the server dropped them, so those it no longer lists. Codex still there: only
 // those it lists as 'unseen' (their send timed out, they may have reached Codex);
-// one it no longer lists was typed.
+// one it no longer lists was typed. Never a Pi follow-up: the server says which it gave
+// back (HerdrState.returned, useOutbox.ts outboxReturned).
 export function returnHeld(list: OutboxItem[], server: QueuedMessage[], gone = true): { kept: OutboxItem[], back: string[] } {
   const known = new Set(server.map(q => q.id))
   const unseen = new Set(server.filter(q => q.reason === 'unseen').map(q => q.id))
-  const back = list.filter(q => q.state === 'held' && !q.local && (gone ? !known.has(q.id) : unseen.has(q.id)))
+  const back = list.filter(q => q.state === 'held' && !q.local && !q.followUp && (gone ? !known.has(q.id) : unseen.has(q.id)))
   return { kept: list.filter(q => !back.includes(q)), back: back.map(q => q.text) }
 }
 
@@ -191,11 +192,10 @@ export function returnHeld(list: OutboxItem[], server: QueuedMessage[], gone = t
 // before a reload): shown with the same bubble, in the order they were sent.
 // Only those still waiting: one whose send timed out ('unseen') comes back
 // into the field on the devices that showed it held (returnHeld), never here.
-export function adoptHeld(list: OutboxItem[], server: QueuedMessage[], cancelledHeld: string[] = []): OutboxItem[] {
-  const cancelled = new Set(cancelledHeld)
-  const add = server.filter(q => q.state === 'held' && !cancelled.has(q.id) && !list.some(x => x.id === q.id))
+export function adoptHeld(list: OutboxItem[], server: QueuedMessage[]): OutboxItem[] {
+  const add = server.filter(q => q.state === 'held' && !list.some(x => x.id === q.id))
   if (!add.length) return list
-  return [...list, ...add.map(q => ({ id: q.id, text: q.text, at: q.at, state: 'held' as const, ...(q.pasted?.length ? { pasted: q.pasted } : {}) }))].sort((a, b) => (a.at ?? 0) - (b.at ?? 0))
+  return [...list, ...add.map(q => ({ id: q.id, text: q.text, at: q.at, state: 'held' as const, ...heldKept(q) }))].sort((a, b) => (a.at ?? 0) - (b.at ?? 0))
 }
 
 // What the conversation shows: the server's records (its state wins), then the

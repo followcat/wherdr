@@ -76,6 +76,12 @@ defaults. Example: [ProjectsSettings.vue](../app/components/ProjectsSettings.vue
 A view built from several reads waits for all of them before its first paint
 (skeletons until then, never the sections that happen to be in), then keeps its
 last data on later refreshes: [HomeSkeleton.vue](../app/components/HomeSkeleton.vue).
+A complete last-known set counts as all reads: when the device kept every part
+the reads have not brought yet, paint them together under the "Connecting…" /
+last-known marking, then replace each with its fresh read; with one part missing,
+use none and keep the skeletons. A kept part never replaces a fresh one, and none
+shows once the app is locked or its offline lease has ended
+([useHomeSaved.ts](../app/composables/useHomeSaved.ts)).
 The conversation's ([ChatSkeleton.vue](../app/components/ChatSkeleton.vue)) stays
 static. Never draw a loading block by hand: use `USkeleton`, which `app.config.ts`
 maps to the square, muted, pulsing `.skel` class of `main.css` (never Nuxt UI's

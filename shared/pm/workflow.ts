@@ -363,7 +363,7 @@ export function checkSetup(w: unknown, errs: WorkflowError[]) {
     if (w[k] !== undefined && !(Array.isArray(w[k]) && w[k].length <= 50 && w[k].every(isRelPath))) errs.push({ path: `worktree.${k}`, message: 'must be a list of paths in the repository (no *, no .., not absolute)' })
   if (w.lockfile !== undefined && !isRelPath(w.lockfile)) errs.push({ path: 'worktree.lockfile', message: 'must be a path in the repository' })
   if (w.command !== undefined && typeof w.command !== 'string') errs.push({ path: 'worktree.command', message: 'must be text' })
-  if (w.timeout !== undefined && !(typeof w.timeout === 'string' && DURATION.test(w.timeout) && durationSecs(w.timeout) <= 600)) errs.push({ path: 'worktree.timeout', message: 'must be a duration up to 10m, like 5m' })
+  if (w.timeout !== undefined && !(typeof w.timeout === 'string' && DURATION.test(w.timeout) && durationSecs(w.timeout) > 0 && durationSecs(w.timeout) <= 600)) errs.push({ path: 'worktree.timeout', message: 'must be a duration up to 10m, like 5m' })
 }
 const SECS = { s: 1, m: 60, h: 3600, d: 86400 } as const
 export const durationSecs = (d: string) => Number(d.slice(0, -1)) * SECS[d.slice(-1) as keyof typeof SECS]

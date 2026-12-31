@@ -4,7 +4,8 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { CACHE_READY, LOCK_MARK, prepareWorktree } from '../server/utils/pmDeps'
+import { BUILD_SCRIPT, CACHE_READY, LOCK_MARK, prepareWorktree } from '../server/utils/pmDeps'
+import { exec } from '../server/utils/pmLaunch'
 import { installLine, nextInstall } from '../shared/pm/sharedInstall'
 import { validateTemplate, type Template, type WorktreeSetup } from '../shared/pm/workflow'
 
@@ -26,13 +27,18 @@ beforeEach(async () => {
 })
 afterEach(() => fs.rm(dir, { recursive: true, force: true }))
 
-// Asynchronous, so that two setups can run at the same time.
+// Asynchronous, so that two setups can run at the same time. As herdr-core: more than 600 s
+// is refused, and a call past its timeout is ended with all it started.
 const deps = {
-  call: (_m: string, p: Record<string, unknown>) => new Promise((resolve) => {
-    const [cmd, ...args] = p.argv as string[]
-    const c = spawn(cmd!, args, { timeout: (p.timeout as number) * 1000 }), out: Buffer[] = []
+  call: (_m: string, p: Record<string, unknown>) => new Promise((resolve, reject) => {
+    const [cmd, ...args] = p.argv as string[], secs = p.timeout as number
+    if (!(secs > 0 && secs <= 600)) return reject(new Error(`timeout must be more than 0 and at most 600 s, not ${secs}`))
+    const c = spawn(cmd!, args, { detached: true }), out: Buffer[] = [], err: Buffer[] = []
+    let late = false
+    const timer = setTimeout(() => { late = true; process.kill(-c.pid!, 'SIGKILL') }, secs * 1000)
     c.stdout.on('data', (d: Buffer) => out.push(d))
-    c.on('close', (code, signal) => resolve({ code, stdout: Buffer.concat(out).toString('base64'), timed_out: signal !== null }))
+    c.stderr.on('data', (d: Buffer) => err.push(d))
+    c.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout: Buffer.concat(out).toString('base64'), stderr: Buffer.concat(err).toString('base64'), timed_out: late }) })
   }),
 } as never
 const t = (worktree?: WorktreeSetup): Template => ({ id: 'x', taskTypes: { a: { steps: [{ id: 'w' }] } }, ...(worktree ? { worktree } : {}) })
@@ -144,7 +150,8 @@ describe('worktree setup', () => {
     const cache = path.join(dir, 'deps', 'P'), runs = path.join(dir, 'runs')
     // Fails without the sources (tracked.json is not a manifest): only in the cache.
     const w = (cmd: string) => ({ command: `echo "$PWD" >> ${runs}; ${cmd}` })
-    const ok = w('[ -f tracked.json ] && exit 5; sleep 1; mkdir -p node_modules/left-pad && echo built > node_modules/left-pad/index.js')
+    const ok = w('[ -f tracked.json ] && exit 5; sleep 3; mkdir -p node_modules/left-pad && echo built > node_modules/left-pad/index.js')
+    // The default time limit; the other task asks for the lock more than once.
     const both = await Promise.all([wt, wt2].map(d => prepareWorktree(deps, undefined, repo, d, t(ok), cache, base)))
     expect((await fs.readFile(runs, 'utf8')).trim().split('\n')).toHaveLength(1) // one install, in the cache
     expect(both.map(r => r.install)).toEqual([{}, {}])
@@ -164,7 +171,24 @@ describe('worktree setup', () => {
     expect(r.failed).toBeUndefined()
     const h = createHash('sha256').update('{"v":3}').digest('hex')
     expect((await fs.readdir(cache)).filter(f => f.startsWith(h))).toEqual([`${h}.failed`])
-  }, 20000)
+    // Skipped for a day, and why.
+    await fs.rm(path.join(wt, 'node_modules'), { recursive: true })
+    await fs.rm(path.join(git(wt, 'rev-parse', '--absolute-git-dir').toString().trim(), 'wherdr-setup'))
+    expect((await prepareWorktree(deps, undefined, repo, wt, t({ command: 'mkdir node_modules' }), cache, 'wt')).log)
+      .toContain('install cache not built (its install for this lockfile failed less than a day ago)')
+  }, 30000)
+
+  it('a refused call says why in the log; exec itself refuses a time limit above herdr-core\'s maximum', async () => {
+    await fs.writeFile(path.join(repo, 'package-lock.json'), '{"v":0}')
+    const base = git(repo, 'rev-parse', '--abbrev-ref', 'HEAD').toString().trim(), refused = { call: async () => { throw new Error('machine is busy') } } as never
+    const only = (script: string) => ({ call: (m: string, p: { argv: string[] }) => (p.argv[2] === script ? refused as { call: () => unknown } : deps as { call: (...a: unknown[]) => unknown }).call(m, p) }) as never
+    const cache = path.join(dir, 'deps', 'P')
+    const r = await prepareWorktree(only(BUILD_SCRIPT), undefined, repo, wt, t({ command: 'mkdir node_modules' }), cache, base)
+    expect(r.log).toMatch(/^worktree setup: install cache not built \(machine is busy\); .*; ran mkdir node_modules \(\d+ s\)$/)
+    expect(await fs.readdir(cache)).toEqual([]) // no lock, and no mark: the next task tries again
+    expect((await prepareWorktree(refused, undefined, repo, wt, t(), cache, base)).log).toBe('worktree setup: files and folders not prepared (machine is busy)')
+    await expect(exec(deps, undefined, 'true', [], undefined, 601)).rejects.toThrow('at most 600 s, not 601')
+  })
 
   it('a cache install past the time limit is ended with what it started, leaves no entry, and the task falls back', async () => {
     const base = git(repo, 'rev-parse', '--abbrev-ref', 'HEAD').toString().trim()

@@ -1,7 +1,7 @@
 // The board's data, and the user's button on a step that waits for them.
 import { boardColumns, cardOf, shownTexts, unseenMerge, type Board, type BoardMachine, type BoardProject, type Card } from '../../shared/pm/board'
 import { SUMMARY_VERSION, summaryCard, summaryProject, type BoardSummary, type SummaryCards } from '../../shared/pm/boardSummary'
-import { initialState, onEvent, planSteps, reviewedCommit, reworkSince, staleStep, stepSeen, waitsToMerge, type PlannedStep, type StepEvent } from '../../shared/pm/steps'
+import { initialState, landsOnYes, onEvent, planSteps, reviewedCommit, reworkSince, staleStep, stepSeen, waitsToMerge, type PlannedStep, type StepEvent } from '../../shared/pm/steps'
 import { endsMerged, taskGuards, type ActionResult } from '../../shared/pm/actions'
 import type { MergeBy, Template } from '../../shared/pm/workflow'
 import { addShot, isImage, needsShots, POINTED_SHOTS, SEND_BACK_SHOTS, SEND_BACK_SHOTS_TEXT, SHOT_FILE_RE, SHOT_TOKEN_HEADER, SHOT_TYPES, shotUrl, type Shot } from '../../shared/pm/shots'
@@ -288,7 +288,10 @@ async function stepActionOf(deps: CoreAdminDeps & { store: PmStore }, task: Task
     if (!act) return task
   }
   // An approved merge the engine carries out stays the user's: their guard applies.
-  const approved = !!state.approved && waitsToMerge(step)
+  // So does a landing they pressed, once its conflict is solved.
+  const landing = landsOnYes(step, state)
+  const approved = (!!state.approved && waitsToMerge(step)) || landing
+  const approvedAt = landing ? state.landYes!.commit : state.approved?.commit
   // The base a merge went to, kept on the task: a done task is no longer read by the mechanic.
   let mergedInto: string | undefined
   const fresh = async () => {
@@ -317,7 +320,7 @@ async function stepActionOf(deps: CoreAdminDeps & { store: PmStore }, task: Task
     let result: ActionResult = run
       ? await runAction({ store, sh: actionShell(deps, runOn(deps, run), actBy === 'user' ? 'user' : undefined), limited: (until, long) => limitedFor(store, held, task.id, until, long).catch(() => {}) }, {
           task, shown: shownTaskId(p ? [p] : [], task.id), ...messageOf(p, task), step: act.step, attempt: act.attempt, action: act.action, by: actBy, guards: taskGuards(t, task.type, hookGuards(task)), worktree: run.worktree, branch: run.branch,
-          pr: linkedMerge(plan, cur), reviewed: reviewedCommit(plan, state), ...(approved && state.approved!.commit ? { approved: state.approved!.commit } : {}),
+          pr: linkedMerge(plan, cur), reviewed: reviewedCommit(plan, state), ...(approved && approvedAt ? { approved: approvedAt } : {}),
           halted: async () => endedMeanwhile(await store.task(task.id)),
         }).catch((e: Error) => ({ ok: false, error: thrownReason(e) }))
       : { ok: false, error: 'No worktree: the task never started' }
@@ -337,13 +340,13 @@ async function stepActionOf(deps: CoreAdminDeps & { store: PmStore }, task: Task
     if (result.ok && early.length) result = { ...result, note: [result.note, `merged before ${early.join(', ')} ${early.length > 1 ? 'were' : 'was'} done: the merge order (merge after) was not kept`].filter(Boolean).join('. ') }
     const evidence = { ...(result.link ? { link: result.link } : {}), ...(result.commit ? { commit: result.commit } : {}), ...(result.report ? { report: result.report } : {}) }
     const catchUp = result.catchUp && result.commit ? { catchUp: { base: result.catchUp, head: result.commit } } : {}
-    const back = onEvent(plan, state, { kind: 'action-result', ok: result.ok, ...(result.later ? { later: true } : {}), ...(result.detail ? { detail: result.detail } : {}), ...(result.error ? { error: result.error } : {}), ...(result.review ? { review: result.review } : {}), ...(result.unapproved ? { unapproved: result.unapproved } : {}), ...catchUp, evidence }, Date.now())
+    const back = onEvent(plan, state, { kind: 'action-result', ok: result.ok, ...(result.later ? { later: true } : {}), ...(result.detail ? { detail: result.detail } : {}), ...(result.error ? { error: result.error } : {}), ...(result.toAgent ? { toAgent: true } : {}), by: actBy, ...(result.review ? { review: result.review } : {}), ...(result.unapproved ? { unapproved: result.unapproved } : {}), ...catchUp, evidence }, Date.now())
     state = { ...back.state, limited: undefined } // a long rate limit said on the card is over
     mergedInto = result.ok ? result.base : undefined
     // Try again on a failed action: its result in the log, even when it fails the same way.
     if (by === 'user' && cur.yourTurn?.reason === 'action') await store.logTask({ ...(await fresh()), step: state }, 'user', `${act.step}: tried again: ${result.ok ? 'done' : result.error ?? 'failed'}`)
     const log = back.effects.find(e => e.kind === 'log')
-    const auto = result.ok && approved && by === 'engine' ? 'merged by itself, as the user approved' : undefined
+    const auto = result.ok && approved && by === 'engine' ? `${landing ? 'landed' : 'merged'} by itself, as the user approved` : undefined
     // A failed action always says why in the log, not only on the card.
     // A merge's wait past its limit (later, no longer acting) says why too.
     const failed = result.ok || (result.later && state.acting) ? '' : state.yourTurn?.error || result.error || `${act.action.kind} failed`
@@ -504,7 +507,7 @@ export async function uploadShot(store: PmStore, id: unknown, phase: unknown, da
     const why = typeof reason === 'string' ? reason.replace(/\s+/g, ' ').trim().replace(/^back to review because:\s*/i, '').slice(0, 500) : ''
     if (why) r.state.lookAgain = { ...(r.state.lookAgain ?? { why: 'new screenshots since your approval', at: shot.at }), reason: why }
     kept = Object.values(r.state.shots ?? {}).flat().find(s => s.file === shot.file) ?? shot
-    const dropped = fresh.step?.approved ? [{ at: shot.at, by: 'engine', text: 'approval dropped: new screenshots, the user looks again before the merge' }] : []
+    const dropped = fresh.step?.approved || fresh.step?.landYes ? [{ at: shot.at, by: 'engine', text: 'approval dropped: new screenshots, the user looks again before the merge' }] : []
     const said = why ? [{ at: shot.at, by: 'worker', text: `back to review because: ${why}` }] : []
     return { ...fresh, step: r.state, ...(dropped.length || said.length ? { log: [...(fresh.log ?? []), ...dropped, ...said] } : {}) }
   })

@@ -7,6 +7,7 @@ import { projectCoordinatorName } from '#shared/pm/project'
 import type { CoordinatorShow } from '#shared/pm/coordinatorActivity'
 import type { Pane } from '#shared/types'
 import { readKeys } from '#shared/pm/coordinatorOrder'
+import { saveHomeSection } from '~/utils/offlineCache'
 import { safeStorage } from '~/utils/safeStorage'
 import { flag, syncedRef } from './useSyncedSettings'
 
@@ -52,7 +53,13 @@ export function loadCoordinators(fresh = false) {
   if (!loading || fresh) {
     const n = ++sent
     const read: Promise<void> = api<CoordinatorView[]>('/api/pm/coordinators', undefined, homeReadSignal())
-      .then((v) => { if (n !== sent) return; coordinators.value = Array.isArray(v) ? v : []; coordinatorsLoaded.value = true })
+      .then((v) => {
+        if (n !== sent) return
+        const next = Array.isArray(v) ? v : []
+        coordinators.value = next
+        coordinatorsLoaded.value = true
+        saveHomeSection('coordinators', next)
+      })
       .finally(() => { if (loading === read) loading = null })
     loading = read
   }
@@ -66,7 +73,7 @@ export function loadCoordinators(fresh = false) {
 export interface AlfredView { name: string, program?: AlfredProgram, ran?: AlfredProgram, terminal?: string, v2?: number, models?: Partial<Record<AlfredProgram, string>> } // v2: wherdr v2 projects not set up yet
 export const alfred = ref<AlfredView | null>(null)
 export function loadAlfred() {
-  return homeRead<AlfredView>('alfred', '/api/alfred', (v) => { alfred.value = v })
+  return homeRead<AlfredView>('alfred', '/api/alfred', (v) => { alfred.value = v; saveHomeSection('alfred', v) })
 }
 // The model Alfred runs (or would run) with this agent: the one its conversation
 // shows while it runs on it, else that agent's default; none known: undefined.

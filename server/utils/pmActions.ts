@@ -37,8 +37,8 @@ export interface ActionJob {
   branch: string
   pr?: string // github.merge: the PR its worker linked, when no github.pr step opened it (run.ts linkedMerge)
   allowed?: string[] // protected branches the task already reached through you
-  reviewed?: string // a PR merge: the commit the last review passed
-  approved?: string // github.merge: the commit the user approved; the interface changed since → asked again
+  reviewed?: string // a PR merge, a landing on a kept press: the commit the last review passed
+  approved?: string // github.merge, git.land: the commit the user approved; the interface changed since → asked again
   halted?: () => Promise<boolean> // the task was stopped meanwhile: no merge
 }
 
@@ -85,7 +85,7 @@ const span = (from: string, to: string) => `${from.slice(0, 7)}..${to.slice(0, 7
 const newSinceReview = async (deps: ActionDeps, job: ActionJob, base: string, head: string, kept: Set<string>): Promise<ActionResult | undefined> => {
   if (!job.reviewed || job.reviewed === head) return
   const m = await ownMoved(deps, SCRIPT.ownChanged, job.worktree, base, job.reviewed, head)
-  if (m.kind === 'changed') return { ok: false, error: `merge: new commits since the review (${span(job.reviewed, head)})`, review: { since: job.reviewed, head }, commit: head }
+  if (m.kind === 'changed') return { ok: false, error: `${job.action.kind === 'git.land' ? 'land' : 'merge'}: new commits since the review (${span(job.reviewed, head)})`, review: { since: job.reviewed, head }, commit: head }
   if (m.kind === 'comments') kept.add(`no new review: comment-only change (${span(job.reviewed, head)})`)
 }
 // Approved earlier: a new look only if the task's own interface changed since,
@@ -93,7 +93,7 @@ const newSinceReview = async (deps: ActionDeps, job: ActionJob, base: string, he
 const lookAgain = async (deps: ActionDeps, job: ActionJob, base: string, head: string, kept: Set<string>): Promise<ActionResult | undefined> => {
   if (!job.approved || job.approved === head) return
   const ui = await ownMoved(deps, SCRIPT.uiChanged, job.worktree, base, job.approved, head)
-  if (ui.kind === 'changed') return { ok: false, error: `merge: the interface changed since your approval (${span(job.approved, head)}${ui.files.length ? `: ${ui.files.join(', ')}` : ''})`, unapproved: { since: job.approved, head, files: ui.files }, commit: head }
+  if (ui.kind === 'changed') return { ok: false, error: `${job.action.kind === 'git.land' ? 'land' : 'merge'}: the interface changed since your approval (${span(job.approved, head)}${ui.files.length ? `: ${ui.files.join(', ')}` : ''})`, unapproved: { since: job.approved, head, files: ui.files }, commit: head }
   if (ui.kind === 'comments') return void kept.add(`approval kept: ${KEPT.comments} (${span(job.approved, head)})`)
   const all = await ownMoved(deps, SCRIPT.ownChanged, job.worktree, base, job.approved, head)
   kept.add(`approval kept: ${all.kind === 'changed' ? 'no interface file changed' : KEPT[all.kind]} (${span(job.approved, head)})`)
@@ -235,8 +235,18 @@ async function perform(deps: ActionDeps, job: ActionJob, resumed = false): Promi
       // Stopped before it runs or while it waits to try again: never landed, like a PR merge.
       const stopped = { ok: false, error: 'land: the task was stopped' }
       if (await job.halted?.()) return stopped
+      // Pressed by the user before its conflict was solved: what came after the review is reviewed
+      // first, and they look again if the interface changed since.
+      const kept = new Set<string>()
+      if (job.approved) {
+        const h = await run(deps, SCRIPT.head, [wt])
+        if (h.code !== 0) return fail(h)
+        const head = lastLine(h.out)
+        const again = await newSinceReview(deps, job, a.target!, head, kept) ?? await lookAgain(deps, job, a.target!, head, kept)
+        if (again) return again
+      }
       const r = await run(deps, SCRIPT.land, [wt, a.target!, job.message ?? ''], undefined, false, job.halted)
-      return !r ? stopped : r.code === 0 ? { ok: true, commit: lastLine(r.out) } : fail(r)
+      return !r ? stopped : r.code === 0 ? { ok: true, commit: lastLine(r.out), ...keptNote(kept) } : fail(r)
     }
     case 'git.push': return commit(SCRIPT.push, [branch])
     case 'git.verify-merged': {

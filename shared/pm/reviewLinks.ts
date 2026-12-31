@@ -1,8 +1,9 @@
 // A task's addresses to review, as one-click links: the URLs its step (badge,
 // instructions), its latest report and its links name. Pure text work.
 import { linkLabel } from './board'
+import type { TaskLink } from './run'
 
-export interface ReviewItem { url: string, label: string, source: 'step' | 'report' | 'task' }
+export interface ReviewItem { url: string, label: string, source: 'step' | 'report' | 'task', origin?: true }
 
 // A destination keeps its balanced brackets (…/Foo_(bar)), one level deep.
 const MD_LINK = /!?\[([^\]\n]*)\]\(\s*<?((?:[^()\s<>]|\([^()\s<>]*\))+)>?(?:\s+"[^"\n]*")?\s*\)/g
@@ -50,14 +51,14 @@ const scan = (text: string): { at: number, url: string, label?: string }[] => {
 }
 
 // The step's addresses first, then the report's, then the task's links, each once.
-export function reviewItems(i: { step?: string[], report?: string, links?: { label: string, url: string }[] }): ReviewItem[] {
+export function reviewItems(i: { step?: string[], report?: string, links?: TaskLink[] }): ReviewItem[] {
   const items: ReviewItem[] = []
   const seen = new Set<string>()
-  const add = (url: string, label: string, source: ReviewItem['source']) => {
+  const add = (url: string, label: string, source: ReviewItem['source'], origin?: true) => {
     const key = urlKey(url)
     if (!key || seen.has(key)) return
     seen.add(key)
-    items.push({ url, label, source })
+    items.push({ url, label, source, ...(origin ? { origin } : {}) })
   }
   const addText = (text: string, source: 'step' | 'report') => {
     for (const f of scan(text)) add(f.url, f.label && !/^https?:\/\//i.test(f.label) ? f.label : urlLabel(f.url), source)
@@ -66,7 +67,7 @@ export function reviewItems(i: { step?: string[], report?: string, links?: { lab
   if (i.report) addText(i.report, 'report')
   for (const l of i.links ?? []) {
     const url = trimUrl(l.url.trim())
-    add(url, linkLabel({ label: l.label, url }).trim() || urlLabel(url), 'task')
+    add(url, linkLabel({ ...l, url }).trim() || urlLabel(url), 'task', l.origin)
   }
   return items
 }

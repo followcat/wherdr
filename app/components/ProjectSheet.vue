@@ -505,6 +505,7 @@ async function remove() {
               <small>{{ tl('Prepared before a task\'s first worker.') }}</small>
               <small>{{ tl('Files to copy: ignored files taken from the project\'s clone (a tracked or missing one is skipped).') }}</small>
               <small>{{ tl('Folders to share: taken from the clone while the lockfile is the same in both; otherwise the setup command runs, at most 10m. Empty: node_modules.') }}</small>
+              <small>{{ tl('Setup command: it also fills the shared install cache, with only the manifests and the lockfile. If a prepare or postinstall script needs your sources, it fails there: add --ignore-scripts.') }}</small>
             </span>
             <p v-for="line in installLines" :key="line" class="pm-install" role="status" data-testid="pm-setup-install"><UIcon name="i-lucide-triangle-alert" aria-hidden="true" />{{ tl(line) }}</p>
             <div class="pm-setup">

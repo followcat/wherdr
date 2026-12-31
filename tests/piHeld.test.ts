@@ -2,6 +2,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { CoreTerminal } from '../shared/coreInventory'
+import { coreState } from '../shared/coreState'
 import type { Pane, QueuedMessage } from '../shared/types'
 
 // Set DATA_DIR before importing coreInput/pastes/delivered so module-level paths use an isolated temp dir.
@@ -12,7 +14,7 @@ vi.mock('../server/utils/pmTalk', () => ({ userWrote: vi.fn() }))
 vi.mock('../server/utils/pmCoordinator', () => ({ userMessageTo: vi.fn(async () => {}) }))
 vi.mock('../server/utils/pmStore', () => ({ pmStore: vi.fn(() => ({})) }))
 
-const { createHeld, heldFile, PI_TURN_GRACE_MS } = await import('../server/utils/coreHeld')
+const { createHeld, heldFile, PI_TURN_GRACE_MS, RETURNED_LEASE_MS } = await import('../server/utils/coreHeld')
 const { coreInterrupt, coreSend, deliveryOutcome, suppliedClientId } = await import('../server/utils/coreInput')
 const { CoreError } = await import('../server/utils/core')
 const { createDelivered } = await import('../server/utils/delivered')
@@ -35,7 +37,7 @@ function piPane(extra: Partial<Pane> = {}): Pane {
     title: null,
     cwd: '/home/user/acme-shop',
     agentSession: 'session-1',
-    bornAt: 1_000,
+    agentPid: 100,
     ...extra,
   }
 }
@@ -50,7 +52,7 @@ function mockCall(onSend: (terminal: string, text: string) => void): CoreInputDe
   }
 }
 
-function makeDeps(initialPane: Pane, opts: { now?: () => number, store?: ReturnType<typeof heldFile>, call?: CoreInputDeps['call'] } = {}) {
+function makeDeps(initialPane: Pane, opts: { now?: () => number, store?: ReturnType<typeof heldFile>, call?: CoreInputDeps['call'], identify?: (p: Pane) => Promise<number | undefined> } = {}) {
   let pane: Pane | undefined = initialPane
   const sent: Array<{ terminal: string, text: string }> = []
   const refresh = vi.fn()
@@ -63,6 +65,7 @@ function makeDeps(initialPane: Pane, opts: { now?: () => number, store?: ReturnT
       coreSend(deps, { pane_id: p.id, text: q.text, client_id: q.id, force: true }, { held: q, beforeType: hooks?.beforeType, onPaste: hooks?.onPaste }),
     opts.now ?? Date.now,
     opts.store,
+    opts.identify,
   )
 
   deps = {
@@ -178,8 +181,8 @@ describe('pi held follow-up queue (coreInput + coreHeld)', () => {
     expect(env.held.find('w-steer001')).toBeUndefined()
   })
 
-  it('never drains into lostToRestart, unknown status, screen blockers, replacement agents, or recreated panes', async () => {
-    const p = piPane({ status: 'working', bornAt: 1000 })
+  it('never drains into lostToRestart, unknown status, screen blockers, or replacement agents', async () => {
+    const p = piPane({ status: 'working' })
     const env = makeDeps(p)
 
     await coreSend(env.deps, { pane_id: p.id, text: 'guard me', client_id: 'w-guard001' }, { holdWhileWorking: true })
@@ -205,8 +208,8 @@ describe('pi held follow-up queue (coreInput + coreHeld)', () => {
     expect(env.sent).toEqual([])
     expect(env.held.find('w-guard001')).toBeUndefined()
 
-    // Recreated Pi pane with a different bornAt or lostToRestart: drops instead of draining.
-    const p2 = piPane({ id: 'host-a:pi-2', coreAddress: 'host-a:%2', status: 'working', bornAt: 2000 })
+    // Lost to a restart: drops instead of draining.
+    const p2 = piPane({ id: 'host-a:pi-2', coreAddress: 'host-a:%2', status: 'working' })
     env.setPane(p2)
     await coreSend(env.deps, { pane_id: p2.id, text: 'lost one', client_id: 'w-guard002' }, { holdWhileWorking: true })
     const lost = { ...p2, status: 'idle' as const, lostToRestart: true }
@@ -214,15 +217,6 @@ describe('pi held follow-up queue (coreInput + coreHeld)', () => {
     env.held.apply([lost])
     expect(env.sent).toEqual([])
     expect(env.held.find('w-guard002')).toBeUndefined()
-
-    const p3 = piPane({ id: 'host-a:pi-3', coreAddress: 'host-a:%3', status: 'working', bornAt: 3000 })
-    env.setPane(p3)
-    await coreSend(env.deps, { pane_id: p3.id, text: 'reborn', client_id: 'w-guard003' }, { holdWhileWorking: true })
-    const reborn = { ...p3, status: 'idle' as const, bornAt: 9999 }
-    env.setPane(reborn)
-    env.held.apply([reborn])
-    expect(env.sent).toEqual([])
-    expect(env.held.find('w-guard003')).toBeUndefined()
   })
 
   it('aborts a queued Pi follow-up waiting in inTurn() when Stop runs before paste', async () => {
@@ -262,8 +256,8 @@ describe('pi held follow-up queue (coreInput + coreHeld)', () => {
 
     // User hits Stop while F1 is still waiting for slow-steer (not pasted yet).
     const stopRes = await coreInterrupt(env.deps, { pane_id: p.id })
-    expect(stopRes).toMatchObject({ ok: true, stopped: true, cleared: [{ id: 'w-race0001', text: 'must-not-send-after-stop' }] })
-    expect(env.held.cancelledIds(p.coreAddress!)).toContain('w-race0001')
+    expect(stopRes).toMatchObject({ ok: true, stopped: true, returned: 1 })
+    expect(env.held.returned([])).toMatchObject([{ id: 'w-race0001', text: 'must-not-send-after-stop', why: 'stop' }])
 
     // Release slow-steer: F1 must abort inside beforeType and NEVER reach terminal.send.
     releaseBlocker()
@@ -277,58 +271,14 @@ describe('pi held follow-up queue (coreInput + coreHeld)', () => {
     ).rejects.toMatchObject({ code: 'cancelled' })
   })
 
-  it('uses authoritative live held queue for repeat detection, preserves pasted blocks on Stop, and only puts back on definite pre-core errors', async () => {
-    let interruptErr: Error | null = null
-    const p = piPane({ status: 'working' })
-    const env = makeDeps(p, {
-      call: async <T>(method: string) => {
-        if (method === 'terminal.interrupt') {
-          if (interruptErr) throw interruptErr
-          return { outcome: 'stopped' } as unknown as T
-        }
-        return { started: null } as unknown as T
-      },
-    })
-
-    const longPaste = Array.from({ length: 14 }, (_, i) => `log line ${i + 1}`).join('\n')
-    const text = `Please inspect:\n${longPaste}`
-    const pasteStart = text.indexOf(longPaste)
-    await coreSend(
-      env.deps,
-      { pane_id: p.id, text, client_id: 'w-dup00001', pastes: [[pasteStart, longPaste.length]] },
-      { holdWhileWorking: true },
-    )
-
-    // Repeat detection sees the live held queue immediately, even before p.queued is refreshed.
+  it('sees a repeat in the live held queue, even before the pane lists it', async () => {
+    const p = piPane()
+    const env = makeDeps(p)
+    const text = 'Please inspect this log. '.repeat(12)
+    await coreSend(env.deps, { pane_id: p.id, text, client_id: 'w-dup00001' }, { holdWhileWorking: true })
     await expect(
       coreSend(env.deps, { pane_id: p.id, text, client_id: 'w-dup00002' }, { holdWhileWorking: true }),
     ).rejects.toMatchObject({ code: 'already_sent' })
-
-    // Definite pre-core error (invalid_params): puts the cleared follow-up back and drops cancelled mark.
-    interruptErr = new CoreError('invalid_params', 'bad terminal')
-    await expect(coreInterrupt(env.deps, { pane_id: p.id })).rejects.toThrow()
-    expect(env.held.find('w-dup00001')).toBeDefined()
-    expect(env.held.cancelledIds(p.coreAddress!)).toEqual([])
-
-    // Timeout error: may have reached Pi, so do NOT putBack.
-    interruptErr = new CoreError('timeout', 'timed out')
-    await expect(coreInterrupt(env.deps, { pane_id: p.id })).rejects.toThrow()
-    expect(env.held.find('w-dup00001')).toBeUndefined()
-    expect(env.held.cancelledIds(p.coreAddress!)).toContain('w-dup00001')
-
-    // Re-hold with a new id and confirm Stop returns preserved pasted blocks cleanly.
-    interruptErr = null
-    await coreSend(
-      env.deps,
-      { pane_id: p.id, text, client_id: 'w-dup00003', pastes: [[pasteStart, longPaste.length]] },
-      { holdWhileWorking: true },
-    )
-    const stopped = await coreInterrupt(env.deps, { pane_id: p.id })
-    expect(stopped).toMatchObject({
-      ok: true,
-      stopped: true,
-      cleared: [{ id: 'w-dup00003', text, pasted: [longPaste] }],
-    })
   })
 
   it('conservatively gates F2 after restart when F1 was in-flight and marked unseen', async () => {
@@ -343,15 +293,15 @@ describe('pi held follow-up queue (coreInput + coreHeld)', () => {
         ],
       },
       typing: ['w-rst00001'],
-      owners: { 'host-a:%9': { agent: 'pi', bornAt: 1000 } },
+      owners: { 'host-a:%9': { agent: 'pi', pid: 100 } },
     })
 
-    const p = piPane({ id: 'host-a:pi-9', coreAddress: 'host-a:%9', status: 'idle', bornAt: 1000 })
+    const p = piPane({ id: 'host-a:pi-9', coreAddress: 'host-a:%9', status: 'idle' })
     const env = makeDeps(p, { now: () => clock, store })
     env.held.apply([p])
     await new Promise(r => setTimeout(r, 20))
-    // F1 became unseen; F2 is gated rather than immediately draining on the first poll after restart.
-    expect(env.held.find('w-rst00001')?.queued).toMatchObject({ state: 'failed', reason: 'unseen' })
+    // F1 may have been typed: given back; F2 is gated rather than immediately draining on the first poll after restart.
+    expect(env.held.returned([])).toMatchObject([{ id: 'w-rst00001', why: 'unsure', text: 'in flight before crash' }])
     expect(env.sent).toEqual([])
 
     // After grace passes while idle, F2 drains safely.
@@ -359,6 +309,136 @@ describe('pi held follow-up queue (coreInput + coreHeld)', () => {
     env.held.apply([p])
     await vi.waitFor(() => expect(env.held.find('w-rst00002')).toBeUndefined(), { timeout: 3000 })
     expect(env.sent).toEqual([{ terminal: 'host-a:%9', text: 'queued behind it' }])
+  })
+})
+
+describe('a pi follow-up that will not be typed goes back to one device', () => {
+  const follow = (env: ReturnType<typeof makeDeps>, text: string, id: string, extra = {}) =>
+    coreSend(env.deps, { pane_id: 'host-a:pi-1', text, client_id: id, ...extra }, { holdWhileWorking: true })
+  const idle = (env: ReturnType<typeof makeDeps>, extra: Partial<Pane> = {}) => {
+    const p = piPane({ status: 'idle', ...extra })
+    env.setPane(p)
+    env.held.apply([p])
+    return new Promise(r => setTimeout(r, 20))
+  }
+
+  it('Stop with no confirmed outcome keeps the text, its pasted block included, until one device has it', async () => {
+    let clock = 1000
+    const paste = Array.from({ length: 14 }, (_, i) => `log line ${i + 1}`).join('\n')
+    const env = makeDeps(piPane(), { now: () => clock, call: async () => { throw new CoreError('timeout', 'timed out') } })
+    await follow(env, `See:\n${paste}`, 'w-stop1', { pastes: [[5, paste.length]] })
+    await expect(coreInterrupt(env.deps, { pane_id: 'host-a:pi-1', device: 'phone' })).rejects.toMatchObject({ code: 'timeout' })
+    await idle(env)
+    expect(env.sent).toEqual([])
+    expect(env.held.returned([])).toEqual([{ id: 'w-stop1', pane: 'host-a:pi-1', why: 'stop', text: `See:\n${paste}`, pasted: [paste] }])
+    // Kept a moment for the device that pressed Stop; it went away, so another may take it.
+    expect(env.held.take('w-stop1', 'laptop')).toBe(false)
+    clock += RETURNED_LEASE_MS
+    expect(env.held.take('w-stop1', 'laptop')).toBe(true)
+    // It may be in its field: with its answer or its "done" lost, however long, no other device gets it.
+    clock += RETURNED_LEASE_MS + 1
+    expect(env.held.take('w-stop1', 'phone')).toBe(false)
+    expect(env.held.returned([])).toMatchObject([{ by: 'laptop' }])
+    expect(env.held.take('w-stop1', 'laptop')).toBe(true)
+    expect(env.held.take('w-stop1', 'laptop', true)).toBe(true)
+    expect(env.held.take('w-stop1', 'phone')).toBe(false)
+    expect(env.held.returned([])).toEqual([{ id: 'w-stop1', pane: 'host-a:pi-1', why: 'stop' }])
+  })
+
+  it('Pi gone with every device away: the server still has the text, also after a restart', async () => {
+    const store = heldFile(path.join(dataDir, 'held-gone.json'))
+    const env = makeDeps(piPane(), { store })
+    await follow(env, 'for later', 'w-gone1')
+    env.held.apply([])
+    expect(makeDeps(piPane(), { store }).held.returned([])).toMatchObject([{ id: 'w-gone1', pane: 'host-a:pi-1', why: 'gone', text: 'for later' }])
+  })
+
+  it('is never typed into another Pi of the same terminal, seen in the state or only just before typing', async () => {
+    const pane = (pid: number, state: string) => {
+      const t: CoreTerminal = { address: 't1', cwd: '/home/user/acme-shop', state: 'live', agent: 'pi', status: { state }, foreground: { pid, argv: ['pi'] } }
+      return coreState([t], []).panes[0]!
+    }
+    const hold = async (identify?: () => Promise<number | undefined>) => {
+      const env = makeDeps(pane(100, 'working'), { identify })
+      await coreSend(env.deps, { pane_id: pane(100, 'working').id, text: 'for the first Pi', client_id: 'w-own1' }, { holdWhileWorking: true })
+      return env
+    }
+    const settle = async (env: ReturnType<typeof makeDeps>, next: Pane) => {
+      env.setPane(next)
+      env.held.apply([next])
+      await new Promise(r => setTimeout(r, 20))
+      return env.sent.map(s => s.text)
+    }
+    expect(await settle(await hold(), pane(200, 'idle'))).toEqual([])
+    for (const now of [async () => 200, async () => undefined, async () => { throw new Error('unreachable') }]) {
+      const env = await hold(now)
+      expect(await settle(env, pane(100, 'idle'))).toEqual([])
+      expect(env.held.returned([])).toMatchObject([{ id: 'w-own1', why: 'gone', text: 'for the first Pi' }])
+    }
+    expect(await settle(await hold(async () => 100), pane(100, 'idle'))).toEqual(['for the first Pi'])
+  })
+
+  it('a stopped message retried after a restart is still refused', async () => {
+    const store = heldFile(path.join(dataDir, 'held-cancelled.json'))
+    const env = makeDeps(piPane(), { store })
+    await follow(env, 'stopped', 'w-cancel1')
+    await coreInterrupt(env.deps, { pane_id: 'host-a:pi-1' })
+    const after = makeDeps(piPane({ status: 'idle' }), { store })
+    await expect(follow(after, 'stopped', 'w-cancel1')).rejects.toMatchObject({ code: 'cancelled' })
+    expect(after.sent).toEqual([])
+  })
+
+  it('one follow-up per turn, also when the first waited behind another writer longer than the grace', async () => {
+    let clock = 1000
+    let release!: () => void
+    const blocked = new Promise<void>((res) => { release = res })
+    const sent: string[] = []
+    const env = makeDeps(piPane(), { now: () => clock, call: async <T>(_m: string, params: object) => {
+      const { text } = params as { text: string }
+      if (text === 'slow') await blocked
+      sent.push(text)
+      return { started: null } as T
+    } })
+    await follow(env, 'one', 'w-turn1')
+    await follow(env, 'two', 'w-turn2')
+    const slow = coreSend(env.deps, { pane_id: 'host-a:pi-1', text: 'slow' })
+    await idle(env)
+    clock += PI_TURN_GRACE_MS + 1000
+    await idle(env)
+    release()
+    await slow
+    await vi.waitFor(() => expect(sent).toEqual(['slow', 'one']))
+    await idle(env)
+    expect(sent).toEqual(['slow', 'one'])
+    clock += PI_TURN_GRACE_MS
+    await idle(env)
+    expect(sent).toEqual(['slow', 'one', 'two'])
+  })
+
+  it('one that arrives while Stop runs is given back, not typed once Pi is idle', async () => {
+    let stopped!: () => void
+    const sent: string[] = []
+    const env = makeDeps(piPane(), { call: async <T>(method: string, params: object) => {
+      if (method === 'terminal.interrupt') await new Promise<void>((res) => { stopped = res })
+      else sent.push((params as { text: string }).text)
+      return { outcome: 'stopped' } as T
+    } })
+    const stop = coreInterrupt(env.deps, { pane_id: 'host-a:pi-1' })
+    const late = follow(env, 'too late', 'w-late1').catch(e => e.code)
+    await new Promise(r => setTimeout(r, 0))
+    // Pi goes idle before the Stop answers; a device that still shows it busy sends one more.
+    await idle(env)
+    const later = follow(env, 'later still', 'w-late3').catch(e => e.code)
+    await new Promise(r => setTimeout(r, 20))
+    stopped()
+    await stop
+    await idle(env)
+    expect(sent).toEqual([])
+    expect([await late, await later]).toEqual(['cancelled', 'cancelled'])
+    expect(env.held.returned([])).toMatchObject([{ id: 'w-late1', text: 'too late' }, { id: 'w-late3', text: 'later still' }])
+    // After it, a follow-up waits again.
+    env.setPane(piPane())
+    expect(await follow(env, 'next', 'w-late2')).toMatchObject({ queued: { state: 'held' } })
   })
 })
 
@@ -445,7 +525,7 @@ describe('POST /api/prompt and POST /api/interrupt wiring for pi follow-ups', ()
 
   it('wires heldMessages into POST /api/interrupt', async () => {
     const coreInterruptSpy = vi.fn(async () => ({ ok: true, stopped: true }))
-    const coreInputDepsSpy = vi.fn((_id: unknown, h: unknown) => ({ held: h }))
+    const coreInputDepsSpy = vi.fn((h: unknown) => ({ held: h }))
     const sentinelHeld = { marker: 'held-store' }
     vi.stubGlobal('heldMessages', sentinelHeld)
     vi.stubGlobal('coreInputDeps', coreInputDepsSpy)
@@ -454,7 +534,7 @@ describe('POST /api/prompt and POST /api/interrupt wiring for pi follow-ups', ()
     const interruptMod = await import('../server/api/interrupt.post')
     const interruptHandler = interruptMod.default as unknown as typeof handler
     await interruptHandler({}, { pane_id: 'host-a:pi-1' })
-    expect(coreInputDepsSpy).toHaveBeenCalledWith('host-a:pi-1', sentinelHeld)
+    expect(coreInputDepsSpy).toHaveBeenCalledWith(sentinelHeld)
     expect(coreInterruptSpy).toHaveBeenCalledWith({ held: sentinelHeld }, { pane_id: 'host-a:pi-1' })
   })
 })

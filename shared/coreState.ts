@@ -132,6 +132,7 @@ export function coreState(terminals: CoreTerminal[], machines: CoreMachine[], do
       ...(terminal.labels?.['wherdr.coordinator'] !== undefined ? { coordinator: true } : {}),
       ...(terminal.labels?.['backlot.role'] ? { backlotRole: terminal.labels['backlot.role'] } : {}),
       ...(terminal.labels?.['backlot.studio'] ? { backlotStudio: terminal.labels['backlot.studio'] } : {}),
+      ...(agent === 'pi' && typeof terminal.foreground?.pid === 'number' ? { agentPid: terminal.foreground.pid } : {}),
       ...(lostToRestart(terminal) ? { lostToRestart: true as const } : {}),
       ...(updated ? { stopped: { reason: 'update' as const } } : agent === 'codex' && codexInstalling(terminal.title, terminal.status?.msg) ? { installing: true } : {}),
       ...(typeof terminal.status_ms === 'number' ? { stateSeq: terminal.status_ms, since: terminal.status_ms } : terminal.turn ? { stateSeq: terminal.turn } : {}) }

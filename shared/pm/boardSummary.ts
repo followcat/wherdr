@@ -3,6 +3,7 @@
 // reports, times), what its card on the board shows worked out from them instead, each with the one native answer to "does this wait for the user" (`waitsOnYou`,
 // the rule of Tasks to handle) and the user's snooze or dismissal (`hidden`). A pure projection of
 // the cards the board already builds: the server (pmBoard.ts) picks the tasks, this keeps the shape.
+import type { TaskLink } from './run'
 import { branchLine, cardStatus, mergeGoesNow, mergeStuck, mergeWaits, needsPerson, prUpdating, waitsOnYou, type BranchLine, type Board, type Card, type CardStatus, type BoardProject } from './board'
 import { canCheckGithub } from './ghCheck'
 import { turnText } from './refusal'
@@ -25,7 +26,7 @@ export interface SummaryCard {
   color?: string
   title: string
   tags: string[]
-  links: { label: string, url: string }[]
+  links: TaskLink[]
   kind?: 'feature'
   feature?: string
   column: string
@@ -38,7 +39,7 @@ export interface SummaryCard {
   needsHuman?: Card['needsHuman']
   needsPerson?: true // what needs a person whatever its agent does (a *Needs you now* item, a question, a red CI)
   userLabel?: string
-  asks?: { kind: NonNullable<Card['asks']>['kind'], text: string } // the first line only: the whole question is on the card's sheet
+  asks?: { kind: NonNullable<Card['asks']>['kind'], text: string, until?: number } // the first line only: the whole question is on the card's sheet
   stopped?: Card['stopped']
   stall?: Card['stall']
   held?: string
@@ -95,7 +96,7 @@ export function summaryCard(c: Card, enabled = true): SummaryCard {
     ...(c.yourTurn ? { yourTurn: c.yourTurn } : {}), ...(c.hidden ? { hidden: c.hidden } : {}),
     ...(c.needsHuman ? { needsHuman: c.needsHuman } : {}), ...(needsPerson(c) ? { needsPerson: true as const } : {}),
     ...(c.userLabel ? { userLabel: c.userLabel } : {}),
-    ...(c.asks ? { asks: { kind: c.asks.kind, text: c.asks.text } } : {}),
+    ...(c.asks ? { asks: { kind: c.asks.kind, text: c.asks.text, ...(c.asks.until !== undefined ? { until: c.asks.until } : {}) } } : {}),
     ...(c.stopped ? { stopped: c.stopped } : {}), ...(c.stall ? { stall: c.stall } : {}), ...(c.held ? { held: c.held } : {}), ...(c.ownInstall ? { ownInstall: c.ownInstall } : {}),
     ...(c.parked ? { parked: c.parked } : {}), ...(c.after ? { after: c.after } : {}), ...(c.mergeAfter ? { mergeAfter: c.mergeAfter } : {}),
     ...(c.sameFiles ? { sameFiles: c.sameFiles } : {}), ...(c.queue ? { queue: c.queue } : {}), ...(c.queueOut ? { queueOut: c.queueOut } : {}),

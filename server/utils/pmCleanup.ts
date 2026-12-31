@@ -11,7 +11,7 @@ import { taskPaths, taskPlan, type Run, type Task } from '../../shared/pm/run'
 import { taskWorker } from '../../shared/pm/attempts'
 import { cloneOn, type Project } from '../../shared/pm/project'
 import type { Template } from '../../shared/pm/workflow'
-import { cleanupOf, cleanupRefusal, factsRefusal, mergedCommit, parseFacts } from '../../shared/pm/cleanup'
+import { cleanupOf, cleanupRefusal, factsRefusal, mergedCommit, parseFacts, unsaved } from '../../shared/pm/cleanup'
 import { KILL_UNDER } from '../../shared/pm/procs'
 import { countKilled } from './pmProcs'
 import { pmDir, shortTmps } from './pmHome'
@@ -73,7 +73,10 @@ export const REMOVING = 'wherdr: removing it'
 // tracked files only deleted are what an earlier removal stopped halfway left,
 // finished. Locked, git removes it only with -f -f, which this check stands for
 // (ignored files go either way); one locked by someone else stays. Kept, it
-// stays locked: still usable, never pruned.
+// stays locked: still usable, never pruned. A branch another worktree uses stays
+// (\`in use <its folder>\`, as git names it): the worktree is gone all the same.
+// Its folder already gone (removed by hand), a removal's own lock left on it goes,
+// or no prune would forget it and its branch could not be checked out.
 export const WORKTREE_REMOVE_SCRIPT = `repo=$1 dir=$2 branch=$3
 [ -L "$dir" ] && { echo "its folder is a link"; exit 3; }
 ${KILL_UNDER}
@@ -94,13 +97,20 @@ if [ -d "$dir" ]; then
   fi
   t=$(command -v timeout || command -v gtimeout) && echo "freed $("$t" ${DU_TIMEOUT} du -sk "$dir" 2>/dev/null | cut -f1)"
   git -C "$repo" worktree remove $force "$dir" 2>&1 || exit 1
-fi
+elif [ ! -e "$dir" ]; then (
+  ${REAL_DIR}
+  ${ADMIN_OF}
+  [ -z "$admin" ] || [ "$(cat "$admin/locked" 2>/dev/null)" != "${REMOVING}" ] || rm -f "$admin/locked"
+) 2>/dev/null; fi
 git -C "$repo" worktree prune 2>&1
 del=$4; shift 4
 for l in "$@"; do [ -L "$l" ] || continue; rm -f "$l"; case $l in /tmp/*) rmdir "$(dirname "$l")" 2>/dev/null;; esac; done
 [ "$del" = 1 ] || exit 0
 git -C "$repo" rev-parse -q --verify "refs/heads/$branch" >/dev/null || exit 0
-git -C "$repo" branch -D "$branch" 2>&1`
+o=$(LC_ALL=C git -C "$repo" branch -D "$branch" 2>&1) && { echo "$o"; exit 0; }
+used=$(printf '%s\\n' "$o" | sed -n -e "s/.* checked out at '\\(.*\\)'.*/\\1/p" -e "s/.* used by worktree at '\\(.*\\)'.*/\\1/p")
+[ -n "$used" ] || { echo "$o"; exit 1; }
+echo "in use $used"`
 
 // The context snapshots (shared/pm/context.ts) under $1, one folder per member and
 // commit (with its .ok marker and a .lock while one is made), not touched for an
@@ -199,8 +209,8 @@ async function removeOf(deps: Deps, task: Task, p: Project, t: Template | null |
   if (!facts) return
   const why = factsRefusal(facts)
   if (why) return keep(why)
-  // Its local branch follows Delete the task's branch after its merge.
-  const branch = merges && p.deleteBranch !== false
+  // Its local branch follows Delete the task's branch after its merge, never with commits only it holds.
+  const branch = merges && p.deleteBranch !== false && !facts.unique
   const r = await exec(deps, on, WORKTREE_REMOVE_SCRIPT, [repo, run.worktree, run.branch, branch ? '1' : '0', ...shortTmps(run.worktree)], undefined, WORKTREE_REMOVE_TIMEOUT)
   const n = Number(/^killed (\d+)$/m.exec(r.out)?.[1] ?? 0)
   if (n) countKilled(run.machine, n)
@@ -208,9 +218,14 @@ async function removeOf(deps: Deps, task: Task, p: Project, t: Template | null |
   if (r.code !== 0) return keep(`git could not remove it: ${r.out.split('\n').pop()?.slice(0, 200) || 'timeout'}`)
   const kb = Number(/^freed (\d+)$/m.exec(r.out)?.[1] ?? 0)
   const freed = kb ? ` (${kb >= 1024 * 1024 ? `${(kb / 1024 / 1024).toFixed(1)} GB` : `${Math.ceil(kb / 1024)} MB`} freed)` : ''
-  const what = (n ? `killed ${n} process${n === 1 ? '' : 'es'} working in it, then ` : '') + (facts.exists ? `removed its worktree${freed}` : 'its worktree was already gone')
+  const killed = n ? `killed ${n} process${n === 1 ? '' : 'es'} working in it` : ''
+  const what = facts.exists ? `${killed && `${killed}, then `}removed its worktree${freed}` : `its worktree was already gone${killed && `; ${killed}`}`
   console.log(`[pm] ${task.id}: ${what}`)
-  return { text: branch ? `${what} and its local branch ${run.branch}` : `${what}; its branch ${run.branch} stays` }
+  const used = /^in use (.+)$/m.exec(r.out)?.[1]
+  if (used) return { text: `${what}; its branch ${run.branch} stays, in use in ${used}` }
+  if (facts.unique) return { text: `${what}; its branch ${run.branch} stays, with ${unsaved(facts.unique)}` }
+  if (!branch) return { text: `${what}; its branch ${run.branch} stays` }
+  return { text: facts.exists ? `${what} and its local branch ${run.branch}` : `${what}; removed its local branch ${run.branch}` }
 }
 
 // Context snapshots no unfinished task's latest worker or reviewer reads any more,

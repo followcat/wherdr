@@ -81,7 +81,7 @@ strip() { case "$1" in *.css) k=css ;; *.scss|*.less|*.js|*.mjs|*.cjs|*.ts|*.mts
 // A script: is the task's own change (in `files`) the same at commits $2 and
 // $3, base $1? "same"; "comments" when only comments moved (STRIP);
 // else the files whose change moved, then "changed".
-const ownChange = (files: string) => `${IN} git fetch -q origin "$1" 2>/dev/null; b="origin/$1"; _b=$(mktemp) && _c=$(mktemp) || exit 1; trap 'rm -f "$_e" "$_b" "$_c"' EXIT
+const ownChange = (files: string) => `${IN} git fetch -q origin "$1" 2>/dev/null; b="origin/$1"; git rev-parse -q --verify "$b" >/dev/null || b="refs/heads/$1"; _b=$(mktemp) && _c=$(mktemp) || exit 1; trap 'rm -f "$_e" "$_b" "$_c"' EXIT
 for c in "$2" "$3"; do git cat-file -e "$c^{commit}" 2>/dev/null || git fetch -q origin "$c" 2>/dev/null; done
 m2=$(git merge-base "$b" "$2") && m3=$(git merge-base "$b" "$3") || exit 1
 own() { git diff -U0 --no-color --no-ext-diff "$1" "$2" -- ${files} | sed '/^index /d; /^@@/d'; }
@@ -108,7 +108,7 @@ for c in main master; do [ -n "$b" ] || ! git show-ref -q --verify "refs/heads/$
 if ! git remote get-url origin >/dev/null 2>&1; then
   old=$(git rev-parse -q --verify "refs/heads/$t")
   if [ -n "$old" ] && ! git merge -q --no-edit \${2:+-m "$2"} "$old" >/dev/null 2>&1; then
-    f=$(git diff --name-only --diff-filter=U | head -3 | paste -sd ' ' -); git merge --abort; printf 'conflict in %s\\n' "$f"; exit ${CODE.SEND_BACK}; fi
+    f=$(git diff --name-only --diff-filter=U | head -3 | paste -sd ' ' -); git merge --abort; printf '%s\\n' "conflict with $t in $f"; exit ${CODE.SEND_BACK}; fi
   w=$(git worktree list --porcelain | awk -v b="branch refs/heads/$t" '/^worktree /{ p=substr($0, 10) } $0 == b { print p }')
   [ -z "$w" ] || { printf '%s\\n' "$t is checked out in $w: switch that folder to another branch, then try again"; exit 1; }
   git update-ref "refs/heads/$t" HEAD "$old" || exit 1
@@ -117,7 +117,7 @@ fi
 if git ls-remote -q --exit-code --heads origin "$t" >/dev/null; then
   git fetch -q origin "$t" 2>"$_e" || { cat "$_e"; exit 1; }
   if ! git merge -q --no-edit \${2:+-m "$2"} "origin/$t" >/dev/null 2>&1; then
-    f=$(git diff --name-only --diff-filter=U | head -3 | paste -sd ' ' -); git merge --abort; printf 'conflict in %s\\n' "$f"; exit ${CODE.SEND_BACK}; fi
+    f=$(git diff --name-only --diff-filter=U | head -3 | paste -sd ' ' -); git merge --abort; printf '%s\\n' "conflict with origin/$t in $f"; exit ${CODE.SEND_BACK}; fi
   ${AFTER_MERGE}
 fi
 git push -q origin "HEAD:refs/heads/$t" 2>"$_e" || { cat "$_e"; exit 1; }
@@ -127,6 +127,9 @@ git rev-parse HEAD`,
   // its GraphQL bucket far from the truth (WHR-854: 2982 left there, 0 here).
   rateReset: `{ gh api rate_limit --jq '.resources.core | select(.remaining == 0) | .reset'; ${RATE_PROBE} --jq '.data.rateLimit | select(.remaining == 0) | .resetAt | fromdate'; } 2>/dev/null | sort -n | tail -1`,
   // The account's GraphQL points used in this hour's window, then the window's reset (epoch seconds).
+  // An issue or a pull request ($1 its number, $2 owner/repo) of a pasted link (pmGithubLink.ts): GitHub's issues hold both.
+  githubItem: `command -v gh >/dev/null 2>&1 || exit 127
+GH_PROMPT_DISABLED=1 gh api "repos/$2/issues/$1" --hostname github.com --jq '{title, body, author: .user.login, url: .html_url}'`,
   rateUsed: `${RATE_PROBE} --jq '.data.rateLimit | "\\(.used) \\(.resetAt | fromdate)"' 2>/dev/null`,
   push: `${IN} ${CLEAN} git push -q origin "HEAD:refs/heads/$1" 2>"$_e" || { cat "$_e"; exit 1; }; git rev-parse HEAD`,
   // Opens the PR, or puts an open one back on the right base. Body on stdin.
@@ -183,10 +186,20 @@ printf '%s\\n' "\${cur#* }"`,
   // $2: the PR its worker linked, when no step of the engine opened it: that one
   // only, never another PR of the branch; merged, it is found from any branch;
   // open while the branch lists another open PR, it is read by itself (same fields).
+  // $3 = base: read for the branch line only, as without a link; when another PR of its
+  // repository is the newest open one, the linked one is added after it if open on this
+  // branch. A failed lookup adds nothing: asked again at a quiet pace.
   prInfo: `${IN} h=$(git rev-parse HEAD) || exit 1
 o=$(gh pr list --head "$1" --state open -L 1 --json ${PR_FIELDS} -q 'map(.commits |= map({oid}))' 2>"$_e") || { cat "$_e"; exit 1; }
 j=$(printf '%s\\n' "$o" | grep '^\\[' | tail -1)
 [ -n "$j" ] || { printf '%s\\n' "$h" "$o"; exit 0; }
+if [ "$3" = base ]; then
+  case "$j" in '[]'|*"\\"url\\":\\"$2\\""*) ;; *"\\"url\\":\\"\${2%/pull/*}/pull/"*)
+    v=$(gh pr view "$2" --json state,headRefName,url,baseRefName,headRefOid,commits -q '.state+" "+.headRefName+" "+({url,baseRefName,headRefOid,commits:(.commits | map({oid}))} | tojson)' 2>/dev/null)
+    case "$v" in "OPEN $1 {"*"}") j="\${j%]},\${v#"OPEN $1 "}]";; esac;;
+  esac
+  set -- "$1"
+fi
 if [ -n "$2" ]; then
   case "$j" in *"\\"url\\":\\"$2\\""*) ;; *)
     v=$(gh pr view "$2" --json state,url,baseRefName,headRefOid -q '.state+" "+.headRefOid+" "+.url+" "+({url,baseRefName,headRefOid,merged:true} | tojson)' 2>"$_e") || { cat "$_e"; exit 1; }
@@ -345,7 +358,7 @@ ${DELETE_REF}`,
 export const SLOW_SECS = 300
 export const SLOW = new Set<string>([SCRIPT.land, SCRIPT.push, SCRIPT.pr, SCRIPT.catchUp, SCRIPT.merge])
 // Scripts that only read GitHub: one already running with the same arguments is joined (ghBudget.ts).
-export const GH_READS = new Set<string>([SCRIPT.prInfo, SCRIPT.prBatch, SCRIPT.prClosed, SCRIPT.ghRuns, SCRIPT.ghFailed, SCRIPT.failedLog])
+export const GH_READS = new Set<string>([SCRIPT.prInfo, SCRIPT.prBatch, SCRIPT.prClosed, SCRIPT.ghRuns, SCRIPT.ghFailed, SCRIPT.failedLog, SCRIPT.githubItem])
 
 export interface Check { name?: string, context?: string, status?: string, conclusion?: string, state?: string }
 // merged: no PR open, this one of the branch is merged already and holds the

@@ -2,8 +2,11 @@
 // reply; only the user's click acts (POST /api/ui/act, server/utils/uiActions.ts),
 // through the same handlers as the task sheet. The list of actions is closed.
 // Pure: the card, its stamp (what must still hold at the click) and its block.
+import type { Card } from './pm/board'
+import { skippedByNoChange } from './pm/noChange'
 import type { Task } from './pm/run'
 import { stepLabels, type PlannedStep } from './pm/steps'
+import { isPrMerge } from './pm/workflow'
 import type { SyncedSetting } from './settings'
 import type { UiTargetId } from './uiTargets'
 import type { ThemeFile } from '../app/utils/customThemes'
@@ -80,6 +83,21 @@ export function actionLabel(kind: UiAction, shown: string, plan: PlannedStep[], 
   if (kind === 'open') return `Open ${shown}`
   const step = plan[task.step?.at ?? -1]
   return step ? stepLabels(step).button : 'Done'
+}
+
+// What the current step's button does, read from the task's own step (its action,
+// else the step after it), never from what the agent wrote.
+export function stepDoes(c: Pick<Card, 'plan' | 'state' | 'pr'>): string | undefined {
+  const at = c.state?.at ?? -1, step = c.plan[at]
+  if (!step) return
+  const a = step.action
+  const into = (branch?: string) => (branch ? ` into ${branch}` : '')
+  const next = c.plan.slice(at + 1).find(s => s.ends && !(c.state?.noChange && skippedByNoChange(s)))
+  const does = isPrMerge(a?.kind) ? `merges the PR${into(c.pr?.base ?? c.plan.slice(0, at).findLast(s => s.action?.kind === 'github.pr')?.action?.base)} once it is ready`
+    : a?.kind === 'git.land' ? `merges its branch${into(a.target)}`
+    : a?.kind === 'git.verify-merged' ? `checks that the PR is merged${into(a.target)}`
+    : next ? `the task goes on to ${next.column || next.id}` : 'the task is done'
+  return `${stepLabels(step).button}: ${does}`
 }
 
 // The card as the click finds it: stale once its stamp no longer holds or it is

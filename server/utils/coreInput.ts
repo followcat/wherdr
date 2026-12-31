@@ -38,7 +38,7 @@ export interface CoreInputDeps {
   startByMs?: number
   /** What was typed, by the app's message id (delivered.ts). */
   delivered?: DeliveredMemory
-  held?: Pick<ReturnType<typeof createHeld>, 'find' | 'hold'> & Partial<Pick<ReturnType<typeof createHeld>, 'list' | 'takeHeld' | 'putBack' | 'wasCancelled'>>
+  held?: Pick<ReturnType<typeof createHeld>, 'find' | 'hold'> & Partial<Pick<ReturnType<typeof createHeld>, 'list' | 'stop' | 'stopping' | 'wasReturned'>>
   /** Quiet time after a send before the next writer of the terminal (see terminalTurns.ts). */
   turnSettleMs?: number
   /** Devin's /usage, /context, /session-stats: the send, and the card read off the screen after it (devinCards.ts). */
@@ -186,7 +186,7 @@ interface SendOptions {
   /** Only the held worker can advance its queue entry to a send. */
   held?: QueuedMessage
   /** Runs inside inTurn() right before typing a held message; may abort before any paste. */
-  beforeType?: () => void
+  beforeType?: () => Promise<void>
   /** Runs right before pasting a held message. */
   onPaste?: () => void
 }
@@ -218,16 +218,15 @@ export async function coreSend(deps: CoreInputDeps, b: { pane_id?: unknown, text
     if (waiting.queued.state === 'failed') throw unconfirmedDelivery()
     return { ok: true, queued: waiting.queued }
   }
-  if (id && !options.held && deps.held?.wasCancelled?.(terminal, id)) {
-    throw new HerdrError('cancelled', 'This queued message was cleared by Stop')
-  }
+  const givenBack = () => new HerdrError('cancelled', 'This queued message was given back, not typed')
+  if (id && !options.held && deps.held?.wasReturned?.(id)) throw givenBack()
   if (!text.trim() || isBareBang(text)) throw new HerdrError('empty', 'Empty message')
   if (text.length > MAX_TEXT) throw new HerdrError('too_large', 'Message too large')
   const liveHeld = deps.held?.list?.(terminal) ?? p.queued
   const holdPi = Boolean(
     options.holdWhileWorking &&
     p.agent === 'pi' &&
-    (p.status === 'working' || p.status === 'blocked' || liveHeld?.some(q => q.state === 'held')),
+    (p.status === 'working' || p.status === 'blocked' || deps.held?.stopping?.(terminal) || liveHeld?.some(q => q.state === 'held')),
   )
   if (!options.held && deps.held && ((options.holdWhileInstalling && p.installing) || holdPi)) {
     if (mem) checkRepeat(mem, terminal, text, b.force, liveHeld)
@@ -235,11 +234,12 @@ export async function coreSend(deps: CoreInputDeps, b: { pane_id?: unknown, text
     const kept = pastesAt(text, b.pastes)
     const queued = deps.held.hold(p, text, id, false, kept.length ? kept : undefined)
     deps.refresh()
+    if (deps.held.wasReturned?.(queued.id)) throw givenBack() // a Stop is running there
     return { ok: true, queued }
   }
-  if (!id || !mem) return sendOnce(deps, p, text, b.pastes, options, options.beforeType || options.onPaste ? { check: () => { options.beforeType?.() }, paste: () => { options.onPaste?.() }, none: () => {}, done: () => {} } : undefined)
-  const check = () => { options.beforeType?.(); checkRepeat(mem, terminal, text, b.force) }
-  check()
+  if (!id || !mem) return sendOnce(deps, p, text, b.pastes, options, options.beforeType || options.onPaste ? { check: () => options.beforeType?.(), paste: () => { options.onPaste?.() }, none: () => {}, done: () => {} } : undefined)
+  const check = () => { checkRepeat(mem, terminal, text, b.force); return options.beforeType?.() }
+  checkRepeat(mem, terminal, text, b.force)
   const at = Date.now()
   const run = sendOnce(deps, p, text, b.pastes, options, {
     check,
@@ -278,7 +278,7 @@ export function deliveryOutcome(deps: Pick<CoreInputDeps, 'pane' | 'delivered' |
 
 // `turn`: run in the terminal's turn, before typing (`check`), just before
 // the paste (`paste`), when that paste typed nothing (`none`) and once typed (`done`).
-type Turn = { check: () => void, paste: () => void, none: () => void, done: () => void }
+type Turn = { check: () => void | Promise<void>, paste: () => void, none: () => void, done: () => void }
 async function sendOnce(deps: CoreInputDeps, p: Pane, text: string, pastes: unknown, { beforeSend, typed }: SendOptions, turn?: Turn) {
   if (beforeSend) await beforeSend()
   const waited = typingInto(p.coreAddress!)
@@ -298,14 +298,15 @@ async function sendOnce(deps: CoreInputDeps, p: Pane, text: string, pastes: unkn
     const mine = inTurn(p.coreAddress!, () => {
       clearTimeout(timer)
       if (expired || Date.now() >= startBy) throw late()
-      turn?.check()
+      const checked = turn?.check()
       // Lost or timed out before the paste (a look at the field): nothing was typed.
       let pasted = false
       const noted = { paste: () => { pasted = true; turn?.paste() }, none: () => { pasted = false; turn?.none() } }
-      return typeIn(deps, p, text, pastes, waited, startBy, queuedAt + SEND_BUDGET_MS, noted).then(
+      const type = () => typeIn(deps, p, text, pastes, waited, startBy, queuedAt + SEND_BUDGET_MS, noted).then(
         async (r) => { turn?.done(); await typed?.().catch(() => {}); return r },
         async (e) => { if (pasted && mayHaveReached(e)) await typed?.().catch(() => {}); throw e },
       )
+      return checked ? checked.then(type) : type()
     }, deps.turnSettleMs)
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => { expired = true; reject(late()) }, Math.max(0, startBy - Date.now()))
@@ -639,6 +640,8 @@ export async function coreInput(deps: CoreInputDeps, b: { pane_id?: unknown, tex
   }
   const p = target(deps, b.pane_id)
   if (!keys.length || keys.length > 32 || !keys.every(k => typeof k === 'string' && KEY_RE.test(k))) throw new HerdrError('bad_keys', 'Invalid keys')
+  // Escape stops Pi's turn like Stop: its follow-ups are not typed after it.
+  if (p.agent === 'pi' && keys.includes('esc')) deps.held?.stop?.(p.coreAddress!)()
   try {
     await deps.call('terminal.keys', { terminal: p.coreAddress, keys }, 10000)
     return { ok: true }
@@ -646,12 +649,14 @@ export async function coreInput(deps: CoreInputDeps, b: { pane_id?: unknown, tex
 }
 
 // Stop button: the stop key, then what core observed. Never escalates to a kill.
-export async function coreInterrupt(deps: CoreInputDeps, b: { pane_id?: unknown, restore?: unknown }) {
+export async function coreInterrupt(deps: CoreInputDeps, b: { pane_id?: unknown, restore?: unknown, device?: unknown }) {
   const p = target(deps, b.pane_id)
-  // Clear Pi's server-held follow-ups before interrupting so the idle transition
-  // caused by Stop cannot drain them into the stopped agent; put them back only
-  // when the interrupt failed before reaching core.
-  const cleared = p.agent === 'pi' ? (deps.held?.takeHeld?.(p.coreAddress!) ?? []) : []
+  // Pi's follow-ups go back before the interrupt, so the idle it causes types none of them,
+  // and stay back whatever its outcome (coreHeld.ts): the state brings them to one device.
+  const waiting = () => deps.held?.list?.(p.coreAddress!).length ?? 0
+  const before = waiting()
+  const over = p.agent === 'pi' ? deps.held?.stop?.(p.coreAddress!, typeof b.device === 'string' ? b.device : undefined) : undefined
+  const returned = before - waiting()
   try {
     const r = await deps.call<{ outcome: string }>('terminal.interrupt', { terminal: p.coreAddress, timeout: 10 }, 15000)
     const stopped = r.outcome === 'stopped' || r.outcome === 'exited'
@@ -667,15 +672,9 @@ export async function coreInterrupt(deps: CoreInputDeps, b: { pane_id?: unknown,
       background: 0,
       shell: !p.agent,
       ...(back ? { restored: back.text, ...(back.lost ? { lost: back.lost } : {}) } : {}),
-      ...(cleared.length ? { cleared: cleared.map(q => ({ id: q.id, text: q.text, ...(q.pasted?.length ? { pasted: q.pasted } : {}) })) } : {}),
+      ...(returned ? { returned } : {}),
     }
-  } catch (e) {
-    const definiteBeforeCore = e instanceof CoreError && e.kind !== 'timeout' && e.kind !== 'disconnected'
-    if (cleared.length && definiteBeforeCore) {
-      deps.held?.putBack?.(p.coreAddress!, cleared, p.agent ? { agent: p.agent, ...(p.bornAt !== undefined ? { bornAt: p.bornAt } : {}) } : undefined)
-    }
-    failure(e)
-  } finally { deps.refresh() }
+  } catch (e) { failure(e) } finally { over?.(); deps.refresh() }
 }
 
 // Close: ends the program (hangup, terminate, kill). A group ends each of its

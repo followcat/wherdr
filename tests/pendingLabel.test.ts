@@ -2,8 +2,8 @@
 // own queue until it takes it, otherwise "sending" until it is in the
 // transcript (then it is no longer waiting), never "read by the agent".
 import { describe, expect, it } from 'vitest'
-import { inputShown, pendingLabel, pendingQueue } from '../app/utils/pendingQueue'
-import type { ClaudeScreen } from '../shared/types'
+import { inputShown, pendingLabel, pendingQueue, waitingOn } from '../app/utils/pendingQueue'
+import type { ClaudeScreen, Pane } from '../shared/types'
 import { fieldHolds } from '../shared/queuedMatch'
 
 const ONE = 'first queued note, please answer with ONE'
@@ -168,4 +168,11 @@ describe('message left in Claude\'s input field', () => {
     expect(pendingLabel(list[0]!, 'sending', 'claude')).toEqual({ kind: 'sending' })
     expect(inputShown(list, FIELD)).toBe(true)
   })
+})
+
+it('a follow-up behind a Pi turn that ended in an error waits for Pi, not for an answer', () => {
+  const pi = { agent: 'pi', status: 'blocked' } as Pane
+  const [q] = pendingQueue({ mine: [{ id: 'a', text: ONE, state: 'held' as const }], claude: [], items: [], screen: null })
+  expect(pendingLabel(q!, waitingOn(pi), 'pi')).toEqual({ kind: 'ready' })
+  expect(waitingOn({ ...pi, prompt: { question: 'Allow?', cursor: 0, options: [] } })).toBe('question')
 })

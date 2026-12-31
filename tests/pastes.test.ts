@@ -362,12 +362,13 @@ describe('data/pastes.json', () => {
     const server = await start()
     server.keepPastes(body, ranges)
     await vi.waitFor(() => expect(onDisk()).toEqual([LOG]))
-    vi.spyOn(fsp, 'rename').mockRejectedValueOnce(new Error('disk full'))
+    const failing = vi.spyOn(fsp, 'rename').mockRejectedValueOnce(new Error('disk full'))
     const second = `and this\n\n${OTHER}`
     server.keepPastes(second, pasteRanges(second, [OTHER]))
-    await new Promise(r => setTimeout(r, 80))
+    // The write failed, then its temporary file goes: however long the disk takes.
+    await vi.waitFor(() => expect(failing).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(fs.readdirSync(dir)).toEqual(['pastes.json']))
     expect(onDisk()).toEqual([LOG])
-    expect(fs.readdirSync(dir)).toEqual(['pastes.json'])
     // Still served from memory, and written with the next send.
     expect(server.chatPasted([user(second)])[0]!.pasted).toEqual([OTHER])
     const third = `last\n\n${log('third')}`

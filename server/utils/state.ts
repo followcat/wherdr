@@ -27,6 +27,7 @@ import { createCorePreviews } from './corePreview'
 import { createCoreAgyTitles } from './coreAgyTitles'
 import { stripEnvCommandTitle } from '../../shared/paneTitle'
 import { coreScreens } from './coreScreenDeps'
+import { paneTag } from '../../shared/alertAbout'
 import { agentNotificationTitle, pushSend } from './push'
 import { scanBacklotPush } from './backlotPush'
 import { localMachine, localMachineLabel, machineOfPane } from './machines'
@@ -419,8 +420,8 @@ export const heldMessages: ReturnType<typeof createHeld> = createHeld((p, q, hoo
   {
     held: q,
     typed: () => userWroteTo(pmStore(), p.coreAddress),
-    beforeType: () => {
-      hooks?.beforeType()
+    beforeType: async () => {
+      await hooks?.beforeType()
       const latest = findPane(p.id)
       if (!latest || latest.coreAddress !== p.coreAddress || latest.agent !== p.agent || !readyForHeld(latest)) {
         throw new HeldCancelledError()
@@ -428,7 +429,7 @@ export const heldMessages: ReturnType<typeof createHeld> = createHeld((p, q, hoo
     },
     onPaste: hooks?.onPaste,
   },
-), Date.now, heldFile(path.join(DATA_DIR, 'held.json')))
+), Date.now, heldFile(path.join(DATA_DIR, 'held.json')), async p => (await (coreForPane(p.id)?.call ?? hcCall)<{ foreground?: { pid?: number } | null }>('terminal.get', { terminal: p.coreAddress }, 3000))?.foreground?.pid)
 
 // OpenCode panes' model (paneModels.ts); modelctl imports this file, so it is loaded on use.
 const paneModels = createPaneModels({ read: p => import('./modelctl').then(m => m.currentModel(p)), changed: () => wakeCorePoll() })
@@ -465,7 +466,11 @@ async function pollEntry(entry: CoreEntry, publish = true) {
 function publishMergedState() {
   const next = corePool.state()
   // enrichEntryState already enriched screens per entry before publishMergedState runs.
-  if (next.ok !== false) heldMessages.apply(next.panes)
+  if (next.ok !== false) {
+    heldMessages.apply(next.panes)
+    const returned = heldMessages.returned(next.panes)
+    if (returned.length) next.returned = returned
+  }
   // The app's messages typed there lately: their "Not sent" records go (delivered.ts).
   for (const p of next.panes) {
     const ids = p.coreAddress ? deliveredMemory().ids(p.coreAddress) : []
@@ -475,8 +480,8 @@ function publishMergedState() {
   }
   resumeAtReset().apply(next.panes)
   paneModels.apply(next.panes)
-  // A task's question or permission gone from its agent leaves Tasks to review now (pmMechanic.ts).
-  if (next.ok !== false) { const panes = next.panes; void import('./pmMechanic').then(m => m.clearGoneWaits(pmStore(), panes)).catch(() => {}) }
+  // A task's question or permission gone from its agent leaves Tasks to review without the engine's pass (pmMechanic.ts).
+  if (next.ok !== false) { const panes = next.panes.filter(reachable); void import('./pmMechanic').then(m => m.clearGoneWaits(pmStore(), panes)).catch(() => {}) }
   const alive = new Set(next.panes.map(p => p.id))
   for (const id of modelRefresh().ids()) if (!alive.has(id)) { modelRefresh().forget(id); modelCtl().forgetModel(id) }
   for (const ctl of coreModelCtlMap.values()) ctl.prunePanes(alive)
@@ -663,6 +668,19 @@ function notifyScreenQuestions(coreStatus: Map<string, string | null | undefined
 // The agent's last message, whole.
 const lastSaid = async (p: Pane) => (await transcripts.chat(p)).items?.findLast(i => i.role === 'assistant' && i.text.trim())?.text ?? ''
 
+// Its machine answers: what is held of its agent is its state now, not the last one known.
+function reachable(p: Pane) {
+  return state.ok !== false && (state.machines?.find(m => m.key === p.machine)?.status ?? 'online') === 'online'
+}
+
+// An agent a notification tells about (alertsOver.ts); undefined while its state is not sure:
+// its machine offline or reconnecting, or its wait ended a moment ago (a flicker).
+export function alertAgent(pane: string) {
+  const p = state.panes.find(x => x.id === pane), address = p?.coreAddress
+  const entry = p ? (coreForPane(p.id) ?? corePool.primary()) : undefined
+  return p && address && reachable(p) && !entry?.alerts?.justLeft(address) ? entry?.session?.get(address) : undefined
+}
+
 async function notifyCorePane(entryOrMachine: CoreEntry | string, machineKeyOrAddress: string, addressOrKind?: string | number, kindArg?: CoreAlertKind | number, sinceArg?: number) {
   let entry: CoreEntry | undefined
   let machineKey: string | undefined
@@ -696,7 +714,11 @@ async function notifyCorePane(entryOrMachine: CoreEntry | string, machineKeyOrAd
   if (isBacklotDaemonTerminal(p)) return
   const m = state.machines?.find(x => x.key === (machineKey ?? p.machine ?? ''))
   const primary = !m || m.baseKey === undefined
-  const labels = entry?.session?.get?.(address)?.labels ?? corePool.primary()?.session?.get?.(address)?.labels
+  const terminal = entry?.session?.get?.(address) ?? corePool.primary()?.session?.get?.(address)
+  const labels = terminal?.labels
+  const core = terminal?.status?.state
+  // A question core does not report (notifyScreenQuestions): its status never says that it ended.
+  const tells = kind === 'finished' ? { kind, turn: terminal?.turn ?? 0 } : { kind: core === 'blocked' || core === 'error' ? kind : 'screen' as const }
   // Before anything is left out: a turn seen on screen is told too.
   const about: Finish | null = kind === 'finished'
     ? (primary ? await finishOf(pmStore(), address, labels, () => lastSaid(p)) : { event: 'finished' })
@@ -717,7 +739,7 @@ async function notifyCorePane(entryOrMachine: CoreEntry | string, machineKeyOrAd
     if (!as) return
     const { title, titleFr } = agentNotificationTitle(as === 'ask' ? 'blocked' : 'done', `${on}${coordinator?.name || agentLabel(p.agent)}`)
     const badge = state.panes.filter(x => x.status === 'blocked' || x.status === 'done').length
-    const sent = await pushSend({ title, titleFr, body: where || p.id, tag: `pane-${p.id}`, url: `/#/a/${encodeURIComponent(p.id)}`, badge })
+    const sent = await pushSend({ title, titleFr, body: where || p.id, tag: paneTag(p.id), url: `/#/a/${encodeURIComponent(p.id)}`, badge, about: { at: Date.now(), ...tells } })
     log(`notification ${p.id} ${kind} "${title}" -> ${sent} device(s)`)
     return sent ? as : undefined
   }

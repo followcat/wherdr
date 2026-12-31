@@ -45,9 +45,9 @@ export function stateForSession(state: HerdrState, key: string): HerdrState {
   const mine = <T extends { session?: string }>(x: T) => (x.session || state.session || 'default') === name
   const panes = state.panes.filter(mine)
   const workspaces = state.workspaces.filter(mine)
-  const tabs = (state.tabs ?? []).filter(mine)
-  const machines = (state.machines ?? []).filter(m => !m.sessions || name in m.sessions || panes.some(p => (p.machine || '') === m.key))
-  return { ...state, session: name, panes, workspaces, tabs, machines }
+  const tabs = state.tabs ? state.tabs.filter(mine) : undefined
+  const machines = state.machines ? state.machines.filter(m => !m.sessions || name in m.sessions || panes.some(p => (p.machine || '') === m.key)) : undefined
+  return { ...state, session: name, panes, workspaces, ...(tabs ? { tabs } : {}), ...(machines ? { machines } : {}) }
 }
 
 // Waiting panes in the sessions other than the selected one (the selected

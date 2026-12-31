@@ -12,7 +12,7 @@ const busy = ref(false)
 const error = ref('')
 const v2 = computed(() => alfred.value?.v2 ?? 0)
 const load = () => api<PmOverview>('/api/pm/overview').then((o) => { shown.value = !o.projects.length }, () => {})
-onMounted(() => { load(); if (!alfred.value) loadAlfred() })
+onMounted(() => { load(); if (!alfred.value && !homeReadFresh('alfred')) loadAlfred() })
 
 async function toAlfred() {
   busy.value = true

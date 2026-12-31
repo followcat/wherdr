@@ -86,7 +86,7 @@ export function removeException(target: Pick<NotificationTarget, 'kind' | 'machi
 // Ended timed mutes that left nothing behind are dropped from the saved
 // exceptions; older coordinator exceptions move to today's coordinators.
 export function useNotificationRekey() {
-  onMounted(() => { if (!coordinatorsLoaded.value) loadCoordinators(); if (!alfred.value) loadAlfred() })
+  onMounted(() => { if (!coordinatorsLoaded.value) loadCoordinators(); if (!alfred.value && !homeReadFresh('alfred')) loadAlfred() })
   watch([notificationRules, notificationClock, coordinators, alfred], ([s, now]) => {
     const tidy = tidyNotificationExceptions(s, [], now)
     // Projects on: the list starts with the main coordinator.

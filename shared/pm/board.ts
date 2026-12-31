@@ -4,7 +4,7 @@
 // puts it in Your turn, whatever its step, with a badge saying what to do.
 import { actionField, type Holder } from './workflow'
 import { caughtUpSettled, stepLabels, waitsToMerge, type PlannedStep, type StepState } from './steps'
-import { askText, followsPr, type Run, type SpecNote, type Task, type WaitKind } from './run'
+import { askText, endsItself, followsPr, type PermissionAsk, type Run, type SpecNote, type Task, type TaskLink, type WaitKind } from './run'
 import { taskRun, taskWorker } from './attempts'
 import { notStarted, type Stopped } from './stop'
 import { movingNow, movingText, type CardMove } from './move'
@@ -53,7 +53,7 @@ export interface Card {
   stall?: Stall // stalled, the machine may still fix it (blocked.ts); past HANDLE_AFTER_MS, also its yourTurn
   userLabel?: string // the button of a step that waits for the user
   tags: string[]
-  links: { label: string, url: string }[]
+  links: TaskLink[]
   log: { at: number, by: string, text: string }[] // newest last: tags, links, the coordinator's choices and their reason
   plan: PlannedStep[]
   state?: StepState
@@ -75,7 +75,8 @@ export interface Card {
   queue?: number // its place in its project's merge queue (mergeQueue.ts)
   queueOut?: string // why it stepped out of the queue's line
   // its agent waits on a question, a permission or a login; a question's whole message and its summary (summary.ts)
-  asks?: { kind: WaitKind, text: string, full?: string, tldr?: string }
+  // a permission's request as read on its screen (PermissionAsk)
+  asks?: { kind: WaitKind, text: string, full?: string, tldr?: string } & PermissionAsk
   report?: Report // a problem the user reported, open (report.ts)
   workReports?: WorkReport[] // the worker's reports as they arrived (Comments, history.ts)
   tldr?: string // what the user needs to decide, in a few lines (summary.ts)
@@ -189,7 +190,7 @@ export function cardOf(task: Task, plan: PlannedStep[], runs: Run[], now = Date.
     ...(replied ? { replied } : {}),
     ...(task.stopped && !move ? { stopped: task.stopped } : {}),
     ...(!task.stopped && loginStopped(task) ? { loginStop: task.recovery!.label } : {}),
-    ...(task.state === 'waiting' && task.waitKind ? { asks: { kind: task.waitKind, text: askText(task), ...askedOf(task) } } : {}),
+    ...(task.state === 'waiting' && task.waitKind ? { asks: { kind: task.waitKind, text: askText(task), ...askedOf(task), ...(task.waitKind === 'permission' ? task.perm : {}) } } : {}),
     // Waiting for the engine to resume it after an incident, or for its agent to start again (watchdog.ts): shown as a wait, not the user's turn.
     ...(move ? { held: movingText(move) } : task.held && (task.state === 'todo' || task.state === 'working') ? { held: task.held } : recovering(task) ? { held: task.held || task.waiting || 'Waiting' } : s?.mergeWait && s.acting && !s.done ? { held: s.mergeWait } : {}),
     ...(task.sameFiles && task.state === 'todo' ? { sameFiles: task.sameFiles } : {}),
@@ -246,10 +247,10 @@ export interface ToHandle { id: string, shown: string, project: string, color?: 
 // to them, it is not done, they did not snooze or dismiss it (Card.hidden), and none of its agents is
 // working (`working`: the client's live read of the panes; the server cannot see them and passes none),
 // unless it needs a person (needsPerson). A task whose agent works again keeps its step and guards: it
-// only leaves the counts until the agent is idle.
+// only leaves the counts until the agent is idle. A permission request that ends by itself waits for nobody (endsItself).
 // A done task merged on GitHub before the user looked (StepState.unseen) waits for their Approve too.
 export const waitsOnYou = (c: Pick<Card, 'id' | 'yourTurn' | 'state' | 'hidden' | 'needsHuman' | 'asks' | 'plan' | 'prNow' | 'queueOut'>, working: (id: string) => boolean = () => false) =>
-  ((!!c.yourTurn && !c.state?.done) || unseenMerge(c)) && !c.hidden && (!working(c.id) || needsPerson(c))
+  ((!!c.yourTurn && !c.state?.done) || unseenMerge(c)) && !c.hidden && !endsItself(c.asks) && (!working(c.id) || needsPerson(c))
 // Its merge step, waiting for the user's look, ended merged on GitHub without it: done, shown with
 // UNSEEN and only a Seen button until they saw it.
 export const UNSEEN = 'Merged on GitHub before you looked'
@@ -299,17 +300,17 @@ export function goesWhenDone(id: string, cards: Waiter[]) {
   }
 }
 
-export const mainLink = (c: Pick<Card, 'links'>) => c.links.find(l => /^pr$/i.test(l.label)) ?? c.links[0]
+export const mainLink = (c: Pick<Card, 'links'>) => c.links.find(l => /^pr$/i.test(l.label)) ?? c.links.find(l => !l.origin) ?? c.links[0]
 // A pull request's address, whatever its host: GitHub /pull/12, Bitbucket
 // /pull-requests/12, GitLab /merge_requests/12, Azure DevOps /pullrequest/12;
 // a proof stored with a sentence's period after it ('…/12.') still counts.
 const PR_URL = /\/(?:pull|pull-requests|merge_requests|pullrequest)\/(\d+)(?![\w-])/i
 const prNumber = (url: string) => PR_URL.exec(url)?.[1]
 export const isPrUrl = (url: string) => !!prNumber(url)
-// The card's PR: its first link to a pull request.
-export const prLink = (c: Pick<Card, 'links'>) => c.links.find(l => isPrUrl(l.url))
+// The card's PR: its first link to a pull request, not the one it was added from.
+export const prLink = (c: Pick<Card, 'links'>) => c.links.find(l => !l.origin && isPrUrl(l.url))
 // A PR's link reads 'PR #12'; any other keeps its label.
-export const linkLabel = (l: { label: string, url: string }) => { const n = prNumber(l.url); return n ? `PR #${n}` : l.label }
+export const linkLabel = (l: TaskLink) => { const n = !l.origin && prNumber(l.url); return n ? `PR #${n}` : l.label }
 
 // A commit's page on the Git host, read from a PR link of the task (GitHub,
 // GitLab, Azure DevOps /commit/<sha>, Bitbucket /commits/<sha>); none without one.
@@ -331,7 +332,7 @@ export const boardTags = (cards: Pick<Card, 'tags'>[]) => [...new Set(cards.flat
 // An accepted merge is the engine's (its column: Merging), back in Your turn
 // only when the engine cannot go on alone (mergeStuck).
 // mine: a card of Your turn (by default yourTurnLane, for whole cards; the board's summary cards say it from their fields).
-export const yourTurnLane = (c: Card) => (!!turnText(c) || mergeStuck(c) !== undefined) && !prUpdating(c)
+export const yourTurnLane = (c: Card) => (!!turnText(c) || mergeStuck(c) !== undefined) && !prUpdating(c) && !endsItself(c.asks)
 export function boardLanes<C extends Pick<Card, 'column' | 'phase'>>(cards: C[], columns: string[] | null, mine = yourTurnLane as unknown as (c: C) => boolean): { id: string, cards: C[] }[] {
   const lane = (c: C) => (columns ? c.column : c.phase)
   return [
@@ -424,6 +425,8 @@ export function cardStatus(c: Pick<Card, 'plan' | 'state' | 'stopped' | 'prNow' 
   const red = redAtMerge(c)
   if (red) return !s.agent ? bad(red) : s.agent.waits ? bad(`${red}: waits for its worker, ${waitsShort(s.agent.waits)}`) : { text: `${red}: fixing: the worker is on it`, tone: 'wait' }
   if (s.agent?.waits) return { text: s.agent.waits, tone: 'bad' }
+  // A conflict an engine action met, sent to its worker: at the worker's step until it is solved.
+  if (s.fix && s.handedBack?.base) return { text: `the agent is solving a conflict with ${s.handedBack.base}`, tone: 'wait' }
   // Approved, its PR brought up to date with its base (by the engine, or its worker on a conflict): it merges after, no new click.
   if (s.approved && !s.acting && waitsToMerge(c.plan[s.at]) && (s.catchUp || s.agent?.kind === 'catch-up')) return { text: CATCHING_UP, tone: 'wait', approved: s.approved.at }
   // In the merge queue: its place in line, or why it stepped out.

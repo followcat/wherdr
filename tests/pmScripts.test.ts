@@ -21,6 +21,7 @@ fs.mkdirSync(bin, { recursive: true })
 const exe = (f: string, body: string) => fs.writeFileSync(f, `#!/bin/sh\n${body}\n`, { mode: 0o755 })
 exe(path.join(bin, 'gh'), `echo 'warning: x' >&2; h=$(git rev-parse HEAD)
 case "$*" in
+  "pr view https://github.com/o/r/pull/12 "*headRefName*) echo 'OPEN task/x {"url":"https://github.com/o/r/pull/12","baseRefName":"main"}';;
   *mergeStateStatus*) cat "${tmp}/prs.json";;
   "pr create"*) echo https://github.com/o/r/pull/1;;
   *"--state merged --json headRefOid -q"*) echo "$h";;
@@ -54,6 +55,7 @@ describe.each(SHELLS)('the engine scripts under %s', (...shell) => {
   it('reads stdout only, with gh\'s JSON as it was', async () => {
     const info = readPrInfo((await sh(SCRIPT.prInfo, [wt, 'task/x'])).out)
     expect(info).toEqual({ head, prs: PRS })
+    expect(readPrInfo((await sh(SCRIPT.prInfo, [wt, 'task/x', 'https://github.com/o/r/pull/12', 'base'])).out)).toEqual({ head, prs: [...PRS, { url: 'https://github.com/o/r/pull/12', baseRefName: 'main' }] })
     expect(info!.prs[0]!.commits!.every(c => SHA.test((c as { oid: string }).oid))).toBe(true)
     expect((await sh(SCRIPT.pr, [wt, 'task/x', 'dev', 'A-1: x'], 'body')).out).toBe('https://github.com/o/r/pull/1')
     expect((await sh(SCRIPT.remoteHead, [wt, 'task/x'])).out).toBe(head)

@@ -23,7 +23,7 @@ import { rewriteRoleFiles } from '../utils/pmCoordinator'
 import { sweepWorktrees } from '../utils/pmCleanup'
 import { repairDoneTasks } from '../utils/pmStop'
 import { holdWakesOnLimit, wakeTick } from '../utils/pmWakes'
-import { mechanicTick } from '../utils/pmMechanic'
+import { followAsks, mechanicTick } from '../utils/pmMechanic'
 import { visitedWoken } from '../utils/pmCoordinatorRest'
 import { onFirstVisit } from '../utils/pmTalk'
 import { pmStore } from '../utils/pmStore'
@@ -93,7 +93,10 @@ export default defineNitroPlugin((nitroApp) => {
   })
   const wakes = every('wakes', 30_000, () => wakeTick({ ...coreAdminDeps(), store: pmStore() }))
   const mechanic = every('mechanic', 60_000, doing => mechanicTick({ ...coreAdminDeps(), store: pmStore() }, Date.now(), doing))
-  const decisions = every('decisions', 30_000, () => decisionsTick(pmStore()))
+  const decisions = every('decisions', 30_000, async () => {
+    await followAsks({ ...coreAdminDeps(), store: pmStore() }).catch(() => {})
+    await decisionsTick(pmStore())
+  })
   const needsHuman = every('needs-human', 30_000, () => needsHumanTick(pmStore()))
   const moves = every('moves', 30_000, () => recoverMoves({ ...coreAdminDeps(), store: pmStore() }))
   const automations = every('automations', 30_000, () => automationTick({ ...coreAdminDeps(), store: pmStore() }))

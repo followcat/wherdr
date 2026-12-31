@@ -3,7 +3,7 @@ import { confirmLock, connectEvents, locked, showLock, start } from '~/composabl
 import { mayReadOffline, readOfflineAccess, setOfflineAccess } from '~/utils/offlineAccess'
 
 vi.mock('~/utils/offlineCache', () => ({
-  readHome: async () => null, saveHome: vi.fn(), clearOffline: vi.fn(),
+  readHome: async () => null, readHomeSections: async () => null, saveHome: vi.fn(), clearOffline: vi.fn(),
 }))
 
 beforeEach(() => {

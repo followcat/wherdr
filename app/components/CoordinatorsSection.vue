@@ -166,7 +166,8 @@ const withHandle = (w: WorkCounts | undefined, keys: string[]) => (handleLoaded.
 const countsOf = (c: CoordinatorView) => withHandle(c.workspace ?? c.work, [c.project, ...(c.workspace?.members.map(m => m.key) ?? [])])
 const memberCounts = (m: WorkCounts & { key: string }) => withHandle(m, [m.key])!
 // What waits changed: the coordinators read again for their working counts, a read sent before dropped.
-watch(() => tasksToHandle.value.map(x => x.id).join(), () => { loadCoordinators(true) })
+// The first list read is no change: the coordinators are read along with it.
+watch(() => (homeFirstLoad.handle === 'ok' ? tasksToHandle.value.map(x => x.id).join() : null), (_, was) => { if (was !== null) loadCoordinators(true) })
 const live = (c: CoordinatorView) => { const w = countsOf(c); return w ? liveCounts(w, taskAgentWorking) : { working: 0, waiting: [] } }
 // Under a workspace's row: its members' badges and how many tasks work.
 const hasStrip = (c: CoordinatorView) => !!c.workspace && (!!membersShown(c).length || !!live(c).working)
@@ -262,7 +263,7 @@ const resumes = computed(() => { const c = restarting.value; return !!c && !!pic
 const sheetOpen = computed({ get: () => !!restarting.value, set: (v) => { if (!v) restarting.value = null } })
 
 let timer: ReturnType<typeof setInterval> | undefined
-onMounted(() => { loadCoordinators(); timer = setInterval(loadCoordinators, 30_000) })
+onMounted(() => { if (!homeReadFresh('coordinators')) loadCoordinators(); timer = setInterval(loadCoordinators, 30_000) })
 onUnmounted(() => clearInterval(timer))
 </script>
 

@@ -127,7 +127,10 @@ export async function startCore(answer: Answer = () => undefined, seed?: (data: 
         calls.push(call)
         const result = reply(call)
         served.push({ method: call.method, result })
-        socket.end(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }) + '\n')
+        const line = JSON.stringify({ jsonrpc: '2.0', id: call.id, result }) + '\n'
+        // A spec that answers the event stream gets a session that stays connected.
+        if (call.method === 'events.subscribe' && answer(call) !== undefined) socket.write(line)
+        else socket.end(line)
         return
       }
       socket.write(JSON.stringify({ jsonrpc: '2.0', id: call.id, result: { ...fixture.hello, framed: true } }) + '\n')

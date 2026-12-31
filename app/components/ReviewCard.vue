@@ -10,9 +10,6 @@
 const all = useHandle() // one read for this card and NeedsYouCard
 // Tasks that need the user now have their own card (NeedsYouCard): not counted twice.
 const tasks = computed(() => all.value.filter(x => !x.needsHuman && projectOnBar(x.project) && projectInFocus(x.project) && (x.needsPerson || !taskAgentWorking(x.id))))
-const load = () => { const mark = homeLoadMark('handle'); return readHandle().then(mark) }
-onMounted(load)
-watch(homeRetryTick, () => { if (homeFirstLoad.handle !== 'ok') load() }) // the home list's Try again
 </script>
 
 <template>

@@ -455,7 +455,7 @@ function onKey(e: KeyboardEvent) {
             <template v-else>
               <UButton color="neutral" variant="outline" size="xl" icon="i-lucide-square-arrow-out-up-right" data-testid="review-answer" @click="answer()">{{ tl('Open the task') }}</UButton>
             </template>
-            <AgentButton :card="card" @opened="open = false" />
+            <AgentButton :card="card" :primary="card.asks?.unread" @opened="open = false" />
           </div>
           <span class="review-actions" data-testid="review-actions"><SpaceMenu :items="more" :title="card.title" :label="tl('More actions')" size="lg" /></span>
         </div>

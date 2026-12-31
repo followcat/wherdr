@@ -546,6 +546,8 @@ describe('startTask', () => {
     const [i] = await store.addIncidents([{ at: Date.now(), machine, label: machine, cause: 'restart', evidence: [], tasks: ['WEB-1'], runs: [worker.id] }])
     await store.saveRun({ ...worker, state: 'ended', endedBy: 'lost' })
     await interruptTask(deps, (await store.task('WEB-1'))!, i!)
+    const call = deps.call
+    deps.call = (async (m: string, p: Record<string, unknown>) => { if (m === 'terminal.get' && p.terminal === worker.terminal) throw new CoreError('not_found', 'no terminal'); return call(m, p) }) as never
     expect((await resumeInterrupted(deps)).resumed).toEqual(['WEB-1'])
     expect(runs[1]!.line).toMatch(new RegExp(`'--resume' '${worker.session}' '--prompt-interactive' 'You were interrupted`))
     expect((await store.runs()).at(-1)!.session).toBe(worker.session)
@@ -675,7 +677,7 @@ describe('reconcileRuns after a restart', () => {
     const t = await startTask(deps, 'WEB-1')
     const install = await store.install()
     const restarted = createPmStore(dir)
-    const list = (terminals: unknown[]) => ({ ...deps, store: restarted, call: async () => ({ terminals }) }) as unknown as PmLaunchDeps
+    const list = (terminals: unknown[]) => ({ ...deps, store: restarted, call: async (m: string) => { if (m === 'terminal.get') throw new CoreError('not_found', 'no terminal'); return { terminals } } }) as unknown as PmLaunchDeps
     await reconcileRuns(list([{ address: 'm/t9', labels: { 'wherdr.install': install, 'wherdr.run': t.run } }]))
     expect((await restarted.runs())[0]).toMatchObject({ id: t.run, terminal: 'm/t9', state: 'running' })
     expect(await restarted.task('WEB-1')).toMatchObject({ state: 'working' })

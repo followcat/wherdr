@@ -14,15 +14,16 @@ import { inMergeQueue, mergeAfterWake, mergeOrder, ordinal, queueOut } from '../
 import { awaitsHolder } from '../../shared/pm/blocked'
 import { MODEL_REFUSED, modelRefusal } from '../../shared/pm/refusal'
 import { caughtUpSettled, onEvent, reviewedCommit, waitsToMerge, type PlannedStep, type StepEvent } from '../../shared/pm/steps'
-import { LABEL, followsPr, hookGuards, isLoginPrompt, refusedModelOf, linkedMerge, linkedPr, prLink, taskPlan, trustKeys, waitOf, type LabelledTerminal, type Run, type Task } from '../../shared/pm/run'
+import { LABEL, followsPr, hookGuards, isLoginPrompt, refusedModelOf, linkedMerge, linkedPr, prLink, taskPlan, trustKeys, waitOf, type LabelledTerminal, type PermissionAsk, type Run, type Task } from '../../shared/pm/run'
 import { taskRun, taskWorker } from '../../shared/pm/attempts'
 import { PATH_SETUP } from './coreCreate'
+import { NOTIFY_SETTLE_MS } from './env'
 import { HerdrError } from './herdr'
 import { CoreError } from './core'
 import { actionShell, takeUpdate } from './pmActions'
 import { actionRunning, prSeen, startAction } from './pmBoard'
 import type { PmStore } from './pmStore'
-import type { Pane } from '../../shared/types'
+import type { Choices, Pane } from '../../shared/types'
 import { prNow, requiredChecks } from '../../shared/pm/board'
 import { exec, runOn, startTask, type PmLaunchDeps, launched } from './pmLaunch'
 import { busyNext, busyQueue, coordinatorStartRefusal, AUTOPILOT_STARTED, UNCONFIRMED } from '../../shared/pm/autopilot'
@@ -46,6 +47,7 @@ import { isPaused, type Project } from '../../shared/pm/project'
 import { noteBack, noteStall } from './pmStall'
 import { asksTrust } from './coreScreen'
 import { askedQuestion } from './pmRead'
+import { promptText, readAsk, rewrapped, samePrompt } from './pmPermission'
 import { OPENCODE_ASK, opencodeAt, opencodePending } from './opencodeApi'
 import { showIds, shownTaskId } from '../../shared/pm/projectKey'
 import { killTerminal } from './pmProcs'
@@ -90,46 +92,118 @@ export async function syncWaits(deps: PmLaunchDeps) {
     if (!term || term.state === 'finished') continue
     if (task.state === 'working' && await refusedModel(deps, task, run!, term)) continue
     const kind = waitOf(term) ?? (trustAsked.has(run!.id) ? 'permission' : undefined)
+    if (kind) await waitBack(store, task)
     // A login prompt, not a permission: one login incident for the machine's account, the task waits for the engine.
+    let screen = ''
     if (kind === 'permission' && (task.state === 'working' || task.waitKind === 'permission')) {
-      const screen = String((await deps.call<{ text?: string }>('terminal.read', { terminal: run!.terminal, lines: 10 }, 3000).catch(() => null))?.text || '')
-      if (isLoginPrompt(`${term.status && typeof term.status === 'object' ? term.status.msg ?? '' : ''}\n${screen}`) && await loginExpired(deps, task, run!)) continue
+      screen = await screenOf(deps, run!)
+      if (isLoginPrompt(`${term.status && typeof term.status === 'object' ? term.status.msg ?? '' : ''}\n${screen.trimEnd().split('\n').slice(-10).join('\n')}`) && await loginExpired(deps, task, run!)) continue
     }
     // What herdr-core says is asked ("approve Bash: npm test"), else the kind.
     const msg = trustAsked.has(run!.id) ? TRUST_WAIT : typeof term.status === 'object' ? term.status?.msg?.trim().slice(0, 300) : undefined
     // A question carries its text, for the board and the coordinator's wake; it ends the mark of a direct reply (Task.replied).
-    // A question waiting from before its whole message was kept: read once more.
-    const asked = kind === 'question' && (task.state === 'working' || (task.waitKind === 'question' && !task.question)) ? await askedQuestion(deps, run!.terminal!) : undefined
+    // One already waiting is read again while its agent rests: another message is its next question, the answer
+    // and the label's change having gone unseen; or the end of the one read while it still worked.
+    const state = typeof term.status === 'string' ? term.status : term.status?.state, atWork = state === 'working'
+    const asked = kind === 'question' && (task.state === 'working' || (task.waitKind === 'question' && (!task.question || !atWork))) ? await askedQuestion(deps, run!.terminal!) : undefined
     // Each change is made on the task as it is now, and only if a stop, an
     // answer or an archive did not change it during the reads above.
     const set = (change: Partial<Task>) => store.updateTask(task.id, x => (sameWait(x, task) ? { ...x, ...change } : null))
-    if (task.state === 'waiting' && task.waitKind === 'question' && kind === 'question' && asked && !task.question) { await set({ question: asked.full, replied: undefined }); continue }
+    const words = asked ? { question: asked.full, questionAt: asked.at, questionAfter: asked.after, questionDraft: atWork ? true as const : undefined, replied: undefined } : {}
+    if (task.state === 'waiting' && task.waitKind === 'question' && kind === 'question') {
+      if (asked && !task.question) await set(words)
+      else if (asked) {
+        const other = asked.full !== task.question || (!!asked.at && !!task.questionAt && asked.at !== task.questionAt)
+        // A draft's other words end the same question, unless its agent was written to in between.
+        const next = task.questionDraft ? asked.after !== task.questionAfter : other || (!!task.questionAfter && asked.after !== task.questionAfter)
+        if (next || other || task.questionDraft) await set({ ...words, waiting: `${WAITS.question}: ${asked.line}`, ...(next ? { waitAt: Date.now() } : {}) })
+      }
+      continue
+    }
     // An OpenCode wherdr started: the id of the permission request shown, for the one-tap answer
     // (pmPermission); another one asked since then, the wait shows that one.
     const api = kind === 'permission' && opencodeLike(run!.program) ? opencodeAt(run!.terminal) : undefined
-    const shown = api ? (await opencodePending(api))?.identity?.slice(OPENCODE_ASK.length) : undefined
-    if (task.state === 'working' && kind) await set({ state: 'waiting', waiting: (kind === 'permission' && msg) || (asked ? `${WAITS.question}: ${asked.line}` : WAITS[kind]), waitKind: kind, waitAsk: shown, question: asked?.full, waitAt: Date.now(), ...(asked ? { replied: undefined } : {}) })
-    else if (task.state === 'waiting' && task.waitKind === 'permission' && shown && shown !== task.waitAsk) await set({ waiting: msg || WAITS.permission, waitAsk: shown })
-    else if (!kind) await clearWait(store, task)
+    const pending = api ? await opencodePending(api) : undefined, shown = pending?.identity?.slice(OPENCODE_ASK.length)
+    // What the screen asks, whole; else what herdr-core says, unless it only says that something is asked.
+    const ask = kind === 'permission' ? askOf(task, screen, run!.program, pending) : undefined
+    const says = trustAsked.has(run!.id) ? TRUST_WAIT : ask?.prompt ? promptText(ask.prompt) : msg && !/^permission prompt$/i.test(msg) ? msg : WAITS.permission
+    if (task.state === 'working' && kind) await set({ state: 'waiting', waiting: kind === 'permission' ? says : (asked ? `${WAITS.question}: ${asked.line}` : WAITS[kind]), waitKind: kind, waitAsk: shown, perm: ask, question: undefined, waitAt: Date.now(), ...words })
+    else if (task.state === 'waiting' && task.waitKind === 'permission' && kind === 'permission' && (screen || shown || !task.perm)) await follow(store, task, { waiting: says, waitAsk: shown ?? task.waitAsk, perm: ask })
+    // No status says nothing of a permission (its machine may be offline): its wait stays, unless its agent reports done.
+    else if (!kind && (task.waitKind !== 'permission' || known(state) || term.labels?.[LABEL.report] === 'done')) await clearWait(store, task)
+  }
+}
+
+const screenOf = async (deps: PmLaunchDeps, run: Run) => String((await deps.call<{ text?: string }>('terminal.read', { terminal: run.terminal, lines: 0 }, 3000).catch(() => null))?.text || '')
+// The request on the agent's screen (`pending`: from OpenCode's own API, which answers it by its id). until: when it ends by itself; under
+// 5 s left, the end already known stays, so that a countdown stuck at 0:00 ends too.
+// A screen that could not be read is unread too: no Allow on what nobody saw.
+function askOf(task: Task, screen: string, program: string, pending?: Choices | null): PermissionAsk {
+  const r = readAsk(screen, program), detail = pending?.detail, prompt = detail?.command || detail?.file ? detail : r.prompt
+  const until = r.left === undefined ? undefined : r.left < 5000 && task.perm?.until ? task.perm.until : Date.now() + r.left
+  return { ...(prompt ? { prompt } : !pending && !asksTrust(screen) ? { unread: true as const } : {}), ...(until ? { until } : {}) }
+}
+// The wait follows what the screen asks now: another request begins a new wait (HOLD.permission counts again).
+async function follow(store: PmStore, task: Task, next: Pick<Task, 'waiting' | 'waitAsk' | 'perm'>) {
+  const was = task.perm, now = next.perm
+  const same = next.waitAsk === task.waitAsk && (now?.prompt || was?.prompt ? rewrapped(now?.prompt, was?.prompt) : next.waiting === task.waiting)
+  const moved = Math.abs((now?.until ?? 0) - (was?.until ?? 0)) > 3000
+  const exact = !now?.prompt || samePrompt(now.prompt, was?.prompt)
+  if (same && exact && !moved && was?.unread === now?.unread && was?.prompt?.reason === now?.prompt?.reason) return
+  await store.updateTask(task.id, x => (sameWait(x, task) ? { ...x, ...next, ...(was && !same ? { waitAt: Date.now() } : {}) } : null))
+}
+// Before the push of what waits: each permission request read again, so that one that took the place of
+// another, or whose countdown began or ended since the engine's pass, counts as it is now.
+export async function followAsks(deps: PmLaunchDeps) {
+  const waits = (await deps.store.tasks()).filter(t => t.state === 'waiting' && t.waitKind === 'permission' && !t.waitAsk && t.waiting !== TRUST_WAIT)
+  if (!waits.length) return
+  const runs = await deps.store.runs()
+  for (const task of waits) {
+    const run = runs.find(r => r.id === task.run)
+    if (!run?.terminal || run.state === 'ended') continue
+    const ask = askOf(task, await screenOf(deps, run), run.program)
+    // A countdown counts even over a command that cannot be read; a screen that says neither changes nothing.
+    if (ask.prompt || ask.until) await follow(deps.store, task, { waiting: ask.prompt ? promptText(ask.prompt) : task.perm?.prompt ? WAITS.permission : task.waiting, waitAsk: undefined, perm: ask })
   }
 }
 
 // The agent's question or permission gone from its terminal: its task works
 // again; the answered question gone, the next one wakes the coordinator again.
 const goneWait = (task: Task): Partial<Task> | undefined =>
-  task.state === 'waiting' && (task.waitKind === 'question' || task.waitKind === 'permission') ? { state: 'working', waiting: undefined, waitKind: undefined, waitAsk: undefined, waitAt: undefined, answered: undefined, question: undefined }
+  task.state === 'waiting' && (task.waitKind === 'question' || task.waitKind === 'permission') ? { state: 'working', waiting: undefined, waitKind: undefined, waitAsk: undefined, perm: undefined, waitAt: undefined, answered: undefined, question: undefined }
     : task.answered && task.state === 'working' ? { answered: undefined } : undefined
-const clearWait = async (store: PmStore, task: Task) => {
-  const change = goneWait(task)
+// A permission is herdr-core's status, which may flicker: its wait ends once gone for the settle, so
+// that it stays the same request. A label's question or an answer given in wherdr ends at once.
+const goneSince = new Map<string, number>()
+const known = (status?: string | null) => !!status && status !== 'unknown'
+const waitKey = (task: Task) => `${task.id}:${task.waitAt ?? 0}`
+const flickers = (task: Task, now: number) => {
+  if (task.state !== 'waiting' || task.waitKind !== 'permission') return false
+  const key = waitKey(task), since = goneSince.get(key)
+  if (since !== undefined && now - since >= NOTIFY_SETTLE_MS) { goneSince.delete(key); return false }
+  if (since === undefined) {
+    if (goneSince.size > 2000) goneSince.clear()
+    goneSince.set(key, now)
+  }
+  return true
+}
+// Its wait is there. Gone for the settle before that: its agent asks again, a new wait even in the same words.
+const waitBack = async (store: PmStore, task: Task, now = Date.now()) => {
+  const key = waitKey(task), since = goneSince.get(key)
+  goneSince.delete(key)
+  if (since !== undefined && now - since >= NOTIFY_SETTLE_MS) await store.updateTask(task.id, x => (sameWait(x, task) && x.waitAt === task.waitAt ? { ...x, waitAt: now } : null))
+}
+const clearWait = async (store: PmStore, task: Task, now = Date.now()) => {
+  const change = flickers(task, now) ? undefined : goneWait(task)
   if (change) await store.updateTask(task.id, x => (sameWait(x, task) ? { ...x, ...change } : null))
 }
 
 // The same clearing from the state the server already polls for the
-// interface (state.ts: every 5 s and on core's events, so at once after an
+// interface (state.ts: every 5 s and on core's events, so soon after an
 // answer, a tell or a restart), without waiting for the engine's pass. Only
 // clears: a wait is set by syncWaits. One pass at a time.
 let clearing = false
-export async function clearGoneWaits(store: PmStore, panes: Pick<Pane, 'coreAddress' | 'wait'>[]) {
+export async function clearGoneWaits(store: PmStore, panes: (Pick<Pane, 'coreAddress' | 'wait'> & { status?: Pane['status'] | null })[], now = Date.now()) {
   if (clearing) return
   clearing = true
   try {
@@ -140,7 +214,9 @@ export async function clearGoneWaits(store: PmStore, panes: Pick<Pane, 'coreAddr
     for (const task of tasks) {
       const run = runs.find(r => r.id === task.run)
       const pane = run?.terminal && run.state !== 'ended' ? panes.find(p => p.coreAddress === run.terminal) : undefined
-      if (pane && !pane.wait) await clearWait(store, task)
+      if (pane?.wait) await waitBack(store, task, now)
+      // No status: whether a permission is over is not known.
+      else if (pane && (task.waitKind !== 'permission' || known(pane.status))) await clearWait(store, task, now)
     }
   } finally { clearing = false }
 }
@@ -574,7 +650,7 @@ async function followTask(deps: PmLaunchDeps, task: Task, projects: Project[], r
   } else if (prLink(task)) {
     // A PR its worker opened, before its merge step (or with none): read for its base only,
     // the branch line's; the one linked, not another PR of the branch. Not found: left as it was.
-    const link = prLink(task), r = await readPr(task, run, sh, now).catch(() => null)
+    const link = prLink(task), r = await readPr(task, run, sh, now, link, 'base').catch(() => null)
     // Unreadable: read again next tick.
     const pr = linkedPr(r?.code === 0 ? readPrInfo(r.out)?.prs ?? [] : [], link)
     if (pr) facts.task = task = await keepPrBase(store, task, pr)
@@ -602,28 +678,31 @@ async function noteLimit(store: PmStore, task: Task, until: number | undefined):
 // to its agent is read each tick, to see the push. at: the tick it was read
 // (a read of this tick serves it, whatever its pace); same: reads in a row
 // that found the PR unchanged (print); group: its project and machine, whose
-// base tips (tips) say when a base moved.
-type Read = { at: number, until: number, mark: string, r: ShellResult, print: string, same: number, group?: string, base?: string }
+// base tips (tips) say when a base moved; quiet: a base read whose newest PR is
+// not the linked one, at a quiet pace whatever that PR does, never a merge step's.
+type Read = { at: number, until: number, mark: string, r: ShellResult, print: string, same: number, group?: string, base?: string, quiet?: boolean }
 const prReads = new Map<string, Read>()
 const tips = new Map<string, string>()
 const markOf = (task: Task, run: Run) => JSON.stringify([task.step, task.log?.at(-1), run.worktree, run.branch])
 const fresh = (last: Read | undefined, task: Task, run: Run, now: number) =>
-  !!last && last.mark === markOf(task, run) && (last.at === now || (now < last.until && !task.step?.agent))
-function keepRead(task: Task, run: Run, r: ShellResult, now: number, group?: string) {
+  !!last && last.mark === markOf(task, run) && (last.at === now || (now < last.until && (last.quiet || !task.step?.agent)))
+function keepRead(task: Task, run: Run, r: ShellResult, now: number, group?: string, baseOf?: string) {
   const info = r.code === 0 ? readPrInfo(r.out) : undefined
   if (!info) return void prReads.delete(task.id)
   const pr = info.prs[0], last = prReads.get(task.id)
   const print = JSON.stringify([info.head, pr?.headRefOid, pr?.mergeStateStatus, pr?.baseRefName, pr?.merged, (pr?.statusCheckRollup ?? []).map(c => [c.name || c.context, c.status, c.conclusion, c.state])])
   const same = last?.print === print ? last.same + 1 : 0
-  const pace = prPace(pr, info.head, Math.random(), { queue: task.queue, queueOut: task.queueOut, same })
-  prReads.set(task.id, { at: now, until: now + pace, mark: markOf(task, run), r, print, same, group: group ?? last?.group, base: pr?.baseRefName })
+  const quiet = !!baseOf && !linkedPr(pr ? [pr] : [], baseOf)
+  const pace = prPace(pr, info.head, Math.random(), { queue: task.queue, queueOut: task.queueOut, same, quiet })
+  prReads.set(task.id, { at: now, until: now + pace, mark: markOf(task, run), r, print, same, group: group ?? last?.group, base: pr?.baseRefName, quiet })
 }
-// link: the PR its worker linked, which its merge step merges (linkedMerge).
-async function readPr(task: Task, run: Run, sh: Seen['sh'], now: number, link?: string) {
+// link: the PR its worker linked, which its merge step merges (linkedMerge);
+// mode base: read for the branch line only.
+async function readPr(task: Task, run: Run, sh: Seen['sh'], now: number, link?: string, mode?: 'base') {
   const last = prReads.get(task.id)
-  if (fresh(last, task, run, now)) return last!.r
-  const r = await sh(SCRIPT.prInfo, [run.worktree, run.branch, ...(link ? [link] : [])])
-  keepRead(task, run, r, now)
+  if (fresh(last, task, run, now) && (mode || !last!.quiet)) return last!.r
+  const r = await sh(SCRIPT.prInfo, [run.worktree, run.branch, ...(link ? [link] : []), ...(mode ? [mode] : [])])
+  keepRead(task, run, r, now, undefined, mode && link)
   return r
 }
 

@@ -289,7 +289,7 @@ function onKeydown(e: KeyboardEvent) {
     if (canQueuePiFollowUp.value) submit({ followUp: true })
     return
   }
-  if (enterSends.value && e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !imeComposing(e) && !text.value.trim()) {
+  if (enterSends.value && e.key === 'Enter' && !e.shiftKey && !imeComposing(e) && !text.value.trim()) {
     // Nothing to send (no Stop, no attachment; UChatPrompt's own submit-on-enter
     // is off then): Enter goes on to a "Your turn" card (useCardKeys on
     // document); onEmptyEnter drops the newline otherwise.
@@ -533,14 +533,13 @@ async function interrupt() {
   interrupting.value = 'running'
   stoppingShell.value = shellRun.value
   // A queued message starts as soon as Escape interrupts the turn: the agent is
-  // then "still working" on that message, which is not a failure. Server-held
-  // follow-ups (Pi) are cleared by Stop instead of starting.
-  const hadQueued = Boolean(props.pane?.queued?.some(q => q.state !== 'held')) || sentWhileWorking.value
+  // then "still working" on that message, which is not a failure. Pi's queued
+  // follow-ups never start: the server gives them back (useOutbox.ts outboxReturned).
+  const hadQueued = Boolean(props.pane?.queued?.some(q => !q.followUp)) || sentWhileWorking.value
   sentWhileWorking.value = false
   try {
-    const r = await api<{ stopped: boolean, outcome?: string, background: number, shell?: boolean, restored?: string, lost?: number, cleared?: { id: string, text: string, pasted?: string[] }[] }>('/api/interrupt', { pane_id: props.paneId, restore: Boolean(props.takeBack) })
-    const cleared = r.cleared?.length ? r.cleared : []
-    const nextStarted = r.outcome === 'still_working' && !r.stopped && !r.shell && hadQueued && !cleared.length
+    const r = await api<{ stopped: boolean, outcome?: string, background: number, shell?: boolean, restored?: string, lost?: number, returned?: number }>('/api/interrupt', { pane_id: props.paneId, restore: Boolean(props.takeBack), device: outboxDevice() })
+    const nextStarted = r.outcome === 'still_working' && !r.stopped && !r.shell && hadQueued
     interrupting.value = r.stopped || nextStarted ? null : 'failed'
     stoppingShell.value = Boolean(r.shell)
     if (nextStarted) { toast(tl('Interrupted, next message started', 'Interrompu, message suivant lancé')); return }
@@ -557,19 +556,7 @@ async function interrupt() {
       const back = tl('Stopped: your message is back in the field', 'Arrêté : ton message est revenu dans le champ')
       if (r.lost) toast(back, true, lostPhotosText(r.lost))
       else toast(back)
-    } else if (cleared.length) {
-      for (const q of cleared) {
-        outboxDrop(props.paneId, q.id)
-        releaseSend(props.paneId, q.text)
-        restoreDraft(draft, q.text, q.pasted ?? [], true)
-      }
-      focusEnd()
-      const n = cleared.length
-      const back = r.stopped
-        ? (n === 1 ? tl('Stopped: your queued follow-up is back in the field') : tl(`Stopped: ${n} queued follow-ups are back in the field`))
-        : (n === 1 ? tl('Your queued follow-up is back in the field') : tl(`${n} queued follow-ups are back in the field`))
-      toast(back)
-    } else if (r.stopped) toast(r.background ? tl(`Agent stopped (${r.background} background task${r.background > 1 ? 's' : ''} stopped)`, `Agent arrêté (${r.background} tâche${r.background > 1 ? 's' : ''} de fond arrêtée${r.background > 1 ? 's' : ''})`) : t('Agent stopped'))
+    } else if (r.stopped && !r.returned) toast(r.background ? tl(`Agent stopped (${r.background} background task${r.background > 1 ? 's' : ''} stopped)`, `Agent arrêté (${r.background} tâche${r.background > 1 ? 's' : ''} de fond arrêtée${r.background > 1 ? 's' : ''})`) : t('Agent stopped'))
   } catch (err) {
     interrupting.value = null
     toast((err as Error).message, true)
@@ -862,7 +849,7 @@ function openPlus() {
   if (p.agent) {
     items.push({ kind: 'separator' })
     if (piBusy.value && viaPrompt(p)) items.push({ label: t('Queue follow-up'), icon: 'i-lucide-list-plus', desc: t('Send after the current turn finishes'), kbds: ['alt', 'enter'], disabled: !canQueuePiFollowUp.value, run: () => submit({ followUp: true }) })
-    items.push({ kind: 'command', cmd: 'esc', desc: t('Interrupt agent'), run: () => (p.agent === 'pi' && p.queued?.some(q => q.state === 'held') ? interrupt() : props.sendKeys(['esc'])) })
+    items.push({ kind: 'command', cmd: 'esc', desc: t('Interrupt agent'), run: () => props.sendKeys(['esc']) })
     if (hasSlashList(p.agent) && !text.value) items.push({ kind: 'command', cmd: '/', desc: t('Browse commands and skills'), run: browseSlash })
     for (const [cmd, desc] of SLASH[p.agent] || []) {
       items.push({ kind: 'command', cmd, desc: t(desc), run: () => runSlash(cmd) })
@@ -1066,7 +1053,7 @@ defineExpose({
         <UChatPromptSubmit
           :status="stopMode ? 'streaming' : 'ready'" :disabled="sendDisabled"
           color="primary" variant="solid" streaming-color="neutral" streaming-variant="solid" streaming-icon="i-herdr-stop" size="sm"
-          class="prompt-send" :class="{ stop: stopMode, pressed: sendPressed }" :aria-label="stopMode && shellRun ? tl('Cancel the command', 'Annuler la commande') : waitingFor ? t('Do not send') : t(stopMode ? 'Stop the agent' : 'Send')"
+          class="prompt-send" :class="{ stop: stopMode, pressed: sendPressed || (stopMode && interrupting === 'running') }" :aria-label="stopMode && shellRun ? tl('Cancel the command', 'Annuler la commande') : waitingFor ? t('Do not send') : t(stopMode ? 'Stop the agent' : 'Send')"
           @mousedown.prevent @click="onSubmitClick" @stop="interrupt"
           @touchstart="sendTap.start" @touchend="sendTap.end" @touchcancel="sendTap.cancel"
         />

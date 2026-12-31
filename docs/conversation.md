@@ -140,12 +140,18 @@ from the pane's: they count only when the wherdr service has them too.
   button for a task instead of telling you to go and find it (`wherdr pm ui action resume|step|open
   <task>`): *Resume WHR-12* for a stopped task, the step's own button (*Merge*, *Approve
   screenshots*) for a step that waits for you, or *Open WHR-12*. The card says who suggests it and
-  sits in the reply (a ```wherdr block of `action <id>` lines). Only your click runs it, through
+  sits in the reply (a ```wherdr block of `action <id>` lines). It says what you decide, read live
+  from the task and never from what the agent wrote: the task's id and title, and what the button
+  does (*Accept: merges the PR into main once it is ready*). You can look first: *Open the task*
+  opens its sheet, and *Screenshots (3)*, when the task has some, opens them as `ui show shots`
+  does; closing either brings you back to the conversation, and neither runs the action. On a phone
+  they are full-width rows above the button. Only your click runs it, through
   the same action as the task sheet, and only if the task still waits the same way: if it moved
-  on since, the card says *This changed since* and runs nothing, with a button to open the task.
+  on since, the card says *This changed since* and runs nothing.
   After the click it shows the outcome (*Merge: done by you · 14:02*, or *approved by you, merges
   once ready* for an approved merge whose PR is not ready yet); a refused step action (a PR in conflict, red
-  checks) keeps the button, with the reason under it, as the task sheet does. The agent can add one only
+  checks) keeps the button, with the reason under it, as the task sheet does. Done or
+  changed, the card keeps the task's title and *Open the task*. The agent can add one only
   in a turn that follows your message, never in an Autopilot wake, and a coordinator only for its
   own project's tasks. A button lasts a day, and a new one for the same task and action replaces
   the older one. An agent's token cannot click (`/api/ui/act` refuses it); without a passkey,
@@ -272,10 +278,16 @@ from the pane's: they count only when the wherdr service has them too.
   wherdr types a wake or another of its own messages into the agent waits for it, then goes;
   while Codex installs or updates itself, a message waits as **Queued · sent when Codex is ready**,
   and comes back into the field if Codex exits instead, see [Codex updates](quotas.md#codex-updates);
-  while Pi works, **Enter** sends right away to steer the turn, whereas **Alt+Enter** (or
-  **Queue follow-up** in **+**) holds the message in wherdr until the turn ends—draining one
-  follow-up per turn—and returns it to the field if you **Stop** the turn, if Pi stops before it
-  arrives, or if delivery cannot be confirmed), attach or paste
+  while Pi works, **Enter** sends right away to steer the turn, and **Alt+Enter** (or
+  **+** › **Queue follow-up**) keeps the message in wherdr as **Queued** until the turn ends, one
+  follow-up per turn (**Queued · sent when Pi is ready** when the turn ended in an error). It is
+  never typed by itself after a **Stop** or an Escape pressed in wherdr's terminal, once Pi exited or
+  another Pi runs there, or after a send that may have reached it: it comes back into the field,
+  pasted text included, on one device (the one that pressed Stop, else the first with wherdr on
+  screen; once a device took it, no other gets it). The server keeps it until a device has it, up to
+  three days, also across its restarts.
+  An Escape pressed in a terminal outside wherdr is not seen: the follow-up then goes once Pi is
+  idle), attach or paste
   photos and the files the agent can read (Claude Code: PDFs, notebooks, text and code of any
   extension; Codex: notebooks, text and code), up to **8 MB per file** (core's `terminal.put`).
   Above the field, every attachment is the same square tile (about 96 px on the phone, 120 px on
@@ -309,7 +321,8 @@ from the pane's: they count only when the wherdr service has them too.
   terminal to this screen) on your first key, text or tap; a failed screen read leaves it open, and a
   screen already handled in Terminal view does not bring it back on return to Conversation. **Stop** (or `Esc`
   in the empty field) interrupts the agent (right after a send the button stays Send for 1.5 s,
-  so a double tap does not stop it) and says what core observed. Stopped before Claude replied,
+  so a double tap does not stop it) and says what core observed. The button shows pressed from the
+  first tap until the answer; more taps meanwhile ask nothing more. Stopped before Claude replied,
   the message comes back into the field: its *Sending…* bubble goes, and sending it again is
   not refused as *Already sent*. A message Claude refuses (usage policy) and puts back into its
   input shows once, as that input's card: *Refused by Claude — put back in its input to edit*,

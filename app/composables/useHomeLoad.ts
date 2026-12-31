@@ -22,23 +22,32 @@ export function homeLoadErrorText() {
 }
 // A section's read ended; a failure after a success changes nothing.
 export function markHomeLoad(section: HomeSection, ok: boolean) {
+  if (!ok) homeSentAt[section] = undefined // no section relies on it, even one loaded before
   if (ok) homeFirstLoad[section] = 'ok'
   else if (homeFirstLoad[section] !== 'ok') homeFirstLoad[section] = 'failed'
 }
 // Taken when a read starts: its failure counts only if no retry came since
 // (a read sent offline that fails after a reconnect sent it again must not
 // show the error while the new one is on its way); a success always counts.
-let homeLoadEpoch = 0
+const homeLoadEpoch: Record<HomeSection, number> = { quotas: 0, alfred: 0, coordinators: 0, handle: 0, agents: 0 }
 export function homeLoadMark(section: HomeSection) {
-  const epoch = homeLoadEpoch
-  return (ok: boolean) => { if (ok || epoch === homeLoadEpoch) markHomeLoad(section, ok) }
+  const epoch = homeLoadEpoch[section]
+  return (ok: boolean) => { if (ok || epoch === homeLoadEpoch[section]) markHomeLoad(section, ok) }
 }
-// Try again: the sections not in yet read again (ReviewCard watches it).
-export const homeRetryTick = ref(0)
-export function resetHomeLoad() {
-  homeLoadEpoch++
-  for (const k of Object.keys(homeFirstLoad) as HomeSection[]) if (homeFirstLoad[k] !== 'ok') homeFirstLoad[k] = 'pending'
+// The sections not in yet, set back to pending: HomeView reads them again.
+// failedOnly: a read still on its way is left to end.
+export function resetHomeLoad(failedOnly = false) {
+  const again = (Object.keys(homeFirstLoad) as HomeSection[]).filter(k => homeFirstLoad[k] === 'failed' || (!failedOnly && homeFirstLoad[k] === 'pending'))
+  for (const k of again) { homeLoadEpoch[k]++; homeFirstLoad[k] = 'pending' }
+  return again
 }
+// HomeView sends the first reads as it opens, before the sections can render
+// (WHR-1014): one that mounts soon after uses that read, on its way or done,
+// instead of sending its own; a failed or older one (the shortest poll) is read again.
+const HOME_READ_FRESH = 15_000
+const homeSentAt: Partial<Record<HomeSection, number>> = {}
+export const noteHomeRead = (section: HomeSection) => { homeSentAt[section] = Date.now() }
+export const homeReadFresh = (section: HomeSection) => Date.now() - (homeSentAt[section] ?? -Infinity) < HOME_READ_FRESH
 // A read still pending then counts as failed (a lost request).
 export const HOME_LOAD_DEADLINE = 10_000
 // Each first read gives up after this: a read lost while the phone slept fails

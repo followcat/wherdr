@@ -10,6 +10,7 @@ import { auth } from './http'
 import { readJsonOrMissing, writeJsonAtomic, writeJsonAtomicSync } from './atomicWrite'
 import { pushConfig } from './pushConfig'
 import { loadSettings } from './settings'
+import type { AlertAbout } from '../../shared/alertAbout'
 import { type Quiet, quietActive, silenced } from '../../shared/quiet'
 import { type PushDelivery, type PushDeviceView, classifyPushError, expiredLongAgo, pushProvider } from '../../shared/pushDelivery'
 
@@ -41,6 +42,7 @@ export interface PushPayload {
   tag: string
   url: string
   badge?: number
+  about?: AlertAbout // the open app closes the notification once this is read or settled
 }
 
 let vapid: { publicKey: string, privateKey: string } | null = null
@@ -161,7 +163,7 @@ export async function dropAllSubs(): Promise<number> {
 // user text, agent or terminal title, link or project name; a tap opens the app.
 export const PRIVATE_PUSH = { title: 'wherdr', body: 'An agent needs you' }
 export const privatePayload = (p: PushPayload): PushPayload =>
-  ({ ...PRIVATE_PUSH, tag: p.tag, url: '/', ...(p.badge === undefined ? {} : { badge: p.badge }) })
+  ({ ...PRIVATE_PUSH, tag: p.tag, url: '/', ...(p.badge === undefined ? {} : { badge: p.badge }), ...(p.about ? { about: p.about } : {}) })
 // The setting last read: an unreadable settings file keeps it.
 let lastPrivate = false
 const privateOn = () => loadSettings().then(s => (lastPrivate = s.privateNotifications === '1'), () => lastPrivate)

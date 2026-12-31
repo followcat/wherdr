@@ -33,7 +33,7 @@ export function blockOf(t: Pick<Task, 'step' | 'stall' | 'stopped' | 'state'>): 
   const err = s.yourTurn?.reason === 'action' ? s.yourTurn.error ?? s.yourTurn.badge : ''
   if (/was interrupted before its result was known/.test(err)) return 'interrupted'
   if (/fast-forward|\(fetch first\)/i.test(err)) return 'push'
-  if (/conflicts with|is behind/i.test(err)) return 'conflict'
+  if (/conflicts with|is behind|conflict (?:in|with) /i.test(err)) return 'conflict'
   if (/checks still failing after/.test(err)) return 'red'
   if (t.stall) return 'stall'
 }
@@ -55,8 +55,10 @@ export const mayTry = (t: Pick<Task, 'step' | 'selfFix'>, b: Block) => (fixOf(t,
 export function escalation(t: Task, now: number): string | undefined {
   const b = blockOf(t), f = b && fixOf(t, b)
   if (!b || !f || f.woke) return
-  const grace = b === 'red' ? 0 : f.tried.length < SELF_FIX_TRIES ? SELF_FIX_IDLE_MS : b === 'stall' ? STALL_GRACE_MS : SELF_FIX_GRACE_MS
+  // A conflict its action sent to the worker as often as it may (steps.ts HAND_BACKS).
+  const sent = b === 'conflict' ? Math.max(0, ...Object.values(t.step?.backs ?? {})) : 0
+  const grace = b === 'red' || sent ? 0 : f.tried.length < SELF_FIX_TRIES ? SELF_FIX_IDLE_MS : b === 'stall' ? STALL_GRACE_MS : SELF_FIX_GRACE_MS
   if (now - f.at < grace) return
-  const tried = f.tried.length ? `the engine tried ${f.tried.join('; ')}, without success` : 'the engine had nothing to try on it'
-  return `${t.id} (${t.title}): stuck: ${BLOCK_TEXT[b]}; ${tried}.`
+  const tried = sent ? `its agent was asked ${sent} times to solve it, without success` : f.tried.length ? `the engine tried ${f.tried.join('; ')}, without success` : 'the engine had nothing to try on it'
+  return `${t.id} (${t.title}): stuck: ${b === 'conflict' && /^land: /.test(t.step?.yourTurn?.error ?? '') ? 'its branch conflicts with the branch it lands on' : BLOCK_TEXT[b]}; ${tried}.`
 }

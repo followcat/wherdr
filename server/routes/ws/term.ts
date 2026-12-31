@@ -7,6 +7,8 @@ import { resumeAtReset } from '../../utils/resumeAtReset'
 
 const sessions = new Map<string, TermSession>()
 const addresses = new Map<string, string>()
+// Escape alone, typed (xterm) or from the key bar.
+const ESCAPE = /"text":"\\u001b"|"keys":\["esc"\]/
 
 export default defineWebSocketHandler({
   upgrade: request => checkUpgrade(request),
@@ -33,6 +35,8 @@ export default defineWebSocketHandler({
     if (raw) sessions.get(peer.id)?.onMessage(raw)
     const address = addresses.get(peer.id)
     if (address && raw?.includes('"terminal.input"')) { userWrote(address); resumeAtReset().cancel(address, 'wrote') }
+    // Escape stops Pi's turn like Stop: its follow-ups are not typed after it (coreHeld.ts).
+    if (address && raw && ESCAPE.test(raw)) heldMessages.stop(address)()
   },
   close(peer, details) {
     unwatchPeer(peer)

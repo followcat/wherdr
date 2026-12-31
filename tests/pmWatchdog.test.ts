@@ -43,6 +43,8 @@ describe('released agents start again', () => {
       env.calls.push([method, p])
       if (method === 'machine.exec') {
         const script = (p.argv as string[])[2]!
+        // m1's own herdr-core, asked there: it has no terminal of that run.
+        if (script.includes('" connect "')) return out(0, '{"result":{"core":{"id":"c1"}}}\n{"result":{"terminals":[]}}')
         if (script.includes('command -v')) return out(0, 'claude')
         if (script.includes('$HOME')) return out(0, '/home/u')
         return out(0, '')
@@ -53,6 +55,7 @@ describe('released agents start again', () => {
         env.live.add(address)
         return { address }
       }
+      if (method === 'machine.list') return { machines: [{ name: 'm1', id: 'c1', state: 'connected' }] }
       if (method === 'terminal.kill') env.live.delete(String(p.terminal))
       if (method === 'terminal.list') return { terminals: [...env.live].map(address => ({ address, labels: env.labels[address] ?? {}, state: 'running', status: { state: 'idle' } })) }
       return { state: env.live.has(String(p.terminal)) ? 'running' : 'finished' }

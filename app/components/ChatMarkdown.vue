@@ -95,6 +95,7 @@ function stop() {
   plan = null
   mountTaskIds()
 }
+const SLOW_FRAME_MS = 34
 function start(at: number) {
   stop()
   if (!el.value) return
@@ -103,8 +104,16 @@ function start(at: number) {
   const speed = props.speed ?? typingSpeed.value
   const duration = typeDuration(p.total, speed)
   const encrypted = props.cipher ?? encryptedActive.value
+  // Each step lays out the whole conversation: where that outlasts a frame (a long one on a
+  // phone), as much time is left free before the next, for the user's taps (WHR-1022).
+  let drawn = 0, cost = 0
   const step = () => {
     if (plan !== p) return
+    const now = performance.now()
+    if (!cost && drawn) cost = now - drawn
+    if (cost > SLOW_FRAME_MS && now - drawn < 2 * cost) { raf = requestAnimationFrame(step); return }
+    drawn = now
+    cost = 0
     // Fixed start time: a recreated component (slice loaded above)
     // resumes where it was.
     const elapsed = Date.now() - at
@@ -406,6 +415,8 @@ onBeforeUnmount(() => {
 .md-body :deep(.svg-block) { background: transparent; }
 .md-body :deep(.wherdr-block .ui-open-card) { margin: 0; }
 .md-body :deep(.wherdr-block) { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: 8px; margin: 8px 0; }
+/* A task's action card has its own row, wide enough for its buttons side by side. */
+.md-body :deep(.action-slot:has(.action-card.for-task)) { grid-column: 1 / -1; max-width: 560px; }
 .md-body :deep(img.svg-preview) {
   display: block; width: 100%; max-width: 100%; max-height: 65dvh;
   object-fit: contain; margin: 0; padding: 12px; border: 0;

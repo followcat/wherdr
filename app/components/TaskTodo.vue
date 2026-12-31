@@ -10,7 +10,8 @@
 // the merge ends, what it waits for said under it; while its checks are red, it is on hold
 // instead, with why (the worker fixes them, or waits to). A step the coordinator holds that
 // waits on the user says what waits, and Ask the coordinator sends it the user's message.
-// A permission request (the folder trust prompt too) has Allow and Deny; work handed to an
+// A permission request (the folder trust prompt too) shows what is asked, whole, with Allow and Deny (no Allow
+// when its screen could not be read), and when it ends by itself (EndsItself); work handed to an
 // ended worker has Start the worker at any step; a task that needs a person has Done, go on
 // (never Ask the agent to fix it: the agent waits for them); a reviewer that never started says so.
 // The button pressed alone shows it sends (loading) until the server answered, the others
@@ -162,7 +163,10 @@ const ASK_LABEL: Record<WaitKind, [string, string]> = { question: ['Its agent as
 
     <template v-else-if="kind === 'ask'">
       <p class="mono-label">{{ tl(...ASK_LABEL[card.asks!.kind]) }}</p>
-      <p class="todo-say task-desc" data-testid="task-badge">{{ card.asks!.text }}</p>
+      <PromptDetailBlock v-if="card.asks!.prompt" :detail="card.asks!.prompt" data-testid="todo-prompt" />
+      <p v-else-if="!card.asks!.unread || /^approve /i.test(card.asks!.text)" class="todo-say task-desc" data-testid="task-badge">{{ card.asks!.text }}</p>
+      <p v-if="card.asks!.unread" class="todo-say" data-testid="todo-unread">{{ tl('What it asks cannot be read here: open the agent to see it and answer.') }}</p>
+      <EndsItself v-if="card.asks!.until !== undefined" :until="card.asks!.until" class="muted" />
       <p v-if="!pane" class="muted">{{ tl('Its agent is not on screen here: open it from its machine.') }}</p>
       <TaskReview :card="card" />
     </template>
@@ -228,7 +232,7 @@ const ASK_LABEL: Record<WaitKind, [string, string]> = { question: ['Its agent as
         <StepButton v-if="card.userLabel && kind !== 'refused' && !stepAbove" :card="card" :busy="busy" :loading="sending('press')" @press="act('press', () => emit('press'))" />
         <UButton v-if="pr && !block" color="neutral" variant="outline" size="xl" icon="i-lucide-square-arrow-out-up-right" :to="pr.url" target="_blank" data-testid="todo-pr">{{ tl('Open the PR') }}</UButton>
         <template v-if="kind === 'ask' && card.asks?.kind === 'permission' && !refused">
-          <UButton color="primary" size="xl" :icon="confirmed === 'allow' ? 'i-lucide-check' : 'i-lucide-shield-check'" :class="{ confirmed: confirmed === 'allow' }" :loading="sending('allow')" :disabled="busy" data-testid="todo-allow" @click="act('allow', () => emit('permission', true))">{{ tl('Allow') }}</UButton>
+          <UButton v-if="!card.asks.unread" color="primary" size="xl" :icon="confirmed === 'allow' ? 'i-lucide-check' : 'i-lucide-shield-check'" :class="{ confirmed: confirmed === 'allow' }" :loading="sending('allow')" :disabled="busy" data-testid="todo-allow" @click="act('allow', () => emit('permission', true))">{{ tl('Allow') }}</UButton>
           <UButton color="neutral" variant="outline" size="xl" :icon="confirmed === 'deny' ? 'i-lucide-check' : 'i-lucide-shield-x'" :class="{ confirmed: confirmed === 'deny' }" :loading="sending('deny')" :disabled="busy" data-testid="todo-deny" @click="act('deny', () => emit('permission', false))">{{ tl('Deny') }}</UButton>
         </template>
         <UButton v-if="card.needsHuman" color="primary" size="xl" :icon="confirmed === 'human' ? 'i-lucide-check' : 'i-lucide-check-check'" :class="{ confirmed: confirmed === 'human' }" :loading="sending('human')" :disabled="busy" data-testid="todo-human-done" @click="act('human', () => emit('human'))">{{ tl('Done, go on') }}</UButton>
@@ -256,6 +260,10 @@ const ASK_LABEL: Record<WaitKind, [string, string]> = { question: ['Its agent as
 <style scoped>
 .todo { display: flex; flex-direction: column; gap: 12px; flex: 1 0 auto; }
 .todo p { margin: 0; }
+/* The sheet scrolls, never the command in it. */
+.todo .prompt-detail { margin: 0; }
+.todo :deep(.prompt-detail-code) { max-height: none; overflow: hidden; }
+.todo :deep(.prompt-detail-code.collapsed) { max-height: calc(6 * 1.5em + 16px); }
 .todo-say { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
 /* Same band as the TL;DR (TaskTldr), in the blocked colour. */
 .todo-block { display: grid; gap: 6px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-left: 2px solid var(--blocked); background: color-mix(in srgb, var(--blocked) 9%, var(--bg)); }
@@ -285,6 +293,7 @@ const ASK_LABEL: Record<WaitKind, [string, string]> = { question: ['Its agent as
    (order), under the step's status and Send back, and at the bottom of a short tab.
    While a field of the sheet is typed in, it hides (below). */
 @media (max-width: 699px) {
+  .todo :deep(.prompt-detail-code.collapsed) { max-height: calc(3 * 1.5em + 16px); }
   .todo-shot img { max-height: 26vh; }
   .todo-actions .task-sheet-actions > * { flex: 1 1 auto; justify-content: center; }
   :global(.hw-sheet > [data-slot="body"]:not(.typing):has(.todo-actions > .todo-buttons:not(:empty))) { padding-bottom: 0; }

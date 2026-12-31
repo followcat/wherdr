@@ -117,5 +117,5 @@ export function addShot(plan: PlannedStep[], state: StepState | undefined, shot:
   else if (list.length >= MAX_SHOTS) return { refused: `Step "${step.id}" has ${MAX_SHOTS} screenshots already` }
   else list = [...list, shot]
   const shotsHead = shot.commit ? { shotsHead: { ...state.shotsHead, [step.id]: shot.commit } } : {}
-  return { state: { ...state, shots: { ...state.shots, [step.id]: list }, ...(earlier ? { earlierShots: earlier } : {}), ...shotsHead, approved: undefined, approvalRound: (state.approvalRound ?? 0) + 1, ...(state.approved ? { lookAgain: { why: 'new screenshots since your approval', at: shot.at } } : {}) } }
+  return { state: { ...state, shots: { ...state.shots, [step.id]: list }, ...(earlier ? { earlierShots: earlier } : {}), ...shotsHead, approved: undefined, landYes: undefined, approvalRound: (state.approvalRound ?? 0) + 1, ...(state.approved || state.landYes ? { lookAgain: { why: 'new screenshots since your approval', at: shot.at } } : {}) } }
 }

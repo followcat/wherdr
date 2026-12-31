@@ -18,9 +18,10 @@ export interface TerminalFacts { state?: string, exit_code?: number | null, sign
 export interface MachineFacts { key: string, label: string, state: string, since?: number | null, why?: string | null, coreStartedAt?: number, live?: number, reach?: Reach }
 // An unended run whose agent is not running: terminal undefined = not found.
 // Not found, still there after all: seen = listed again on a re-read after a
-// short grace, wrote = its conversation file's last write, away = its machine
-// out of reach since then (not back yet).
-export interface GoneAgent { run: Pick<Run, 'id' | 'task' | 'role' | 'program' | 'machine' | 'startedAt'>, terminal?: TerminalFacts, seen?: number, wrote?: number, away?: number }
+// short grace or when asked for, wrote = its conversation file's last write,
+// away = its machine out of reach since then (not back yet), unread = its
+// machine did not answer when asked for this very terminal.
+export interface GoneAgent { run: Pick<Run, 'id' | 'task' | 'role' | 'program' | 'machine' | 'startedAt'>, terminal?: TerminalFacts, seen?: number, wrote?: number, away?: number, unread?: true }
 // The account's limit data at a time: what it says when the account was at its limit, else null.
 export type LimitAt = (program: string, machine: string, at: number) => string | null
 
@@ -33,6 +34,7 @@ export interface Incident {
   evidence: string[] // the facts it used
   tasks: string[]
   runs: string[]
+  back?: string[] // its runs whose agents were there after all (foundAgain): it is closed for them
   told?: number // its Incident wake queued (incidentWake.ts)
   program?: string // login: the account's program
   renewed?: number // login: when the credentials file changed, or the user said they logged in
@@ -79,6 +81,8 @@ export function stillThere(g: GoneAgent, now: number): string | null {
   if (now - g.run.startedAt < STARTING_MS) return `started ${Math.round((now - g.run.startedAt) / 1000)} s ago, not listed yet`
   if (g.wrote && now - g.wrote < WROTE_MS) return `its conversation was written at ${iso(g.wrote)}`
   if (g.away != null && now - g.away < AWAY_LONG_MS) return `its machine is out of reach since ${iso(g.away)}, not back yet`
+  // Not known is not gone, however long its machine stays connected without an answer.
+  if (g.unread && g.away == null) return 'its machine did not answer for it: not known to be gone'
   return null
 }
 
@@ -200,10 +204,10 @@ export function limitText(q: { at: number, limited?: { resetsAt: number | null }
 }
 
 // Open: some task it hit is still on the board, not done, and still on a run the incident took
-// (once started again it has a new run: closed for good, whatever it waits for later).
+// (once started again it has a new run: closed for good, whatever it waits for later), its agent not there after all.
 type TaskState = Pick<Task, 'id' | 'state' | 'step' | 'run'>
 export const isOpen = (i: Incident, tasks: TaskState[]) =>
-  i.tasks.some((id) => { const t = tasks.find(x => x.id === id); return !!t && !t.step?.done && !!t.run && i.runs.includes(t.run) })
+  i.tasks.some((id) => { const t = tasks.find(x => x.id === id); return !!t && !t.step?.done && !!t.run && i.runs.includes(t.run) && !i.back?.includes(t.run) })
 
 // The line a task waits with.
 export const incidentLine = (i: Pick<Incident, 'cause' | 'label'> & { program?: string }) =>
@@ -215,4 +219,4 @@ export const openLogins = (incidents: Incident[], tasks: TaskState[]) =>
 
 // What the coordinator reads.
 export const incidentView = (i: Incident, tasks: TaskState[]) =>
-  ({ id: i.id, at: iso(i.at), machine: i.label, cause: i.cause, why: CAUSE_TEXT[i.cause], evidence: i.evidence, tasks: i.tasks, agents: i.runs, open: isOpen(i, tasks) })
+  ({ id: i.id, at: iso(i.at), machine: i.label, cause: i.cause, why: CAUSE_TEXT[i.cause], evidence: i.evidence, tasks: i.tasks, agents: i.runs, ...(i.back ? { stillThere: i.back } : {}), open: isOpen(i, tasks) })

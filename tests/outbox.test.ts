@@ -371,7 +371,7 @@ describe('outbox: Not confirmed, Already sent, delivered ids', () => {
     expect(prune(failed(), [], T0 + 1000, 0, ['w-b'])).toEqual(failed())
   })
 
-  it('preserves followUp across failure, reload, and retry, and drops cancelledHeld cleanly without phantom Sending bubbles', () => {
+  it('preserves followUp across failure, reload, and retry, and drops a returned message without a phantom Sending bubble', () => {
     const sent = addSending([], 'w-f1', 'follow up', T0, true)
     expect(sent[0]?.followUp).toBe(true)
     const failedFollow = failLocal(sent, 'w-f1', { lost: true })
@@ -380,9 +380,9 @@ describe('outbox: Not confirmed, Already sent, delivered ids', () => {
     expect(saved.boxes.p1?.[0]?.followUp).toBe(true)
     expect(resend(saved.boxes.p1!, 'w-f1')[0]?.followUp).toBe(true)
 
-    // Another device/tab sees Stop clear a held follow-up via cancelledHeld: no phantom Sending bubble and no stale re-adoption.
-    const held: OutboxItem[] = [{ id: 'w-h1', text: 'queued', at: T0, state: 'held' }]
+    // Given back by the server: no phantom Sending bubble, and no guess of this device's own, Pi there or gone.
+    const held: OutboxItem[] = adoptHeld([], [{ id: 'w-h1', text: 'queued', at: T0, state: 'held', followUp: true }])
+    expect(returnHeld(fromSaved({ p1: toSave(held) }).boxes.p1!, []).back).toEqual([])
     expect(prune(held, [], T0 + 500, 0, [], ['w-h1'])).toEqual([])
-    expect(adoptHeld([], [{ id: 'w-h1', text: 'queued', at: T0, state: 'held' }], ['w-h1'])).toEqual([])
   })
 })

@@ -105,7 +105,7 @@ export function useTaskActions(card: () => Card | undefined, changed: (id: strin
     restartReview: () => run(() => api('/api/pm/review-restart', { id: id() })),
     startWorker: () => run(() => api('/api/pm/worker-start', { id: id() })),
     // Allow or Deny an agent's permission request (the folder trust prompt too).
-    permit: (allow: boolean) => run(() => api('/api/pm/permission', { id: id(), allow, asked: card()!.asks?.text ?? '' })),
+    permit: (allow: boolean) => run(() => api('/api/pm/permission', { id: id(), allow, asked: card()!.asks?.text ?? '', prompt: card()!.asks?.prompt })),
     // Done, go on: the person did what the task needed; its agent is told to go on.
     humanDone: () => run(() => api('/api/pm/needs-human-done', { id: id() })),
     askCoordinator: () => run(() => api('/api/pm/ask-coordinator', { id: id() })),

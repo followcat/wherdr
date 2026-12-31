@@ -353,6 +353,26 @@ function claudeScreen(lines: string[], q: number): PromptDetail | null {
   return { tool: title, description, ...body(first.join('\n')) }
 }
 
+// Claude's lines between the request's box and its question: why it asks, and its countdown
+// ("Claude Code will automatically block this request in 0:39, to avoid…"), wrapped or not.
+// Only there: the same words in a command or in the agent's output are never taken for one.
+// text: the screen without these lines (they are no part of a file's diff). left: milliseconds.
+const COUNTDOWN = /⚠?\s*Claude Code will automatically block this request in (\d+(?::\d\d)+), to avoid holding up an unattended session\.?/
+export function claudeNotes(text: string): { text: string, reason?: string, left?: number } {
+  const lines = text.split('\n')
+  const q = lines.findLastIndex(l => /^\s*Do you want\b/.test(l))
+  const from = lines.slice(0, Math.max(0, q)).findLastIndex(l => DASHED.test(l) || RULE.test(l))
+  if (q < 0 || from < 0 || !DASHED.test(lines[from]!)) return { text }
+  const said = lines.slice(from + 1, q).map(l => l.trim()).filter(Boolean).join(' ')
+  const m = COUNTDOWN.exec(said)
+  const reason = said.replace(COUNTDOWN, ' ').replace(/^\s*⚠\s*/, '').replace(/\s+/g, ' ').trim()
+  return {
+    text: [...lines.slice(0, from + 1), ...lines.slice(from + 1, q).map(() => ''), ...lines.slice(q)].join('\n'),
+    ...(reason ? { reason } : {}),
+    ...(m ? { left: m[1]!.split(':').reduce((n, x) => n * 60 + Number(x), 0) * 1000 } : {}),
+  }
+}
+
 // `q`: question line, `top`: first option (screen already rid
 // of any neighbouring panel).
 export function screenDetail(lines: string[], q: number, top: number): PromptDetail | null {

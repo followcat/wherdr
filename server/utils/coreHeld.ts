@@ -16,8 +16,12 @@
 // holder may have typed it, and is gone): its device puts it back for the user to check.
 // An 'unseen' one stays listed while that agent runs, never typed: a device that
 // showed it held, even offline meanwhile, puts it back when it next sees it.
+// Pi's follow-ups never wait for a device to guess: one that will not be typed (Stop,
+// Pi gone or not confirmed to be the same one, a send that may have reached it) becomes
+// a `returned` record, on disk, never typed by itself. The state lists it, one device
+// takes its text (`take`), then its id alone stays, so a late retry of it is refused.
 import fs from 'node:fs'
-import type { Pane, QueuedMessage } from '../../shared/types'
+import type { Pane, QueuedMessage, ReturnedMessage } from '../../shared/types'
 import { writeJsonAtomicSync } from './atomicWrite'
 import { CLIENT_ID } from './delivered'
 
@@ -26,8 +30,11 @@ const heldAgent = (p: Pane) => Boolean(p.agent && HELD_AGENTS.has(p.agent))
 // Bounded grace for consecutive Pi follow-ups when a dispatched message never flips Pi to working
 // (e.g., an instant slash command or a turn too fast to sample between polls).
 export const PI_TURN_GRACE_MS = 5_000
-const CANCELLED_TTL_MS = 10 * 60_000
-const MAX_CANCELLED = 50
+export const RETURNED_TTL_MS = 3 * 24 * 3600_000
+// Ids kept once their text was taken (a text nobody took yet is never cut).
+export const RETURNED_MAX = 100
+// How long a returned text waits for the device that pressed Stop, before any may take it.
+export const RETURNED_LEASE_MS = 30_000
 
 export const readyForHeld = (p: Pane) => {
   if (!heldAgent(p) || p.installing || p.stopped || p.lostToRestart) return false
@@ -50,16 +57,18 @@ export class HeldCancelledError extends Error {
 }
 export const isHeldCancelled = (e: unknown) => e instanceof HeldCancelledError || (e as { code?: string })?.code === 'held_cancelled'
 
-export interface HeldOwner { agent: string, bornAt?: number }
-export interface HeldSendHooks { beforeType: () => void, onPaste: () => void }
-interface PiTurnGate { sentAt: number, stateSeq?: number, since?: number, sawBusy: boolean }
-interface CancelledRecord { id: string, at: number }
+// `pid`: the Pi that was running there (Pane.agentPid); `pane`: the interface's id of its conversation.
+export interface HeldOwner { agent: string, pid?: number, pane?: string }
+export interface HeldSendHooks { beforeType: () => Promise<void>, onPaste: () => void }
+interface PiTurnGate { sentAt: number, stateSeq?: number, sawBusy: boolean }
+export interface ReturnedRecord extends ReturnedMessage { terminal: string, at: number, by?: string, until?: number }
 
-// On disk: the lists by core address, the ids being typed, and the owning agent/pane identity.
+// On disk: the lists by core address, the ids being typed, whose they are, and what was given back.
 export interface HeldSaved {
   held: Record<string, QueuedMessage[]>
   typing: string[]
   owners?: Record<string, HeldOwner>
+  returned?: ReturnedRecord[]
 }
 export interface HeldStore { load: () => HeldSaved | null, save: (s: HeldSaved) => void }
 
@@ -86,82 +95,29 @@ export function heldFile(file: string): HeldStore {
   }
 }
 
-export function createHeld(send: (p: Pane, q: QueuedMessage, hooks?: HeldSendHooks) => Promise<unknown>, now = Date.now, store?: HeldStore) {
+// `identify`: the pid of the agent running there now, read again just before typing.
+export function createHeld(send: (p: Pane, q: QueuedMessage, hooks?: HeldSendHooks) => Promise<unknown>, now = Date.now, store?: HeldStore, identify: (p: Pane) => Promise<number | undefined> = async p => p.agentPid) {
   const held = new Map<string, QueuedMessage[]>() // by core address
   const owners = new Map<string, HeldOwner>() // address → originating agent/pane identity
   const sending = new Map<string, string>() // address → id currently scheduled/typing
   const typingStarted = new Set<string>() // ids whose paste actually started
   const manual = new Set<string>() // ids typed by their holder, not here
-  const gen = new Map<string, number>() // per-address cancellation generation
   const piTurnGate = new Map<string, PiTurnGate>() // prevents back-to-back Pi follow-ups before F1 starts its turn
-  const cancelled = new Map<string, CancelledRecord[]>() // recently Stop-cleared ids, for cross-device sync
+  const stopping = new Map<string, number>() // address → Stops running there
+  const stopped = new Set<string>() // ids being pasted when a Stop ran or Pi went: not tried again
+  const seqs = new Map<string, number | undefined>() // address → last stateSeq seen
+  let returned: ReturnedRecord[] = []
   let seq = 0
 
   const save = () => store?.save({
     held: Object.fromEntries(held),
     typing: [...sending.values(), ...manual],
     owners: Object.fromEntries(owners),
+    ...(returned.length ? { returned } : {}),
   })
   const unsure = (address: string, id: string) => {
     const list = held.get(address)
     if (list) held.set(address, list.map(q => (q.id === id ? { ...q, state: 'failed' as const, reason: 'unseen' as const } : q)))
-  }
-  const pruneCancelled = (address: string): CancelledRecord[] => {
-    const list = cancelled.get(address)
-    if (!list?.length) return []
-    const cutoff = now() - CANCELLED_TTL_MS
-    const fresh = list.filter(c => c.at > cutoff).slice(-MAX_CANCELLED)
-    if (fresh.length) cancelled.set(address, fresh)
-    else cancelled.delete(address)
-    return fresh
-  }
-  const noteCancelled = (address: string, ids: string[]) => {
-    if (!ids.length) return
-    const cur = pruneCancelled(address)
-    const known = new Set(cur.map(c => c.id))
-    const at = now()
-    for (const id of ids) if (!known.has(id)) cur.push({ id, at })
-    cancelled.set(address, cur.slice(-MAX_CANCELLED))
-  }
-  const forgetCancelled = (address: string, ids: string[]) => {
-    const cur = cancelled.get(address)
-    if (!cur?.length || !ids.length) return
-    const drop = new Set(ids)
-    const left = cur.filter(c => !drop.has(c.id))
-    if (left.length) cancelled.set(address, left)
-    else cancelled.delete(address)
-  }
-  const dropAddress = (address: string) => {
-    const list = held.get(address)
-    if (list) for (const q of list) manual.delete(q.id)
-    held.delete(address)
-    owners.delete(address)
-    piTurnGate.delete(address)
-    gen.set(address, (gen.get(address) ?? 0) + 1)
-  }
-  const matchesOwner = (address: string, p: Pane | undefined): p is Pane => {
-    if (!p || !heldAgent(p) || p.stopped || p.lostToRestart) return false
-    const owner = owners.get(address)
-    const expectedAgent = owner?.agent ?? 'codex'
-    if (p.agent !== expectedAgent) return false
-    if (owner?.bornAt !== undefined && p.bornAt !== undefined && p.bornAt !== owner.bornAt) return false
-    return true
-  }
-  const restored = store?.load()
-  for (const [address, list] of Object.entries(restored?.held || {})) {
-    if (!Array.isArray(list) || !list.length) continue
-    held.set(address, list)
-    const owner = restored?.owners?.[address]
-    owners.set(address, owner?.agent ? owner : { agent: 'codex' })
-    let sawRestoredTyping = false
-    for (const id of restored!.typing) {
-      if (list.some(q => q.id === id)) sawRestoredTyping = true
-      unsure(address, id)
-    }
-    // Conservative Pi turn gate after restart when an in-flight message became unseen.
-    if (sawRestoredTyping && owners.get(address)?.agent === 'pi') {
-      piTurnGate.set(address, { sentAt: now(), sawBusy: false })
-    }
   }
   const remove = (address: string, id: string) => {
     const left = (held.get(address) || []).filter(q => q.id !== id)
@@ -171,97 +127,151 @@ export function createHeld(send: (p: Pane, q: QueuedMessage, hooks?: HeldSendHoo
       owners.delete(address)
     }
   }
+  const pruneReturned = () => {
+    const fresh = returned.filter(r => now() - r.at < RETURNED_TTL_MS)
+    const spare = fresh.filter(r => r.text === undefined).slice(0, -RETURNED_MAX)
+    returned = fresh.filter(r => !spare.includes(r))
+  }
+  // Out of the queue for good. `by`: the device whose Stop did it, first to take them.
+  const giveBack = (address: string, items: QueuedMessage[], why: ReturnedMessage['why'], by?: string) => {
+    const pane = owners.get(address)?.pane ?? address
+    for (const q of items) {
+      if (!returned.some(r => r.id === q.id)) {
+        returned.push({ id: q.id, pane, terminal: address, why, text: q.text, ...(q.pasted?.length ? { pasted: q.pasted } : {}), at: now(), ...(by ? { by, until: now() + RETURNED_LEASE_MS } : {}) })
+      }
+      remove(address, q.id)
+    }
+    pruneReturned()
+  }
+  // Not those whose paste started: their send's own outcome decides.
+  const untyped = (address: string) => (held.get(address) || []).filter(q => !typingStarted.has(q.id))
+  const noRetry = (address: string) => { for (const q of held.get(address) || []) if (typingStarted.has(q.id)) stopped.add(q.id) }
+  // The agent they waited for is gone. Returns whether anything changed.
+  const dropAddress = (address: string): boolean => {
+    if (owners.get(address)?.agent === 'pi') {
+      const back = untyped(address)
+      noRetry(address)
+      giveBack(address, back, 'gone')
+      return back.length > 0
+    }
+    for (const q of held.get(address) || []) manual.delete(q.id)
+    held.delete(address)
+    owners.delete(address)
+    return true
+  }
+  const matchesOwner = (address: string, p: Pane | undefined): p is Pane => {
+    if (!p || !heldAgent(p) || p.stopped || p.lostToRestart) return false
+    const owner = owners.get(address)
+    if (p.agent !== (owner?.agent ?? 'codex')) return false
+    return owner?.pid === undefined || p.agentPid === undefined || p.agentPid === owner.pid
+  }
+  const restored = store?.load()
+  if (Array.isArray(restored?.returned)) returned = restored.returned.filter(r => typeof r?.id === 'string' && typeof r.pane === 'string' && typeof r.at === 'number')
+  for (const [address, list] of Object.entries(restored?.held || {})) {
+    if (!Array.isArray(list) || !list.length) continue
+    held.set(address, list)
+    const owner = restored?.owners?.[address]
+    owners.set(address, owner?.agent ? owner : { agent: 'codex' })
+    for (const id of restored!.typing) {
+      const cut = list.find(q => q.id === id)
+      if (cut && owner?.agent === 'pi') {
+        // It may have been typed, its turn not started yet.
+        giveBack(address, [cut], 'unsure')
+        piTurnGate.set(address, { sentAt: now(), sawBusy: false })
+      } else unsure(address, id)
+    }
+  }
 
   const publish = (panes: Pane[]) => {
-    const before = held.size
+    let changed = false
+    for (const p of panes) if (p.coreAddress) seqs.set(p.coreAddress, p.stateSeq)
     for (const [address] of [...held]) {
       const p = panes.find(x => x.coreAddress === address)
-      if (!matchesOwner(address, p)) { dropAddress(address); continue }
+      if (!matchesOwner(address, p)) { changed = dropAddress(address) || changed; continue }
       p.queued = held.get(address)
     }
-    for (const p of panes) {
-      if (!p.coreAddress) continue
-      const c = pruneCancelled(p.coreAddress)
-      if (c.length) p.cancelledHeld = c.map(x => x.id)
-    }
-    if (held.size !== before) save()
+    if (changed) save()
   }
 
   const drain = (panes: Pane[]) => {
-    const before = held.size
-    for (const [address] of [...held]) {
+    for (const [address, list] of [...held]) {
       const p = panes.find(x => x.coreAddress === address)
-      if (!matchesOwner(address, p)) { dropAddress(address); continue }
-      const list = held.get(address)
-      if (!list?.length) continue
-      if (p.agent === 'pi' && piTurnGate.has(address)) {
-        const g = piTurnGate.get(address)!
-        if (p.status === 'working' || p.status === 'blocked') {
-          g.sawBusy = true
-        } else if (readyForHeld(p)) {
-          const seqMoved = p.stateSeq !== undefined && g.stateSeq !== undefined && p.stateSeq !== g.stateSeq
-          const sinceMoved = p.since !== undefined && g.since !== undefined && p.since !== g.since
-          if (g.sawBusy || seqMoved || sinceMoved || now() - g.sentAt >= PI_TURN_GRACE_MS) {
-            piTurnGate.delete(address)
-          }
-        }
+      if (!matchesOwner(address, p)) continue // given back or dropped by the next publish
+      const pi = p.agent === 'pi'
+      const g = piTurnGate.get(address)
+      if (g && (p.status === 'working' || p.status === 'blocked')) g.sawBusy = true
+      else if (g && readyForHeld(p)) {
+        const seqMoved = p.stateSeq !== undefined && g.stateSeq !== undefined && p.stateSeq !== g.stateSeq
+        if (g.sentAt !== Infinity && (g.sawBusy || seqMoved || now() - g.sentAt >= PI_TURN_GRACE_MS)) piTurnGate.delete(address)
       }
       const next = list.find(q => q.state === 'held' && !manual.has(q.id))
-      const gated = p.agent === 'pi' && piTurnGate.has(address)
-      if (next && readyForHeld(p) && !gated && !sending.has(address)) {
-        const startGen = gen.get(address) ?? 0
-        const snapAgent = p.agent
+      if (next && readyForHeld(p) && !piTurnGate.has(address) && !sending.has(address)) {
+        const listed = () => held.get(address)?.some(q => q.id === next.id)
         sending.set(address, next.id)
-        if (snapAgent === 'pi') {
-          piTurnGate.set(address, { sentAt: now(), stateSeq: p.stateSeq, since: p.since, sawBusy: false })
-        }
         save()
         const hooks: HeldSendHooks = {
-          beforeType: () => {
-            if ((gen.get(address) ?? 0) !== startGen || !held.get(address)?.some(q => q.id === next.id)) {
-              throw new HeldCancelledError()
+          beforeType: async () => {
+            if (pi && listed()) {
+              const pid = await identify(p).catch(() => undefined)
+              if (listed() && (pid === undefined || pid !== owners.get(address)?.pid)) giveBack(address, [next], 'gone')
             }
+            if (!listed()) throw new HeldCancelledError()
           },
-          onPaste: () => { typingStarted.add(next.id) },
+          onPaste: () => {
+            typingStarted.add(next.id)
+            // Its grace starts once it is typed, not while it waits behind another writer.
+            if (pi) piTurnGate.set(address, { sentAt: Infinity, stateSeq: seqs.get(address), sawBusy: false })
+          },
         }
+        const typed = () => { const gate = piTurnGate.get(address); if (gate) gate.sentAt = now() }
         void send(p, next, hooks)
           .then(
-            () => {
-              remove(address, next.id)
-              if (snapAgent === 'pi' && piTurnGate.has(address)) {
-                const g = piTurnGate.get(address)!
-                if (!g.sawBusy) g.sentAt = now()
-              }
-            },
+            () => { remove(address, next.id); typed() },
             (e) => {
-              if (isHeldCancelled(e)) {
-                if (snapAgent === 'pi') piTurnGate.delete(address)
-                return
+              if (isHeldCancelled(e)) return
+              if (mayHaveReached(e)) {
+                if (pi) giveBack(address, [next], 'unsure')
+                else unsure(address, next.id)
+                return typed()
               }
-              if (mayHaveReached(e)) unsure(address, next.id)
-              else if (snapAgent === 'pi' && !typingStarted.has(next.id)) piTurnGate.delete(address)
+              piTurnGate.delete(address)
+              if (stopped.has(next.id)) giveBack(address, [next], 'stop')
             },
           )
           .finally(() => {
             typingStarted.delete(next.id)
+            stopped.delete(next.id)
             if (sending.get(address) === next.id) sending.delete(address)
             save()
           })
       }
       p.queued = held.get(address)
     }
-    if (held.size !== before) save()
   }
 
   return {
     list(address: string): QueuedMessage[] {
       return held.get(address) || []
     },
-    cancelledIds(address: string): string[] {
-      return pruneCancelled(address).map(c => c.id)
+    // Given back (its text taken or not): this id is never typed.
+    wasReturned(id: string): boolean {
+      return returned.some(r => r.id === id)
     },
-    wasCancelled(address: string, id: string): boolean {
-      return pruneCancelled(address).some(c => c.id === id)
+    // For the state: `text` until a device has it. A live terminal's conversation goes by its current id.
+    returned(panes: Pane[]): ReturnedMessage[] {
+      pruneReturned()
+      return returned.map(({ id, pane, terminal, why, text, pasted, by, until }) => ({ id, pane: panes.find(p => p.coreAddress === terminal)?.id ?? pane, why, ...(text === undefined ? {} : { text }), ...(pasted ? { pasted } : {}), ...(by && until === undefined ? { by } : {}) }))
+    },
+    // A Stop is running there: a follow-up goes back, even if Pi is idle already.
+    stopping: (address: string) => stopping.has(address),
+    // A device takes a returned text: its own for good, as it may be in its field from then on
+    // (asked again if this answer is lost). It then says it has it (`done`): only the id stays.
+    take(id: string, by: string, done = false): boolean {
+      const r = returned.find(x => x.id === id)
+      if (!r || r.text === undefined || (r.by && r.by !== by && now() < (r.until ?? Infinity))) return false
+      if (done) { delete r.text; delete r.pasted; delete r.by; delete r.until } else { r.by = by; delete r.until }
+      save()
+      return true
     },
     find(id: string, address?: string) {
       if (address !== undefined) {
@@ -287,10 +297,15 @@ export function createHeld(send: (p: Pane, q: QueuedMessage, hooks?: HeldSendHoo
         at: now(),
         state: 'held',
         ...(pasted?.length ? { pasted } : {}),
+        ...(p.agent === 'pi' ? { followUp: true } : {}),
       }
-      held.set(address, [...list, q])
-      if (p.agent) owners.set(address, { agent: p.agent, ...(p.bornAt !== undefined ? { bornAt: p.bornAt } : {}) })
+      // Another Pi than the one the waiting ones are for: those go back, never to it.
+      if (list.length && !matchesOwner(address, p)) dropAddress(address)
+      held.set(address, [...(held.get(address) || []), q])
+      if (p.agent) owners.set(address, { agent: p.agent, ...(p.agent === 'pi' ? { pid: p.agentPid ?? owners.get(address)?.pid, pane: p.id } : {}) })
       if (byHolder) manual.add(q.id)
+      // Sent while a Stop runs: meant for the turn being stopped.
+      if (stopping.has(address)) giveBack(address, [q], 'stop')
       save()
       return q
     },
@@ -302,45 +317,23 @@ export function createHeld(send: (p: Pane, q: QueuedMessage, hooks?: HeldSendHoo
       else if (typed) remove(address, id)
       save()
     },
-    // Clear waiting (not yet pasted, non-manual) held messages for an address and return them
-    // in queue order. Bumps the per-address generation so any worker still waiting in inTurn()
-    // aborts before typing.
-    takeHeld(address: string): QueuedMessage[] {
-      gen.set(address, (gen.get(address) ?? 0) + 1)
-      piTurnGate.delete(address)
-      const list = held.get(address)
-      if (!list?.length) return []
-      const taken: QueuedMessage[] = []
-      const kept: QueuedMessage[] = []
-      for (const q of list) {
-        if (q.state === 'held' && !manual.has(q.id) && !typingStarted.has(q.id)) taken.push(q)
-        else kept.push(q)
+    // A Stop starts: what waits (or waits its turn to be typed) goes back, for the
+    // device `by` first, and so does what arrives until the returned function is called.
+    stop(address: string, by?: string): () => void {
+      stopping.set(address, (stopping.get(address) ?? 0) + 1)
+      const back = owners.get(address)?.agent === 'pi' ? untyped(address) : []
+      noRetry(address)
+      giveBack(address, back, 'stop', by)
+      if (back.length) save()
+      return () => {
+        const left = (stopping.get(address) ?? 1) - 1
+        if (left > 0) stopping.set(address, left)
+        else stopping.delete(address)
       }
-      if (!taken.length) return []
-      if (kept.length) held.set(address, kept)
-      else {
-        held.delete(address)
-        owners.delete(address)
-      }
-      noteCancelled(address, taken.map(q => q.id))
-      save()
-      return taken
-    },
-    // Restore messages taken by `takeHeld` when the interrupt call failed before reaching core.
-    putBack(address: string, items: QueuedMessage[], owner?: HeldOwner) {
-      if (!items.length) return
-      const cur = held.get(address) || []
-      const known = new Set(cur.map(q => q.id))
-      const add = items.filter(q => !known.has(q.id))
-      if (!add.length) return
-      held.set(address, [...add, ...cur])
-      if (owner && !owners.has(address)) owners.set(address, owner)
-      forgetCancelled(address, add.map(q => q.id))
-      save()
     },
     publish,
     drain,
-    // With each new state: publishes held/cancelled records, drops gone/replaced panes, and
+    // With each new state: publishes the held messages, drops gone/replaced panes, and
     // types the oldest waiting message once ready.
     apply(panes: Pane[]) {
       publish(panes)

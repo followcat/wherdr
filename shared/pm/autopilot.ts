@@ -2,7 +2,7 @@
 // limits, stored with the coordinator. Only the user changes it (Settings, the
 // passkey session); the coordinator reads it with `wherdr pm autopilot show`.
 import { byBoardOrder } from './boardOrder'
-import type { Run, Task } from './run'
+import { waitEndsItself, type Run, type Task } from './run'
 import type { PlannedStep } from './steps'
 import { chainState } from './advance'
 import { needsHumanOpen } from './needsHuman'
@@ -153,10 +153,11 @@ export function inHours(hours: Autopilot['hours'], d: Date) {
 
 // Where a task stands for the autopilot.
 // stalled: working, nothing moves (blocked.ts); it still holds its slot.
-// One the engine resumes after an incident (recovery.ts) is working: not stuck, not the user's.
+// One the engine resumes after an incident (recovery.ts) is working: not stuck, not the user's;
+// nor is one whose permission request ends by itself (waitEndsItself).
 export type TaskStatus = 'todo' | 'working' | 'stalled' | 'waiting' | 'ready' | 'done'
 export const taskStatus = (t: Task): TaskStatus =>
-  t.step?.done ? 'done' : recovering(t) ? 'working' : t.state === 'waiting' ? 'waiting' : t.step?.yourTurn ? 'ready' : t.state === 'working' && t.stall ? 'stalled' : t.state
+  t.step?.done ? 'done' : recovering(t) || waitEndsItself(t) ? 'working' : t.state === 'waiting' ? 'waiting' : t.step?.yourTurn ? 'ready' : t.state === 'working' && t.stall ? 'stalled' : t.state
 
 // A working task whose step holds no agent (a PR or merge waiting for checks
 // or the queue, a user step) takes no slot, unless the engine handed its

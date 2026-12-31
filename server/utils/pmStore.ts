@@ -601,6 +601,11 @@ export function createPmStore(dir = path.join(DATA_DIR, 'projects')) {
       const old = (await readJson<{ incidents?: Incident[] }>(files.incidents))?.incidents ?? []
       await writeJson(files.incidents, { v: 1, incidents: old.map(i => (i.id === id ? { ...i, renewed: at } : i)) })
     }),
+    // An agent of it that was there after all, with the fact that shows it.
+    incidentBack: (id: string, run: string, fact: string) => write(async () => {
+      const old = (await readJson<{ incidents?: Incident[] }>(files.incidents))?.incidents ?? []
+      await writeJson(files.incidents, { v: 1, incidents: old.map(i => (i.id === id && !i.back?.includes(run) ? { ...i, back: [...i.back ?? [], run], evidence: [...i.evidence, fact] } : i)) })
+    }),
     // Their Incident wake queued: never again.
     toldIncidents: (ids: string[], at: number) => write(async () => {
       const old = (await readJson<{ incidents?: Incident[] }>(files.incidents))?.incidents ?? []

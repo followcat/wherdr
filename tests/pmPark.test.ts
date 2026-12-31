@@ -2,6 +2,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { CoreError } from '../server/utils/core'
 import { createPmStore } from '../server/utils/pmStore'
 import { reconcileRuns, startTask, type PmLaunchDeps } from '../server/utils/pmLaunch'
 import { advanceTick } from '../server/utils/pmAdvance'
@@ -213,7 +214,7 @@ describe('parking on the server', () => {
     const own = { ...(await store.runs())[0]!, startedAt: past }
     await store.saveRun(own)
     const second = { ...own, id, startedAt: own.startedAt + 1, program: 'codex' as const, session: undefined, terminal: 'm1/t9' }
-    const listed = async (ids: string[]) => ({ ...deps, graceMs: 0, call: async (method: string, p: Record<string, unknown>) => method === 'terminal.list' ? { terminals: await Promise.all(ids.map(async run => ({ address: 'm1/t1', state: 'running', labels: { 'wherdr.install': await store.install(), 'wherdr.run': run } }))), machines: [{ name: 'm1', state: 'connected' }] } : deps.call(method, p) }) as PmLaunchDeps
+    const listed = async (ids: string[]) => ({ ...deps, graceMs: 0, call: async (method: string, p: Record<string, unknown>) => method === 'terminal.get' ? Promise.reject(new CoreError('not_found', 'no terminal')) : method === 'terminal.list' ? { terminals: await Promise.all(ids.map(async run => ({ address: 'm1/t1', state: 'running', labels: { 'wherdr.install': await store.install(), 'wherdr.run': run } }))), machines: [{ name: 'm1', state: 'connected' }] } : deps.call(method, p) }) as PmLaunchDeps
     await store.saveRun(second)
     await reconcileRuns(await listed([own.id]))
     expect((await store.runs()).find(r => r.id === id)).toMatchObject({ state: 'ended', endedBy: 'lost', spare: true })

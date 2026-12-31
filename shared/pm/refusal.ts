@@ -64,7 +64,13 @@ const KNOWN: [RegExp, (m: RegExpMatchArray, told?: Told) => Said][] = [
     short: 'GitHub\'s branch rules refuse the merge',
     long: 'GitHub\'s rules for the target branch refuse the merge for now (a review or a check they require). Press again once they allow it.',
   })],
-  [/conflicts? with (?!its )([\w./-]+)|conflict|cannot be cleanly created/i, (m, told) => {
+  // A landing (git.land) has no PR: "land: conflict with origin/dev in a.ts" (before: "land: conflict in a.ts").
+  [/\bland: conflict (?:with (?:origin\/)?(\S+) )?in /, (m) => {
+    const base = m[1] ?? 'its target branch', short = `The branch conflicts with ${base}`
+    return { short, long: `${short}, and it is not solved yet. Ask the agent to fix it, or try again once it is.` }
+  }],
+  [/\bland: the interface changed since your approval/, () => ({ short: 'The interface changed: look again', long: 'The interface changed since your approval: look at it again, then try again to land the branch.' })],
+  [/conflicts? with (?!its )(?:origin\/)?([\w./-]+)|conflict|cannot be cleanly created/i, (m, told) => {
     const base = m[1] ?? 'its target branch', short = `The PR conflicts with ${base}`
     if (told === 'updating') return { short: `${short}: the agent is updating it`, long: `${short}: the agent is updating it. Press again once it is done.`, waits: true }
     if (told === 'updated') return { short: `The agent brought the PR up to date with ${base}`, long: `The agent brought the PR up to date with ${base}: press again to merge.` }
@@ -107,7 +113,7 @@ export function refusalSaid(text: string, told?: Told): Said {
 // the call, the network, a timeout, the Git host's 5xx or rate limit, a machine
 // offline, or a setting only the user's: the working branch): Try again only. unknown: Try again first, the agent second.
 export type ActionFix = 'code' | 'outside' | 'unknown'
-const CODE_FIX = /conflicts? with|is behind|cannot be cleanly created|check\(s\) failed|checks still failing|refused|rejected\]|fast-forward|\(fetch first\)|since the review|head is not the task's commit|commits the task's worktree never had/i
+const CODE_FIX = /conflicts? (?:with|in) |is behind|cannot be cleanly created|check\(s\) failed|checks still failing|refused|rejected\]|fast-forward|\(fetch first\)|since the review|head is not the task's commit|commits the task's worktree never had/i
 const OUTSIDE_FIX = /herdr-core|unreachable|offline|machine_unknown|timed out|did not respond|interrupted|(?:HTTP|status|error)[ :]*5\d\d\b|bad gateway|service unavailable|could not resolve host|connection (reset|refused|timed out|closed)|remote end hung up|RPC failed|early EOF|rate limit|unreadable PR details|working branch in Settings|looking for beginning of value|end of JSON input/i
 export function actionFix(error: string | undefined): ActionFix {
   if (!error) return 'unknown'

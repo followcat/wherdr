@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { AGENT_MESSAGE } from '../shared/agentMessage'
 import { nextMove, redCiText, redOutTurn, type MechFacts, type PrState } from '../shared/pm/mechanic'
 import { combineGuards } from '../shared/pm/guards'
 import { caughtUpSettled, GOES_ON_MAX, MERGE_WAIT, onEvent, SETTLE_MS, type PlannedStep, type StepState } from '../shared/pm/steps'
@@ -364,7 +365,24 @@ describe('what a task waits for', () => {
       // The state polled for the interface clears it, without the engine's pass: not while the pane still waits, nor for another pane.
       await clearGoneWaits(store, [{ coreAddress: 'host/t3', wait: 'permission' }, { coreAddress: 'host/t9' }])
       expect((await store.task(t.id))!.state).toBe('waiting')
-      await clearGoneWaits(store, [{ coreAddress: 'host/t3' }])
+      // Gone for less than the settle, then back: the same wait goes on. Gone for longer: it ends.
+      const { waitAt } = (await store.task(t.id))!, now = Date.now()
+      const look = (ms: number, wait?: 'permission', status: 'working' | 'unknown' = 'working') => clearGoneWaits(store, [{ coreAddress: 'host/t3', wait, status }], now + ms)
+      await look(0)
+      await look(1000, 'permission')
+      // Connected, its agent's status unknown: not known to be over.
+      await look(-90_000, undefined, 'unknown')
+      await look(-80_000, undefined, 'unknown')
+      expect(await store.task(t.id)).toMatchObject({ state: 'waiting', waitAt })
+      await look(-10_000)
+      expect(await store.task(t.id)).toMatchObject({ state: 'waiting', waitAt })
+      // No status (its machine offline): not known to be over, however long.
+      const live = term
+      term = { address: 'host/t3', status: null }
+      await syncWaits(deps)
+      expect((await store.task(t.id))!.state).toBe('waiting')
+      term = live
+      await look(0)
       const cleared = (await store.task(t.id))!
       expect([cleared.state, cleared.waitKind, cleared.waitAt]).toEqual(['working', undefined, undefined])
       term = { address: 'host/t3', status: { state: 'working' } }
@@ -391,6 +409,75 @@ describe('what a task waits for', () => {
       expect(kept).toMatchObject({ state: 'waiting', stopped: { by: 'the user' } })
       expect(kept.question).toBeUndefined()
     } finally { await fs.rm(dir, { recursive: true, force: true }) }
+  })
+
+  it('a request answered and asked again between two looks is a new wait; a flicker or a message still being written is not', async () => {
+    const fs = await import('node:fs/promises'), os = await import('node:os'), path = await import('node:path')
+    const { createPmStore } = await import('../server/utils/pmStore')
+    const { clearGoneWaits, syncWaits } = await import('../server/utils/pmMechanic')
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pm-mech-'))
+    vi.useFakeTimers({ toFake: ['Date'], now: 1_800_000_000_000 })
+    try {
+      const store = createPmStore(dir)
+      await store.setEnabled(true)
+      await fs.writeFile(store.files.projects, JSON.stringify({ v: 1, projects: [{ key: 'CO', name: 'CO', machine: '', path: '/src', addedAt: 1 }] }))
+      const t = await store.addTask({ project: 'CO', title: 'Fix', type: 'feature' })
+      await store.saveRun({ id: 'r1', task: t.id, role: 'worker', program: 'claude', model: 'opus', machine: '', worktree: '/w', branch: 'b', instructions: '', terminal: 'host/t3', attempt: 1, state: 'running', startedAt: 1 })
+      await store.saveTask({ ...t, state: 'working', run: 'r1' })
+      let term: Record<string, unknown> = {}, said = { text: '', ts: '' }, told: object[] = [{ role: 'user', text: 'Fix it', ts: '0' }]
+      const deps = { store, call: async () => ({ terminals: [term] }), panes: () => [{ id: 'p', coreAddress: 'host/t3' }], chat: async () => [...told, { role: 'assistant', ...said }] } as unknown as Parameters<typeof syncWaits>[0]
+      const task = async () => (await store.task(t.id))!, pass = (ms: number) => vi.setSystemTime(Date.now() + ms)
+      const ask = async (text: string, ts: string, state = 'idle') => {
+        pass(60_000)
+        said = { text, ts }
+        term = { address: 'host/t3', labels: { 'wherdr.report': 'blocked:question' }, status: { state } }
+        await syncWaits(deps)
+        return (await task()).waitAt
+      }
+      const first = await ask('Let me', '1', 'working')
+      expect(await ask('Which port?', '2')).toBe(first) // the message it was writing
+      expect((await task()).question).toBe('Which port?')
+      expect(await ask('Which port?', '2')).toBe(first)
+      const second = await ask('Which host?', '3')
+      expect(second).toBeGreaterThan(first!)
+      expect(await task()).toMatchObject({ question: 'Which host?', waiting: 'The agent asks a question: Which host?' })
+      expect(await ask('Which host?', '4')).toBeGreaterThan(second!) // the same words, another message
+      // Read while its agent still worked, then answered and followed by the next question, both unseen.
+      const long = 'x'.repeat(300), user = { role: 'user', text: 'yes', ts: null }
+      for (const [before, answer] of [
+        [{ ...user, ts: '0' }, { ...user, ts: '5' }],
+        [{ ...user, ref: '1:0' }, { ...user, ref: '3:0' }], // the same words, no time
+        [{ ...user, text: `${long}a` }, { ...user, text: `${long}b` }],
+        [user, user],
+        [user, { ...user, role: 'notice', name: AGENT_MESSAGE }], // answered with hc send
+      ] as const) {
+        told = [before]
+        await store.saveTask({ ...(await task()), state: 'working', waitKind: undefined, question: undefined })
+        const draft = await ask('Which user?', '6', 'working')
+        expect(await ask('Which user? alice or bob', '6')).toBe(draft)
+        await store.saveTask({ ...(await task()), questionDraft: true })
+        told = [before, answer]
+        expect(await ask('Which group?', '7')).toBeGreaterThan(draft!)
+        expect(await task()).toMatchObject({ question: 'Which group?', waiting: 'The agent asks a question: Which group?' })
+        // The same question, answered in the same words, in a conversation with no times.
+        const last = (await task()).waitAt!
+        told = [before, answer, { ...answer, ref: '9:0', ts: null }]
+        expect(await ask('Which group?', '')).toBeGreaterThan(last)
+      }
+
+      // The same command again after more than the settle at work, seen by one look only.
+      await store.saveTask({ ...(await task()), state: 'waiting', waitKind: 'permission', waiting: 'Run it?', waitAt: Date.now(), question: undefined })
+      const at = (await task()).waitAt!
+      const look = (wait?: 'permission') => clearGoneWaits(store, [{ coreAddress: 'host/t3', wait, status: wait ? 'blocked' : 'working' }])
+      await look()
+      pass(1000)
+      await look('permission')
+      expect((await task()).waitAt).toBe(at)
+      await look()
+      pass(4500)
+      await look('permission')
+      expect(await task()).toMatchObject({ state: 'waiting', waitAt: at + 5500 })
+    } finally { vi.useRealTimers(); await fs.rm(dir, { recursive: true, force: true }) }
   })
 
   it('syncWaits keeps the OpenCode permission request the wait shows, and follows a newer one', async () => {

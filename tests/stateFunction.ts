@@ -11,6 +11,6 @@ export function sourceFunction(source: string, name: string): string {
 }
 
 export function bindFunction(source: string, name: string, bindings: Record<string, unknown>) {
-  const js = ts.transpileModule(sourceFunction(source, name), { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText
+  const js = ts.transpileModule(sourceFunction(source, name).replace(/^export /, ''), { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText
   return new Function(...Object.keys(bindings), `${js}\nreturn ${name}`)(...Object.values(bindings))
 }

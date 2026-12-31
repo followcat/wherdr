@@ -19,7 +19,7 @@ import { taskWorker } from '../../shared/pm/attempts'
 import { machineOn } from './coreCreate'
 import { HerdrError } from './herdr'
 import { hearsWakes } from './pmCoordinatorRest'
-import { limitOf, readAccounts, type IncidentDeps } from './pmIncidents'
+import { askRun, limitOf, readAccounts, type CoreTerminal, type IncidentDeps } from './pmIncidents'
 import { exec, startTask, type PmLaunchDeps } from './pmLaunch'
 import { killTerminal } from './pmProcs'
 import { keptSession, lostNote } from './pmSession'
@@ -27,6 +27,7 @@ import { paceOf, placeFor } from './pmPlace'
 import { forgetMemory } from './pmMemory'
 import { keptHolds, resumedByCore, type KeptTerminal } from '../../shared/pm/programResume'
 import { LABEL } from '../../shared/pm/run'
+import { programRuns } from '../../shared/coreInventory'
 import { load } from './pmStop'
 
 // The task's agent gone with this incident: it waits for the engine's resume,
@@ -35,6 +36,38 @@ export async function interruptTask(deps: PmLaunchDeps, task: Task, i: Incident,
   const r = interrupted(task, i, now)
   if (!r.escalate) return deps.store.saveTask(r.task)
   return deps.store.logTask(r.task, 'engine', `not resumed again: the same cause right after a resume; the coordinators are told in incident ${i.id}'s wake`)
+}
+
+// Agents an incident found missing that are live, listed or by their machine's own answer (askRun): they never stopped. It says so and
+// closes for them (isOpen); a worker's task it interrupted goes on with its agent, none started. Only
+// causes that never saw the agent end: a kept terminal herdr-core brings back is resumeInterrupted's.
+const NOT_SEEN_ENDED = ['unknown', 'offline', 'unreachable']
+export async function foundAgain(deps: PmLaunchDeps, terminals: CoreTerminal[], now = Date.now()) {
+  const { store } = deps, runs = await store.runs(), silent = new Set<string>() // machines that did not answer this pass
+  for (const i of await store.incidents()) {
+    if (!NOT_SEEN_ENDED.includes(i.cause)) continue
+    for (const run of runs.filter(r => i.runs.includes(r.id) && !i.back?.includes(r.id))) {
+      const task = await store.task(run.task), r = task?.recovery
+      if (!task) continue
+      // Interrupted, still waiting for it: taken back. Ended any other way (another agent has the task): left as it is.
+      const mine = r?.run === run.id && r.incident === i.id && task.run === run.id && task.state === 'waiting' && !task.stopped
+      if (run.state === 'ended' && !(run.endedBy === 'lost' && mine)) continue
+      let x = terminals.find(t => t.labels?.[LABEL.run] === run.id)
+      if (!x && !silent.has(run.machine)) {
+        const asked = await askRun(deps, run)
+        if (asked.is === 'unread') silent.add(run.machine)
+        x = asked.terminal
+      }
+      if (!x || !programRuns(x) || (run.state === 'ended' && keptHolds(run, x) !== 'agent')) continue
+      const fact = `${run.task} ${run.role}: still there after all, its terminal is live at ${new Date(now).toISOString()}`
+      if (run.state === 'ended') {
+        await store.saveRun({ ...run, terminal: x.address, state: 'running', endedBy: undefined })
+        await store.saveTask({ ...task, state: 'working', waiting: undefined, held: undefined, recovery: undefined })
+      }
+      await store.incidentBack(i.id, run.id, fact)
+      await store.logTask((await store.task(run.task))!, 'engine', `incident ${i.id} closed: its ${run.role} was there all along, not started again`)
+    }
+  }
 }
 
 // Programs whose credentials file wherdr knows (CREDENTIALS below): only their
@@ -142,7 +175,12 @@ export async function resumeInterrupted(deps: IncidentDeps, now = Date.now()) {
     // herdr-core resumed the worker itself (a kept terminal, OSC 7577): its terminal
     // is live again, the engine takes it back and starts no second one. Not a login:
     // that agent never left its terminal.
-    const kept = worker && r.run === worker.id && worker.state === 'ended' && r.cause !== 'login' ? resumedByCore(worker, live ??= await liveTerminals(deps), install ??= await store.install()) : undefined
+    const listed = worker && r.run === worker.id && worker.state === 'ended' && r.cause !== 'login' ? resumedByCore(worker, live ??= await liveTerminals(deps), install ??= await store.install()) : undefined
+    // Taken for lost and not listed: asked for once more before another starts. No answer: asked again the next tick.
+    const taken = !listed && r.cause !== 'login' ? runs.find(x => x.id === r.run) : undefined
+    const asked = taken && (taken.state !== 'ended' || taken.endedBy === 'lost') ? await askRun(deps, taken) : undefined
+    if (asked && asked.is !== 'gone' && (asked.is === 'unread' || taken !== worker || taken?.state !== 'ended')) { busy.add(r.incident); continue }
+    const kept = listed ?? (asked?.is === 'there' ? asked.terminal : undefined)
     const holds = kept && worker ? keptHolds(worker, kept, now - (keptSince.get(worker.id) ?? now)) : undefined
     // Not respawned yet: a start now would make a second worker beside the one it resumes.
     if (holds === 'wait') { keptSince.set(worker!.id, keptSince.get(worker!.id) ?? now); busy.add(r.incident); continue }

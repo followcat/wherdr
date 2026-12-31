@@ -2,6 +2,7 @@
 // their sidebar row, conversation header and search result name the task.
 import { labelKey, type TaskAgent } from '#shared/pm/taskAgents'
 import type { Pane } from '#shared/types'
+import { saveHomeSection } from '~/utils/offlineCache'
 import { taskAgentTitle } from '~/utils/taskAgentRow'
 
 export const taskAgents = ref<Record<string, TaskAgent>>({})
@@ -12,6 +13,7 @@ export function loadTaskAgents() {
   return homeRead<Record<string, TaskAgent>>('agents', '/api/pm/agents', (v) => {
     const next = v && typeof v === 'object' && !Array.isArray(v) ? v : {}
     if (JSON.stringify(next) !== JSON.stringify(taskAgents.value)) taskAgents.value = next
+    saveHomeSection('agents', next)
   })
     .finally(() => { taskAgentsNow.value = Date.now() })
 }

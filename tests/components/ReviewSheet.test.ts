@@ -658,6 +658,50 @@ it('answers a permission, a person\'s ask and an ended worker in place, and says
   w.unmount()
 })
 
+// WHR-1030: a permission says what it asks; one that cannot be read has no Allow, Open the agent first; one
+// its agent refuses by itself is not listed.
+it('shows what a permission asks, a long command folded, and no Allow on one it cannot read', async () => {
+  const ask = (id: string, over: Partial<NonNullable<Card['asks']>>) => card(id, 'home', { holder: 'worker', userLabel: undefined, yourTurn: 'asks', asks: { kind: 'permission', text: 'The agent asks for a permission', ...over }, state: { at: 0, started: true, proofs: {}, rounds: {} } })
+  const long = Array.from({ length: 12 }, (_, i) => `rm -rf "$SCRATCH/run-${i}"`).join('\n')
+  const bash = (command: string, reason?: string) => ({ prompt: { tool: 'Bash command', command, reason } })
+  cards = [
+    ask('HO-C', { ...bash('ls /etc'), until: Date.now() + 39_000 }), ask('HO-1', bash('npm test')),
+    ask('HO-2', bash(long, 'Dangerous rm operation')), ask('HO-3', { unread: true }), ask('HO-4', { ...bash('ls /usr'), until: Date.now() - 60_000 }),
+  ]
+  const { default: AgentButton } = await import('~/components/AgentButton.vue')
+  reviewOpen.value = true
+  const w = await mountSuspended(Home)
+  await expect.poll(shown).toBe('HO-1')
+  expect(progress()).toBe('1 of 4')
+  expect([q('todo-prompt')?.querySelector('pre')?.textContent, !!q('todo-allow'), q('todo-prompt')?.querySelector('.prompt-detail-more')]).toEqual(['npm test', true, null])
+  q('review-next')!.click()
+  await expect.poll(shown).toBe('HO-2')
+  const code = () => q('todo-prompt')!.querySelector('pre')!
+  expect([code().classList.contains('collapsed'), q('prompt-reason')?.textContent]).toEqual([true, 'Dangerous rm operation'])
+  q('todo-prompt')!.querySelector<HTMLElement>('.prompt-detail-more')!.click()
+  await expect.poll(() => code().classList.contains('collapsed')).toBe(false)
+  q('review-next')!.click()
+  await expect.poll(shown).toBe('HO-3')
+  expect([q('todo-unread')?.textContent, q('todo-allow'), !!q('todo-deny'), w.findComponent(AgentButton).props('primary')]).toEqual(['What it asks cannot be read here: open the agent to see it and answer.', null, true, true])
+  // Its countdown over and still there: listed as any other.
+  q('review-next')!.click()
+  await expect.poll(shown).toBe('HO-4')
+  expect([!!q('todo-allow'), q('ends-itself')]).toEqual([true, null])
+  w.unmount()
+})
+
+it('folds a command of one line that wraps over many rows', async () => {
+  const { default: PromptDetailBlock } = await import('~/components/PromptDetailBlock.vue')
+  const height = vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(16 + 12 * 19)
+  const w = await mountSuspended(PromptDetailBlock, { props: { detail: { tool: 'Bash command', command: 'x'.repeat(500) } } })
+  await expect.poll(() => w.find('pre').classes()).toContain('collapsed')
+  expect(w.find('.prompt-detail-more').text()).toBe('Show all')
+  await w.find('.prompt-detail-more').trigger('click')
+  expect(w.find('pre').classes()).not.toContain('collapsed')
+  height.mockRestore()
+  w.unmount()
+})
+
 // WHR-911: an answer landing late, or failing, belongs to the task it was sent on, never to the one shown now.
 const held = () => { let release!: () => void; const p = new Promise<void>((r) => { release = r }); return { p, release } }
 const typeIn = (testid: string, text: string) => {

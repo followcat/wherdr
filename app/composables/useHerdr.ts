@@ -9,7 +9,7 @@ import { isAppLink } from '#shared/appLinks'
 import type { UiOpenEvent } from '#shared/uiOpen'
 import { parseShowLine, type UiShowEvent } from '#shared/uiShow'
 import { createDocEventHub } from '~/utils/pluginHost'
-import { clearOffline, readHome, saveHome, type SavedHome } from '~/utils/offlineCache'
+import { clearOffline, readHome, readHomeSections, saveHome, type SavedHome, type SavedSections } from '~/utils/offlineCache'
 import { coreRouteAllowed } from '#shared/coreRoutes'
 import { leaseFromStatus, mayReadOffline, readOfflineAccess, setOfflineAccess, type OfflineAccess } from '~/utils/offlineAccess'
 import { activeTerminalRenderer, parseTerminalRenderer } from '~/utils/terminalRenderer'
@@ -63,6 +63,9 @@ const applySessionState = () => { herdrState.value = stateForSession(fullState, 
 watch(sessionTabPick, applySessionState)
 export const eventsOpen = ref(false)
 export const netDown = ref(false)
+// Home's sections as this device kept them, null until read and once locked. HomeView
+// shows them (useHomeSaved); set before the home state, so both land in one paint.
+export const savedHome = shallowRef<{ sections: SavedSections | null, quotas: Quotas | null } | null>(null)
 export const cachedAt = ref<number | null>(null)
 // Just opened, or back in the foreground, and no live state yet: the last known
 // state shows with a quiet "Connecting…" (ConnectingTag). It ends with the live
@@ -688,6 +691,7 @@ function proved() {
   setNetDown(false)
   restartUntil = until
   cachedAt.value = null
+  sendViewing()
 }
 export function reconnectEvents() {
   eventProbe.cancel()
@@ -701,6 +705,9 @@ export function reconnectEvents() {
   connectEvents()
 }
 
+// Sockets tried since the app opened or locked.
+let evTries = 0
+export const linkFirstTry = () => evTries === 1
 export function connectEvents() {
   clearTimeout(evTimer)
   if (locked.value) return
@@ -708,6 +715,7 @@ export function connectEvents() {
   clearTimeout(evHandshake)
   clearTimeout(evFirst)
   eventProbe.cancel()
+  evTries++
   const ws = new WebSocket(`${wsBase()}/ws/events`)
   evWs = ws
   evFed = evOld = false
@@ -769,6 +777,7 @@ export function connectEvents() {
       // Its very first answer, before it read anything, is no state either.
       const state = got.ready === false && !got.ok ? null : settleState(lastStateAt ? fullState : null, got, Date.now() < settleUntil)
       if (!state) { if (got.ready === false) noteRestart(); return }
+      const first = !evFed
       evFed = true
       if (!evOld) setNetDown(false)
       fullState = state
@@ -777,6 +786,7 @@ export function connectEvents() {
       lastStateAt = Date.now()
       cachedAt.value = null
       if (state.ok && mayReadOffline(readOfflineAccess())) saveHome(fullState)
+      if (first) sendViewing()
     }
     catch { /* message illisible */ }
   }
@@ -811,11 +821,21 @@ export function noteNotificationActivity() {
   notificationActivityAt = Date.now()
   if (!notificationLastVisible || notificationActivityAt - notificationLastSentAt >= 1000) sendViewing()
 }
+// What a page back from the background still shows may be older than its notifications.
+const liveState = () => evWs?.readyState === 1 && evFed && !evOld && !away && !connecting.value && !netDown.value
+// The conversation being read: its agent is in the last state as sent (evRaw, not one kept
+// on screen meanwhile), on a machine that answers.
+const reading = () => {
+  const p = notificationLastVisible && liveState() && evRaw?.ok ? evRaw.panes.find(p => p.id === curPane.value) : undefined
+  return p && !paneStale(p) ? p.id : null
+}
 export function sendViewing() {
   notificationLastSentAt = Date.now()
   const visible = pageVisible.value && document.hasFocus() && Date.now() - notificationActivityAt < 120_000
   notificationLastVisible = visible
-  if (evWs && evWs.readyState === 1) evWs.send(JSON.stringify({ type: 'viewing', pane: curPane.value, visible, shown: pageVisible.value, device: desk.value ? 'computer' : 'phone', idle: Date.now() - notificationActivityAt }))
+  if (!evWs || evWs.readyState !== 1) return
+  evWs.send(JSON.stringify({ type: 'viewing', pane: curPane.value, visible, shown: pageVisible.value, device: desk.value ? 'computer' : 'phone', idle: Date.now() - notificationActivityAt }))
+  if (liveState()) void closeAlerts(reading)
 }
 watch(curPane, sendViewing)
 // A link, notification or search result opens a pane wherever it lives: its
@@ -887,6 +907,7 @@ export function showLock() {
   setOfflineAccess(null)
   clearOffline()
   forgetBoard()
+  savedHome.value = null
   paneReuse.clear()
   // Nothing must talk to the server any more until it is unlocked.
   eventProbe.cancel()
@@ -903,6 +924,7 @@ export function showLock() {
   clearTimeout(evTimer)
   setNetDown(false)
   booted = false
+  evTries = 0
 }
 
 // App opening or back in the foreground: a server that accepts the connection
@@ -922,9 +944,12 @@ export async function start({ resume = false } = {}) {
   // as it is read when this device's lease allows it (the rule of offline
   // reading): no empty frame on reload while the answer comes. A server that
   // says the session is locked hides it again (showLock).
-  const early = mayReadOffline(access) ? readHome() : null
-  early?.then((saved) => {
-    if (saved && !locked.value && !eventsOpen.value && !herdrState.value.ok) showSaved(saved)
+  const early = mayReadOffline(access) ? readSaved() : null
+  early?.then(([saved, sections]) => {
+    if (locked.value) return
+    // Also when the live state came first: it needs no skeletons either.
+    savedHome.value = { sections, quotas: saved?.quotas ?? null }
+    if (saved && !eventsOpen.value && !herdrState.value.ok) showSaved(saved)
   })
   try {
     const st = await api<AuthStatus>(resume ? '/api/auth/status?resume=1' : '/api/auth/status', undefined,
@@ -940,11 +965,14 @@ export async function start({ resume = false } = {}) {
     if (access?.enabled && !mayReadOffline(access) && !eventsOpen.value) return showLock()
   }
   if (mayReadOffline(access)) {
-    const saved = await (early || readHome())
+    const [saved, sections] = await (early || readSaved())
+    if (!early) savedHome.value = { sections, quotas: saved?.quotas ?? null }
     if (saved && !eventsOpen.value) showSaved(saved)
   }
   boot()
 }
+// The home state and Home's sections, read together: Home paints both at once.
+const readSaved = () => Promise.all([readHome(), readHomeSections()])
 function showSaved(saved: SavedHome) {
   fullState = saved.state
   allSessionsState.value = fullState

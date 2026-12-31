@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { afterEach, beforeEach, expect, it } from 'vitest'
+import { CoreError } from '../server/utils/core'
 import { createPmStore } from '../server/utils/pmStore'
 import { startTask, type PmLaunchDeps } from '../server/utils/pmLaunch'
 import { resumeParked } from '../server/utils/pmPark'
@@ -29,6 +30,7 @@ async function setup() {
   await store.addProject({ key: 'WH', machine: 'm1', path: '/home/u/wh', template: 'wherdr' }, async (_m, p) => p)
   await store.addTask({ project: 'WH', title: 'Client', type: 'simple' })
   const env = { found: { file: FILE } as { file: string | null } | null, gone: false, outside: false, check: undefined as 'timeout' | 'error' | undefined, ends: undefined as Record<string, unknown> | undefined, onLook: undefined as (() => Promise<void>) | undefined }
+  const dead = new Set<string>() // terminals herdr-core no longer has
   const lines: string[] = [], files: Record<string, string> = {}
   const call = async (method: string, p: Record<string, unknown>) => {
     if (method === 'machine.exec') {
@@ -42,6 +44,7 @@ async function setup() {
     }
     if (method === 'terminal.run') { lines.push(String(p.line)); return { address: `m1/t${lines.length}` } }
     if (method === 'terminal.list') return { terminals: [] }
+    if (method === 'terminal.get' && dead.has(String(p.terminal))) throw new CoreError('not_found', 'no terminal')
     if (method === 'terminal.get' && env.ends && String(p.terminal) === 'm1/t2') return { state: 'finished', ...env.ends }
     if (['terminal.get', 'terminal.kill', 'terminal.label', 'terminal.send', 'terminal.read'].includes(method)) return { state: 'running', text: '' }
     throw new Error(`unexpected ${method}`)
@@ -53,7 +56,7 @@ async function setup() {
   await startTask(deps, 'WH-1')
   const run = async () => (await store.runs()).sort((a, b) => b.startedAt - a.startedAt)[0]!
   const log = async () => (await store.task('WH-1'))!.log!.map(e => e.text).join('\n')
-  return { store, deps, env, lines, files, run, log }
+  return { store, deps, env, dead, lines, files, run, log }
 }
 const RESUMED = `'--model' 'x/large' '--resume=${FILE}'`
 
@@ -225,14 +228,16 @@ it.each(['taken up', 'gone', 'never recorded'] as const)('after a crash, its ses
 })
 
 it('ended in the middle of its step, an omp worker goes on in its session; its file gone, a new agent', async () => {
-  const { deps, env, lines, files, run, log } = await setup()
+  const { deps, env, dead, lines, files, run, log } = await setup()
   await noteSessions(deps)
   const now = Date.now(), pass = (at: number) => watchAgents(deps, async () => [], now + at * AGENTLESS_MS)
   await pass(0)
+  dead.add('m1/t1')
   expect(await pass(1)).toEqual(['WH-1'])
   expect(lines[1]).toContain(`${RESUMED} 'Your agent was no longer running`)
   expect(await run()).toMatchObject({ state: 'running', session: FILE })
   env.gone = true
+  dead.add('m1/t2')
   expect(await pass(2)).toEqual(['WH-1'])
   expect(lines[2]).not.toContain('--resume')
   expect(Object.values(files).at(-1)).toContain('## Handover')

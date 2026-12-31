@@ -42,6 +42,7 @@ describe('a PR its worker linked as proof, at a github.merge step', () => {
     fs.writeFileSync(file('home/.local/bin/gh'), `#!/bin/sh
 printf '%s\\n' "$*" >> "${dir}/calls"
 case "$*" in
+  "pr view ${URL} "*"headRefName"*) cat "${dir}/base.txt";;
   "pr list"*"--state open"*) cat "${dir}/open.json" 2>/dev/null || echo '[]';;
   "pr list"*"--state merged"*) cat "${dir}/merged.txt" 2>/dev/null;;
   "pr view ${URL} "*"statusCheckRollup,files"*) cat "${dir}/full.json";;
@@ -133,5 +134,48 @@ exit 0
     expect(t.queueOut).toBe('blocked by the branch rules')
     expect((t.log ?? []).map(e => e.text).filter(l => l.includes('no progress'))).toEqual([])
     expect(calls()).not.toContain('pr merge')
+  })
+
+  // Before its merge step: read for the branch line's base only.
+  describe('before its merge step', () => {
+    const NOW = Date.now(), MIN = 60_000
+    const count = (what: string) => (fs.existsSync(file('calls')) ? calls() : '').split('\n').filter(l => l.startsWith(what)).length
+    const open = (...urls: string[]) => fs.writeFileSync(file('open.json'), `${JSON.stringify(urls.map(url => pr({ url, baseRefName: url === URL ? 'staging' : 'develop', mergeStateStatus: 'CLEAN', statusCheckRollup: [{ name: 'ci', status: 'IN_PROGRESS' }], commits: [{ oid: head }] })))}\n`)
+    const view = (state: string, branch = 'task/WH-1') => fs.writeFileSync(file('base.txt'), `${state} ${branch} ${JSON.stringify(pr({ commits: [{ oid: head }, { oid: head }] }))}\n`)
+    const early = () => setup({ at: 2 })
+    const NEWER = 'https://github.com/o/r/pull/13'
+
+    it('the newest open PR is the linked one: one GitHub call', async () => {
+      open(URL)
+      const { tick } = await early()
+      expect((await tick(NOW)).prBase).toEqual({ base: 'staging', commits: 1 })
+      expect(count('pr ')).toBe(1)
+    })
+
+    it('a newer PR of the branch is open: the linked one gives the base', async () => {
+      open(NEWER)
+      view('OPEN')
+      const { tick } = await early()
+      expect((await tick(NOW)).prBase).toEqual({ base: 'staging', commits: 2 })
+      expect([count('pr list'), count('pr view')]).toEqual([1, 1])
+    })
+
+    it.each<[string, boolean, () => void]>([
+      ['closed', true, () => { open(NEWER); view('CLOSED') }],
+      ['merged', true, () => { open(NEWER); view('MERGED') }],
+      ['on another branch', true, () => { open(NEWER); view('OPEN', 'task/WH-10') }],
+      ['not found', true, () => open(NEWER)],
+      ['closed, with no PR open', false, () => {}],
+      ['in another repository', false, () => { open('https://github.com/o/other/pull/13'); view('OPEN') }],
+    ])('the linked PR is %s: no base from another PR, and a quiet pace', async (_name, asked, given) => {
+      given()
+      const { tick } = await early()
+      for (let i = 0; i < 20; i++) expect((await tick(NOW + i * MIN)).prBase).toBeUndefined()
+      // 20 ticks: about 4 reads (2 min, doubled each time, ±25%), not 20.
+      const reads = count('pr list --head task/WH-1 --state open')
+      expect(reads).toBeGreaterThan(1)
+      expect(reads).toBeLessThan(8)
+      expect(count('pr view')).toBe(asked ? reads : 0)
+    })
   })
 })

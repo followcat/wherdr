@@ -5,10 +5,12 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { cleanupOf, cleanupRefusal, factsRefusal, mergedByStep, mergedCommit, parseFacts, underRoot } from '../shared/pm/cleanup'
 import type { PlannedStep } from '../shared/pm/steps'
-import { TMP_DIR, agentEnv, tmpRefusal, type Run, type Task } from '../shared/pm/run'
+import { TMP_DIR, agentEnv, taskPaths, tmpRefusal, type Run, type Task } from '../shared/pm/run'
+import { github } from '../shared/pm/examples'
+import { createPmStore } from '../server/utils/pmStore'
 import { TMP_MAX, TMP_NAMES, shortTmps } from '../server/utils/pmHome'
 import { TMP_SCRIPT } from '../server/utils/pmLaunch'
-import { REMOVING, WORKTREE_PROBE_SCRIPT, WORKTREE_REMOVE_SCRIPT } from '../server/utils/pmCleanup'
+import { REMOVING, WORKTREE_PROBE_SCRIPT, WORKTREE_REMOVE_SCRIPT, cleanTask } from '../server/utils/pmCleanup'
 
 const root = '/home/user/.wherdr/pm/worktrees'
 const task = (step: Partial<NonNullable<Task['step']>> = {}): Task => ({
@@ -47,8 +49,8 @@ describe('which worktree may go', () => {
     expect(factsRefusal({ ...clean, listed: false })).toMatch(/not a worktree/)
     expect(factsRefusal({ ...clean, dirty: 2 })).toBe('2 uncommitted changes')
     expect(factsRefusal({ ...clean, unique: 1 })).toBe('1 commit neither pushed nor merged')
-    // Worktree gone, branch with its own commits: the branch stays.
-    expect(factsRefusal({ ...clean, exists: false, unique: 3 })).toMatch(/3 commits/)
+    // Worktree gone, branch with its own commits: nothing left to keep, the branch stays.
+    expect(factsRefusal({ ...clean, exists: false, listed: false, unique: 3 })).toBeUndefined()
   })
 
   it('a merge step\'s proof: merged, and the commit it merged', () => {
@@ -150,6 +152,69 @@ describe('a task\'s folder replaced by a link', () => {
     } finally {
       if (loop) try { process.kill(loop) } catch { /* already gone */ }
       fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+})
+
+describe('a done task whose branch cannot go with its worktree', () => {
+  it('its folder removed by hand: finished, its branch kept with the commits only it holds, else as the project says; its branch in use elsewhere: said, not a failure', async () => {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pm-branch-stays-')))
+    const git = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd, encoding: 'utf8' }).trim()
+    const call = async (method: string, p: { argv: string[] }) => {
+      if (method !== 'machine.exec') return {}
+      const r = spawnSync(p.argv[0]!, p.argv.slice(1), { env: { ...process.env, HOME: home } })
+      return { code: r.status, stdout: r.stdout.toString('base64') }
+    }
+    let loop = 0
+    try {
+      const store = createPmStore(path.join(home, 'data')), repo = path.join(home, 'repo'), other = path.join(home, 'other')
+      const deps = { store, call, machines: () => [{ key: 'stays', label: 'stays', status: 'online' }] } as unknown as Parameters<typeof cleanTask>[0]
+      git(home, 'init', '-q', '-b', 'main', 'repo')
+      git(repo, 'commit', '-q', '--allow-empty', '-m', 'init')
+      await store.setEnabled(true)
+      await store.saveTemplate(github)
+      await store.addProject({ key: 'CO', machine: 'stays', path: repo, base: 'main', template: 'github' }, async (_m, p) => p)
+      const ended = async () => {
+        const t = await store.addTask({ project: 'CO', title: 'Fix', type: 'simple' }), at = taskPaths(home, t.id)
+        git(repo, 'worktree', 'add', '-q', '-b', at.branch, at.worktree)
+        // As the clean-up before this left it.
+        await store.saveTask({ ...t, cleanup: { skipped: 'an earlier reason' }, step: { at: 9, started: true, since: 1, done: true, proofs: {}, rounds: {} } })
+        await store.saveRun({ id: `r-${t.id}`, task: t.id, role: 'worker', program: 'claude', model: 'opus', machine: 'stays', ...at, attempt: 1, state: 'ended', startedAt: 1 })
+        const clean = async () => { await cleanTask(deps, t.id); const now = (await store.task(t.id))!; return [now.cleanup, now.log!.at(-1)!.text] }
+        return { ...at, clean }
+      }
+      const gone = await ended(), [link] = shortTmps(gone.worktree)
+      for (const m of ['work', 'more']) git(gone.worktree, 'commit', '-q', '--allow-empty', '-m', m)
+      const tip = git(repo, 'rev-parse', gone.branch)
+      fs.mkdirSync(path.dirname(link!), { recursive: true })
+      fs.symlinkSync(path.join(gone.worktree, TMP_DIR), link!)
+      // Locked by a removal that kept it, then removed by hand while a process still runs in it.
+      git(repo, 'worktree', 'lock', '--reason', REMOVING, gone.worktree)
+      loop = Number(execFileSync('sh', ['-c', 'cd "$1" || exit 1; sleep 60 >/dev/null 2>&1 & echo $!', 'sh', gone.worktree], { encoding: 'utf8' }))
+      fs.rmSync(gone.worktree, { recursive: true })
+      expect(await gone.clean()).toEqual([{ done: true }, `its worktree was already gone; killed 1 process working in it; its branch ${gone.branch} stays, with 2 commits neither pushed nor merged`])
+      expect(git(repo, 'rev-parse', gone.branch)).toBe(tip)
+      expect(() => process.kill(loop, 0)).toThrow()
+      expect(fs.lstatSync(link!, { throwIfNoEntry: false })).toBeUndefined()
+      git(repo, 'checkout', '-q', gone.branch)
+      git(repo, 'checkout', '-q', 'main')
+      // Nothing only it holds: the branch goes, or stays with the project's setting off.
+      for (const deleteBranch of [true, false]) {
+        await store.updateProject('CO', { deleteBranch })
+        const empty = await ended()
+        fs.rmSync(empty.worktree, { recursive: true })
+        expect(await empty.clean()).toEqual([{ done: true }, `its worktree was already gone; ${deleteBranch ? `removed its local branch ${empty.branch}` : `its branch ${empty.branch} stays`}`])
+        expect(git(repo, 'branch', '--list', empty.branch) !== '').toBe(!deleteBranch)
+      }
+      await store.updateProject('CO', { deleteBranch: true })
+      const used = await ended()
+      git(used.worktree, 'checkout', '-q', '--detach')
+      git(repo, 'worktree', 'add', '-q', other, used.branch)
+      expect(await used.clean()).toEqual([{ done: true }, expect.stringMatching(new RegExp(`^removed its worktree.*; its branch ${used.branch} stays, in use in ${other}$`))])
+      expect([fs.existsSync(used.worktree), git(other, 'branch', '--show-current')]).toEqual([false, used.branch])
+    } finally {
+      if (loop) try { process.kill(loop) } catch { /* already gone */ }
+      fs.rmSync(home, { recursive: true, force: true })
     }
   }, 30_000)
 })

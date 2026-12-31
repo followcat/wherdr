@@ -5,6 +5,8 @@ import { board } from './pmBoard'
 import type { PmStore } from './pmStore'
 import { dueFinishes, handedOver, resetTold, stillAsked } from './pmFinish'
 import { pushSend } from './push'
+import { decisionKey } from './alertsOver'
+import { ABOUT_DECISIONS_MAX, type AlertAbout } from '../../shared/alertAbout'
 import type { NotificationEvent } from '../../shared/notificationRules'
 import { projectNotificationAllowed } from './notificationRules'
 import { showIds } from '../../shared/pm/projectKey'
@@ -13,8 +15,13 @@ import { coordinatorKey } from '../../shared/pm/workspace'
 import { inHours } from '../../shared/pm/autopilot'
 
 export const decisions = async (store: PmStore) => decisionsOf(await waiting(store))
-async function waiting(store: PmStore, now = Date.now()): Promise<DecisionsInput> {
-  if (!(await store.enabled())) return { cards: [], tasks: [], coordinators: [], wakes: [] }
+// Every one not settled yet, those held back for now too; null while projects are switched off.
+export async function openDecisions(store: PmStore) {
+  return await store.enabled() ? decisionsOf({ ...await readInput(store, Date.now()), now: Infinity }).map(d => d.id) : null
+}
+const waiting = async (store: PmStore, now = Date.now()): Promise<DecisionsInput> =>
+  await store.enabled() ? readInput(store, now) : { cards: [], tasks: [], coordinators: [], wakes: [] }
+async function readInput(store: PmStore, now: number): Promise<DecisionsInput> {
   const [b, tasks, wakes, projects] = [await board(store), await store.tasks(), await store.wakes(), await store.projects()]
   const coordinators = await Promise.all(projects.map(async (p) => {
     const c = await store.coordinator(p.key)
@@ -34,8 +41,8 @@ async function waiting(store: PmStore, now = Date.now()): Promise<DecisionsInput
 let told: Set<string> | null = null
 // Among them, those a push named (a type may have been switched off, or on, since).
 let pushed = new Set<string>()
-type Notify = (p: { title: string, titleFr: string, body: string }, badge: number) => Promise<unknown>
-const pushNotify: Notify = (p, badge) => pushSend({ ...p, tag: 'pm-decisions', url: `/${REVIEW_LINK}`, badge })
+type Notify = (p: { title: string, titleFr: string, body: string }, badge: number, about?: AlertAbout) => Promise<unknown>
+const pushNotify: Notify = (p, badge, about) => pushSend({ ...p, tag: 'pm-decisions', url: `/${REVIEW_LINK}`, badge, about })
 
 // allow: whether a project may notify of this type (a type switched off, a mute…): what it may not is left out of the push.
 export async function decisionsTick(store: PmStore, notify: Notify = pushNotify, allow: (project: string, event: NotificationEvent) => Promise<boolean> = projectNotificationAllowed, now = Date.now()) {
@@ -51,8 +58,10 @@ export async function decisionsTick(store: PmStore, notify: Notify = pushNotify,
   // The first look takes what waits as told before the restart.
   const fresh = shown.filter(d => !told?.has(d.id) && !own.has(d.id))
   told = new Set(ds.map(d => d.id))
+  // Closed on a device once none of those it counts waits any more.
+  const about = shown.length <= ABOUT_DECISIONS_MAX ? { at: now, decisions: shown.map(d => decisionKey(d.id)) } : undefined
   // A push that reached no device told nothing.
-  const sent = !p || await notify(showIds(await store.projects(), p), shown.length).catch(() => 0) !== 0
+  const sent = !p || await notify(showIds(await store.projects(), p), shown.length, about).catch(() => 0) !== 0
   if (!sent) fresh.length = 0
   pushed = new Set([...[...pushed].filter(id => told!.has(id)), ...fresh.map(d => d.id)])
   for (const d of fresh) if (d.task && d.group !== 'overdue') handedOver(d.task, now)

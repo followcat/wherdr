@@ -4,7 +4,7 @@ import { cleanTitle, stripEnvCommandTitle } from './paneTitle'
 export interface CoreTerminal {
   agent?: string | null
   argv?: string[]
-  foreground?: { argv: string[]; name?: string; cwd?: string } | null
+  foreground?: { pid?: number; argv: string[]; name?: string; cwd?: string } | null
   address: string
   name?: string | null
   title?: string

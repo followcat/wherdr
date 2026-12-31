@@ -7,7 +7,7 @@
 // shared/queuedMatch.ts). Claude's queue only keeps "[Image #1]": an entry of
 // it gets the photos of wherdr's record of the same message, from the server
 // (`sent`) or remembered here.
-import type { ChatItem, ClaudeQueueEntry, ClaudeScreen, PastedSpan } from '../../shared/types'
+import type { ChatItem, ClaudeQueueEntry, ClaudeScreen, Pane, PastedSpan } from '../../shared/types'
 import type { OutboxItem } from './outbox'
 import { type QueuedPhase, queuedPhases } from '../../shared/queuedPhase'
 import { fieldHolds, photosLanded, photosOnly, uploadNames, withoutImageTags, withoutUploads } from '../../shared/queuedMatch'
@@ -284,13 +284,22 @@ export function withoutRolledBack(items: ChatItem[], input: string | null | unde
 export const inputShown = (list: Pick<PendingMessage, 'raw' | 'inInput' | 'state'>[], input: string | null | undefined) =>
   Boolean(input) && list.some(q => (q.inInput || q.state === 'sending') && fieldHolds(input, q.raw, true, true))
 
-// What a waiting message is waiting on (see waitingOn in ChatView.vue).
-export type WaitingOn = 'stopped' | 'question' | 'working' | 'sending' | 'installing'
+// What a waiting message is waiting on (see waitingOn).
+export type WaitingOn = 'stopped' | 'question' | 'working' | 'sending' | 'installing' | 'ready'
+// What a message waits on before the agent reads it.
+export function waitingOn(p: Pane): WaitingOn {
+  if (!p.agent || p.stopped) return 'stopped'
+  if (p.installing) return 'installing'
+  if (p.agent === 'pi' && p.status === 'blocked' && !p.prompt && !p.screen) return 'ready' // its turn ended in an error
+  if (p.prompt || p.status === 'blocked') return 'question'
+  return p.status === 'working' ? 'working' : 'sending'
+}
 export type PendingLabel =
   | { kind: 'sending' }
   | { kind: 'stopped' }
   | { kind: 'installing' }
   | { kind: 'question' }
+  | { kind: 'ready' }
   | { kind: 'agent-queue', agent: string }
   | { kind: 'queued' }
   | { kind: 'input' }
@@ -311,5 +320,6 @@ export function pendingLabel(q: Pick<PendingMessage, 'phase' | 'state' | 'inAgen
   if (waitFor === 'question') return { kind: 'question' }
   if (q.inAgentQueue) return { kind: 'agent-queue', agent: agent || '' }
   // Held on the server (a known state); anything else is unconfirmed: sending.
+  if (waitFor === 'ready' && q.state === 'held') return { kind: 'ready' }
   return q.state === 'held' && waitFor === 'working' ? { kind: 'queued' } : { kind: 'sending' }
 }

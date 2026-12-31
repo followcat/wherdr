@@ -5,8 +5,7 @@
 // projects the home tab shows (useMachineBar.projectOnBar). Each row: its id
 // badge in the project's color, its title, what is needed and where (the url
 // as a plain, ellipsized hint). A tap opens the task's sheet. Hidden when
-// nothing needs the user. Reads the same list as ReviewCard (useHandle.ts);
-// ReviewCard owns the home load mark.
+// nothing needs the user. Reads the same list as ReviewCard (useHandle.ts).
 const all = useHandle()
 const tasks = computed(() => all.value.filter(x => x.needsHuman && projectOnBar(x.project) && projectInFocus(x.project)))
 </script>

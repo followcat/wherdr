@@ -25,13 +25,25 @@ export function workspaceLabel(state: HerdrState, p: Pane): string {
 
 const locale = () => (language === 'en' ? 'en-GB' : 'fr-FR')
 
+// A formatter kept per locale and time zone (a phone may travel): a `toLocale…String` builds
+// one at each call, and a conversation formats every message's time at each read of it.
+const formatters = new Map<string, Intl.DateTimeFormat>()
+function formatter(kind: string, options: Intl.DateTimeFormatOptions) {
+  const key = `${kind}:${locale()}:${new Date().getTimezoneOffset()}`
+  let f = formatters.get(key)
+  if (!f) formatters.set(key, f = new Intl.DateTimeFormat(locale(), options))
+  return f
+}
+// An invalid date reads as `toLocaleString` writes it, instead of throwing.
+const formatted = (f: Intl.DateTimeFormat, ts: string | number) => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? String(d) : f.format(d) }
+
 export function fmtTime(ts: string | number) {
-  return new Date(ts).toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit' })
+  return formatted(formatter('time', { hour: '2-digit', minute: '2-digit' }), ts)
 }
 
 // Full date and time (tooltip of a message's time).
 export function fmtDateTime(ts: string | number) {
-  return new Date(ts).toLocaleString(locale(), { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+  return formatted(formatter('full', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }), ts)
 }
 
 // A message's time under it: "21:39" today, "Yesterday 21:39", then "12 Nov 21:39".
